@@ -10,8 +10,9 @@ func TestWatchStampCacheReusesHashesAndInvalidatesOnEdit(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
 	files := map[string]string{
-		"go.mod": "module example.test/stampcache\n\ngo 1.23\n",
-		"a/a.go": "package a\nfunc V() int { return 1 }\n",
+		".scenery.json": `{"name":"stampcache"}` + "\n",
+		"go.mod":        "module example.test/stampcache\n\ngo 1.23\n",
+		"a/a.go":        "package a\nfunc V() int { return 1 }\n",
 	}
 	for rel, content := range files {
 		abs := filepath.Join(root, filepath.FromSlash(rel))
@@ -38,8 +39,11 @@ func TestWatchStampCacheReusesHashesAndInvalidatesOnEdit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second scan: %v", err)
 	}
-	if second.scanStats.filesHashed != 0 {
-		t.Fatalf("warm scan hashed %d files, want 0", second.scanStats.filesHashed)
+	if second.scanStats.filesHashed != 1 {
+		t.Fatalf("warm scan hashed %d files, want 1 (.scenery.json only)", second.scanStats.filesHashed)
+	}
+	if len(second.files[".scenery.json"].data) == 0 {
+		t.Fatalf("expected .scenery.json stamp.data to stay populated for reloadConfig")
 	}
 	if second.files["a/a.go"].hash != first.files["a/a.go"].hash {
 		t.Fatalf("hash mismatch after warm reuse")
@@ -53,8 +57,8 @@ func TestWatchStampCacheReusesHashesAndInvalidatesOnEdit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("third scan: %v", err)
 	}
-	if third.scanStats.filesHashed != 1 {
-		t.Fatalf("edited scan hashed %d files, want 1", third.scanStats.filesHashed)
+	if third.scanStats.filesHashed != 2 {
+		t.Fatalf("edited scan hashed %d files, want 2 (.scenery.json + edited a/a.go)", third.scanStats.filesHashed)
 	}
 	if third.files["a/a.go"].hash == first.files["a/a.go"].hash {
 		t.Fatalf("expected new hash after edit")

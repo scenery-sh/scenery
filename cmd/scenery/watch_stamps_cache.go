@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"scenery.sh/internal/app"
 	"scenery.sh/internal/atomicfile"
 )
 
@@ -57,6 +58,9 @@ func loadWatchStampCache(root string) fileSnapshot {
 		compilerFiles:    make(map[string]fileStamp, len(cached.CompilerFiles)),
 	}
 	for rel, item := range cached.Files {
+		if app.IsConfigFilename(filepath.Base(rel)) {
+			continue
+		}
 		stamp := item.toFileStamp()
 		snapshot.files[rel] = stamp
 		if filepath.Ext(rel) == ".go" {
@@ -103,6 +107,9 @@ func buildWatchStampCachePayload(root string, snapshot fileSnapshot) (watchStamp
 		CompilerFiles:    make(map[string]persistedFileStamp, len(snapshot.compilerFiles)),
 	}
 	for rel, stamp := range snapshot.files {
+		if app.IsConfigFilename(filepath.Base(rel)) {
+			continue
+		}
 		entry := persistedFromFileStamp(stamp)
 		if filepath.Ext(rel) == ".go" {
 			if patterns, ok := cachedGoEmbedPatterns(filepath.Join(root, filepath.FromSlash(rel)), stamp); ok && len(patterns) > 0 {
