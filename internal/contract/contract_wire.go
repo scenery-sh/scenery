@@ -261,22 +261,19 @@ func marshalContractReflect(value reflect.Value, typeValue contractWireType) ([]
 			return nil, fmt.Errorf("string value is not valid UTF-8")
 		}
 		return json.Marshal(value.String())
-	case "bool", "int32", "uint32", "bytes":
+	case "bool", "int32", "uint32":
 		encoded, err := json.Marshal(value.Interface())
 		if err != nil {
 			return nil, err
 		}
-		if typeValue.name == "bytes" {
-			var text string
-			if err := json.Unmarshal(encoded, &text); err != nil {
-				return nil, err
-			}
-			decoded, err := base64.StdEncoding.DecodeString(text)
-			if err != nil || base64.StdEncoding.EncodeToString(decoded) != text {
-				return nil, fmt.Errorf("bytes did not use padded RFC 4648 base64")
-			}
-		}
 		return encoded, nil
+	case "bytes":
+		if !value.IsValid() || value.Kind() != reflect.Slice || value.Type().Elem().Kind() != reflect.Uint8 {
+			return nil, fmt.Errorf("bytes value must be a byte slice")
+		}
+		// Go's encoding/json marshals a nil []byte as null, but the contract
+		// bytes type is always a padded RFC 4648 base64 string ("" when empty).
+		return json.Marshal(base64.StdEncoding.EncodeToString(value.Bytes()))
 	default:
 		if !value.IsValid() {
 			return []byte("null"), nil
@@ -423,6 +420,24 @@ func unmarshalContractReflect(data []byte, target reflect.Value, typeValue contr
 		}
 		target.SetFloat(parsed)
 		return nil
+	case "bytes":
+		trimmed := bytes.TrimSpace(data)
+		if len(trimmed) == 0 || trimmed[0] != '"' {
+			return fmt.Errorf("bytes must be a JSON string")
+		}
+		var text string
+		if err := decodeStrictContractJSON(data, &text); err != nil {
+			return fmt.Errorf("bytes must be a JSON string: %w", err)
+		}
+		decoded, err := base64.StdEncoding.DecodeString(text)
+		if err != nil || base64.StdEncoding.EncodeToString(decoded) != text {
+			return fmt.Errorf("bytes must use padded RFC 4648 base64")
+		}
+		if target.Kind() != reflect.Slice || target.Type().Elem().Kind() != reflect.Uint8 {
+			return fmt.Errorf("bytes target must be a byte slice")
+		}
+		target.SetBytes(decoded)
+		return nil
 	default:
 		if (strings.HasPrefix(typeValue.name, "union.") || strings.Contains(typeValue.name, "/union/")) && named != nil {
 			decoded, err := named(typeValue.name, append([]byte(nil), data...))
@@ -441,16 +456,6 @@ func unmarshalContractReflect(data []byte, target reflect.Value, typeValue contr
 		}
 		if err := json.Unmarshal(data, target.Addr().Interface()); err != nil {
 			return err
-		}
-		if typeValue.name == "bytes" {
-			var text string
-			if err := json.Unmarshal(data, &text); err != nil {
-				return err
-			}
-			decoded, err := base64.StdEncoding.DecodeString(text)
-			if err != nil || base64.StdEncoding.EncodeToString(decoded) != text {
-				return fmt.Errorf("bytes must use padded RFC 4648 base64")
-			}
 		}
 		return nil
 	}

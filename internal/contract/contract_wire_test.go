@@ -206,3 +206,24 @@ func TestContractUnitUsesExactlyOneEmptyObjectRepresentation(t *testing.T) {
 		}
 	}
 }
+
+func TestContractBytesNilSliceEncodesAsEmptyBase64AndRejectsNull(t *testing.T) {
+	var nilBytes []byte
+	encoded, err := MarshalContractValue(nilBytes, "bytes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(encoded) != `""` {
+		t.Fatalf("encoded nil bytes = %s, want %q", encoded, "")
+	}
+	var decoded []byte
+	if err := UnmarshalContractValue(encoded, &decoded, "bytes"); err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded) != 0 {
+		t.Fatalf("decoded = %v, want empty slice", decoded)
+	}
+	if err := UnmarshalContractValue([]byte("null"), &decoded, "bytes"); err == nil {
+		t.Fatal("accepted null for bytes")
+	}
+}
