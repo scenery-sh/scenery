@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"path/filepath"
 	"strconv"
 	"sync"
 	"time"
@@ -95,7 +94,6 @@ func acquireWorktreeRuntime(ctx context.Context, machinePaths localagent.Paths, 
 	// The migration preflight compiles the application, which only reads its
 	// source, so it runs beside framework verification. A framework failure
 	// is still the one reported.
-	var startupContract *compiler.Result
 	var preflightErr error
 	preflight := make(chan struct{})
 	go func() {
@@ -103,59 +101,48 @@ func acquireWorktreeRuntime(ctx context.Context, machinePaths localagent.Paths, 
 		if len(cfg.Database.Migrations) == 0 {
 			return
 		}
-		contract, err := compileSQLContract(root)
+		// Migration preflight only inspects declared SQL requirements, so it
+		// skips walking implementation roots (the full contract compiles once
+		// inside startupScan alongside frontend startup).
+		contract, err := compiler.CompileDeclarationsUnvalidatedContext(ctx, root)
 		if err != nil {
 			preflightErr = err
+			return
+		}
+		if !contract.Valid() {
+			for _, diagnostic := range contract.Diagnostics {
+				if diagnostic.Severity == "error" {
+					preflightErr = &codedCLIError{code: 3, err: fmt.Errorf("%s: %s; fix the current application source before resolving SQL requirements", diagnostic.Code, diagnostic.Message)}
+					return
+				}
+			}
+			preflightErr = &codedCLIError{code: 3, err: fmt.Errorf("current application source is invalid; run scenery check before resolving SQL requirements")}
 			return
 		}
 		if _, err := discoverDBMigrationPlans(root, cfg, contract.SQLRequirements); err != nil {
 			preflightErr = &codedCLIError{code: 3, err: err}
 			return
 		}
-		startupContract = contract
-	}()
-	// Overlap the read-only filesystem walk with framework verification and SQL
-	// preflight so scanInitialWatchedFiles reuses content hashes instead of
-	// walking and hashing the repository serially afterwards.
-	type earlyScanResult struct {
-		snapshot fileSnapshot
-		err      error
-	}
-	earlyWalk := make(chan earlyScanResult, 1)
-	go func() {
-		snap, scanErr := scanWatchedFiles(root)
-		earlyWalk <- earlyScanResult{snapshot: snap, err: scanErr}
 	}()
 	frameworkErr := build.VerifyFrameworkSession(ctx, root, runningFrameworkVersion())
 	<-preflight
 	if frameworkErr != nil {
-		<-earlyWalk
 		return nil, &codedCLIError{code: 3, err: frameworkErr}
 	}
 	if preflightErr != nil {
-		<-earlyWalk
 		return nil, preflightErr
 	}
-	// Source reads can overlap control-plane setup after exclusive ownership,
-	// framework freshness and migration-source checks. No application or SQL
-	// work consumes the snapshot until the existing startup join below.
+	// Source reads overlap control-plane setup and frontend startup after
+	// exclusive ownership, framework freshness and migration-source checks.
 	o.startupScan = beginInitialWatchScan(func() (fileSnapshot, error) {
 		var snapshot fileSnapshot
 		scan := func() error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			seeded := <-earlyWalk
-			var seed fileSnapshot
-			if seeded.err == nil {
-				seed = seeded.snapshot
-			}
 			var err error
-			snapshot, err = scanInitialWatchedFilesWithSeed(root, seed, func(root string) (*compiler.Result, error) {
-				if startupContract != nil && filepath.Clean(startupContract.Root) == filepath.Clean(root) {
-					return startupContract, nil
-				}
-				return compiler.Compile(root)
+			snapshot, err = scanInitialWatchedFiles(root, func(root string) (*compiler.Result, error) {
+				return compiler.CompileUnvalidatedContext(ctx, root)
 			})
 			return err
 		}

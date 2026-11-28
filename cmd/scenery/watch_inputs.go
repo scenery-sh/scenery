@@ -28,7 +28,7 @@ func reuseStartupCompilerResult(root string, result *compiler.Result) (*compiler
 // an unchanged restart compares a Go-only snapshot with the previous process's
 // complete snapshot and needlessly invalidates the graph cache.
 func scanInitialWatchedFiles(root string, compile func(string) (*compiler.Result, error)) (fileSnapshot, error) {
-	return scanInitialWatchedFilesWithSeed(root, fileSnapshot{}, compile)
+	return scanInitialWatchedFilesWithSeed(root, loadWatchStampCache(root), compile)
 }
 
 func scanInitialWatchedFilesWithSeed(root string, seed fileSnapshot, compile func(string) (*compiler.Result, error)) (fileSnapshot, error) {
@@ -58,6 +58,7 @@ func scanInitialWatchedFilesWithSeed(root string, seed fileSnapshot, compile fun
 	}
 	if unchanged && snapshot.compilerValid {
 		bindSnapshotContract(&snapshot, result)
+		saveWatchStampCacheAsync(root, snapshot)
 	} else {
 		snapshot.contract = nil
 	}
