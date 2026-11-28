@@ -558,14 +558,22 @@ func sourceFileData(path, rel string) ([]byte, error) {
 }
 
 func sourceSnapshotFileData(appRoot, rel string, file SourceSnapshotFile) ([]byte, error) {
-	if file.Data == nil {
-		return nil, fmt.Errorf("captured source bytes are unavailable for %s", rel)
+	raw := file.Data
+	if raw == nil {
+		if appRoot == "" || file.Hash == "" {
+			return nil, fmt.Errorf("captured source bytes are unavailable for %s", rel)
+		}
+		loaded, err := os.ReadFile(filepath.Join(appRoot, filepath.FromSlash(rel)))
+		if err != nil {
+			return nil, fmt.Errorf("captured source bytes are unavailable for %s: %w", rel, err)
+		}
+		raw = loaded
 	}
-	digest := sha256.Sum256(file.Data)
-	if int64(len(file.Data)) != file.Size || hex.EncodeToString(digest[:]) != file.Hash {
+	digest := sha256.Sum256(raw)
+	if int64(len(raw)) != file.Size || hex.EncodeToString(digest[:]) != file.Hash {
 		return nil, fmt.Errorf("captured source identity does not match bytes for %s", rel)
 	}
-	data := bytes.Clone(file.Data)
+	data := bytes.Clone(raw)
 	if rel == "go.mod" {
 		return patchGoModData(data, appRoot)
 	}
