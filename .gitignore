@@ -26,3 +26,7 @@ coverage.out
 .scenery/
 .scratch/
 .codex-tmp/
+
+# Local review trackers
+/BUGS*.md
+/TODO*.md
