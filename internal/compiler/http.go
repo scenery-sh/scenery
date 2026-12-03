@@ -498,6 +498,9 @@ func httpOutcomeRootType(operation Resource, outcome string) any {
 func httpOutcomeMappedValueType(resources map[string]Resource, operation Resource, outcome, reference string) (any, []string, error) {
 	rootType := httpOutcomeRootType(operation, outcome)
 	parts := strings.Split(reference, ".")
+	if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
+		return nil, nil, fmt.Errorf("requires a typed from reference")
+	}
 	path := parts[2:]
 	if len(path) == 0 {
 		return rootType, nil, nil

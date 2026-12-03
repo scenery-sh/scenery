@@ -356,3 +356,52 @@ func TestHTTPValidationTypedStreamOutSSE(t *testing.T) {
 		t.Fatal("stream_out SSE response with non-SSE media type was accepted")
 	}
 }
+
+func TestHTTPValidationRejectsStreamBodyWithoutTypedFromWithoutPanicking(t *testing.T) {
+	makeResources := func(delivery, codec string, body map[string]any) []Resource {
+		return []Resource{
+			{Address: "app/http_gateway/public", Kind: "scenery.http-gateway", Spec: map[string]any{"exposure": "internet", "base_path": "/"}},
+			{Address: "house/service/house", Module: "house", Kind: "scenery.service"},
+			{Address: "house/record/download", Module: "house", Kind: "scenery.record", Spec: map[string]any{"field": []any{map[string]any{"name": "content", "type": map[string]any{"$ref": "bytes"}}}}},
+			{Address: "house/operation/download", Module: "house", Kind: "scenery.operation", Spec: map[string]any{
+				"service": map[string]any{"$ref": "service.house"}, "input": map[string]any{"$ref": "string"}, "handler": map[string]any{"method": "Download"},
+				"result": map[string]any{"name": "success", "type": map[string]any{"$ref": "record.download"}},
+			}},
+			{Address: "house/execution/download", Module: "house", Kind: "scenery.execution", Spec: map[string]any{"operation": map[string]any{"$ref": "operation.download"}, "mode": "direct"}},
+			{Address: "house/binding/download", Module: "house", Kind: "scenery.binding", Spec: map[string]any{
+				"gateway": map[string]any{"$ref": "app/http_gateway/public"}, "operation": map[string]any{"$ref": "operation.download"}, "execution": map[string]any{"$ref": "execution.download"}, "protocol": "http", "delivery": delivery,
+				"authentication": map[string]any{"$ref": "std.authentication.none"}, "authorization": map[string]any{"$ref": "std.authorization.public"}, "pipeline": map[string]any{"$ref": "std.pipeline.empty"},
+				"http": map[string]any{"method": "GET", "path": "/download", "codec_profile": map[string]any{"$ref": "std.codec.http_json_v1"}, "response": []any{
+					map[string]any{"name": "success", "when": map[string]any{"$ref": "result.success"}, "status": "200", "body": body},
+				}},
+			}},
+		}
+	}
+	cases := []struct {
+		name     string
+		delivery string
+		body     map[string]any
+	}{
+		{name: "stream missing from", delivery: "stream", body: map[string]any{"codec": "bytes"}},
+		{name: "stream one-segment from", delivery: "stream", body: map[string]any{"codec": "bytes", "from": map[string]any{"$ref": "result"}}},
+		{name: "stream_out missing from", delivery: "stream_out", body: map[string]any{"codec": "sse"}},
+		{name: "stream_out one-segment from", delivery: "stream_out", body: map[string]any{"codec": "sse", "from": map[string]any{"$ref": "result"}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			diagnostics := validateHTTPResources(makeResources(tc.delivery, stringValue(tc.body["codec"]), tc.body))
+			if !hasDiagnostic(diagnostics, "SCN2114") {
+				t.Fatalf("expected SCN2114 diagnostic, got %#v", diagnostics)
+			}
+		})
+	}
+	// Also ensure same-status disjointness checks do not panic on malformed from references.
+	resources := makeResources("call", "json", map[string]any{"codec": "json"})
+	byAddress := resourcesByAddress(&Manifest{Resources: resources})
+	op := byAddress["house/operation/download"]
+	left := map[string]any{"when": map[string]any{"$ref": "result.success"}, "body": map[string]any{"codec": "json"}}
+	right := map[string]any{"when": map[string]any{"$ref": "result.success"}, "body": map[string]any{"codec": "json", "from": map[string]any{"$ref": "result"}}}
+	if httpResponseDecodersDisjoint(byAddress, op, left, right) {
+		t.Fatal("malformed from references must not prove disjointness")
+	}
+}
