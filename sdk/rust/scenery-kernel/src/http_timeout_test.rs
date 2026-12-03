@@ -957,3 +957,103 @@ async fn unread_chunked_body_preserves_full_idle_timeout_on_keep_alive() {
     );
     assert!(server.await.unwrap().is_ok());
 }
+
+#[tokio::test]
+async fn compiler_shaped_policy_allows_handler_beyond_write_timeout() {
+    let policy: Policy = serde_json::from_value(json!({
+        "BindingAddress": "house/process",
+        "AuthorizationStrategy": "public",
+        "AuthorizationRules": [],
+        "TotalInvocationTimeoutNanos": 300_000_000u64,
+        "ReadTimeoutNanos": 80_000_000u64,
+        "WriteTimeoutNanos": 80_000_000u64,
+        "IdleTimeoutNanos": 5_000_000_000u64,
+        "MaxRequestHeaderBytes": 0,
+        "CORS": "none",
+        "AllowedOrigins": [],
+        "TransportStatuses": {},
+    }))
+    .unwrap();
+    assert_eq!(policy.write_timeout(), Duration::from_millis(80));
+    assert!(policy.pre_response_write_timeout() >= Duration::from_millis(380));
+
+    let timeouts = HttpTimeouts {
+        header_read: Duration::from_secs(2),
+        read: Duration::from_millis(80),
+        write: Duration::from_millis(80),
+        idle: Duration::from_secs(5),
+    };
+    let (server_io, mut client_io) = tokio::io::duplex(4096);
+    let (stream, control) = DeadlineStream::new(server_io, timeouts);
+    let first_policy = policy.clone();
+    let server = tokio::spawn(async move {
+        let service = service_fn(move |_request: Request<Incoming>| {
+            let control = control.clone();
+            let policy = first_policy.clone();
+            control.begin_request(timeouts.read, timeouts.write);
+            control.request_body_finished();
+            async move {
+                control.apply_policy(&policy);
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_millis(160)) => {}
+                    () = control.wait_write_expired() => {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "http write timeout"));
+                    }
+                }
+                let response = Response::new(Full::new(Bytes::from_static(b"done")));
+                control.begin_response(response.status(), response.headers(), timeouts.idle);
+                Ok::<_, io::Error>(response.map(|body| ResponseBodyGuard::new(body, control)))
+            }
+        });
+        public_http1_builder()
+            .serve_connection(TokioIo::new(stream), service)
+            .await
+    });
+
+    client_io
+        .write_all(b"GET /house/process HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut reply = Vec::new();
+    client_io.read_to_end(&mut reply).await.unwrap();
+    let text = String::from_utf8(reply).unwrap();
+    assert!(
+        text.starts_with("HTTP/1.1 200 OK") && text.ends_with("done"),
+        "compiler-shaped policy dropped handler at write timeout: {text}"
+    );
+    assert!(server.await.unwrap().is_ok());
+
+    // Once the response starts, write_deadline must tighten back to write_timeout
+    // rather than inheriting the long pre-response invocation window.
+    let (stalled_server_io, mut stalled_client_io) = tokio::io::duplex(256);
+    let (stalled_stream, stalled_control) = DeadlineStream::new(stalled_server_io, timeouts);
+    let stalled_server = tokio::spawn(async move {
+        let service = service_fn(move |_request: Request<Incoming>| {
+            let control = stalled_control.clone();
+            let policy = policy.clone();
+            control.begin_request(timeouts.read, timeouts.write);
+            control.request_body_finished();
+            async move {
+                control.apply_policy(&policy);
+                let payload = Bytes::from(vec![b'z'; 64 * 1024]);
+                let response = Response::new(Full::new(payload));
+                control.begin_response(response.status(), response.headers(), timeouts.idle);
+                Ok::<_, io::Error>(response.map(|body| ResponseBodyGuard::new(body, control)))
+            }
+        });
+        public_http1_builder()
+            .serve_connection(TokioIo::new(stalled_stream), service)
+            .await
+    });
+    stalled_client_io
+        .write_all(b"GET /house/process HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    // Do not read the response body; the 80ms write_timeout must abort well
+    // before the 5s+ pre-response window expires.
+    let stalled_result = tokio::time::timeout(Duration::from_millis(600), stalled_server)
+        .await
+        .expect("stalled response inherited the long pre-response write deadline")
+        .unwrap();
+    assert!(stalled_result.is_err());
+}

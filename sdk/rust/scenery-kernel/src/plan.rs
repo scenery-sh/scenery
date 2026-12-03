@@ -258,13 +258,17 @@ impl Policy {
     }
 
     pub(crate) fn pre_response_write_timeout(&self) -> std::time::Duration {
-        if self.write_timeout_nanos > 0 {
-            std::time::Duration::from_nanos(self.write_timeout_nanos)
+        let base = self.write_timeout();
+        if self.total_invocation_timeout_nanos > 0 {
+            let invocation_window = self
+                .read_timeout()
+                .saturating_add(std::time::Duration::from_nanos(
+                    self.total_invocation_timeout_nanos,
+                ))
+                .saturating_add(std::time::Duration::from_secs(5));
+            base.max(invocation_window)
         } else {
-            crate::http_timeout::DEFAULT_HTTP_WRITE_TIMEOUT.max(
-                std::time::Duration::from_nanos(self.total_invocation_timeout_nanos)
-                    .saturating_add(std::time::Duration::from_secs(5)),
-            )
+            base
         }
     }
 }

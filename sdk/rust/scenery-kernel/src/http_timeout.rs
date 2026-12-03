@@ -228,9 +228,7 @@ impl DeadlineControl {
                 state.unflushed_writes = true;
                 state.response_body_ended = false;
                 state.read_deadline = None;
-                if state.write_deadline.is_none() {
-                    state.write_deadline = Some(now + state.pending_write_timeout);
-                }
+                state.write_deadline = Some(now + state.pending_write_timeout);
                 (state.read_waker.take(), state.write_waker.take())
             } else if state.upgraded {
                 return;
@@ -246,9 +244,7 @@ impl DeadlineControl {
                             || media.starts_with("application/x-ndjson")
                     });
                 state.unflushed_writes = true;
-                if state.write_deadline.is_none() {
-                    state.write_deadline = Some(now + state.pending_write_timeout);
-                }
+                state.write_deadline = Some(now + state.pending_write_timeout);
                 if events {
                     state.event_stream = true;
                     state.read_deadline = None;
