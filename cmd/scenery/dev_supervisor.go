@@ -24,10 +24,11 @@ import (
 )
 
 type runningApp struct {
-	process *devManagedProcess
-	cmd     *exec.Cmd
-	done    chan error
-	pid     string
+	process   *devManagedProcess
+	cmd       *exec.Cmd
+	done      chan error
+	pid       string
+	stopGrace time.Duration
 }
 
 type devSupervisor struct {
@@ -311,7 +312,7 @@ func (s *devSupervisor) Close() error {
 		}
 
 		if app != nil {
-			if err := app.waitOrKill(stopTimeout); err != nil {
+			if err := app.waitOrKill(app.stopGracePeriod()); err != nil {
 				errs = append(errs, err)
 			}
 		}
@@ -640,14 +641,22 @@ func (a *runningApp) waitOrKill(grace time.Duration) error {
 	}
 }
 
+func (a *runningApp) stopGracePeriod() time.Duration {
+	if a != nil && a.stopGrace > 0 {
+		return a.stopGrace
+	}
+	return stopTimeout
+}
+
 func (a *runningApp) stop() error {
+	grace := a.stopGracePeriod()
 	if a != nil && a.process != nil {
-		return a.process.Stop(stopTimeout)
+		return a.process.Stop(grace)
 	}
 	if err := a.interrupt(); err != nil {
 		return err
 	}
-	return a.waitOrKill(stopTimeout)
+	return a.waitOrKill(grace)
 }
 
 func randomToken() (string, error) {

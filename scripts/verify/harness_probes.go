@@ -80,6 +80,7 @@ func harnessProbeCatalog() []harnessProbe {
 		harnessSingleProbe("polyglot-tests", runHarnessPolyglotTests),
 		harnessSingleProbe("software-factory", runHarnessSoftwareFactoryStep),
 		harnessSingleProbe("domain-events", runHarnessDomainEventsStep),
+		harnessSingleProbe("durable-lease", runHarnessDurableLeaseProbeStep),
 		harnessSingleProbe("dev-lock", runHarnessDevNamedLockProbeStep),
 		harnessSingleProbe("dev-cleanup", runHarnessDevSessionCleanupProbeStep),
 		harnessSingleProbe("worktree-git", runHarnessWorktreeGitProbeStep),

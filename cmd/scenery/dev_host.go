@@ -16,6 +16,7 @@ import (
 	"scenery.sh/internal/build"
 	"scenery.sh/internal/compiler"
 	"scenery.sh/internal/devdash"
+	"scenery.sh/internal/devprocess"
 	"scenery.sh/internal/envpolicy"
 	"scenery.sh/internal/graph"
 	workerruntime "scenery.sh/runtime"
@@ -28,7 +29,15 @@ const hostRestartRequired = "restart the application"
 const (
 	hostReadyTimeout  = 2 * time.Minute
 	hostStatusPolling = 250 * time.Millisecond
+	// hostStopTimeout covers the Host's shutdown budget: 5 s durable drain and
+	// lease release, worker drain, and telemetry flush.
+	hostStopTimeout = 20 * time.Second
 )
+
+func configureHostCommand(command *exec.Cmd, files []*os.File) {
+	command.ExtraFiles = files
+	devprocess.ConfigureCancellation(command, hostStopTimeout)
+}
 
 // devHostGeneration is one running development host and the private inputs
 // it was started with. The host rebuilds and publishes ordinary source edits
@@ -328,7 +337,7 @@ func (s *devSupervisor) startHost(ctx context.Context, initial bool, captured *f
 	launch := generation.launch
 	request := s.hostStartRequest(ctx, launch.Executable, environmentVariables)
 	request.Args = append(append([]string(nil), launch.Args...), s.addr)
-	request.Configure = func(command *exec.Cmd) { command.ExtraFiles = launch.Files }
+	request.Configure = func(command *exec.Cmd) { configureHostCommand(command, launch.Files) }
 	replace()
 	var process *devManagedProcess
 	if err := s.console.Phase("Starting application host", func() error {
@@ -336,7 +345,7 @@ func (s *devSupervisor) startHost(ctx context.Context, initial bool, captured *f
 		if err != nil {
 			return err
 		}
-		generation.app = &runningApp{process: process, pid: strconv.Itoa(process.PID)}
+		generation.app = &runningApp{process: process, pid: strconv.Itoa(process.PID), stopGrace: hostStopTimeout}
 		return waitForHostReady(ctx, s.root, launch.Directory, process, &generation.endpoint)
 	}); err != nil {
 		if generation.app != nil {
