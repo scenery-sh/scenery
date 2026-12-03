@@ -6,13 +6,18 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
+
+	"scenery.sh/internal/redact"
 )
 
 type Launch struct {
@@ -92,14 +97,31 @@ func (launch Launch) serveInvocation(w http.ResponseWriter, request *http.Reques
 		defer closeStream()
 		defer stop()
 	}
-	if err != nil || len(result.Outcome) == 0 || result.Stream != nil && result.StreamSize < 0 || result.Stream != nil && result.Events != nil {
+	if err != nil {
+		logInvocationFailure(ctx, invocation, "worker invocation failed", err)
+		writeFault(w, http.StatusInternalServerError)
+		return
+	}
+	if len(result.Outcome) == 0 || result.Stream != nil && result.StreamSize < 0 || result.Stream != nil && result.Events != nil {
+		logInvocationFailure(ctx, invocation, "worker returned invalid invocation result", fmt.Errorf(
+			"outcome_bytes=%d has_stream=%t stream_size=%d has_events=%t",
+			len(result.Outcome), result.Stream != nil, result.StreamSize, result.Events != nil,
+		))
 		writeFault(w, http.StatusInternalServerError)
 		return
 	}
 	metadata, err := jsonv2.Marshal(struct {
 		Outcome json.RawMessage `json:"outcome"`
 	}{Outcome: result.Outcome})
-	if err != nil || len(metadata) > MaxMetadataBytes {
+	if err != nil {
+		logInvocationFailure(ctx, invocation, "worker failed to encode invocation metadata", err)
+		writeFault(w, http.StatusInternalServerError)
+		return
+	}
+	if len(metadata) > MaxMetadataBytes {
+		logInvocationFailure(ctx, invocation, "worker invocation metadata exceeded limit", fmt.Errorf(
+			"metadata_bytes=%d max_bytes=%d", len(metadata), MaxMetadataBytes,
+		))
 		writeFault(w, http.StatusInternalServerError)
 		return
 	}
@@ -129,6 +151,9 @@ func (launch Launch) serveInvocation(w http.ResponseWriter, request *http.Reques
 			}
 			return controller.Flush()
 		}); err != nil {
+			if !errors.Is(err, context.Canceled) {
+				logInvocationFailure(ctx, invocation, "worker event stream failed", err)
+			}
 			panic(http.ErrAbortHandler)
 		}
 		return
@@ -151,15 +176,64 @@ func (launch Launch) serveInvocation(w http.ResponseWriter, request *http.Reques
 		return
 	}
 	if _, err := io.CopyN(w, result.Stream, result.StreamSize); err != nil {
+		if ctx.Err() == nil {
+			logInvocationFailure(ctx, invocation, "worker byte stream failed", err)
+		}
 		// Reset a partially written stream rather than finish it successfully.
 		panic(http.ErrAbortHandler)
 	}
 }
 
+type panicError struct {
+	value any
+	stack []byte
+}
+
+func (e *panicError) Error() string {
+	return fmt.Sprintf("panic: %v", e.value)
+}
+
+func (e *panicError) Is(target error) bool {
+	return target == ErrImplementation
+}
+
+func logInvocationFailure(ctx context.Context, invocation Invocation, message string, err error) {
+	attrs := []any{
+		"service", invocation.Service,
+		"operation", invocation.Operation,
+		"invocation_id", invocation.Context.InvocationID,
+	}
+	if traceID := traceIDFromTraceparent(invocation.Context.Traceparent); traceID != "" {
+		attrs = append(attrs, "trace_id", traceID)
+	}
+	var panicked *panicError
+	if errors.As(err, &panicked) {
+		attrs = append(attrs,
+			"panic", redact.String(fmt.Sprint(panicked.value)),
+			"stack", redact.String(string(panicked.stack)),
+		)
+	} else if err != nil {
+		attrs = append(attrs, "err", redact.String(err.Error()))
+	}
+	slog.ErrorContext(ctx, message, attrs...)
+}
+
+func traceIDFromTraceparent(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return ""
+	}
+	parts := strings.Split(value, "-")
+	if len(parts) == 4 && parts[1] != "" {
+		return parts[1]
+	}
+	return value
+}
+
 func callOperation(ctx context.Context, invocation Invocation, invoke func(context.Context, Invocation) (Result, error)) (result Result, err error) {
 	defer func() {
-		if recover() != nil {
-			err = ErrImplementation
+		if recovered := recover(); recovered != nil {
+			err = &panicError{value: recovered, stack: debug.Stack()}
 		}
 	}()
 	if err := ctx.Err(); err != nil {
@@ -180,8 +254,8 @@ func runEventProducer(
 	emit func([]byte, string, string) error,
 ) (err error) {
 	defer func() {
-		if recover() != nil {
-			err = ErrImplementation
+		if recovered := recover(); recovered != nil {
+			err = &panicError{value: recovered, stack: debug.Stack()}
 		}
 	}()
 	return produce(ctx, emit)
