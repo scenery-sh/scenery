@@ -1,7 +1,6 @@
 package auth
 
 import (
-	"sync"
 	"testing"
 
 	authdb "scenery.sh/auth/db/gen"
@@ -16,8 +15,7 @@ func resetStandardAuthStateForTest(t *testing.T) {
 		}
 		standardAuthState.enabled = false
 		standardAuthState.svc = nil
-		standardAuthState.once = sync.Once{}
-		standardAuthState.err = nil
+		standardAuthState.inFlight = nil
 		standardAuthState.mu.Unlock()
 	}
 	reset()

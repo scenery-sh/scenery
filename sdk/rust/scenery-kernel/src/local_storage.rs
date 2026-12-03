@@ -514,7 +514,7 @@ async fn put(
             hash.update(bytes);
         }
     }
-    file.sync_all().await.map_err(Fault::internal)?;
+    finalize_staged_file(&mut file, size).await?;
     drop(file);
 
     let etag = random_hex::<16>().map_err(Fault::internal)?;
@@ -860,6 +860,18 @@ async fn delete_prefix(
         shards[&shard_name].sync_all().map_err(Fault::internal)?;
     }
     Ok(empty(StatusCode::NO_CONTENT))
+}
+
+async fn finalize_staged_file(file: &mut tokio::fs::File, expected_size: u64) -> Result<(), Fault> {
+    file.flush().await.map_err(Fault::internal)?;
+    file.sync_all().await.map_err(Fault::internal)?;
+    let actual = file.metadata().await.map_err(Fault::internal)?.len();
+    if actual != expected_size {
+        return Err(Fault::internal(format!(
+            "staged storage payload truncated: wrote {actual} of {expected_size} bytes"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

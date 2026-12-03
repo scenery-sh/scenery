@@ -6,7 +6,7 @@ use bytes::Bytes;
 use flate2::{Compression, write::GzEncoder};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
-use hyper::client::conn::http2::{SendRequest, handshake};
+use hyper::client::conn::http2::{Builder as Http2ClientBuilder, SendRequest};
 use hyper::header::{AUTHORIZATION, CONTENT_TYPE};
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -15,6 +15,12 @@ use tokio::net::UnixStream;
 use tokio::sync::Mutex;
 
 pub(crate) type Body = Full<Bytes>;
+
+/// Keep the shared worker HTTP/2 connection window at the RFC 9113 maximum so
+/// backpressured streamed responses are bounded only by their per-stream
+/// windows and cannot starve unrelated RPCs on the same worker connection.
+const WORKER_CONNECTION_WINDOW_SIZE: u32 = (1 << 31) - 1;
+const WORKER_STREAM_WINDOW_SIZE: u32 = 2 << 20;
 
 pub(crate) struct Client {
     socket: PathBuf,
@@ -60,7 +66,12 @@ impl Client {
             let stream = UnixStream::connect(&self.socket)
                 .await
                 .map_err(|error| (Delivery::NotSent, error.into()))?;
-            let (sender, connection) = handshake(TokioExecutor::new(), TokioIo::new(stream))
+            let mut builder = Http2ClientBuilder::new(TokioExecutor::new());
+            builder
+                .initial_connection_window_size(WORKER_CONNECTION_WINDOW_SIZE)
+                .initial_stream_window_size(WORKER_STREAM_WINDOW_SIZE);
+            let (sender, connection) = builder
+                .handshake(TokioIo::new(stream))
                 .await
                 .map_err(|error| (Delivery::NotSent, error.into()))?;
             tokio::spawn(connection);
@@ -360,5 +371,105 @@ mod tests {
             let error = accept_failed(std::io::Error::from_raw_os_error(fatal)).await;
             assert_eq!(error.unwrap_err().raw_os_error(), Some(fatal));
         }
+    }
+
+    #[tokio::test]
+    async fn stalled_downloads_do_not_block_other_responses_on_same_worker() -> Result<()> {
+        use std::convert::Infallible;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::Builder::new()
+            .prefix("h2-window-")
+            .tempdir_in("/tmp")?;
+        let socket_path = dir.path().join("worker.sock");
+        let listener = UnixListener::bind(&socket_path)?;
+        let sent_chunks = Arc::new(AtomicUsize::new(0));
+        let sent_chunks_server = sent_chunks.clone();
+
+        struct ChannelBody {
+            rx: tokio::sync::mpsc::Receiver<Bytes>,
+        }
+        impl hyper::body::Body for ChannelBody {
+            type Data = Bytes;
+            type Error = std::io::Error;
+
+            fn poll_frame(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<std::result::Result<hyper::body::Frame<Self::Data>, Self::Error>>>
+            {
+                self.rx
+                    .poll_recv(cx)
+                    .map(|chunk| chunk.map(|bytes| Ok(hyper::body::Frame::data(bytes))))
+            }
+        }
+
+        let server = tokio::spawn(async move {
+            let Ok((socket, _)) = listener.accept().await else {
+                return;
+            };
+            let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+                let sent_chunks = sent_chunks_server.clone();
+                async move {
+                    if req.uri().path() == "/ping" {
+                        return Ok::<_, Infallible>(Response::new(
+                            Full::new(Bytes::from_static(b"pong"))
+                                .map_err(std::io::Error::other)
+                                .boxed_unsync(),
+                        ));
+                    }
+                    // Stream 3 MiB in 64 KiB chunks; with unread client bodies,
+                    // each stream fills its 2 MiB stream window.
+                    let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+                    tokio::spawn(async move {
+                        let chunk = Bytes::from(vec![b'x'; 64 << 10]);
+                        for _ in 0..48 {
+                            if tx.send(chunk.clone()).await.is_err() {
+                                break;
+                            }
+                            sent_chunks.fetch_add(1, Ordering::Relaxed);
+                        }
+                    });
+                    Ok::<_, Infallible>(Response::new(ChannelBody { rx }.boxed_unsync()))
+                }
+            });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(socket), service)
+                .await;
+        });
+
+        let client = Client::new(socket_path, "secret");
+        // Hold 4 unread large downloads open (4 * 2 MiB = 8 MiB > hyper's old 5 MiB connection window).
+        let mut stalled = Vec::new();
+        for _ in 0..4 {
+            let reply = client.request(Method::GET, "/stream", Vec::new()).await?;
+            assert_eq!(reply.status(), StatusCode::OK);
+            stalled.push(reply);
+        }
+        // Wait until the server has pushed > 6 MiB (96 * 64 KiB) into the stalled streams.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while sent_chunks.load(Ordering::Relaxed) < 96 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+
+        // An unrelated RPC on the same worker connection must complete promptly.
+        let ping = tokio::time::timeout(
+            Duration::from_secs(1),
+            client.request(Method::GET, "/ping", Vec::new()),
+        )
+        .await??;
+        assert_eq!(ping.status(), StatusCode::OK);
+        let body = tokio::time::timeout(Duration::from_secs(1), read(ping.into_body(), 64))
+            .await??;
+        assert_eq!(&body[..], b"pong");
+
+        drop(stalled);
+        server.abort();
+        Ok(())
     }
 }

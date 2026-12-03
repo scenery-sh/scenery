@@ -90,7 +90,6 @@ func installCurrentUserTestService(t *testing.T, svc *Service) {
 	standardAuthState.mu.Lock()
 	standardAuthState.enabled = true
 	standardAuthState.svc = svc
-	standardAuthState.once.Do(func() {})
 	standardAuthState.mu.Unlock()
 }
 

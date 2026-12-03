@@ -286,3 +286,34 @@ async fn scoped_body_drops_storage_stream_and_releases_maintenance_lock_on_cance
     let _ = Empty::<Bytes>::new();
     Ok(())
 }
+
+#[tokio::test]
+async fn finalize_staged_file_propagates_deferred_write_error_and_size_mismatch() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("staged.bin");
+    std::fs::write(&path, b"")?;
+
+    // Writing to a read-only tokio::fs::File defers EBADF until flush(); bare sync_all() drops it.
+    let ro_std = std::fs::OpenOptions::new().read(true).open(&path)?;
+    let mut ro = tokio::fs::File::from_std(ro_std);
+    let write_res = ro.write_all(b"payload").await;
+    if write_res.is_ok() {
+        let finalized = finalize_staged_file(&mut ro, 7).await;
+        assert!(
+            finalized.is_err(),
+            "finalize_staged_file must propagate deferred write failure"
+        );
+    }
+
+    // Matching size passes; mismatched expected size fails before publish.
+    let rw_std = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .truncate(true)
+        .open(&path)?;
+    let mut rw = tokio::fs::File::from_std(rw_std);
+    rw.write_all(b"1234").await?;
+    assert!(finalize_staged_file(&mut rw, 4).await.is_ok());
+    assert!(finalize_staged_file(&mut rw, 8).await.is_err());
+    Ok(())
+}
