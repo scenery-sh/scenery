@@ -82,6 +82,10 @@ impl Authentication {
         })
     }
 
+    pub(crate) fn dev_bootstrap_enabled(&self) -> bool {
+        self.dev_tenant.is_some()
+    }
+
     pub(crate) fn bootstrap(&self, input: &Value) -> Result<DevBootstrap<'_>> {
         let default = self
             .dev_tenant

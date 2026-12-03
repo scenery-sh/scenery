@@ -5,7 +5,6 @@
     "enabled": true,
     "auto_bootstrap_database": true,
     "dev_bootstrap": {
-      "enabled": true,
       "default_user_email": "demo@shortlink.local"
     }
   },
@@ -29,7 +28,8 @@
   },
   "envs": {
     "local": {
-      "default": true
+      "default": true,
+      "dev_bootstrap": true
     },
     "preview": {
       "frontends": {

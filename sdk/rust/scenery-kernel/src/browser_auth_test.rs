@@ -311,6 +311,14 @@ async fn development_email_session_and_oauth_connection_routes() -> Result<()> {
 
 /// Builds a host with the standard auth routes and one OAuth connection.
 fn auth_host(base: &str, issuer_url: &str) -> Result<(Arc<Host>, Arc<Generation>)> {
+    auth_host_with_bootstrap(base, issuer_url, true)
+}
+
+fn auth_host_with_bootstrap(
+    base: &str,
+    issuer_url: &str,
+    dev_bootstrap_enabled: bool,
+) -> Result<(Arc<Host>, Arc<Generation>)> {
     let bundle: Bundle = serde_json::from_value(json!({
         "version":1,"contract_revision":"contract","programs":[],
         "reports":{"schema_revision":"sha256:fixture","producer_version":"test"},
@@ -318,7 +326,7 @@ fn auth_host(base: &str, issuer_url: &str) -> Result<(Arc<Host>, Arc<Generation>
         "host_config_keys":["auth.jwt_secret"],
         "auth":{
             "Enabled":true,"GoogleOAuth":{"Enabled":false},
-            "DevBootstrap":{"Enabled":true,"DefaultUserEmail":"Developer@example.test","DefaultTenantID":""},
+            "DevBootstrap":{"Enabled":dev_bootstrap_enabled,"DefaultUserEmail":"Developer@example.test","DefaultTenantID":""},
             "Connections":[{
                 "id":"files","protocol":"oauth2","issuer":issuer_url,"client_auth":"none",
                 "authorize_url":format!("{issuer_url}/authorize"),"token_url":format!("{issuer_url}/token"),
@@ -364,6 +372,40 @@ fn auth_host(base: &str, issuer_url: &str) -> Result<(Arc<Host>, Arc<Generation>
     host.development = true;
     host.auth = Authentication::new(host.bundle.auth.as_ref(), &host.configuration, true)?;
     Ok((Arc::new(host), generation))
+}
+
+#[tokio::test]
+async fn public_dev_bootstrap_returns_not_found_when_disabled() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let (host, generation) = auth_host_with_bootstrap(&base, "http://127.0.0.1:1", false)?;
+    let _server = serve(listener, {
+        let host = host.clone();
+        let generation = generation.clone();
+        move |request| {
+            let host = host.clone();
+            let generation = generation.clone();
+            async move {
+                let private = request.headers().contains_key("x-test-private");
+                gateway::ingress(&host, generation, request, private).await
+            }
+        }
+    });
+    let http = reqwest::Client::builder().no_proxy().build()?;
+    let public = http
+        .post(format!("{base}/users/dev-bootstrap"))
+        .json(&json!({}))
+        .send()
+        .await?;
+    assert_eq!(public.status(), StatusCode::NOT_FOUND);
+    let private = http
+        .post(format!("{base}/users/dev-bootstrap"))
+        .header("x-test-private", "1")
+        .json(&json!({}))
+        .send()
+        .await?;
+    assert_eq!(private.status(), StatusCode::FORBIDDEN);
+    Ok(())
 }
 
 fn serve<F, R>(listener: TcpListener, route: F) -> tokio::task::JoinHandle<()>

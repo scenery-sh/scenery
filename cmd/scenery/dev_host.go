@@ -269,7 +269,7 @@ func (s *devSupervisor) startHost(ctx context.Context, initial bool, captured *f
 		if captured != nil {
 			sourceSnapshot = buildSourceSnapshotFromWatch(captured, contract)
 		}
-		if dev, bundle, err = startWorkerDevelopment(ctx, scope, s.cfg, contract, sourceSnapshot); err != nil {
+		if dev, bundle, err = startWorkerDevelopment(ctx, scope, s.cfg, s.env, contract, sourceSnapshot); err != nil {
 			return err
 		}
 		if generation.config, err = s.resolveGenerationConfig(ctx, dev.compiled.Manifest); err != nil {

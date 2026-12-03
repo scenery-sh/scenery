@@ -179,10 +179,17 @@ func runWorker(opts workerOptions) error {
 	if !compiled.Valid() {
 		return invalidGraphError(compiled)
 	}
+	resolvedEnv, err := cfg.ResolveEnv(opts.Env)
+	if err != nil {
+		return err
+	}
 	ctx := context.Background()
 	bundle, err := buildWorkerBundle(ctx, compiled, "development", "", false)
 	if err != nil {
 		return err
+	}
+	if bundle.Auth != nil {
+		bundle.Auth.DevBootstrap.Enabled = resolvedEnv.DevBootstrap
 	}
 	directory, err := os.MkdirTemp("", "app-bundle-")
 	if err != nil {

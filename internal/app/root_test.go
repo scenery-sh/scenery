@@ -96,6 +96,43 @@ func TestResolveEnvAppliesFrontendModes(t *testing.T) {
 	}
 }
 
+func TestResolveEnvDevBootstrapIsPerEnvironment(t *testing.T) {
+	root := t.TempDir()
+	writeAppTestFile(t, root, ".scenery.json", `{
+		"name": "authapp",
+		"auth": {
+			"enabled": true,
+			"dev_bootstrap": {"default_user_email": "dev@example.test"}
+		},
+		"envs": {
+			"local": {"default": true, "dev_bootstrap": true},
+			"production": {"domain": "app.example.test"}
+		}
+	}`)
+	_, cfg, err := DiscoverRoot(root)
+	if err != nil {
+		t.Fatalf("DiscoverRoot returned error: %v", err)
+	}
+	local, err := cfg.ResolveEnv("")
+	if err != nil || !local.DevBootstrap {
+		t.Fatalf("local = %+v, err = %v, want DevBootstrap=true", local, err)
+	}
+	production, err := cfg.ResolveEnv("production")
+	if err != nil || production.DevBootstrap {
+		t.Fatalf("production = %+v, err = %v, want DevBootstrap=false", production, err)
+	}
+
+	legacy := t.TempDir()
+	writeAppTestFile(t, legacy, ".scenery.json", `{
+		"name": "legacyapp",
+		"auth": {"enabled": true, "dev_bootstrap": {"enabled": true}},
+		"envs": {"local": {"default": true}}
+	}`)
+	if _, _, err := DiscoverRoot(legacy); err == nil {
+		t.Fatal("DiscoverRoot accepted removed auth.dev_bootstrap.enabled field")
+	}
+}
+
 func TestDiscoverRootAcceptsFrontendTauriConfig(t *testing.T) {
 	root := t.TempDir()
 	writeAppTestFile(t, root, ".scenery.json", `{

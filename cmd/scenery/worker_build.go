@@ -205,7 +205,7 @@ func buildWorkerBundle(ctx context.Context, result *compiler.Result, role, goTar
 	if _, err := bundle.addGoWorkers(ctx, result, role, goTarget, nil, nil, nil); err != nil {
 		return workerBundle{}, err
 	}
-	if err := bundle.projectConfig(result); err != nil {
+	if err := bundle.projectConfig(result, nil); err != nil {
 		return workerBundle{}, err
 	}
 	return bundle, nil

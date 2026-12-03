@@ -13,7 +13,7 @@ import (
 	workerruntime "scenery.sh/runtime"
 )
 
-func (bundle *workerBundle) projectConfig(result *compiler.Result) error {
+func (bundle *workerBundle) projectConfig(result *compiler.Result, env *app.ResolvedEnv) error {
 	_, cfg, err := app.DiscoverRoot(result.Root)
 	if err != nil {
 		return err
@@ -30,7 +30,7 @@ func (bundle *workerBundle) projectConfig(result *compiler.Result) error {
 		bundle.Auth = &workerplan.StandardAuth{
 			Enabled: true, GoogleOAuth: workerplan.GoogleOAuth{Enabled: cfg.Auth.GoogleOAuth.Enabled}, Connections: cfg.Auth.Connections,
 			DevBootstrap: workerplan.DevBootstrap{
-				Enabled: cfg.Auth.DevBootstrap.Enabled, DefaultUserEmail: cfg.Auth.DevBootstrap.DefaultUserEmail,
+				Enabled: env != nil && env.DevBootstrap, DefaultUserEmail: cfg.Auth.DevBootstrap.DefaultUserEmail,
 				DefaultTenantID: cfg.Auth.DevBootstrap.DefaultTenantID,
 			},
 		}
@@ -66,6 +66,9 @@ func (bundle *workerBundle) resolveDevelopmentConfig(ctx context.Context, compil
 	env, err := cfg.ResolveEnv(envName)
 	if err != nil {
 		return err
+	}
+	if bundle.Auth != nil {
+		bundle.Auth.DevBootstrap.Enabled = env.DevBootstrap
 	}
 	store, err := devConfigStore(cfg)
 	if err != nil {

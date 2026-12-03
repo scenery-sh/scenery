@@ -3,13 +3,13 @@
   "auth": {
     "enabled": true,
     "auto_bootstrap_database": true,
-    "dev_bootstrap": {"enabled": true, "default_user_email": "fixture@example.test"}
+    "dev_bootstrap": {"default_user_email": "fixture@example.test"}
   },
   "frontends": {
     "web": {"root": "web", "adapter": "vite", "mode": "static"}
   },
   "envs": {
-    "local": {"default": true},
+    "local": {"default": true, "dev_bootstrap": true},
     "preview": {"frontends": {"web": {"serve": "production"}}}
   }
 }

@@ -237,7 +237,7 @@ func buildOCIWorkerBundle(ctx context.Context, result *compiler.Result, goTarget
 	if _, err := bundle.addGoWorkers(ctx, result, "artifact", goTarget, nil, nil, nil); err != nil {
 		return workerBundle{}, nil, nil, nil, nil, err
 	}
-	if err := bundle.projectConfig(result); err != nil {
+	if err := bundle.projectConfig(result, nil); err != nil {
 		return workerBundle{}, nil, nil, nil, nil, err
 	}
 	return bundle, workers, services, pyWorkers, pyServices, nil

@@ -220,7 +220,7 @@ func refreshWorkerRebuildPlan(args []string) error {
 			return err
 		}
 	}
-	if err := bundle.projectConfig(compiled); err != nil {
+	if err := bundle.projectConfig(compiled, nil); err != nil {
 		return err
 	}
 	if err := bundle.resolveDevelopmentConfig(ctx, dev.compiled, cfg, args[2]); err != nil {

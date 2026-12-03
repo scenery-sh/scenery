@@ -168,6 +168,10 @@ type EnvConfig struct {
 	// source directory instead of the binary-embedded copy. Only the
 	// default local environment may set it.
 	UICatalog string `json:"ui_catalog,omitempty"`
+	// DevBootstrap enables POST /users/dev-bootstrap on the development
+	// Host for this environment. Disabled by default so environments that
+	// do not opt in never expose development sign-in.
+	DevBootstrap bool `json:"dev_bootstrap,omitempty"`
 }
 
 type EnvFrontendConfig struct {
@@ -175,14 +179,15 @@ type EnvFrontendConfig struct {
 }
 
 type ResolvedEnv struct {
-	Name      string
-	Default   bool
-	Domain    string
-	Port      int
-	PortStart int
-	PortEnd   int
-	Frontends map[string]FrontendConfig
-	UICatalog string
+	Name         string
+	Default      bool
+	Domain       string
+	Port         int
+	PortStart    int
+	PortEnd      int
+	Frontends    map[string]FrontendConfig
+	UICatalog    string
+	DevBootstrap bool
 }
 
 func (c Config) ResolveEnv(name string) (ResolvedEnv, error) {
@@ -217,8 +222,9 @@ func (c Config) ResolveEnv(name string) (ResolvedEnv, error) {
 	return ResolvedEnv{
 		Name: name, Default: env.Default, Domain: strings.TrimSpace(env.Domain),
 		Port: env.Port, PortStart: env.PortStart, PortEnd: env.PortEnd,
-		Frontends: frontends,
-		UICatalog: strings.TrimSpace(env.UICatalog),
+		Frontends:    frontends,
+		UICatalog:    strings.TrimSpace(env.UICatalog),
+		DevBootstrap: env.DevBootstrap,
 	}, nil
 }
 
@@ -362,7 +368,6 @@ type AuthGoogleConfig struct {
 }
 
 type AuthDevBootstrap struct {
-	Enabled          bool   `json:"enabled"`
 	DefaultUserEmail string `json:"default_user_email"`
 	DefaultTenantID  string `json:"default_tenant_id"`
 }

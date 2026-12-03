@@ -58,7 +58,12 @@ func verifyHarnessAuthOnlyCapability(ctx context.Context, repoRoot, root string,
 	}
 	// The default user email makes bootstrap create a stored user and session,
 	// so the authenticated endpoint below reads the framework SQL binding.
-	config["auth"] = map[string]any{"enabled": true, "auto_bootstrap_database": true, "dev_bootstrap": map[string]any{"enabled": true, "default_user_email": "probe@example.test"}}
+	config["auth"] = map[string]any{"enabled": true, "auto_bootstrap_database": true, "dev_bootstrap": map[string]any{"default_user_email": "probe@example.test"}}
+	if envs, ok := config["envs"].(map[string]any); ok {
+		if local, ok := envs["local"].(map[string]any); ok {
+			local["dev_bootstrap"] = true
+		}
+	}
 	if err := writeHarnessFixtureConfig(root, config); err != nil {
 		return err
 	}
