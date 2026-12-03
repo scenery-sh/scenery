@@ -63,7 +63,8 @@ function encodeTypedHTTPValue(value: unknown, descriptor: TypeDescriptor, regist
     return value;
   }
   if (descriptor.kind !== "primitive" || descriptor.name === "json" || descriptor.name === "bytes" || descriptor.name === "problem") invalid("$", "type has no scalar HTTP codec");
-  encodePrimitive(value, descriptor.name, "$");
+  const encoded = encodePrimitive(value, descriptor.name, "$");
+  if (descriptor.name === "int32" || descriptor.name === "uint32" || descriptor.name === "float32" || descriptor.name === "float64") return encoded;
   return encodeHTTPValue(value);
 }
 

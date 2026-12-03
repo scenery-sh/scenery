@@ -231,6 +231,34 @@ describe("Scenery TypeScript client exact codecs", () => {
 		);
 	});
 
+	test("encodes canonical float HTTP parameters and preserves decimal integers", () => {
+		const float64: TypeDescriptor = { kind: "primitive", name: "float64" };
+		const float32: TypeDescriptor = { kind: "primitive", name: "float32" };
+		const int32: TypeDescriptor = { kind: "primitive", name: "int32" };
+		const query: string[] = [];
+		appendQuery(query, "power_w", 1e6, "repeated", float64, registry);
+		appendQuery(query, "small", 1e-5, "repeated", float64, registry);
+		appendQuery(query, "tiny", 1e-7, "repeated", float64, registry);
+		appendQuery(query, "f32", Math.fround(1e6), "repeated", float32, registry);
+		appendQuery(query, "count", 1000000, "repeated", int32, registry);
+		appendQuery(query, "untyped_big", 1e6, "repeated");
+		appendQuery(query, "untyped_small", 1e-5, "repeated");
+		appendQuery(query, "untyped_tiny", 1e-7, "repeated");
+		expect(query).toEqual([
+			"power_w=1e%2B06",
+			"small=1e-05",
+			"tiny=1e-07",
+			"f32=1e%2B06",
+			"count=1000000",
+			"untyped_big=1e%2B06",
+			"untyped_small=1e-05",
+			"untyped_tiny=1e-07",
+		]);
+		const headers = new Headers();
+		appendHeader(headers, "x-power", 1e6, "csv", float64, registry);
+		expect(headers.get("x-power")).toBe("1e+06");
+	});
+
 	test("encodes declared multipart parts with exact metadata and limits", () => {
 		const fileDescriptor: TypeDescriptor = {
 			kind: "record",

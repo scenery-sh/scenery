@@ -913,7 +913,7 @@ export function encodeHTTPValue(value: unknown, descriptor?: TypeDescriptor, reg
   }
   if (typeof value === "boolean") return value ? "true" : "false";
   if (typeof value === "bigint") return value.toString(10);
-  if (typeof value === "number" && Number.isFinite(value) && !Object.is(value, -0)) return String(value);
+  if (typeof value === "number" && Number.isFinite(value) && !Object.is(value, -0)) return formatFloat(value, 64);
   throw new ClientError("invalid_input", "", "HTTP scalar value is missing or invalid");
 }
 
@@ -1152,7 +1152,8 @@ function encodeTypedHTTPValue(value: unknown, descriptor: TypeDescriptor, regist
     return value;
   }
   if (descriptor.kind !== "primitive" || descriptor.name === "json" || descriptor.name === "bytes" || descriptor.name === "problem") invalid("$", "type has no scalar HTTP codec");
-  encodePrimitive(value, descriptor.name, "$");
+  const encoded = encodePrimitive(value, descriptor.name, "$");
+  if (descriptor.name === "int32" || descriptor.name === "uint32" || descriptor.name === "float32" || descriptor.name === "float64") return encoded;
   return encodeHTTPValue(value);
 }
 

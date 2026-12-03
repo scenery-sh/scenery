@@ -515,7 +515,7 @@ export function encodeHTTPValue(value: unknown, descriptor?: TypeDescriptor, reg
   }
   if (typeof value === "boolean") return value ? "true" : "false";
   if (typeof value === "bigint") return value.toString(10);
-  if (typeof value === "number" && Number.isFinite(value) && !Object.is(value, -0)) return String(value);
+  if (typeof value === "number" && Number.isFinite(value) && !Object.is(value, -0)) return formatFloat(value, 64);
   throw new ClientError("invalid_input", "", "HTTP scalar value is missing or invalid");
 }
 
