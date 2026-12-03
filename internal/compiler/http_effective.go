@@ -82,7 +82,7 @@ func mergeHTTPDefaultsWithProvenance(resource *Resource, value any, path string,
 func applyHTTPGatewayDefaults(gateway *Resource) {
 	requestDefaults := map[string]any{
 		"header_bytes": exactNumericScalar("65536"), "body_bytes": exactNumericScalar("8388608"), "decompressed_body_bytes": exactNumericScalar("16777216"),
-		"multipart_body_bytes": exactNumericScalar("33554432"), "multipart_file_part_bytes": exactNumericScalar("16777216"),
+		"multipart_body_bytes": exactNumericScalar("16777216"), "multipart_file_part_bytes": exactNumericScalar("16777216"),
 		"multipart_non_file_part_bytes": exactNumericScalar("1048576"), "multipart_parts": exactNumericScalar("128"),
 	}
 	if gateway.Spec["request_limit"] == nil {
@@ -141,10 +141,16 @@ func applyHTTPStandardResponses(binding *Resource, httpSpec map[string]any) {
 		{"transport.invalid_request", 400}, {"admission.rate_limited", 429}, {"system.internal", 500},
 	}
 	if httpSpec["body"] != nil {
-		defaults = append(defaults, struct {
-			when string
-			code int
-		}{"transport.unsupported_media_type", 415})
+		defaults = append(defaults,
+			struct {
+				when string
+				code int
+			}{"transport.payload_too_large", 413},
+			struct {
+				when string
+				code int
+			}{"transport.unsupported_media_type", 415},
+		)
 	}
 	for _, response := range namedChildren(httpSpec, "response") {
 		if response["body"] != nil {

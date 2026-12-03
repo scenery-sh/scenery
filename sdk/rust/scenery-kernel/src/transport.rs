@@ -118,12 +118,32 @@ pub(crate) async fn accept_failed(error: std::io::Error) -> std::io::Result<()> 
     Ok(())
 }
 
+#[derive(Debug)]
+pub(crate) struct BodyTooLarge;
+
+impl std::fmt::Display for BodyTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("body exceeds configured byte limit")
+    }
+}
+
+impl std::error::Error for BodyTooLarge {}
+
 pub(crate) async fn read(body: Incoming, limit: usize) -> Result<Bytes> {
     Limited::new(body, limit)
         .collect()
         .await
         .map(|body| body.to_bytes())
-        .map_err(|error| anyhow::anyhow!("{error}"))
+        .map_err(|error| {
+            if error
+                .downcast_ref::<http_body_util::LengthLimitError>()
+                .is_some()
+            {
+                anyhow::Error::new(BodyTooLarge)
+            } else {
+                anyhow::anyhow!("{error}")
+            }
+        })
 }
 
 /// Reads a whole request body and then lifts the connection's read
@@ -131,7 +151,9 @@ pub(crate) async fn read(body: Incoming, limit: usize) -> Result<Bytes> {
 pub(crate) async fn read_request(request: Request<Incoming>, limit: usize) -> Result<Bytes> {
     let (parts, body) = request.into_parts();
     let result = read(body, limit).await;
-    crate::http_timeout::request_body_finished(&parts.extensions);
+    if result.is_ok() {
+        crate::http_timeout::request_body_finished(&parts.extensions);
+    }
     result
 }
 

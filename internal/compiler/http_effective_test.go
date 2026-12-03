@@ -24,7 +24,7 @@ func TestHTTPEffectiveDefaultsMatchCodecProfile(t *testing.T) {
 		"header_bytes":                  65536,
 		"body_bytes":                    8388608,
 		"decompressed_body_bytes":       16777216,
-		"multipart_body_bytes":          33554432,
+		"multipart_body_bytes":          16777216,
 		"multipart_file_part_bytes":     16777216,
 		"multipart_non_file_part_bytes": 1048576,
 		"multipart_parts":               128,

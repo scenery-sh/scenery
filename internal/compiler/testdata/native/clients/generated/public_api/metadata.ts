@@ -5,7 +5,7 @@ export const clientMetadata = /* @__PURE__ */ freezeMetadata({
     "house/binding/process_scene_http"
   ],
   "compatibilityCatalog": "compatibility-core",
-  "contractRevision": "sha256:9fa8eee4dcd7b885bb6c1757c709645ee17a248a395b68eed46b921b6396f751",
+  "contractRevision": "sha256:7a1effc7fe48751e1b0ac7fbed46f91aa9e650ff5878e1faddbd739a4b520d78",
   "gateways": [
     "http_gateway.public_api"
   ],
@@ -24,5 +24,5 @@ export const clientMetadata = /* @__PURE__ */ freezeMetadata({
     "house/record/process_scene_result"
   ],
   "target": "app/typescript_client/public_api",
-  "typescriptClientRevision": "sha256:e3e81eddcbc20a35cff41244bbcdbd4a13b5421fe47c85cb5f8f19aaa86f3ea6"
+  "typescriptClientRevision": "sha256:bad214d1e70bfc04b05ddccb102e99b4af7df827a5d668dc37901f843f45fafe"
 } as const);

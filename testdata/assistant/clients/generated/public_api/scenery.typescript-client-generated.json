@@ -1,7 +1,7 @@
 {
   "compatibility_catalog": "scenery.compatibility-core",
-  "content_digest": "sha256:5b1b08bcf4d578be652b3b9f08a2198751d9953650cd2671caf06ca56a04bd97",
-  "contract_revision": "sha256:0fc72b7c3c4e7a4770d93e90d805c173f298c0ea2b676da9fa3ec7f813cf600a",
+  "content_digest": "sha256:65cca9104a326e984d6c0c173937585ebafe5ffb9f40795c9d58061c9361bc1d",
+  "contract_revision": "sha256:73004640537da057f401b97a0e05d85a07e2c90c6522b7b1c9fa88fb110cb0ed",
   "covered_bindings": [],
   "covered_gateways": [
     "http_gateway.public_api"
@@ -18,18 +18,18 @@
   ],
   "generator": "scenery.generate.typescript",
   "http_surface_revisions": {
-    "app/http_gateway/public_api": "sha256:17641f9956e8b6b4f364fe147b4faf64300aa7273f730b7b26a1ff6ec087354e"
+    "app/http_gateway/public_api": "sha256:48cc1bf35a3330b5ff805d2bdd169a1c18779963217aaa7124ff880c8e7929a0"
   },
   "javascript_target": null,
   "kind": "scenery.typescript-client-generated",
   "openapi_revisions": {
-    "app/http_gateway/public_api": "sha256:1296f306d1e5acdf86bf22081fd62f34861d4b2db998e7cf0495e0406c7d2a20"
+    "app/http_gateway/public_api": "sha256:816257729b27565c853763d7490633d9ddd35989eabf158b0170231b72edeb71"
   },
   "package": "@example/assistant-client",
   "producer": {
-    "version": "v0.3.7-0.20261203210209-a624eeacc84a+dirty",
-    "commit": "a624eeacc84a66c59b1db02e13782e069ed7c100",
-    "built_at": "2026-12-03T21:02:09Z",
+    "version": "v0.3.7-0.20261203220108-ba2af689a284+dirty",
+    "commit": "ba2af689a28481dc8704efef9cb4190cae6098e5",
+    "built_at": "2026-12-03T22:01:08Z",
     "toolchain": {
       "go_version": "go1.27.0"
     }
@@ -37,7 +37,7 @@
   "schema_revision": "sha256:02994dd4a50ed41bdbeab0ba09020de6d9b8366353b2d44bd7022981ca17e801",
   "spec_revision": "sha256:b04bbd9da40b860548ca2f08495693d42a65fd53aa21dd6aa1f0129592e87c97",
   "target": "app/typescript_client/public_api",
-  "typescript_client_revision": "sha256:86af9a0116997da07954c4dab16ca3a208d415eec1ab92bfda409f7cae4936e8",
+  "typescript_client_revision": "sha256:0e2aa31bff096460e471298ecbcc6979c9d3aeb30789668341751ef1403f3779",
   "typescript_version": null,
   "ui_catalog_roots": []
 }

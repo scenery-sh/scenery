@@ -268,7 +268,67 @@ func validateHTTPEffectiveLimits(binding, gateway Resource, httpSpec map[string]
 			diagnostics = append(diagnostics, Diagnostic{Code: "SCN2123", Severity: "error", Message: "HTTP binding timeout " + name + " cannot widen its gateway", Address: binding.Address})
 		}
 	}
+	if body, _ := httpSpec["body"].(map[string]any); body != nil {
+		diagnostics = append(diagnostics, validateHTTPRequestBodyEnvelopeLimit(binding, httpSpec, body)...)
+	}
 	return diagnostics
+}
+
+// Non-streamed HTTP request bodies travel inside the 32 MiB Worker ABI JSON
+// invocation envelope (workerabi.MaxMetadataBytes). Reserve headroom for the
+// envelope wrapper/headers and account for 4/3 base64 expansion on raw bytes.
+const (
+	maxWorkerEnvelopeBytes     int64 = 32 << 20
+	maxWorkerEnvelopeBodyBytes int64 = maxWorkerEnvelopeBytes - (256 << 10)
+	maxWorkerEnvelopeRawBytes  int64 = (maxWorkerEnvelopeBodyBytes / 4) * 3
+)
+
+func validateHTTPRequestBodyEnvelopeLimit(binding Resource, httpSpec, body map[string]any) []Diagnostic {
+	requestLimits, _ := httpSpec["request_limit"].(map[string]any)
+	codec := stringValue(body["codec"])
+	envelopeMax := maxWorkerEnvelopeBodyBytes
+	if codec == "bytes" || (codec == "multipart" && multipartBodyHasBinaryPart(body)) {
+		envelopeMax = maxWorkerEnvelopeRawBytes
+	}
+	var compressed, decompressed int64
+	if codec == "multipart" {
+		compressed = effectiveBodyLimit(body, requestLimits, "max_compressed_bytes", "multipart_body_bytes", 8<<20)
+		decompressed = effectiveBodyLimit(body, requestLimits, "max_decompressed_bytes", "multipart_body_bytes", 16<<20)
+	} else {
+		compressed = effectiveBodyLimit(body, requestLimits, "max_compressed_bytes", "body_bytes", 8<<20)
+		decompressed = effectiveBodyLimit(body, requestLimits, "max_decompressed_bytes", "decompressed_body_bytes", 16<<20)
+	}
+	if decompressed > envelopeMax || compressed > maxWorkerEnvelopeBodyBytes {
+		return []Diagnostic{{
+			Code:     "SCN2120",
+			Severity: "error",
+			Message:  fmt.Sprintf("HTTP non-streamed %s request body limit exceeds the 32 MiB worker invocation envelope (maximum %d bytes)", codec, envelopeMax),
+			Address:  binding.Address,
+		}}
+	}
+	return nil
+}
+
+func effectiveBodyLimit(body, requestLimits map[string]any, bodyKey, requestKey string, hostDefault int64) int64 {
+	var raw int64
+	if value, ok := integerValue(body[bodyKey]); ok {
+		raw = int64(value)
+	} else if value, ok := integerValue(requestLimits[requestKey]); ok {
+		raw = int64(value)
+	}
+	if raw <= 0 {
+		return hostDefault
+	}
+	return raw
+}
+
+func multipartBodyHasBinaryPart(body map[string]any) bool {
+	for _, part := range namedChildren(body, "part") {
+		if kind := stringValue(part["kind"]); kind == "file" || kind == "bytes" {
+			return true
+		}
+	}
+	return false
 }
 
 func validateHTTPPathMappings(binding Resource, httpSpec map[string]any, routePath string) []Diagnostic {

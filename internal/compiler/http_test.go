@@ -405,3 +405,95 @@ func TestHTTPValidationRejectsStreamBodyWithoutTypedFromWithoutPanicking(t *test
 		t.Fatal("malformed from references must not prove disjointness")
 	}
 }
+
+func TestHTTPValidationRejectsNonStreamedBodyLimitsAboveWorkerEnvelope(t *testing.T) {
+	makeBinding := func(gatewayLimit, bindingLimit string, body map[string]any) []Resource {
+		httpSpec := map[string]any{
+			"method":        "POST",
+			"path":          "/upload",
+			"codec_profile": map[string]any{"$ref": "std.codec.http_json_v1"},
+			"request_limit": map[string]any{
+				"body_bytes":              exactNumericScalar(bindingLimit),
+				"decompressed_body_bytes": exactNumericScalar(bindingLimit),
+				"multipart_body_bytes":    exactNumericScalar(bindingLimit),
+			},
+		}
+		if body != nil {
+			httpSpec["body"] = body
+		}
+		resources := []Resource{
+			{Address: "app/http_gateway/public", Kind: "scenery.http-gateway", Spec: map[string]any{
+				"exposure": "internet", "base_path": "/",
+				"request_limit": map[string]any{
+					"body_bytes":              exactNumericScalar(gatewayLimit),
+					"decompressed_body_bytes": exactNumericScalar(gatewayLimit),
+					"multipart_body_bytes":    exactNumericScalar(gatewayLimit),
+				},
+			}},
+			{Address: "house/binding/upload", Module: "house", Kind: "scenery.binding", Spec: map[string]any{
+				"gateway": map[string]any{"$ref": "app/http_gateway/public"}, "protocol": "http", "delivery": "call",
+				"authentication": map[string]any{"$ref": "std.authentication.none"},
+				"authorization":  map[string]any{"$ref": "std.authorization.public"},
+				"pipeline":       map[string]any{"$ref": "std.pipeline.empty"},
+				"http":           httpSpec,
+			}},
+		}
+		applyHTTPEffectiveDefaults(resources)
+		return resources
+	}
+
+	// bytes body with 24 MiB (base64 = 32 MiB, zero headroom) or 200 MiB fails SCN2120.
+	for _, limit := range []string{"25165824", "209715200"} {
+		res := makeBinding("209715200", limit, map[string]any{"codec": "bytes"})
+		if !hasDiagnostic(validateHTTPResources(res), "SCN2120") {
+			t.Fatalf("expected SCN2120 for bytes body limit %s", limit)
+		}
+	}
+	// bytes body with 16 MiB passes.
+	if hasDiagnostic(validateHTTPResources(makeBinding("209715200", "16777216", map[string]any{"codec": "bytes"})), "SCN2120") {
+		t.Fatal("16 MiB bytes body limit should pass")
+	}
+
+	// json body at 32 MiB (no envelope headroom) fails SCN2120; 16 MiB passes.
+	if !hasDiagnostic(validateHTTPResources(makeBinding("33554432", "33554432", map[string]any{"codec": "json"})), "SCN2120") {
+		t.Fatal("expected SCN2120 for 32 MiB json body limit")
+	}
+	if hasDiagnostic(validateHTTPResources(makeBinding("33554432", "16777216", map[string]any{"codec": "json"})), "SCN2120") {
+		t.Fatal("16 MiB json body limit should pass")
+	}
+
+	// multipart with file part at 32 MiB fails SCN2120; 16 MiB passes.
+	mpBody := map[string]any{"codec": "multipart", "part": map[string]any{"name": "upload", "kind": "file"}}
+	if !hasDiagnostic(validateHTTPResources(makeBinding("33554432", "33554432", mpBody)), "SCN2120") {
+		t.Fatal("expected SCN2120 for 32 MiB binary multipart limit")
+	}
+	if hasDiagnostic(validateHTTPResources(makeBinding("33554432", "16777216", mpBody)), "SCN2120") {
+		t.Fatal("16 MiB binary multipart limit should pass")
+	}
+
+	// bytes body with 24 MiB compressed + 16 MiB decompressed passes (base64 applies to decompressed).
+	gzBytes := map[string]any{
+		"codec":                      "bytes",
+		"supported_content_encoding": []any{"gzip"},
+		"max_compressed_bytes":       exactNumericScalar("25165824"),
+		"max_decompressed_bytes":     exactNumericScalar("16777216"),
+	}
+	if hasDiagnostic(validateHTTPResources(makeBinding("209715200", "25165824", gzBytes)), "SCN2120") {
+		t.Fatal("bytes body with 24 MiB compressed and 16 MiB decompressed should pass")
+	}
+
+	// Explicit 0 body limits fall back to host defaults (8 MiB / 16 MiB), not gateway 200 MiB.
+	zeroBytes := map[string]any{
+		"codec":                  "bytes",
+		"max_compressed_bytes":   exactNumericScalar("0"),
+		"max_decompressed_bytes": exactNumericScalar("0"),
+	}
+	if hasDiagnostic(validateHTTPResources(makeBinding("209715200", "209715200", zeroBytes)), "SCN2120") {
+		t.Fatal("explicit 0 body limits should use host defaults and pass")
+	}
+
+	// Binding with no request body is not rejected by request body envelope limit.
+	if hasDiagnostic(validateHTTPResources(makeBinding("209715200", "209715200", nil)), "SCN2120") {
+		t.Fatal("bodyless binding should not fail request body envelope check")
+	}
+}

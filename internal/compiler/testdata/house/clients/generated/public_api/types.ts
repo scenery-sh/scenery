@@ -53,6 +53,7 @@ export type ProcessSceneOutcome =
   | { readonly kind: "result"; readonly name: "processed"; readonly value: ProcessSceneResult }
   | { readonly kind: "failure"; readonly name: "invalid_request"; readonly problem: Problem }
   | { readonly kind: "failure"; readonly name: "not_acceptable"; readonly problem: Problem }
+  | { readonly kind: "failure"; readonly name: "payload_too_large"; readonly problem: Problem }
   | { readonly kind: "failure"; readonly name: "rate_limited"; readonly problem: Problem }
   | { readonly kind: "failure"; readonly name: "unsupported_media_type"; readonly problem: Problem }
 ;

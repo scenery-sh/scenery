@@ -50,7 +50,11 @@ impl Worker {
     ) -> Result<Outcome, Fault> {
         let data = serde_json::to_vec(&invitation).map_err(Fault::internal)?;
         if data.len() > MAX_METADATA {
-            return Err(Fault::unavailable(Delivery::NotSent));
+            return Err(Fault::new(
+                413,
+                "transport.payload_too_large",
+                "request exceeds the worker invocation limit",
+            ));
         }
         let reply = self
             .client

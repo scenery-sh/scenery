@@ -3,7 +3,7 @@ import { freezeMetadata } from "./runtime.js";
 export const clientMetadata = /* @__PURE__ */ freezeMetadata({
   "bindings": [],
   "compatibilityCatalog": "compatibility-core",
-  "contractRevision": "sha256:0fc72b7c3c4e7a4770d93e90d805c173f298c0ea2b676da9fa3ec7f813cf600a",
+  "contractRevision": "sha256:73004640537da057f401b97a0e05d85a07e2c90c6522b7b1c9fa88fb110cb0ed",
   "gateways": [
     "http_gateway.public_api"
   ],
@@ -12,5 +12,5 @@ export const clientMetadata = /* @__PURE__ */ freezeMetadata({
   "operationMethods": {},
   "resources": [],
   "target": "app/typescript_client/public_api",
-  "typescriptClientRevision": "sha256:86af9a0116997da07954c4dab16ca3a208d415eec1ab92bfda409f7cae4936e8"
+  "typescriptClientRevision": "sha256:0e2aa31bff096460e471298ecbcc6979c9d3aeb30789668341751ef1403f3779"
 } as const);

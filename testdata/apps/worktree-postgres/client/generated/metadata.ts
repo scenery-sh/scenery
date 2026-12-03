@@ -8,7 +8,7 @@ export const clientMetadata = /* @__PURE__ */ freezeMetadata({
     "library/binding/return_http"
   ],
   "compatibilityCatalog": "compatibility-core",
-  "contractRevision": "sha256:91b4ca7d9012c23262aa50de7d28726d6054772b59a487c063756d52750fde8e",
+  "contractRevision": "sha256:b1406c1b1a98793853896d7d49d495fab1225ab73b0593bef4bb61cf76be5e77",
   "gateways": [
     "http_gateway.public_api"
   ],
@@ -46,5 +46,5 @@ export const clientMetadata = /* @__PURE__ */ freezeMetadata({
     "library/record/lookup"
   ],
   "target": "app/typescript_client/public_api",
-  "typescriptClientRevision": "sha256:efd54b5de271c12307f19990964149ed1ee014d04e3665c037834ace6e19f1b3"
+  "typescriptClientRevision": "sha256:39488ecd9c46128fab719a61cf495a28349c453f636beb309b5f1f79971a3fd3"
 } as const);

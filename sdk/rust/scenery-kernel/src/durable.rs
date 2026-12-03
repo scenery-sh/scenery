@@ -204,6 +204,15 @@ impl Engine {
         delivery: &str,
         input: &Value,
     ) -> Result<Outcome, Fault> {
+        const MAX_ENVELOPE_INPUT: usize = scenery_wire::MAX_METADATA - (256 << 10);
+        let wire_len = serde_json::to_vec(input).map_err(Fault::internal)?.len();
+        if values::encode(input).len() > MAX_ENVELOPE_INPUT || wire_len > MAX_ENVELOPE_INPUT {
+            return Err(Fault::new(
+                413,
+                "transport.payload_too_large",
+                "request exceeds the worker invocation limit",
+            ));
+        }
         let reg = &plan.registration;
         let job = self
             .enqueue(call, plan, input)

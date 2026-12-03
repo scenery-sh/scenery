@@ -45,34 +45,35 @@ export interface Lookup {
 type _FailureSet0 =
   | { readonly kind: "failure"; readonly name: "invalid_request"; readonly problem: Problem }
   | { readonly kind: "failure"; readonly name: "not_acceptable"; readonly problem: Problem }
+  | { readonly kind: "failure"; readonly name: "payload_too_large"; readonly problem: Problem }
   | { readonly kind: "failure"; readonly name: "rate_limited"; readonly problem: Problem }
+  | { readonly kind: "failure"; readonly name: "unsupported_media_type"; readonly problem: Problem }
 ;
 
 type _FailureSet1 =
   | { readonly kind: "failure"; readonly name: "invalid_request"; readonly problem: Problem }
   | { readonly kind: "failure"; readonly name: "not_acceptable"; readonly problem: Problem }
   | { readonly kind: "failure"; readonly name: "rate_limited"; readonly problem: Problem }
-  | { readonly kind: "failure"; readonly name: "unsupported_media_type"; readonly problem: Problem }
 ;
 
 export type BorrowOutcome =
   | { readonly kind: "result"; readonly name: "borrowed"; readonly value: Book }
   | { readonly kind: "result"; readonly name: "conflict"; readonly value: Lookup }
   | { readonly kind: "result"; readonly name: "missing"; readonly value: Lookup }
-  | _FailureSet1
+  | _FailureSet0
 ;
 
 export type CreateOutcome =
   | { readonly kind: "result"; readonly name: "conflict"; readonly value: Lookup }
   | { readonly kind: "result"; readonly name: "created"; readonly value: Book }
-  | _FailureSet1
+  | _FailureSet0
 ;
 
 export type ListInput = Unit;
 
 export type ListOutcome =
   | { readonly kind: "result"; readonly name: "listed"; readonly value: BookList }
-  | _FailureSet0
+  | _FailureSet1
 ;
 
 export type ReturnInput = Lookup;
@@ -81,5 +82,5 @@ export type ReturnOutcome =
   | { readonly kind: "result"; readonly name: "conflict"; readonly value: Lookup }
   | { readonly kind: "result"; readonly name: "missing"; readonly value: Lookup }
   | { readonly kind: "result"; readonly name: "returned"; readonly value: Book }
-  | _FailureSet0
+  | _FailureSet1
 ;

@@ -1,7 +1,7 @@
 {
   "compatibility_catalog": "scenery.compatibility-core",
-  "content_digest": "sha256:4f5c646a3fa4e45c41c9bd0c6db92b1168d1424e6fd000ab6ca6b46b78833ce4",
-  "contract_revision": "sha256:15d8464cbd16dc1aecca9891d9de5e2b68bcfea29ae7db2e5f47a6644f644f79",
+  "content_digest": "sha256:5719c740f48da84633a774c20e9033791b69252ab39b5fcfb856aa98536e807a",
+  "contract_revision": "sha256:eba90cbc2c71574cb2fd208a69ffcffc6458b54bef0ce5d30eb5b27d6f6eb60f",
   "covered_bindings": [
     "inbox/binding/receive_http",
     "inbox/binding/status_http"
@@ -27,18 +27,18 @@
   ],
   "generator": "scenery.generate.typescript",
   "http_surface_revisions": {
-    "app/http_gateway/public_api": "sha256:bcff98a30bbd777a87dd2fd2f015a563d0b91f99fb963407567272c5f8639fe4"
+    "app/http_gateway/public_api": "sha256:0bdddcc60afa85868ca930870c3c7d525b01abd8672c16b2fd99e3e532bdc352"
   },
   "javascript_target": null,
   "kind": "scenery.typescript-client-generated",
   "openapi_revisions": {
-    "app/http_gateway/public_api": "sha256:4894b8b4c7e027a88498307fef331e49527a1e937bff8464374af266d69080ee"
+    "app/http_gateway/public_api": "sha256:5a0532254601d8d0e098848364f98e78909a250a0fa8e76e0f525a90f0e666d7"
   },
   "package": "@example/webhook-client",
   "producer": {
-    "version": "v0.3.7-0.20261203210209-a624eeacc84a+dirty",
-    "commit": "a624eeacc84a66c59b1db02e13782e069ed7c100",
-    "built_at": "2026-12-03T21:02:09Z",
+    "version": "v0.3.7-0.20261203220108-ba2af689a284+dirty",
+    "commit": "ba2af689a28481dc8704efef9cb4190cae6098e5",
+    "built_at": "2026-12-03T22:01:08Z",
     "toolchain": {
       "go_version": "go1.27.0"
     }
@@ -46,7 +46,7 @@
   "schema_revision": "sha256:02994dd4a50ed41bdbeab0ba09020de6d9b8366353b2d44bd7022981ca17e801",
   "spec_revision": "sha256:b04bbd9da40b860548ca2f08495693d42a65fd53aa21dd6aa1f0129592e87c97",
   "target": "app/typescript_client/public_api",
-  "typescript_client_revision": "sha256:c4d467174cef837b4725316acf8911319bbdde55179dff24d813964af83aa24d",
+  "typescript_client_revision": "sha256:0ebc4a64a1bedbaeecc7c30854a593b7f34d1e0ad6a00b3bf62e5a22f132b90d",
   "typescript_version": null,
   "ui_catalog_roots": []
 }

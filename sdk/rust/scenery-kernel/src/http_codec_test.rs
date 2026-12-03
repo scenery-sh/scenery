@@ -550,3 +550,74 @@ fn runtime_parity_v1_http_negotiation() {
         }
     }
 }
+
+#[tokio::test]
+async fn decode_body_rejects_oversize_content_length_stream_and_gzip_as_413() -> Result<()> {
+    let bytes_plan: crate::plan::BodyPlan = serde_json::from_value(json!({
+        "Codec": "bytes",
+        "Target": "content",
+        "Include": [],
+        "Except": [],
+        "AcceptedMediaTypes": ["application/octet-stream"],
+        "SupportedContentEncoding": ["gzip"],
+        "MaxCompressedBytes": 209715200,
+        "MaxDecompressedBytes": 209715200,
+        "MaxMultipartParts": 0,
+        "MultipartParts": [],
+        "Fields": []
+    }))?;
+
+    // 1. A Content-Length above the worker envelope cap for base64 bytes returns 413 before buffering.
+    let incoming = incoming_bytes(Bytes::new()).await?;
+    let oversized_len = (MAX_ENVELOPE_RAW_BYTES + 1).to_string();
+    let req = hyper::Request::post("http://localhost/upload")
+        .header("content-type", "application/octet-stream")
+        .header("content-length", oversized_len)
+        .body(incoming)?;
+    let Err(fault) = decode_body(req, &bytes_plan).await else {
+        panic!("expected 413 payload_too_large for Content-Length above envelope cap");
+    };
+    assert_eq!(fault.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(fault.code, "transport.payload_too_large");
+
+    // 2. A streamed body exceeding MaxDecompressedBytes returns 413.
+    let small_plan: crate::plan::BodyPlan = serde_json::from_value(json!({
+        "Codec": "bytes",
+        "Target": "content",
+        "Include": [],
+        "Except": [],
+        "AcceptedMediaTypes": ["application/octet-stream"],
+        "SupportedContentEncoding": ["gzip"],
+        "MaxCompressedBytes": 64,
+        "MaxDecompressedBytes": 32,
+        "MaxMultipartParts": 0,
+        "MultipartParts": [],
+        "Fields": []
+    }))?;
+    let incoming = incoming_bytes(Bytes::from(vec![b'a'; 33])).await?;
+    let req = hyper::Request::post("http://localhost/upload")
+        .header("content-type", "application/octet-stream")
+        .body(incoming)?;
+    let Err(fault) = decode_body(req, &small_plan).await else {
+        panic!("expected 413 for streamed body above limit");
+    };
+    assert_eq!(fault.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(fault.code, "transport.payload_too_large");
+
+    // 3. A gzip body that decompresses past MaxDecompressedBytes returns 413 (not 400).
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&vec![b'z'; 64])?;
+    let gz = encoder.finish()?;
+    assert!(gz.len() <= 64);
+    let incoming = incoming_bytes(Bytes::from(gz)).await?;
+    let req = hyper::Request::post("http://localhost/upload")
+        .header("content-type", "application/octet-stream")
+        .header("content-encoding", "gzip")
+        .body(incoming)?;
+    let Err(fault) = decode_body(req, &small_plan).await else {
+        panic!("expected 413 for gzip body expanding past decompressed limit");
+    };
+    assert_eq!(fault.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(fault.code, "transport.payload_too_large");
+    Ok(())
+}

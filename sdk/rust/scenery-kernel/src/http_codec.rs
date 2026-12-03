@@ -18,7 +18,7 @@ use crate::abi::Outcome;
 use crate::auth::Claims;
 use crate::host::{Call, Fault, Reply, body, empty, header};
 use crate::plan::{Mapping, RequestPlan, ResponsePlan, Selection};
-use crate::transport::{GzipStream, read_request};
+use crate::transport::{BodyTooLarge, GzipStream, read_request};
 use crate::values;
 
 pub(crate) async fn decode_request(
@@ -49,7 +49,7 @@ pub(crate) async fn decode_request(
             return Err(Fault::invalid());
         }
     }
-    if let Some(body) = &plan.body {
+    let decoded = if let Some(body) = &plan.body {
         call.has_http_body = true;
         let payload = decode_body(request, body).await?;
         if matches!(body.codec.as_str(), "json" | "problem_json") {
@@ -58,12 +58,13 @@ pub(crate) async fn decode_request(
                 call.raw_body = Some(encoded_payload);
             }
         }
-        if !body.target.is_empty() {
+        let result = if !body.target.is_empty() {
             if mapped.insert(body.target.clone(), payload).is_some() {
                 return Err(Fault::invalid());
             }
+            Value::Object(mapped)
         } else if mapped.is_empty() && body.include.is_empty() && body.except.is_empty() {
-            return Ok(payload);
+            payload
         } else {
             let Value::Object(fields) = payload else {
                 return Err(Fault::invalid());
@@ -76,11 +77,21 @@ pub(crate) async fn decode_request(
                     return Err(Fault::invalid());
                 }
             }
+            Value::Object(mapped)
+        };
+        let encoded_len = values::encode(&result).len();
+        let wire_len = serde_json::to_vec(&result)
+            .map_err(Fault::internal)?
+            .len();
+        if encoded_len > MAX_ENVELOPE_BODY_BYTES || wire_len > MAX_ENVELOPE_BODY_BYTES {
+            return Err(payload_too_large());
         }
+        result
     } else {
         crate::http_timeout::request_body_finished(request.extensions());
-    }
-    Ok(Value::Object(mapped))
+        Value::Object(mapped)
+    };
+    Ok(decoded)
 }
 
 fn context_value(source: &str, call: &Call) -> Value {
@@ -306,6 +317,17 @@ fn unsupported_media() -> Fault {
     )
 }
 
+fn payload_too_large() -> Fault {
+    Fault::new(
+        413,
+        "transport.payload_too_large",
+        "request body exceeds the maximum allowed size",
+    )
+}
+
+const MAX_ENVELOPE_BODY_BYTES: usize = scenery_wire::MAX_METADATA - (256 << 10);
+const MAX_ENVELOPE_RAW_BYTES: usize = (MAX_ENVELOPE_BODY_BYTES / 4) * 3;
+
 /// Reads the declared media type of a request body. A body without one, or
 /// in a charset other than UTF-8, is never decoded.
 pub(crate) fn media_type(headers: &HeaderMap) -> Result<mime_guess::mime::Mime, Fault> {
@@ -384,11 +406,40 @@ async fn decode_body(
         return Err(Fault::invalid());
     }
     let limit = |value, default| if value > 0 { value } else { default };
+    let envelope_cap = if plan.codec == "bytes"
+        || (plan.codec == "multipart"
+            && plan
+                .multipart_parts
+                .iter()
+                .any(|part| matches!(part.kind.as_str(), "file" | "bytes")))
+    {
+        MAX_ENVELOPE_RAW_BYTES
+    } else {
+        MAX_ENVELOPE_BODY_BYTES
+    };
     let compressed = limit(plan.max_compressed_bytes, 8 << 20);
-    let decompressed = limit(plan.max_decompressed_bytes, 16 << 20);
-    let mut payload = read_request(request, compressed)
-        .await
-        .map_err(|_| Fault::invalid())?;
+    let decompressed = limit(plan.max_decompressed_bytes, 16 << 20).min(envelope_cap);
+    let read_limit = if encoding == "identity" {
+        compressed.min(decompressed)
+    } else {
+        compressed.min(MAX_ENVELOPE_BODY_BYTES)
+    };
+    if let Some(content_length) = request
+        .headers()
+        .get(hyper::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        && content_length > read_limit as u64
+    {
+        return Err(payload_too_large());
+    }
+    let mut payload = read_request(request, read_limit).await.map_err(|error| {
+        if error.downcast_ref::<BodyTooLarge>().is_some() {
+            payload_too_large()
+        } else {
+            Fault::invalid()
+        }
+    })?;
     if encoding == "gzip" {
         let mut reader = payload.as_ref();
         let mut output = Vec::new();
@@ -396,6 +447,9 @@ async fn decode_body(
             .take(decompressed as u64 + 1)
             .read_to_end(&mut output)
             .map_err(|_| Fault::invalid())?;
+        if output.len() > decompressed {
+            return Err(payload_too_large());
+        }
         if !reader.is_empty() {
             return Err(Fault::invalid());
         }
@@ -404,7 +458,7 @@ async fn decode_body(
         return Err(Fault::invalid());
     }
     if payload.len() > decompressed {
-        return Err(Fault::invalid());
+        return Err(payload_too_large());
     }
     match plan.codec.as_str() {
         "json" | "problem_json" => values::parse(&payload).map_err(|_| Fault::invalid()),
@@ -503,7 +557,7 @@ async fn multipart(
         };
         while let Some(chunk) = field.chunk().await.map_err(|_| Fault::invalid())? {
             if bytes.len().saturating_add(chunk.len()) > max_bytes {
-                return Err(Fault::invalid());
+                return Err(payload_too_large());
             }
             bytes.extend_from_slice(&chunk);
         }
