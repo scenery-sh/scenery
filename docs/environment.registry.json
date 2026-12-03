@@ -771,6 +771,26 @@
       "docs": []
     },
     {
+      "name": "SCENERY_DEV_EAGER_WORKERS",
+      "match": "exact",
+      "scope": "runtime",
+      "direction": "user_input",
+      "category": "app.identity",
+      "stability": "dev_escape_hatch",
+      "secret": false,
+      "allowed_in": [
+        "code",
+        "docs",
+        "tests"
+      ],
+      "owner": "scenery runtime",
+      "rationale": "Starts all development workers eagerly at Host startup instead of lazily on first request",
+      "preferred_surface": ".scenery.json, explicit CLI flags, or scenery.toolchain.json for stable non-secret configuration",
+      "replacement": "",
+      "sunset": "",
+      "docs": []
+    },
+    {
       "name": "SCENERY_DEV_OBSERVABILITY_BACKEND",
       "match": "exact",
       "scope": "runtime",
