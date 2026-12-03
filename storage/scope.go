@@ -20,11 +20,19 @@ func WithTenantID(ctx context.Context, tenantID string) context.Context {
 	return context.WithValue(ctx, tenantIDContextKey{}, strings.TrimSpace(tenantID))
 }
 
+func explicitTenantID(ctx context.Context) (string, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	if tenant, _ := ctx.Value(tenantIDContextKey{}).(string); strings.TrimSpace(tenant) != "" {
+		return strings.TrimSpace(tenant), true
+	}
+	return "", false
+}
+
 func tenantID(ctx context.Context) (string, bool) {
-	if ctx != nil {
-		if tenant, _ := ctx.Value(tenantIDContextKey{}).(string); strings.TrimSpace(tenant) != "" {
-			return strings.TrimSpace(tenant), true
-		}
+	if tenant, ok := explicitTenantID(ctx); ok {
+		return tenant, true
 	}
 	if data, ok := authbridge.CurrentData(); ok {
 		return tenantIDFromAuthData(data)

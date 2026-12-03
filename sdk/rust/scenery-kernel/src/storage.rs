@@ -135,17 +135,8 @@ async fn serve_store(
     let store = configuration["stores"]
         .get(name)
         .ok_or_else(Fault::forbidden)?;
-    let tenant = if store["tenant_scoped"] == true {
-        scope
-            .call
-            .principal
-            .as_ref()
-            .map(|claims| claims.tenant.as_str())
-            .filter(|tenant| !tenant.is_empty())
-            .ok_or_else(|| Fault::new(403, "tenant_required", "storage requires a tenant"))?
-    } else {
-        ""
-    };
+    let explicit_tenant = strict_tenant_param(request.uri().query())?;
+    let tenant = resolve_tenant(store, explicit_tenant.as_deref(), scope.call.principal.as_ref())?;
     let selection = crate::local_storage::Selection {
         config: &configuration,
         store,
@@ -180,22 +171,7 @@ async fn serve_store(
             utf8_percent_encode(key, PATH_COMPONENT)
         ));
     }
-    let options = url::form_urlencoded::Serializer::new(String::new())
-        .extend_pairs(
-            query
-                .iter()
-                .filter(|(key, _)| !matches!(key.as_str(), "store" | "key"))
-                .flat_map(|(key, values)| {
-                    values.iter().map(move |value| {
-                        if key == "recursive" && value == "true" {
-                            (key.as_str(), "1")
-                        } else {
-                            (key.as_str(), value.as_str())
-                        }
-                    })
-                }),
-        )
-        .finish();
+    let options = proxy_query_options(query);
     if !options.is_empty() {
         path.push('?');
         path.push_str(&options);
@@ -341,4 +317,192 @@ fn namespace_binding(namespace: &serde_json::Value) -> Result<String> {
     let namespace: Namespace = serde_json::from_value(namespace.clone())?;
     let payload = serde_json::to_vec(&namespace)?;
     Ok(hex(&Sha256::digest(payload)))
+}
+
+fn strict_query_decode(raw: &str) -> Result<String, Fault> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            b'%' => {
+                if index + 2 >= bytes.len() {
+                    return Err(Fault::invalid());
+                }
+                let hi = (bytes[index + 1] as char)
+                    .to_digit(16)
+                    .ok_or_else(Fault::invalid)?;
+                let lo = (bytes[index + 2] as char)
+                    .to_digit(16)
+                    .ok_or_else(Fault::invalid)?;
+                out.push(((hi << 4) | lo) as u8);
+                index += 3;
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| Fault::invalid())
+}
+
+fn strict_tenant_param(raw_query: Option<&str>) -> Result<Option<String>, Fault> {
+    let Some(raw_query) = raw_query else {
+        return Ok(None);
+    };
+    let mut found: Option<String> = None;
+    for part in raw_query.split('&').filter(|part| !part.is_empty()) {
+        let (raw_key, raw_value) = part.split_once('=').unwrap_or((part, ""));
+        if strict_query_decode(raw_key)? != "tenant" {
+            continue;
+        }
+        if found.is_some() {
+            return Err(Fault::invalid());
+        }
+        let decoded = strict_query_decode(raw_value)?;
+        if decoded.is_empty()
+            || decoded.len() > 256
+            || decoded.chars().any(char::is_control)
+            || decoded.trim() != decoded
+        {
+            return Err(Fault::invalid());
+        }
+        found = Some(decoded);
+    }
+    Ok(found)
+}
+
+fn resolve_tenant<'a>(
+    store: &serde_json::Value,
+    explicit_tenant: Option<&'a str>,
+    principal: Option<&'a crate::auth::Claims>,
+) -> Result<&'a str, Fault> {
+    if store["tenant_scoped"] == true {
+        explicit_tenant
+            .or_else(|| {
+                principal
+                    .map(|claims| claims.tenant.as_str())
+                    .filter(|tenant| !tenant.is_empty())
+            })
+            .ok_or_else(|| Fault::new(403, "tenant_required", "storage requires a tenant"))
+    } else if explicit_tenant.is_some() {
+        Err(Fault::invalid())
+    } else {
+        Ok("")
+    }
+}
+
+fn proxy_query_options(query: &std::collections::BTreeMap<String, Vec<String>>) -> String {
+    url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(
+            query
+                .iter()
+                .filter(|(key, _)| !matches!(key.as_str(), "store" | "key" | "tenant"))
+                .flat_map(|(key, values)| {
+                    values.iter().map(move |value| {
+                        if key == "recursive" && value == "true" {
+                            (key.as_str(), "1")
+                        } else {
+                            (key.as_str(), value.as_str())
+                        }
+                    })
+                }),
+        )
+        .finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::Claims;
+
+    fn claims(tenant: &str) -> Claims {
+        Claims {
+            tenant: tenant.into(),
+            ..Claims::default()
+        }
+    }
+
+    #[test]
+    fn resolve_tenant_supports_explicit_override_principal_fallback_and_unscoped_rejection() {
+        let scoped = json!({"tenant_scoped": true});
+        let unscoped = json!({"tenant_scoped": false});
+        let principal = claims("tenant-a");
+
+        // Schedule / public route without principal uses explicit tenant.
+        let explicit = strict_tenant_param(Some("store=app&key=a&tenant=shared-weather"))
+            .ok()
+            .flatten();
+        assert_eq!(
+            resolve_tenant(&scoped, explicit.as_deref(), None).ok(),
+            Some("shared-weather")
+        );
+        // Authenticated route can override to an explicit shared partition.
+        assert_eq!(
+            resolve_tenant(&scoped, explicit.as_deref(), Some(&principal)).ok(),
+            Some("shared-weather")
+        );
+        // Omitting tenant falls back to principal tenant.
+        let no_tenant = strict_tenant_param(Some("store=app&key=a")).ok().flatten();
+        assert_eq!(
+            resolve_tenant(&scoped, no_tenant.as_deref(), Some(&principal)).ok(),
+            Some("tenant-a")
+        );
+        // Missing both fails with tenant_required (403).
+        let missing = match resolve_tenant(&scoped, no_tenant.as_deref(), None) {
+            Err(fault) => fault,
+            Ok(tenant) => panic!("expected tenant_required, got {tenant}"),
+        };
+        assert_eq!(missing.status, 403);
+        assert_eq!(missing.code, "tenant_required");
+        // Explicit tenant on unscoped store fails with invalid_request (400).
+        let forbidden = match resolve_tenant(&unscoped, explicit.as_deref(), Some(&principal)) {
+            Err(fault) => fault,
+            Ok(tenant) => panic!("expected invalid_request, got {tenant}"),
+        };
+        assert_eq!(forbidden.status, 400);
+        // Empty, duplicate, padded, oversized, control-char, or invalid UTF-8 tenant fails with 400.
+        let padded_over_256 = format!("store=app&tenant={}team", "%20".repeat(253));
+        for bad in [
+            "store=app&tenant=",
+            "store=app&tenant=a&tenant=b",
+            "store=app&tenant=a%00b",
+            "store=app&tenant=%09team",
+            "store=app&tenant=team%0A",
+            "store=app&tenant=+team",
+            "store=app&tenant=team%20",
+            "store=app&tenant=team%FF",
+            "store=app&tenant=team%ZZ",
+            padded_over_256.as_str(),
+        ] {
+            let fault = match strict_tenant_param(Some(bad)) {
+                Err(fault) => fault,
+                Ok(tenant) => panic!("expected invalid_request for {bad}, got {tenant:?}"),
+            };
+            assert_eq!(fault.status, 400, "bad query {bad}");
+        }
+        // Valid percent-encoded UTF-8 tenant (e.g. slash or replacement char) is accepted verbatim.
+        assert_eq!(
+            strict_tenant_param(Some("store=app&tenant=tenant%2Fa"))
+                .ok()
+                .flatten()
+                .as_deref(),
+            Some("tenant/a")
+        );
+        assert_eq!(
+            strict_tenant_param(Some("store=app&tenant=team%EF%BF%BD"))
+                .ok()
+                .flatten()
+                .as_deref(),
+            Some("team\u{FFFD}")
+        );
+        // Proxy forwarding strips store, key, and tenant while keeping list/delete options.
+        let proxy_query = values::query_pairs(Some("store=app&key=old/&tenant=shared-weather&recursive=true"));
+        assert_eq!(proxy_query_options(&proxy_query), "recursive=1");
+    }
 }

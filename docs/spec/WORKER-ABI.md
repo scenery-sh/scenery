@@ -110,16 +110,17 @@ Capabilities use `/host/v1/` on the Host's private listener. In addition to
 the worker's bearer token, each call sends `X-Worker-Scope` with the opaque
 scope from an active invocation. The Host checks that the scope belongs to
 the requesting worker and resolves the generation and principal from the
-scope. Workers have no API for supplying their own principal, tenant or
-generation. The Host bounds these calls by the invocation's cancellation and
-deadline.
+scope. Workers have no API for supplying their own principal or generation; for
+declared `tenant_scoped` object stores, a worker may supply an explicit `tenant`
+partition (defaulting to the invocation principal's tenant when omitted). The
+Host bounds these calls by the invocation's cancellation and deadline.
 
 | Capability | Request |
 | --- | --- |
 | `binding/invoke` | POST `{"client":"<local client name>","input":<canonical JSON>}`. An answer contains `output` with the typed outcome or an `error`. |
 | `durable/enqueue` | POST the same envelope with a declared enqueue client. The Host derives dispatch keys and returns the durable receipt. |
 | `events/emit` | POST `{"publisher":"<local publisher name>","payload":<canonical JSON>}`. The Host returns `output` containing an event receipt. |
-| `storage/read`, `storage/write`, `storage/delete`, `storage/list` | Use `store` for the declared dependency name and `key` for object operations (or `recursive=1` with optional prefix `key` on `storage/delete`). GET reads and lists, HEAD reads object metadata, PUT writes, and DELETE removes one object or a prefix. Reads and writes stream bytes. Reads, writes, and single-object deletes accept `If-Match`; writes also accept `If-None-Match: *`. |
+| `storage/read`, `storage/write`, `storage/delete`, `storage/list` | Use `store` for the declared dependency name, `key` for object operations (or `recursive=1` with optional prefix `key` on `storage/delete`), and optional `tenant` to select an explicit tenant partition on a `tenant_scoped` store (defaults to the invocation principal's tenant; rejected with HTTP 400 on unscoped stores). GET reads and lists, HEAD reads object metadata, PUT writes, and DELETE removes one object or a prefix. Reads and writes stream bytes. Reads, writes, and single-object deletes accept `If-Match`; writes also accept `If-None-Match: *`. |
 | `connections/token` | POST `{"provider":"<configured provider>","scopes":["..."]}`. The Host resolves the owner from invocation scope. |
 | `config/snapshot` | GET the revision-bound service configuration visible to this worker. |
 | `telemetry` | POST a batch of up to 64 span, log, and metric records. The Host supplies the correlation identities from the invocation. |

@@ -262,6 +262,9 @@ func (s *proxyRuntimeStore) newRequest(ctx context.Context, method, key string, 
 			query = make(url.Values)
 		}
 		query.Set("store", s.name)
+		if tenant, ok := explicitTenantID(ctx); ok {
+			query.Set("tenant", tenant)
+		}
 		action := "list"
 		if recursive {
 			action = "delete"
