@@ -84,7 +84,7 @@ func TestHelpDescriptorsDocumentEveryParserFlag(t *testing.T) {
 		"test":     {func(args []string) error { return runAgentTests(context.Background(), io.Discard, args) }},
 		"traces":   {observabilityList("traces")},
 		"metrics":  {ignoreParse(parseMetricsQueryArgs), observabilityList("metrics")},
-		"system":   {ignoreParse(parseEdgeArgs), ignoreParse(parseEdgePrivilegedInstallArgs), ignoreParse(parseToolchainArgs), ignoreParse(parseAgentArgs)},
+		"system":   {ignoreParse(parseToolchainArgs), ignoreParse(parseAgentArgs)},
 		"up":       {ignoreParse(parseDevArgs)},
 		"ps":       {ignoreParse(parseStatusArgs)},
 		"down":     {ignoreParse(parseDownArgs)},

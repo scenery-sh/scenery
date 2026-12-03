@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -408,10 +407,6 @@ func waitForMonitorDone(t *testing.T, done <-chan struct{}) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for substrate monitor")
 	}
-}
-
-func currentPlatformDirForTest() string {
-	return runtime.GOOS + "-" + runtime.GOARCH
 }
 
 func repoRootForTest(t *testing.T) string {

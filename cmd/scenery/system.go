@@ -2,7 +2,7 @@ package main
 
 func systemCommand(args []string) error {
 	if len(args) == 0 {
-		return usageErrorf("usage: scenery system agent|edge|toolchain")
+		return usageErrorf("usage: scenery system agent|toolchain")
 	}
 	if err := flagBeforeWord(args, "the system subcommand"); err != nil {
 		return err
@@ -10,8 +10,6 @@ func systemCommand(args []string) error {
 	switch args[0] {
 	case "agent":
 		return agentCommand(args[1:])
-	case "edge":
-		return edgeCommand(args[1:])
 	case "toolchain":
 		return toolchainCommand(args[1:])
 	default:

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"os"
 	"testing"
@@ -16,21 +15,6 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
-}
-
-func testHandlerTransport(t *testing.T, handlers map[string]http.Handler) http.RoundTripper {
-	t.Helper()
-	return roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		handler, ok := handlers[req.URL.Host]
-		if !ok {
-			return nil, errors.New("unexpected test backend " + req.URL.Host)
-		}
-		recorder := httptest.NewRecorder()
-		handler.ServeHTTP(recorder, req)
-		resp := recorder.Result()
-		resp.Request = req
-		return resp, nil
-	})
 }
 
 func newInProcessTestServer(t *testing.T, transport http.RoundTripper) *Server {

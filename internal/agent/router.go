@@ -24,10 +24,6 @@ var htmlRootRefRE = regexp.MustCompile(`\b(src|href)="(/[^"]*)"`)
 
 func (s *Server) routerMux() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if cleanRequestPath(req.URL.Path) == "/v1/tls/allow" {
-			s.handleTLSAllow(w, req)
-			return
-		}
 		if s.trustedLocalPathRequest(req) {
 			sessionID := strings.TrimSpace(req.Header.Get("X-Scenery-Session"))
 			session, ok := s.registry.Get(sessionID)
@@ -42,22 +38,6 @@ func (s *Server) routerMux() http.Handler {
 		session, kind, ok := s.routeTargetForHost(host)
 		if !ok {
 			http.NotFound(w, req)
-			return
-		}
-		if kind == RoutePathMode {
-			if session.RouteManifest.Mode != RouteModePath {
-				http.NotFound(w, req)
-				return
-			}
-			manifest := devDomainRouteManifest(session.RouteManifest, normalizeRouteRequestHost(host))
-			if session.WorktreeProxy != nil {
-				// Verified domain ownership was checked above.
-				// Forward the original path to its private runtime router, which
-				// owns frontend restarts, console and all backend selection.
-				s.proxyBackendWithOptions(w, req, *session.WorktreeProxy, proxyBackendOptions{baseURL: manifest.BaseURL})
-				return
-			}
-			s.handlePathModeRoute(w, req, sessionWithRouteManifest(session, manifest))
 			return
 		}
 		backend, ok := session.Backends[kind]
@@ -81,14 +61,6 @@ func (s *Server) routeTargetForHost(host string) (Session, string, bool) {
 	return s.registry.RouteTargetForHost(host)
 }
 
-func (s *Server) tlsAllowedHost(host string) bool {
-	session, _, ok := s.routeTargetForHost(host)
-	if !ok {
-		return false
-	}
-	return s.registry.sessionOwnerVerifies(session)
-}
-
 func (r *Registry) sessionOwnerVerifies(session Session) bool {
 	ownerPID := firstPositive(session.OwnerPID, session.Owner.PID)
 	if ownerPID <= 0 {
@@ -99,36 +71,6 @@ func (r *Registry) sessionOwnerVerifies(session Session) bool {
 		owner.PID = ownerPID
 	}
 	return r.verifyOwner(owner) == nil
-}
-
-func sessionWithRouteManifest(session Session, manifest RouteManifest) Session {
-	session.RouteManifest = manifest
-	return session
-}
-
-// devDomainRouteManifest rebases a path-mode manifest onto the session's dev
-// domain origin so path dispatch, HTML root-ref rewrites, and runtime
-// payloads all report https://<host> instead of the localhost port lease.
-// The route structure is byte-for-byte today's path mode; only the base
-// URL moves.
-func devDomainRouteManifest(manifest RouteManifest, host string) RouteManifest {
-	baseURL := "https://" + host
-	out := manifest
-	out.ArtifactIdentity = routeManifestIdentity()
-	out.BaseURL = baseURL
-	out.DomainHost = host
-	out.DomainURL = baseURL
-	if len(manifest.Routes) > 0 {
-		routes := make(map[string]RouteRecord, len(manifest.Routes))
-		for name, record := range manifest.Routes {
-			if record.Path != "" {
-				record.URL = joinPathModeURL(baseURL, record.Path)
-			}
-			routes[name] = record
-		}
-		out.Routes = routes
-	}
-	return out
 }
 
 func (s *Server) handleFrontendRoute(w http.ResponseWriter, req *http.Request, session Session, backend Backend) {

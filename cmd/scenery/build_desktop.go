@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"scenery.sh/internal/app"
 	"scenery.sh/internal/desktop"
@@ -41,10 +40,6 @@ func buildDesktopWithRunner(ctx context.Context, appRoot string, cfg app.Config,
 		"SCENERY_APP_ROOT=" + appRoot,
 		"SCENERY_ENV=" + env.Name,
 		"SCENERY_RUNTIME_ENV=" + env.Name,
-	}
-	if domain := strings.TrimSpace(env.Domain); domain != "" {
-		apiBase := "https://" + domain
-		overrides = append(overrides, "VITE_API_BASE_URL="+apiBase)
 	}
 	buildEnv := envWithOverrides(baseEnv, overrides...)
 	result := desktopBuildResult{Environment: env.Name, Frontends: make([]desktopFrontendBuildResult, 0, len(shells))}

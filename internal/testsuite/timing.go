@@ -11,7 +11,6 @@ var bootstrapTiming = map[string]float64{
 	"scenery.sh/internal/build":    90,
 	"scenery.sh/internal/generate": 80,
 	"scenery.sh/internal/compiler": 70,
-	"scenery.sh/internal/edge":     50,
 	"scenery.sh/runtime":           30,
 }
 

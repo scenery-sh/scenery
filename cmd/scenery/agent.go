@@ -860,3 +860,63 @@ func freeLoopbackAddr() (string, error) {
 	defer func() { _ = ln.Close() }()
 	return ln.Addr().String(), nil
 }
+
+type runtimeProcess struct {
+	PID     int
+	UID     int
+	Command string
+}
+
+func parseRuntimeProcesses(output string) []runtimeProcess {
+	var processes []runtimeProcess
+	for _, line := range strings.Split(output, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			continue
+		}
+		pid, pidErr := strconv.Atoi(fields[0])
+		uid, uidErr := strconv.Atoi(fields[1])
+		if pidErr == nil && uidErr == nil && pid > 0 {
+			processes = append(processes, runtimeProcess{PID: pid, UID: uid, Command: strings.Join(fields[2:], " ")})
+		}
+	}
+	return processes
+}
+
+// stopRecordedStaleAgent stops the agent recorded as holding this home's
+// agent lock when it no longer answers on its socket. It acts only on that
+// record and only while the live process still verifies against it.
+func stopRecordedStaleAgent(paths localagent.Paths, timeout time.Duration) error {
+	record, err := localagent.LoadAgentOwner(paths)
+	if err != nil {
+		return nil
+	}
+	owner := record.Owner
+	if owner.PID == os.Getpid() || localagent.VerifyOwner(owner) != nil {
+		return nil
+	}
+	if err := signalPID(owner.PID, syscall.SIGTERM); err != nil {
+		return fmt.Errorf("stop stale scenery agent pid %d: %w", owner.PID, err)
+	}
+	deadline := time.Now().Add(timeout)
+	for localagent.VerifyOwner(owner) == nil && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if localagent.VerifyOwner(owner) == nil {
+		if err := signalPID(owner.PID, syscall.SIGKILL); err != nil {
+			return fmt.Errorf("kill stale scenery agent pid %d: %w", owner.PID, err)
+		}
+	}
+	return nil
+}
+
+func signalPID(pid int, signal os.Signal) error {
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		return err
+	}
+	if err := proc.Signal(signal); err != nil && !errors.Is(err, os.ErrProcessDone) && !errors.Is(err, syscall.ESRCH) {
+		return err
+	}
+	return nil
+}

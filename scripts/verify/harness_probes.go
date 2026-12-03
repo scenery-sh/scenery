@@ -84,7 +84,6 @@ func harnessProbeCatalog() []harnessProbe {
 		harnessSingleProbe("dev-cleanup", runHarnessDevSessionCleanupProbeStep),
 		harnessSingleProbe("worktree-git", runHarnessWorktreeGitProbeStep),
 		harnessSingleProbe("feature", runHarnessFeatureProbeStep),
-		harnessSingleProbe("edge", runHarnessEdgeProcessProbeStep),
 		harnessSingleProbe("generation", runHarnessGenerationCompileProbeStep),
 		{id: "native-contract", run: func(ctx context.Context, root string, resp *harnessSelfResponse, artifacts harnessArtifactContext) {
 			resp.Steps = append(resp.Steps, runHarnessNativeContractApplicationProbeStepWithCheck(ctx, root, func(ctx context.Context, root string) (map[string]any, []checkDiagnostic, error) {

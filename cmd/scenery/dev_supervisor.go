@@ -65,12 +65,8 @@ type devSupervisor struct {
 	console           *runConsole
 	agent             *localagent.Client
 	agentSession      *localagent.Session
-	// devDomainURL is the edge-verified dev domain base URL advertised in
-	// run output; empty when dev.routing.domain does not apply or the edge
-	// was not serving it at startup.
-	devDomainURL string
-	frontends    map[string]*managedFrontendProcess
-	desktops     map[string]*managedDesktopProcess
+	frontends         map[string]*managedFrontendProcess
+	desktops          map[string]*managedDesktopProcess
 	// desktopSessionProcessUpdater is an in-process lifecycle seam. Production
 	// leaves it nil and updates the registered local-agent session.
 	desktopSessionProcessUpdater func(context.Context, string, int) error

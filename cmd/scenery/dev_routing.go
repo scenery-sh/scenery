@@ -6,12 +6,11 @@ import (
 	localagent "scenery.sh/internal/agent"
 )
 
-func pathRouteManifestForLease(lease localagent.PortLease, domainHost string, rootFrontend string) localagent.RouteManifest {
+func pathRouteManifestForLease(lease localagent.PortLease, rootFrontend string) localagent.RouteManifest {
 	manifest := localagent.RouteManifest{
 		ArtifactIdentity: localagent.NewRouteManifestIdentity(),
 		Mode:             localagent.RouteModePath,
 		BaseURL:          lease.URL,
-		DomainHost:       domainHost,
 		PortLease:        &lease,
 	}
 	if rootFrontend = localagentLabel(rootFrontend); rootFrontend != "" {

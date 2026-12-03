@@ -116,7 +116,7 @@ var rootHelpGroups = []helpRootGroup{
 	{Name: "System", Entries: []helpRootEntry{
 		{Command: "doctor", Summary: "Check host and app readiness"},
 		{Command: "version", Summary: "Print version information"},
-		{Command: "system", Summary: "Manage agent, edge, trust, and toolchain"},
+		{Command: "system", Summary: "Manage agent and toolchain"},
 	}},
 }
 
@@ -220,7 +220,6 @@ var helpReferenceGroups = []helpReferenceGroup{
 		"scenery system agent",
 		"scenery system agent restart",
 		"scenery system agent install",
-		"scenery system edge",
 		"scenery system toolchain",
 	}},
 }
@@ -713,10 +712,10 @@ var helpCommands = []helpCommandEntry{
 	{
 		Command:     "system",
 		Group:       "System",
-		Summary:     "Manage agent, edge, trust, and toolchain.",
-		Usage:       []string{"scenery system agent [--socket <path>] [--router-listen <addr>] [--router-http] [--supervised] [-o json]", "scenery system agent restart [--socket <path>] [--router-listen <addr>] [--router-http] [-o json]", "scenery system agent install|uninstall [-o json]", "scenery system edge install|trust|status|restart|uninstall|privileged [-o json]", "scenery system edge privileged install [--public]", "scenery system toolchain list|sync|verify [-o json] [--tool <name>] [--all] [--include-source-locks] [--platform <os/arch>]", "scenery system toolchain path [-o json] --tool <name>"},
-		Subcommands: []string{"agent", "edge", "toolchain"},
-		Flags:       []string{"--socket <path>", "--router-listen <addr>", "--router-http", "--supervised", "--public", "-o", "json", "--tool <name>", "--all", "--include-source-locks", "--platform <os/arch>"},
+		Summary:     "Manage agent and toolchain.",
+		Usage:       []string{"scenery system agent [--socket <path>] [--router-listen <addr>] [--router-http] [--supervised] [-o json]", "scenery system agent restart [--socket <path>] [--router-listen <addr>] [--router-http] [-o json]", "scenery system agent install|uninstall [-o json]", "scenery system toolchain list|sync|verify [-o json] [--tool <name>] [--all] [--include-source-locks] [--platform <os/arch>]", "scenery system toolchain path [-o json] --tool <name>"},
+		Subcommands: []string{"agent", "toolchain"},
+		Flags:       []string{"--socket <path>", "--router-listen <addr>", "--router-http", "--supervised", "-o", "json", "--tool <name>", "--all", "--include-source-locks", "--platform <os/arch>"},
 		JSON:        true,
 		Stability:   "stable",
 	},

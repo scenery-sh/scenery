@@ -27,35 +27,6 @@ func TestDiscoverRootAcceptsBuildGoFlags(t *testing.T) {
 	}
 }
 
-func TestDiscoverRootAcceptsEnvironmentDomain(t *testing.T) {
-	root := t.TempDir()
-	writeAppTestFile(t, root, ".scenery.json", `{
-		"name": "deployapp",
-		"root": "web",
-		"frontends": {
-			"web": {
-				"root": "web"
-			}
-		},
-		"envs": {
-			"local": {"default": true, "frontends": {"web": {"serve": "development"}}},
-			"production": {
-				"domain": "onlv.dev",
-				"frontends": {"web": {"serve": "production"}}
-			}
-		}
-	}`)
-
-	_, cfg, err := DiscoverRoot(root)
-	if err != nil {
-		t.Fatalf("DiscoverRoot returned error: %v", err)
-	}
-	env, err := cfg.ResolveEnv("production")
-	if err != nil || env.Domain != "onlv.dev" || cfg.RootFrontend() != "web" {
-		t.Fatalf("production env = %+v, err = %v", env, err)
-	}
-}
-
 func TestConfigRootFrontend(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -106,7 +77,7 @@ func TestResolveEnvDevBootstrapIsPerEnvironment(t *testing.T) {
 		},
 		"envs": {
 			"local": {"default": true, "dev_bootstrap": true},
-			"production": {"domain": "app.example.test"}
+			"production": {}
 		}
 	}`)
 	_, cfg, err := DiscoverRoot(root)
@@ -395,48 +366,13 @@ func TestDiscoverRootRejectsInvalidWatchIgnoreConfig(t *testing.T) {
 	}
 }
 
-func TestDiscoverRootRejectsInvalidEnvironmentDomain(t *testing.T) {
-	tests := []struct {
-		name   string
-		config string
-		want   string
-	}{
-		{
-			name:   "uppercase domain",
-			config: `{"name":"deployapp","envs":{"local":{"default":true},"production":{"domain":"Onlv.dev"}}}`,
-			want:   "envs.production.domain must be lowercase",
-		},
-		{
-			name:   "localhost",
-			config: `{"name":"deployapp","envs":{"local":{"default":true},"production":{"domain":"localhost"}}}`,
-			want:   "envs.production.domain: must not be localhost",
-		},
-		{
-			name:   "ip",
-			config: `{"name":"deployapp","envs":{"local":{"default":true},"production":{"domain":"192.168.1.10"}}}`,
-			want:   "envs.production.domain: must not be an IP address",
-		},
-		{
-			name:   "bad fqdn",
-			config: `{"name":"deployapp","envs":{"local":{"default":true},"production":{"domain":"notadomain"}}}`,
-			want:   `envs.production.domain: "notadomain" must be a valid lowercase FQDN`,
-		},
-		{
-			name:   "unknown root",
-			config: `{"name":"deployapp","root":"web","frontends":{"admin":{"root":"admin"}},"envs":{"local":{"default":true},"production":{"domain":"onlv.dev"}}}`,
-			want:   `root "web" must name a configured frontend (one of: admin)`,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			root := t.TempDir()
-			writeAppTestFile(t, root, ".scenery.json", tt.config)
-
-			_, _, err := DiscoverRoot(root)
-			if err == nil || !strings.Contains(err.Error(), tt.want) {
-				t.Fatalf("DiscoverRoot error = %v, want %q", err, tt.want)
-			}
-		})
+func TestDiscoverRootRejectsUnknownRootFrontend(t *testing.T) {
+	root := t.TempDir()
+	writeAppTestFile(t, root, ".scenery.json", `{"name":"deployapp","root":"web","frontends":{"admin":{"root":"admin"}},"envs":{"local":{"default":true},"production":{}}}`)
+	_, _, err := DiscoverRoot(root)
+	want := `root "web" must name a configured frontend (one of: admin)`
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("DiscoverRoot error = %v, want %q", err, want)
 	}
 }
 
@@ -535,7 +471,7 @@ func TestDiscoverRootAcceptsEmptyStorageKindAsLocal(t *testing.T) {
 
 func TestEnvUICatalogOnlyOnLocal(t *testing.T) {
 	root := t.TempDir()
-	config := `{"name":"demo","frontends":{"web":{"root":"web"}},"envs":{"local":{"default":true},"production":{"ui_catalog":"../ui","domain":"demo.example.com","frontends":{"web":{"serve":"production"}}}}}`
+	config := `{"name":"demo","frontends":{"web":{"root":"web"}},"envs":{"local":{"default":true},"production":{"ui_catalog":"../ui","frontends":{"web":{"serve":"production"}}}}}`
 	if err := os.WriteFile(filepath.Join(root, ".scenery.json"), []byte(config), 0o644); err != nil {
 		t.Fatal(err)
 	}

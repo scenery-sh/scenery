@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -159,7 +158,6 @@ type FrontendTauriConfig struct {
 
 type EnvConfig struct {
 	Default   bool                         `json:"default"`
-	Domain    string                       `json:"domain"`
 	Port      int                          `json:"port"`
 	PortStart int                          `json:"port_start"`
 	PortEnd   int                          `json:"port_end"`
@@ -181,7 +179,6 @@ type EnvFrontendConfig struct {
 type ResolvedEnv struct {
 	Name         string
 	Default      bool
-	Domain       string
 	Port         int
 	PortStart    int
 	PortEnd      int
@@ -220,7 +217,7 @@ func (c Config) ResolveEnv(name string) (ResolvedEnv, error) {
 		frontends[frontendName] = frontend
 	}
 	return ResolvedEnv{
-		Name: name, Default: env.Default, Domain: strings.TrimSpace(env.Domain),
+		Name: name, Default: env.Default,
 		Port: env.Port, PortStart: env.PortStart, PortEnd: env.PortEnd,
 		Frontends:    frontends,
 		UICatalog:    strings.TrimSpace(env.UICatalog),
@@ -570,15 +567,6 @@ func (c Config) validateEnvs() error {
 		if strings.TrimSpace(env.UICatalog) != "" && name != "local" {
 			return fmt.Errorf("envs.%s.ui_catalog is a local development override; only envs.local may set it", name)
 		}
-		domain := strings.TrimSpace(env.Domain)
-		if domain != "" {
-			if domain != strings.ToLower(domain) {
-				return fmt.Errorf("envs.%s.domain must be lowercase", name)
-			}
-			if err := validateEnvDomain(domain); err != nil {
-				return fmt.Errorf("envs.%s.domain: %w", name, err)
-			}
-		}
 		for frontendName, override := range env.Frontends {
 			if _, ok := c.Frontends[frontendName]; !ok {
 				return fmt.Errorf("envs.%s.frontends.%s does not match a configured frontend", name, frontendName)
@@ -599,41 +587,6 @@ func (c Config) validateEnvs() error {
 		return errors.New("envs.local must declare the default local environment")
 	}
 	return nil
-}
-
-func validateEnvDomain(domain string) error {
-	if domain == "localhost" {
-		return errors.New("must not be localhost")
-	}
-	if ip := net.ParseIP(strings.Trim(domain, "[]")); ip != nil {
-		return errors.New("must not be an IP address")
-	}
-	if !validDeployFQDN(domain) {
-		return fmt.Errorf("%q must be a valid lowercase FQDN", domain)
-	}
-	base := "local.dev"
-	if domain == base || strings.HasSuffix(domain, "."+base) {
-		return fmt.Errorf("%q must not use the local route base domain %q", domain, base)
-	}
-	return nil
-}
-
-func validDeployFQDN(domain string) bool {
-	if len(domain) > 253 || !strings.Contains(domain, ".") || strings.HasSuffix(domain, ".") {
-		return false
-	}
-	for label := range strings.SplitSeq(domain, ".") {
-		if len(label) == 0 || len(label) > 63 || strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
-			return false
-		}
-		for _, r := range label {
-			if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
-				continue
-			}
-			return false
-		}
-	}
-	return true
 }
 
 func (c Config) validateStorage() error {

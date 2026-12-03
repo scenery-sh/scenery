@@ -125,8 +125,8 @@ func (p *worktreeRuntimeProbe) buildProtocolVariant(appRoot string) (string, map
 		if strings.HasSuffix(name, "types.go") {
 			changed = bytes.ReplaceAll(original, []byte("`json:\"socket_path\"`"), []byte("`json:\"control_socket\"`"))
 		} else {
-			old := []byte(`{"identity":"artifact","state":"agent-process","worktree_edge_proxy":true}`)
-			next := []byte(`{"identity":"artifact","state":"agent-process","worktree_edge_proxy":true,"socket_field":"control_socket"}`)
+			old := []byte(`{"identity":"artifact","state":"agent-process"}`)
+			next := []byte(`{"identity":"artifact","state":"agent-process","socket_field":"control_socket"}`)
 			changed = bytes.ReplaceAll(original, old, next)
 		}
 		if bytes.Equal(original, changed) {

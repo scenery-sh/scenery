@@ -39,7 +39,13 @@ func CheckLegacyWorktreeClaim(machinePaths Paths, worktree WorktreePaths) error 
 	}
 	var registry registryFile
 	if err := machine.DecodeArtifact(data, &registry, &registry.ArtifactIdentity, AgentRegistryKind, agentRegistrySchemaDescriptor, "inspect the original registry with its matching Scenery binary before migrating retained data"); err != nil {
-		return fmt.Errorf("existing machine registry provenance is incompatible or malformed; verify retained application data with its matching Scenery binary before allocating PostgreSQL")
+		migrated, ok, migrateErr := migrateLegacyEdgeRegistry(data, true)
+		if migrateErr != nil || !ok {
+			return fmt.Errorf("existing machine registry provenance is incompatible or malformed; verify retained application data with its matching Scenery binary before allocating PostgreSQL")
+		}
+		if decodeErr := machine.DecodeArtifact(migrated, &registry, &registry.ArtifactIdentity, AgentRegistryKind, agentRegistrySchemaDescriptor, "inspect the original registry with its matching Scenery binary before migrating retained data"); decodeErr != nil {
+			return fmt.Errorf("existing machine registry provenance is incompatible or malformed; verify retained application data with its matching Scenery binary before allocating PostgreSQL")
+		}
 	}
 	for claimedRoot := range registry.CurrentByAppRoot {
 		root, err := canonicalWorktreePath(claimedRoot)

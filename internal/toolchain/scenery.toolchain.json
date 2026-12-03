@@ -75,30 +75,6 @@
       }
     },
     {
-      "name": "caddy",
-      "kind": "binary",
-      "version": "2.11.4",
-      "license": "Apache-2.0",
-      "default_binary": "caddy",
-      "binaries": [
-        "caddy"
-      ],
-      "platforms": {
-        "linux/amd64": {
-          "archive": "tar.gz",
-          "url": "https://github.com/caddyserver/caddy/releases/download/v2.11.4/caddy_2.11.4_linux_amd64.tar.gz",
-          "sha256": "527fbf917c39189a1e3b31d34fa955601680b2d5c8055d2a87b8b9588dec7bb9",
-          "extract": "caddy"
-        },
-        "darwin/arm64": {
-          "archive": "tar.gz",
-          "url": "https://github.com/caddyserver/caddy/releases/download/v2.11.4/caddy_2.11.4_mac_arm64.tar.gz",
-          "sha256": "9efb0af2d6cf09cfb5053c0e51721b9b3d4956d346234f39368d943d25a3c9a7",
-          "extract": "caddy"
-        }
-      }
-    },
-    {
       "name": "victoria-metrics",
       "kind": "binary",
       "version": "v1.145.0",

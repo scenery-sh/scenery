@@ -454,7 +454,6 @@ func runWithWatch(listen devListenRequest, verbose, jsonMode, desktop bool, appR
 		return err
 	}
 	preparedSession.Owner.dashboard.bindServingSupervisor(supervisor)
-	supervisor.devDomainURL = preparedSession.DomainURL
 	supervisor.invocationEnvironment = preparedSession.Environment
 	supervisor.worktreeControlPaths = &preparedSession.Paths
 	supervisor.worktreeRootPaths = &preparedSession.Owner.paths

@@ -233,9 +233,6 @@ func runHarnessWorktreeProbe(parent context.Context, repoRoot string, measureCos
 	if err := p.optionalVictoria(); err != nil {
 		return summary, err.Error()
 	}
-	if err := p.edgeSeparation(rootA, rootB); err != nil {
-		return summary, err.Error()
-	}
 	if err := p.mixedProtocol(rootA, rootB, b); err != nil {
 		return summary, err.Error()
 	}
@@ -244,7 +241,7 @@ func runHarnessWorktreeProbe(parent context.Context, repoRoot string, measureCos
 	}
 	// Rows are added only once their complete required evidence is available.
 	// An unfinished matrix is a failure, never a silently skipped acceptance.
-	summary["acceptance_rows"] = 18
+	summary["acceptance_rows"] = 17
 	return summary, ""
 }
 

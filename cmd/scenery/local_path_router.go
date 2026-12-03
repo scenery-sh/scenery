@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -297,6 +300,68 @@ func (s *dashboardBackendSource) refresh(ctx context.Context) localagent.Backend
 // localProxyFailureLog rate-limits backend-unavailable logging so a dead
 // backend explains itself without flooding the runtime log on every request.
 var localProxyFailureLog = newComponentFailureLog("scenery-local-router", 30*time.Second, time.Now)
+
+type componentFailureLog struct {
+	component string
+	interval  time.Duration
+	now       func() time.Time
+	mu        sync.Mutex
+	last      map[string]time.Time
+	dropped   map[string]int
+}
+
+func newComponentFailureLog(component string, interval time.Duration, now func() time.Time) *componentFailureLog {
+	return &componentFailureLog{
+		component: component,
+		interval:  interval,
+		now:       now,
+		last:      map[string]time.Time{},
+		dropped:   map[string]int{},
+	}
+}
+
+func (l *componentFailureLog) report(w io.Writer, listenAddr, reason string, err error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.last) > 128 {
+		l.last = map[string]time.Time{}
+		l.dropped = map[string]int{}
+	}
+	key := listenAddr + "|" + reason + "|" + err.Error()
+	now := l.now()
+	if last, ok := l.last[key]; ok && now.Sub(last) < l.interval {
+		l.dropped[key]++
+		return
+	}
+	suppressed := l.dropped[key]
+	delete(l.dropped, key)
+	l.last[key] = now
+	if suppressed > 0 {
+		_, _ = fmt.Fprintf(w, "%s %s %s on %s: %v (%d similar suppressed in the last %s)\n", now.UTC().Format(time.RFC3339), l.component, reason, listenAddr, err, suppressed, l.interval)
+		return
+	}
+	_, _ = fmt.Fprintf(w, "%s %s %s on %s: %v\n", now.UTC().Format(time.RFC3339), l.component, reason, listenAddr, err)
+}
+
+func ensureEdgeToken(path string) (string, error) {
+	if data, err := os.ReadFile(path); err == nil {
+		if token := strings.TrimSpace(string(data)); token != "" {
+			return token, nil
+		}
+	}
+	var buf [32]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", err
+	}
+	token := hex.EncodeToString(buf[:])
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(path, []byte(token+"\n"), 0o600); err != nil {
+		return "", err
+	}
+	return token, nil
+}
 
 // configureQuietLocalProxy replaces the default httputil error behavior
 // (a log line per request plus an empty 502) with rate-limited logging and a

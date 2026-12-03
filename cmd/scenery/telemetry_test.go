@@ -58,8 +58,6 @@ func TestTelemetryClassification(t *testing.T) {
 		{[]string{"system", "agent", "install", "-o", "json"}, "system agent", "oneshot"},
 		{[]string{"system", "agent", "uninstall"}, "system agent", "oneshot"},
 		{[]string{"system", "agent", "--unknown-flag"}, "system agent", "oneshot"},
-		{[]string{"system", "edge", "privileged-helper", "run"}, "system edge", "long_running"},
-		{[]string{"system", "edge", "status"}, "system edge", "oneshot"},
 		{[]string{"system", "toolchain"}, "system toolchain", "oneshot"},
 	}
 	for _, test := range tests {

@@ -145,10 +145,10 @@ behind the development gateway or supply static assets to the production bundle.
 - `internal/mcpcontract`, `internal/mcpprojection`, `internal/assistant*`:
   provider-neutral MCP ABI and supervised out-of-process assistant helpers.
 - `internal/agent`, `internal/devprocess`, `internal/devdash`,
-  `internal/localproxy`, `internal/edge`, `internal/desktop`,
+  `internal/localproxy`, `internal/desktop`,
   `internal/postgresdb`, `internal/postgresname`, `internal/storagefs`,
   `internal/snapshotarchive`, `internal/stateupgrade`: worktree ownership,
-  process supervision, managed Caddy edge, Tauri 2 desktop integration,
+  process supervision, Tauri 2 desktop integration,
   PostgreSQL migrations and template database branching, leased object storage,
   and portable snapshots.
 - `internal/inspect`, `internal/uireport`: machine-readable app/build/route

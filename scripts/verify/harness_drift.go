@@ -741,10 +741,6 @@ func harnessStepEffects(step harnessStep) []string {
 		if step.Name != harnessCoreSeparationName {
 			set["docker"] = true
 		}
-	case harnessEdgeProcessProbeName:
-		set["external-binary"] = true
-		set["filesystem-write"] = true
-		set["tempdir"] = true
 	case harnessGenerationCompileProbeName:
 		set["external-binary"] = true
 		set["filesystem-write"] = true

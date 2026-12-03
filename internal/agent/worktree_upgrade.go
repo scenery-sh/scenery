@@ -62,7 +62,23 @@ func (p WorktreePaths) prepareSpecUpgrade(appID string, verifyOwner func(Owner) 
 	var registry registryFile
 	after, err = machine.PrepareArtifactSpecUpgrade(before, &registry, &registry.ArtifactIdentity, AgentRegistryKind, agentRegistrySchemaDescriptor)
 	if err != nil {
-		return record, nil, err
+		migrated, ok, migrateErr := migrateLegacyEdgeRegistry(before, false)
+		if migrateErr != nil || !ok {
+			return record, nil, err
+		}
+		if decodeErr := machine.DecodeArtifact(migrated, &registry, &registry.ArtifactIdentity, AgentRegistryKind, agentRegistrySchemaDescriptor, "use the matching Scenery binary for retained worktree session state"); decodeErr != nil {
+			return record, nil, err
+		}
+		var legacyTarget struct {
+			machine.ArtifactIdentity
+			Sessions         json.RawMessage `json:"sessions,omitempty"`
+			Substrates       json.RawMessage `json:"substrates,omitempty"`
+			CurrentByAppRoot json.RawMessage `json:"current_by_app_root,omitempty"`
+		}
+		after, err = machine.PrepareArtifactSpecUpgrade(before, &legacyTarget, &legacyTarget.ArtifactIdentity, AgentRegistryKind, legacyEdgeRegistrySchemaDescriptor)
+		if err != nil {
+			return record, nil, err
+		}
 	}
 	if err := p.validateStoppedUpgradeRegistry(registry, record.AppID, verifyOwner); err != nil {
 		return record, nil, err
@@ -85,7 +101,7 @@ func (p WorktreePaths) validateStoppedUpgradeRegistry(registry registryFile, app
 	}
 	seen := make(map[string]bool)
 	for _, session := range registry.Sessions {
-		if session.SessionID == "" || seen[session.SessionID] || session.AppRoot != p.AppRoot || session.BaseAppID != appID || session.WorktreeProxy != nil {
+		if session.SessionID == "" || seen[session.SessionID] || session.AppRoot != p.AppRoot || session.BaseAppID != appID {
 			return fmt.Errorf("session history does not belong to the selected worktree")
 		}
 		seen[session.SessionID] = true

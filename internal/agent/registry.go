@@ -185,14 +185,13 @@ func (r *Registry) Upsert(req RegisterRequest) (Session, error) {
 		blockingPID := firstPositive(blocking.OwnerPID, blocking.Owner.PID)
 		return Session{}, fmt.Errorf("scenery up is already running for app root %s under owner PID %d; use a separate Git worktree for another live code copy", session.AppRoot, blockingPID)
 	}
-	r.claimDomainHostLocked(&session, req.ClaimAliases)
 	r.sessions[session.SessionID] = session
 	r.currentByAppRoot[filepath.Clean(session.AppRoot)] = session.SessionID
 	r.rebuildRouteHostIndexLocked()
 	if err := r.saveLocked(); err != nil {
 		return Session{}, err
 	}
-	if r.durable && session.WorktreeProxy == nil {
+	if r.durable {
 		if err := WriteManifest(session); err != nil {
 			return Session{}, err
 		}
@@ -417,12 +416,32 @@ func (r *Registry) load() error {
 		if err != nil {
 			return err
 		}
-		if err := machine.DecodeArtifact(data, &file, &file.ArtifactIdentity, AgentRegistryKind, agentRegistrySchemaDescriptor, "use the matching Scenery binary for retained worktree session state"); err != nil {
-			return err
+		decodeErr := machine.DecodeArtifact(data, &file, &file.ArtifactIdentity, AgentRegistryKind, agentRegistrySchemaDescriptor, "use the matching Scenery binary for retained worktree session state")
+		if decodeErr != nil {
+			migrated, ok, migrateErr := migrateLegacyEdgeRegistry(data, false)
+			if migrateErr != nil || !ok {
+				return decodeErr
+			}
+			if err := machine.DecodeArtifact(migrated, &file, &file.ArtifactIdentity, AgentRegistryKind, agentRegistrySchemaDescriptor, "use the matching Scenery binary for retained worktree session state"); err != nil {
+				return decodeErr
+			}
 		}
 	} else {
 		if err := LoadDurableArtifact(r.path, &file, &file.ArtifactIdentity, AgentRegistryKind, agentRegistrySchemaDescriptor, 0o644); err != nil {
-			return err
+			data, readErr := os.ReadFile(r.path)
+			if readErr != nil {
+				return err
+			}
+			migrated, ok, migrateErr := migrateLegacyEdgeRegistry(data, true)
+			if migrateErr != nil || !ok {
+				return err
+			}
+			if decodeErr := machine.DecodeArtifact(migrated, &file, &file.ArtifactIdentity, AgentRegistryKind, agentRegistrySchemaDescriptor, "rerun the state migration"); decodeErr != nil {
+				return err
+			}
+			if writeErr := atomicWriteFile(r.path, migrated, 0o644); writeErr != nil {
+				return writeErr
+			}
 		}
 	}
 	for _, session := range file.Sessions {
@@ -454,17 +473,6 @@ func (r *Registry) rebuildRouteHostIndexLocked() {
 	hosts := make(map[string]routeTarget)
 	for _, session := range r.sessions {
 		if session.RouteManifest.Mode == RouteModePath {
-			host := normalizeRouteHost(session.RouteManifest.DomainHost)
-			if host == "" {
-				continue
-			}
-			// Claim-time ownership keeps at most one session per host; the
-			// preference check only makes stale persisted duplicates
-			// deterministic across map iteration order.
-			if existing, ok := hosts[host]; ok && !r.domainHostIndexPrefersLocked(session, existing) {
-				continue
-			}
-			hosts[host] = routeTarget{SessionID: session.SessionID, Route: RoutePathMode}
 			continue
 		}
 		for route, record := range session.RouteManifest.Routes {
@@ -479,18 +487,15 @@ func (r *Registry) rebuildRouteHostIndexLocked() {
 	r.routeHosts = hosts
 }
 
-func (r *Registry) domainHostIndexPrefersLocked(candidate Session, existing routeTarget) bool {
-	current, ok := r.sessions[existing.SessionID]
-	if !ok {
-		return true
+func (r *Registry) verifyOwner(owner Owner) error {
+	if r != nil && r.ownerVerifier != nil {
+		return r.ownerVerifier(owner)
 	}
-	if candidate.UpdatedAt.After(current.UpdatedAt) {
-		return true
-	}
-	if current.UpdatedAt.After(candidate.UpdatedAt) {
-		return false
-	}
-	return candidate.SessionID < current.SessionID
+	return VerifyOwner(owner)
+}
+
+func normalizeAliasRoute(route string) string {
+	return sanitizeLabel(route)
 }
 
 func (r *Registry) saveLocked() error {

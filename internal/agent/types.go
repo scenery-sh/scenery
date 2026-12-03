@@ -14,8 +14,6 @@ const (
 	AgentStateKind    = "scenery.agent.state"
 	AgentOwnerKind    = "scenery.agent.owner"
 	AgentRegistryKind = "scenery.agent.registry"
-	EdgeStateKind     = "scenery.edge.state"
-	EdgeTargetKind    = "scenery.edge.target"
 
 	RouteAPI = "api"
 	// RouteDashboard names the worktree's runtime control backend (development
@@ -77,16 +75,10 @@ type Session struct {
 	AppPID         string             `json:"app_pid,omitempty"`
 	Processes      map[string]Process `json:"processes,omitempty"`
 	RouteManifest  RouteManifest      `json:"route_manifest,omitempty"`
-	// DomainHostConflict reports the live session that already owns this
-	// session's requested dev domain host; the host is stripped from the
-	// route manifest when set.
-	DomainHostConflict *AliasLease        `json:"domain_host_conflict,omitempty"`
-	Backends           map[string]Backend `json:"backends"`
-	// WorktreeProxy is an edge-only forwarding lease, not runtime authority.
-	WorktreeProxy *Backend  `json:"worktree_proxy,omitempty"`
-	ReportToken   string    `json:"-"`
-	CreatedAt     time.Time `json:"created_at"`
-	UpdatedAt     time.Time `json:"updated_at"`
+	Backends       map[string]Backend `json:"backends"`
+	ReportToken    string             `json:"-"`
+	CreatedAt      time.Time          `json:"created_at"`
+	UpdatedAt      time.Time          `json:"updated_at"`
 }
 
 type Process struct {
@@ -106,7 +98,6 @@ type RegisterRequest struct {
 	AppPID         string             `json:"app_pid,omitempty"`
 	Processes      map[string]Process `json:"processes,omitempty"`
 	Backends       map[string]Backend `json:"backends,omitempty"`
-	WorktreeProxy  *Backend           `json:"worktree_proxy,omitempty"`
 	RouteNamespace RouteNamespace     `json:"route_namespace"`
 	RouteManifest  RouteManifest      `json:"route_manifest,omitempty"`
 	ReportToken    string             `json:"report_token,omitempty"`
@@ -121,14 +112,12 @@ type RouteNamespace struct {
 
 type RouteManifest struct {
 	machine.ArtifactIdentity
-	Mode       RouteMode              `json:"mode,omitempty"`
-	BaseURL    string                 `json:"base_url,omitempty"`
-	DomainHost string                 `json:"domain_host,omitempty"`
-	DomainURL  string                 `json:"domain_url,omitempty"`
-	Root       string                 `json:"root,omitempty"`
-	Worktree   string                 `json:"worktree,omitempty"`
-	Routes     map[string]RouteRecord `json:"routes,omitempty"`
-	PortLease  *PortLease             `json:"port_lease,omitempty"`
+	Mode      RouteMode              `json:"mode,omitempty"`
+	BaseURL   string                 `json:"base_url,omitempty"`
+	Root      string                 `json:"root,omitempty"`
+	Worktree  string                 `json:"worktree,omitempty"`
+	Routes    map[string]RouteRecord `json:"routes,omitempty"`
+	PortLease *PortLease             `json:"port_lease,omitempty"`
 }
 
 func (m RouteManifest) URLs() map[string]string {
@@ -251,52 +240,21 @@ type HealthResponse struct {
 	machine.ArtifactIdentity
 	PID int `json:"pid"`
 	Identity
-	SocketPath           string     `json:"socket_path"`
-	RouterAddr           string     `json:"router_addr"`
-	PublicRouterAddr     string     `json:"public_router_addr,omitempty"`
-	RouterScheme         string     `json:"router_scheme"`
-	InternalRouterScheme string     `json:"internal_router_scheme,omitempty"`
-	Edge                 *EdgeState `json:"edge,omitempty"`
-	DashboardBackend     Backend    `json:"dashboard_backend"`
+	SocketPath           string  `json:"socket_path"`
+	RouterAddr           string  `json:"router_addr"`
+	PublicRouterAddr     string  `json:"public_router_addr,omitempty"`
+	RouterScheme         string  `json:"router_scheme"`
+	InternalRouterScheme string  `json:"internal_router_scheme,omitempty"`
+	DashboardBackend     Backend `json:"dashboard_backend"`
 }
 
 type State struct {
 	machine.ArtifactIdentity
 	PID int `json:"pid"`
 	Identity
-	SocketPath       string     `json:"socket_path"`
-	RouterAddr       string     `json:"router_addr"`
-	PublicRouterAddr string     `json:"public_router_addr,omitempty"`
-	RouterScheme     string     `json:"router_scheme,omitempty"`
-	Edge             *EdgeState `json:"edge,omitempty"`
-	UpdatedAt        time.Time  `json:"updated_at"`
-}
-
-type EdgeState struct {
-	machine.ArtifactIdentity
-	Kind         string    `json:"edge_kind"`
-	Status       string    `json:"status"`
-	PID          int       `json:"pid,omitempty"`
-	PublicAddr   string    `json:"public_addr,omitempty"`
-	PublicScheme string    `json:"public_scheme,omitempty"`
-	HTTPSListen  string    `json:"https_listen,omitempty"`
-	UpstreamAddr string    `json:"upstream_addr,omitempty"`
-	AdminSocket  string    `json:"admin_socket,omitempty"`
-	ConfigPath   string    `json:"config_path,omitempty"`
-	LogPath      string    `json:"log_path,omitempty"`
-	Error        string    `json:"error,omitempty"`
-	UpdatedAt    time.Time `json:"updated_at"`
-}
-
-type EdgeTargetState struct {
-	machine.ArtifactIdentity
-	Kind           string    `json:"edge_kind"`
-	TargetAddr     string    `json:"target_addr"`
-	HTTPTargetAddr string    `json:"http_target_addr,omitempty"`
-	PID            int       `json:"pid"`
-	OwnerUID       int       `json:"owner_uid"`
-	OwnerGID       int       `json:"owner_gid"`
-	ProcessStart   string    `json:"process_start"`
-	Executable     string    `json:"executable"`
-	UpdatedAt      time.Time `json:"updated_at"`
+	SocketPath       string    `json:"socket_path"`
+	RouterAddr       string    `json:"router_addr"`
+	PublicRouterAddr string    `json:"public_router_addr,omitempty"`
+	RouterScheme     string    `json:"router_scheme,omitempty"`
+	UpdatedAt        time.Time `json:"updated_at"`
 }

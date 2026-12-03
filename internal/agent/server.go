@@ -35,7 +35,6 @@ type Server struct {
 	publicRouterAddr     string
 	routerScheme         string
 	internalRouterScheme string
-	edge                 *EdgeState
 	edgeToken            string
 	dashboard            Backend
 	identity             Identity
@@ -96,21 +95,8 @@ func NewServer(opts RunOptions) (*Server, error) {
 	if err != nil {
 		return nil, startFailure(StartClassUnavailable, err)
 	}
-	edgeState, edgeErr := LoadEdgeState(paths.EdgeStatePath)
-	if edgeErr != nil {
-		slog.Warn("failed to read scenery edge state", "err", edgeErr)
-	}
 	publicRouterAddr := actualRouterAddr
 	routeScheme := routerScheme
-	var activeEdge *EdgeState
-	if EdgeStateRunning(edgeState) && edgeState.PublicAddr != "" {
-		edgeCopy := edgeState
-		activeEdge = &edgeCopy
-		publicRouterAddr = edgeState.PublicAddr
-		if edgeState.PublicScheme != "" {
-			routeScheme = edgeState.PublicScheme
-		}
-	}
 	registry, err := OpenRegistry(paths.RegistryPath, publicRouterAddr, routeScheme)
 	if err != nil {
 		_ = routerLn.Close()
@@ -136,7 +122,6 @@ func NewServer(opts RunOptions) (*Server, error) {
 		publicRouterAddr:     publicRouterAddr,
 		routerScheme:         routeScheme,
 		internalRouterScheme: routerScheme,
-		edge:                 activeEdge,
 		edgeToken:            readEdgeToken(paths.EdgeTokenPath),
 		dashboard:            normalizeBackend(opts.DashboardBackend),
 		identity:             opts.Identity,
@@ -363,7 +348,6 @@ func (s *Server) writeState() error {
 		RouterAddr:       s.routerAddr,
 		PublicRouterAddr: s.publicRouterAddr,
 		RouterScheme:     s.routerScheme,
-		Edge:             s.edge,
 		UpdatedAt:        time.Now().UTC(),
 	}
 	data, err := json.MarshalIndent(state, "", "  ")
@@ -377,7 +361,6 @@ func (s *Server) writeState() error {
 func (s *Server) controlMux() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/health", s.handleHealth)
-	mux.HandleFunc("/v1/tls/allow", s.handleTLSAllow)
 	mux.HandleFunc("/v1/sessions", s.handleSessions)
 	mux.HandleFunc("/v1/sessions/", s.handleSession)
 	mux.HandleFunc("/v1/substrates", s.handleSubstrates)
@@ -399,22 +382,16 @@ func (s *Server) handleHealth(w http.ResponseWriter, req *http.Request) {
 		PublicRouterAddr:     s.publicRouterAddr,
 		RouterScheme:         s.routerScheme,
 		InternalRouterScheme: s.internalRouterScheme,
-		Edge:                 s.edge,
 		DashboardBackend:     s.dashboard,
 	})
 }
 
-func (s *Server) handleTLSAllow(w http.ResponseWriter, req *http.Request) {
-	if req.Method != http.MethodGet && req.Method != http.MethodHead {
-		methodNotAllowed(w, http.MethodGet, http.MethodHead)
-		return
+func readEdgeToken(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
 	}
-	domain := normalizeRouteRequestHost(req.URL.Query().Get("domain"))
-	if domain == "" || !s.tlsAllowedHost(domain) {
-		http.NotFound(w, req)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
+	return strings.TrimSpace(string(data))
 }
 
 func (s *Server) handleSubstrates(w http.ResponseWriter, req *http.Request) {
@@ -484,7 +461,7 @@ func (s *Server) handleSessions(w http.ResponseWriter, req *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		if s.worktreeRoot != "" && (filepath.Clean(register.AppRoot) != s.worktreeRoot || register.BaseAppID != s.worktreeAppID || register.WorktreeProxy != nil) {
+		if s.worktreeRoot != "" && (filepath.Clean(register.AppRoot) != s.worktreeRoot || register.BaseAppID != s.worktreeAppID) {
 			http.Error(w, "registration does not match the worktree owner", http.StatusConflict)
 			return
 		}

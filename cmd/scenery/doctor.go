@@ -352,9 +352,8 @@ func doctorAgentSupervisorCheck(deps doctor.ProbeDeps) doctor.Check {
 }
 
 // doctorProcessOwnershipCheck stays in cmd/scenery because it depends on
-// CLI-owned edge process matching helpers (parseRuntimeProcesses,
-// edgeAgentCommandMatches, managedCaddyCommandMatches, portFromAddr,
-// defaultEdgeTargetAddr) that internal/doctor must not import.
+// CLI-owned process matching helpers (parseRuntimeProcesses,
+// agentCommandMatches, portFromAddr) that internal/doctor must not import.
 // doctorBuildBlockCheck reports running sessions of the app whose builds are
 // blocked by a cause no ordinary edit resolves.
 func doctorBuildBlockCheck(root string) doctor.Check {
@@ -402,7 +401,7 @@ func doctorProcessOwnershipCheck(ctx context.Context, deps doctor.ProbeDeps) doc
 		Name:     "Scenery process ownership",
 		Status:   doctor.StatusOK,
 		Severity: doctor.SeverityInformational,
-		Message:  "no duplicate Scenery agent or edge owners detected",
+		Message:  "no duplicate Scenery agent owners detected",
 	}
 	runtimeInfo := deps.ResourceProbe.Runtime()
 	if runtimeInfo.GOOS != "darwin" && runtimeInfo.GOOS != "linux" {
@@ -416,40 +415,47 @@ func doctorProcessOwnershipCheck(ctx context.Context, deps doctor.ProbeDeps) doc
 		check.Message = "process ownership inspection failed: " + err.Error()
 		return check
 	}
-	home, _ := deps.AgentHome()
-	paths := localagent.PathsForHome(home)
 	routerAddr := localagent.RouterAddrFromEnv()
-	configs := []string{paths.EdgeConfigPath}
-	var agents, caddies []int
+	var agents []int
 	for _, process := range parseRuntimeProcesses(string(out)) {
 		if process.UID != os.Getuid() {
 			continue
 		}
-		if edgeAgentCommandMatches(process.Command, routerAddr) {
+		if agentCommandMatches(process.Command, routerAddr) {
 			agents = append(agents, process.PID)
-		}
-		if managedCaddyCommandMatches(process.Command, configs) {
-			caddies = append(caddies, process.PID)
 		}
 	}
 	routerListeners := doctorListenerPIDs(ctx, deps, "TCP", portFromAddr(routerAddr), true)
-	edgeTCP := doctorListenerPIDs(ctx, deps, "TCP", portFromAddr(defaultEdgeTargetAddr), true)
-	edgeUDP := doctorListenerPIDs(ctx, deps, "UDP", portFromAddr(defaultEdgeTargetAddr), false)
 	unknownRouter := pidsWithout(routerListeners, agents)
-	unknownEdge := pidsWithout(append(edgeTCP, edgeUDP...), caddies)
 	check.Observed = map[string]any{
-		"agent_pids": agents, "edge_pids": caddies,
-		"router_listener_pids": routerListeners, "edge_listener_pids": uniqueInts(append(edgeTCP, edgeUDP...)),
+		"agent_pids":           agents,
+		"router_listener_pids": routerListeners,
 	}
-	if len(agents) > 1 || len(caddies) > 1 || len(unknownRouter) > 0 || len(unknownEdge) > 0 {
+	if len(agents) > 1 || len(unknownRouter) > 0 {
 		check.Status = doctor.StatusWarn
 		check.Severity = doctor.SeverityOptional
 		check.Message = "duplicate or unowned processes are using Scenery runtime ports"
-		check.SuggestedAction = "Stop orphaned `scenery system agent` or Caddy processes, then run `scenery system agent restart` and `scenery system edge restart`."
+		check.SuggestedAction = "Stop orphaned `scenery system agent` processes, then run `scenery system agent restart`."
 		check.Observed["unknown_router_pids"] = unknownRouter
-		check.Observed["unknown_edge_pids"] = unknownEdge
 	}
 	return check
+}
+
+func agentCommandMatches(command string, routerAddr string) bool {
+	fields := strings.Fields(command)
+	if len(fields) < 3 || !strings.HasPrefix(filepath.Base(fields[0]), "scenery") || fields[1] != "system" || fields[2] != "agent" {
+		return false
+	}
+	flags := fields[3:]
+	if len(flags) > 0 && !strings.HasPrefix(flags[0], "-") {
+		return false
+	}
+	for index, flag := range flags {
+		if flag == "--router-listen="+routerAddr || (flag == "--router-listen" && index+1 < len(flags) && flags[index+1] == routerAddr) {
+			return true
+		}
+	}
+	return false
 }
 
 func doctorListenerPIDs(ctx context.Context, deps doctor.ProbeDeps, network, port string, listen bool) []int {

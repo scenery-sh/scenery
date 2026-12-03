@@ -29,7 +29,7 @@ func TestBuildDesktopBuildsFrontendAndTauriBundle(t *testing.T) {
 		},
 		Envs: map[string]app.EnvConfig{
 			"local":      {Default: true},
-			"production": {Domain: "desktop.example.com"},
+			"production": {},
 		},
 	}
 	env, err := cfg.ResolveEnv("production")
@@ -77,9 +77,6 @@ func TestBuildDesktopBuildsFrontendAndTauriBundle(t *testing.T) {
 	frontendInvocation := invocations[0]
 	if filepath.Base(frontendInvocation.command.Path) != "vite" || frontendInvocation.command.Dir != frontendRoot || strings.Join(frontendInvocation.command.Args, " ") != "build" {
 		t.Fatalf("frontend invocation = %#v", frontendInvocation)
-	}
-	if got := envValueFromList(frontendInvocation.env, "VITE_API_BASE_URL"); got != "https://desktop.example.com" {
-		t.Fatalf("frontend API = %q", got)
 	}
 	tauriInvocation := invocations[1]
 	if filepath.Base(tauriInvocation.command.Path) != "tauri" || tauriInvocation.command.Dir != frontendRoot || len(tauriInvocation.command.Args) != 3 || tauriInvocation.command.Args[0] != "build" || tauriInvocation.command.Args[1] != "--config" {

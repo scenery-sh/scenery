@@ -159,7 +159,6 @@ func harnessReleaseSensitivePath(path, category string) bool {
 		"internal/devreport/",
 		"internal/doctor/",
 		"internal/durable/",
-		"internal/edge/",
 		"internal/localproxy/",
 		"internal/observability/",
 		"internal/postgresdb/",

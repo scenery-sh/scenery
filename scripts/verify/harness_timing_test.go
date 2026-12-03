@@ -319,7 +319,7 @@ func TestHarnessTestBinaryTimingRanksBuildsByDuration(t *testing.T) {
 			ListElapsed: 4 * time.Second,
 			Builds: []testsuite.BinaryBuild{
 				{Package: "scenery.sh/cmd/scenery", BuildID: "id-a", Outcome: "passed", Elapsed: 3500 * time.Millisecond},
-				{Package: "scenery.sh/internal/edge", BuildID: "id-b", Outcome: "passed", Elapsed: 900 * time.Millisecond},
+				{Package: "scenery.sh/internal/agent", BuildID: "id-b", Outcome: "passed", Elapsed: 900 * time.Millisecond},
 			},
 		},
 	})

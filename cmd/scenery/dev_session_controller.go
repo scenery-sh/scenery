@@ -49,7 +49,6 @@ type PreparedDevSession struct {
 	Backend           devBackend
 	FrontendProcesses []*managedFrontendProcess
 	FrontendReady     <-chan error
-	DomainURL         string
 	Cleanup           func()
 	Paths             localagent.Paths
 	MachinePaths      localagent.Paths
@@ -127,8 +126,7 @@ func (c *DevSessionController) Prepare(ctx context.Context) (*PreparedDevSession
 		URL: fmt.Sprintf("http://localhost:%d", port), OwnerPID: os.Getpid(),
 		Owner: localagent.CaptureOwner(os.Getpid(), "scenery worktree router"), CreatedAt: now, UpdatedAt: now,
 	}
-	// Local path routing remains available independently of machine-edge domains.
-	manifest := pathRouteManifestForLease(lease, "", c.cfg.RootFrontend())
+	manifest := pathRouteManifestForLease(lease, c.cfg.RootFrontend())
 	backend := devBackend{Network: "unix", Addr: filepath.Join(owner.paths.SocketDir, "api.sock")}
 	if c.listen.Addr != "" {
 		backend = devBackend{Network: "tcp", Addr: c.listen.Addr}
@@ -266,24 +264,6 @@ func (c *DevSessionController) Prepare(ctx context.Context) (*PreparedDevSession
 		return prepared, err
 	}
 	cleanup = append(cleanup, routerCleanup)
-	domainURL, edgeCleanup, domainWarning := publishWorktreeDomain(ctx, machinePaths, session, c.env.Domain, owner.browser.Addr().String(), c.listen.ClaimAliases)
-	cleanup = append(cleanup, edgeCleanup)
-	if domainWarning != "" {
-		if c.console != nil && c.console.json {
-			c.console.Event("router.warning", map[string]any{"message": domainWarning})
-		} else {
-			fmt.Fprintln(os.Stderr, "scenery: "+domainWarning)
-		}
-	}
-	if domainURL != "" {
-		req.RouteManifest.DomainHost, req.RouteManifest.DomainURL = c.env.Domain, domainURL
-		updated, err := client.Register(ctx, req)
-		if err != nil {
-			return prepared, err
-		}
-		session = updated
-		prepared.DomainURL = domainURL
-	}
 	prepared.Client, prepared.Session, prepared.Backend = client, &session, backend.normalized()
 	return prepared, nil
 }

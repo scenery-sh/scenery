@@ -32,12 +32,7 @@ type Paths struct {
 	AgentOwnerPath string
 	// AgentStartIncidentPath records repeated failed starts of the agent.
 	AgentStartIncidentPath string
-	EdgeStatePath          string
-	EdgeLockPath           string
 	EdgeTokenPath          string
-	EdgeTargetPath         string
-	EdgeConfigPath         string
-	EdgeLogPath            string
 	RegistryPath           string
 	LogPath                string
 }
@@ -79,12 +74,7 @@ func PathsForHome(home string) Paths {
 		AgentLockPath:          filepath.Join(runDir, "agent.lock"),
 		AgentOwnerPath:         filepath.Join(runDir, "agent-owner.json"),
 		AgentStartIncidentPath: filepath.Join(runDir, "agent-start-incident.json"),
-		EdgeStatePath:          filepath.Join(runDir, "edge.json"),
-		EdgeLockPath:           filepath.Join(runDir, "edge.lock"),
-		EdgeTargetPath:         filepath.Join(runDir, "edge-target.json"),
 		EdgeTokenPath:          filepath.Join(edgeDir, "edge-token"),
-		EdgeConfigPath:         filepath.Join(edgeDir, "Caddyfile"),
-		EdgeLogPath:            filepath.Join(edgeDir, "caddy.log"),
 		RegistryPath:           filepath.Join(agentDir, "sessions.json"),
 		LogPath:                filepath.Join(agentDir, "agent.log"),
 	}

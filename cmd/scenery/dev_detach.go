@@ -433,33 +433,14 @@ func writeDetachedDevResult(w io.Writer, jsonMode bool, result detachedDevResult
 	for _, name := range sortedRouteNames(routes) {
 		_, _ = fmt.Fprintf(w, "  %-10s %s\n", name, routes[name])
 	}
-	if conflict := result.Session.DomainHostConflict; conflict != nil {
-		_, _ = fmt.Fprintf(w, "\nDev domain held by another worktree:\n  %s owned by %s\n", conflict.Host, aliasConflictOwnerLabel(*conflict))
-	}
 	return nil
 }
 
 func detachedDevRunURLs(session localagent.Session) runURLs {
 	return runURLs{
-		App:       detachedDevDomainURL(session),
 		API:       session.RouteManifest.Routes[localagent.RouteAPI].URL,
 		Frontends: frontendURLsFromAgentRoutes(session.RouteManifest.URLs(), nil),
 	}
-}
-
-// detachedDevDomainURL advertises the session's dev domain base URL only when
-// the edge components can serve it right now; the child supervisor already
-// ran the end-to-end probe and warned into its log otherwise.
-func detachedDevDomainURL(session localagent.Session) string {
-	domainURL := strings.TrimSpace(session.RouteManifest.DomainURL)
-	if domainURL == "" {
-		return ""
-	}
-	status, err := devDomainEdgeStatus()
-	if err != nil || !devDomainEdgeComponentsReady(status) {
-		return ""
-	}
-	return domainURL
 }
 
 func detachedDevAppLabel(session localagent.Session) string {
@@ -473,13 +454,6 @@ func detachedDevAppLabel(session localagent.Session) string {
 		return value
 	}
 	return "app"
-}
-
-func aliasConflictOwnerLabel(conflict localagent.AliasLease) string {
-	if value := strings.TrimSpace(conflict.AppRoot); value != "" {
-		return value
-	}
-	return "another app root"
 }
 
 func detachedDevDisplayStatus(status string) string {

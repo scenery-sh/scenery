@@ -139,8 +139,6 @@ func firstFileForHarnessStep(repoRoot string, step harnessStep) string {
 		return ".scenery/harness/test-timing-latest.json"
 	case "fixture matrix":
 		return ".scenery/harness/fixture-matrix-latest.json"
-	case harnessEdgeProcessProbeName:
-		return "scripts/verify/harness_self_edge.go"
 	case harnessGenerationCompileProbeName:
 		return "scripts/verify/harness_self_generate.go"
 	case harnessNativeContractApplicationProbeName:

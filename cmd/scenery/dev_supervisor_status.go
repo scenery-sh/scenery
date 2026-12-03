@@ -253,7 +253,6 @@ func frontendURLsFromAgentRoutes(routes map[string]string, frontends map[string]
 
 func (s *devSupervisor) runURLs() runURLs {
 	return runURLs{
-		App:       s.devDomainURL,
 		API:       s.apiURL(),
 		Frontends: s.frontendURLs(),
 		Victoria:  s.victoria.URLs(),

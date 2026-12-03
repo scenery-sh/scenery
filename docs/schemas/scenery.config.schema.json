@@ -272,11 +272,6 @@
 	  "type": "object",
 	  "properties": {
 		"default": { "type": "boolean" },
-        "domain": {
-          "type": "string",
-          "maxLength": 253,
-          "pattern": "^$|^([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
-        },
 		"port": { "type": "integer", "minimum": 0, "maximum": 65535 },
 		"port_start": { "type": "integer", "minimum": 0, "maximum": 65535 },
 		"port_end": { "type": "integer", "minimum": 0, "maximum": 65535 },

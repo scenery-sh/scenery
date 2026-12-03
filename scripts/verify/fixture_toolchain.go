@@ -4,13 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
-	"strings"
-
-	localagent "scenery.sh/internal/agent"
-	"scenery.sh/internal/envpolicy"
-	"scenery.sh/internal/toolchain"
 )
 
 func harnessAppEnvWithVictoria(ctx context.Context, repoRoot, home string) ([]string, error) {
@@ -37,40 +31,4 @@ func harnessAppEnvWithVictoria(ctx context.Context, repoRoot, home string) ([]st
 		env = envWithOverrides(env, envName+"="+status.Artifacts[0].ManagedPath)
 	}
 	return envWithOverrides(env, "SCENERY_DEV_VICTORIA=1"), nil
-}
-
-// Release fixtures consume the managed artifact store directly. They never
-// select an unrelated Caddy from PATH or start the machine edge service.
-func harnessCaddyBinary(ctx context.Context, download bool) (string, error) {
-	paths, err := localagent.DefaultPaths()
-	if err != nil {
-		return "", err
-	}
-	dir := filepath.Join(paths.Home, "toolchain")
-	if strings.TrimSpace(envpolicy.Get("SCENERY_TOOLCHAIN_DIR")) != "" {
-		dir = toolchain.DefaultStoreDir("")
-	}
-	manifest, err := toolchain.LoadBundledManifest()
-	if err != nil {
-		return "", err
-	}
-	store, err := toolchain.NewStore(dir, manifest)
-	if err != nil {
-		return "", err
-	}
-	store.ManifestSHA256 = toolchain.BundledManifestSHA256()
-	if download {
-		if _, err := store.Sync(ctx, toolchain.Options{Tool: "caddy"}); err != nil {
-			return "", err
-		}
-	}
-	status, err := store.Path(ctx, "caddy", toolchain.CurrentPlatform())
-	if err != nil {
-		return "", err
-	}
-	info, err := os.Stat(status.ManagedPath)
-	if err != nil || info.IsDir() || info.Mode()&0o111 == 0 {
-		return "", fmt.Errorf("managed Caddy is not executable in %s", dir)
-	}
-	return status.ManagedPath, nil
 }
