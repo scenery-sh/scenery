@@ -36,7 +36,7 @@
       "additionalProperties": false,
       "properties": {
         "name": { "type": "string", "minLength": 1 },
-        "kind": { "type": "string", "enum": ["binary", "plugin"] },
+        "kind": { "type": "string", "enum": ["binary"] },
         "version": { "type": "string", "minLength": 1 },
         "license": { "type": "string" },
         "default_binary": { "type": "string", "minLength": 1 },
@@ -63,12 +63,7 @@
         "sha256": { "type": "string", "pattern": "^[A-Fa-f0-9]{64}$" },
         "extract": { "type": "string", "minLength": 1 },
         "home": { "type": "boolean" },
-        "strip_components": { "type": "integer", "minimum": 0 },
-        "build": {
-          "type": "array",
-          "items": { "type": "string", "minLength": 1 }
-        },
-        "build_output": { "type": "string", "minLength": 1 }
+        "strip_components": { "type": "integer", "minimum": 0 }
       }
     }
   }

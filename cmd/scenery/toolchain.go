@@ -136,9 +136,6 @@ func renderToolchainStatus(stdout io.Writer, jsonMode bool, includeAll bool, sta
 	_, _ = fmt.Fprintf(stdout, "store: %s\n", status.StoreDir)
 	_, _ = fmt.Fprintf(stdout, "platform: %s\n", status.Platform)
 	for _, artifact := range status.Artifacts {
-		if artifact.Kind == "plugin" && !includeAll {
-			continue
-		}
 		line := strings.TrimSpace(artifact.Name + " " + artifact.Version + " " + artifact.Status)
 		if includeAll && artifact.ManagedPath != "" {
 			line += " " + artifact.ManagedPath

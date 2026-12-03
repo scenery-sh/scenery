@@ -29,8 +29,7 @@ func SetSharedArtifactStore(root string) {
 // its content: the artifact, its platform and the whole declared platform
 // entry, which carries the archive checksum and the extraction settings.
 func sharedArtifactDir(artifact Artifact, entry PlatformArtifact, platform Platform) string {
-	if sharedArtifactRoot == "" || len(entry.Build) > 0 {
-		// A built artifact also depends on the host compiler, which no key names.
+	if sharedArtifactRoot == "" {
 		return ""
 	}
 	data, err := json.Marshal(entry)

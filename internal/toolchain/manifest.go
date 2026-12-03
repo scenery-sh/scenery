@@ -47,14 +47,12 @@ type Artifact struct {
 }
 
 type PlatformArtifact struct {
-	Archive         string   `json:"archive"`
-	URL             string   `json:"url"`
-	SHA256          string   `json:"sha256"`
-	Extract         string   `json:"extract"`
-	Home            bool     `json:"home,omitempty"`
-	StripComponents int      `json:"strip_components,omitempty"`
-	Build           []string `json:"build,omitempty"`
-	BuildOutput     string   `json:"build_output,omitempty"`
+	Archive         string `json:"archive"`
+	URL             string `json:"url"`
+	SHA256          string `json:"sha256"`
+	Extract         string `json:"extract"`
+	Home            bool   `json:"home,omitempty"`
+	StripComponents int    `json:"strip_components,omitempty"`
 }
 
 type Platform struct {
@@ -133,15 +131,13 @@ func (m Manifest) Validate() error {
 			return fmt.Errorf("duplicate artifact %q", artifact.Name)
 		}
 		seenArtifacts[artifact.Name] = true
-		switch artifact.Kind {
-		case "binary", "plugin":
-		default:
+		if artifact.Kind != "binary" {
 			return fmt.Errorf("artifact %q has invalid kind %q", artifact.Name, artifact.Kind)
 		}
 		if strings.TrimSpace(artifact.Version) == "" {
 			return fmt.Errorf("artifact %q missing version", artifact.Name)
 		}
-		if artifact.Kind == "binary" && strings.TrimSpace(artifact.DefaultBinary) == "" {
+		if strings.TrimSpace(artifact.DefaultBinary) == "" {
 			return fmt.Errorf("binary artifact %q missing default_binary", artifact.Name)
 		}
 		for key, platform := range artifact.Platforms {
@@ -159,9 +155,6 @@ func (m Manifest) Validate() error {
 			}
 			if cleanExtract(platform.Extract) == "" {
 				return fmt.Errorf("artifact %q platform %s missing valid extract path", artifact.Name, key)
-			}
-			if len(platform.Build) > 0 && cleanExtract(platform.BuildOutput) == "" {
-				return fmt.Errorf("artifact %q platform %s missing valid build_output", artifact.Name, key)
 			}
 		}
 	}
