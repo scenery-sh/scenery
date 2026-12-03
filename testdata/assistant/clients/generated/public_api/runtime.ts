@@ -49,8 +49,17 @@ export interface CallOptions {
   readonly keepalive?: boolean;
 }
 
+export interface AuthorizationRequestOptions {
+  readonly forceRefresh?: boolean;
+  readonly signal?: AbortSignal;
+}
+
+export type AuthorizationProvider = (
+  options?: AuthorizationRequestOptions,
+) => string | undefined | Promise<string | undefined>;
+
 export interface AuthenticationOptions {
-  readonly authorization?: string;
+  readonly authorization?: string | AuthorizationProvider;
   readonly credentials?: RequestCredentials;
 }
 
@@ -601,6 +610,61 @@ export function mergeHeaders(
     }
   }
   return result;
+}
+
+export async function resolveAuthorization(
+  authentication: AuthenticationOptions | undefined,
+  bindingAddress: string,
+  options?: AuthorizationRequestOptions,
+): Promise<string | undefined> {
+  const authorization = authentication?.authorization;
+  if (authorization === undefined) return undefined;
+  if (options?.signal?.aborted) throw new ClientError("cancelled", bindingAddress, "request cancelled");
+  let resolved: string | undefined;
+  if (typeof authorization === "function") {
+    try {
+      const pending = Promise.resolve().then(() => authorization(options));
+      if (options?.signal !== undefined) {
+        const signal = options.signal;
+        let onAbort: (() => void) | undefined;
+        const aborted = new Promise<never>((_resolve, reject) => {
+          onAbort = () => reject(new ClientError("cancelled", bindingAddress, "request cancelled"));
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          signal.addEventListener("abort", onAbort, { once: true });
+        });
+        pending.catch(() => {});
+        try {
+          resolved = await Promise.race([pending, aborted]);
+        } finally {
+          if (onAbort !== undefined) signal.removeEventListener("abort", onAbort);
+        }
+      } else {
+        resolved = await pending;
+      }
+    } catch (cause) {
+      if (options?.signal?.aborted) throw new ClientError("cancelled", bindingAddress, "request cancelled", cause);
+      if (cause instanceof ClientError && (cause.code === "cancelled" || cause.code === "invalid_options" || cause.code === "unauthenticated")) {
+        throw cause;
+      }
+      throw new ClientError("unauthenticated", bindingAddress, "authorization provider failed", cause);
+    }
+    if (options?.signal?.aborted) throw new ClientError("cancelled", bindingAddress, "request cancelled");
+  } else {
+    resolved = authorization;
+  }
+  if (resolved === undefined) return undefined;
+  if (typeof resolved !== "string" || /[\u0000-\u0008\u000a-\u001f\u007f]/.test(resolved)) {
+    throw new ClientError("invalid_options", bindingAddress, "invalid authorization header");
+  }
+  try {
+    new Headers().set("authorization", resolved);
+  } catch (cause) {
+    throw new ClientError("invalid_options", bindingAddress, "invalid authorization header", cause);
+  }
+  return resolved;
 }
 
 export function encodeHTTPValue(value: unknown, descriptor?: TypeDescriptor, registry: TypeRegistry = Object.freeze({})): string {
@@ -1397,7 +1461,8 @@ async function invokeRequest(
   if (options.keepalive !== undefined && typeof options.keepalive !== "boolean") throw new ClientError("invalid_options", binding.address, "keepalive must be a boolean");
   const path = buildBindingPath(binding, input, registry);
   const headers = mergeHeaders(transport.headers, options.headers, binding.address);
-  if (transport.authentication?.authorization !== undefined) headers.set("authorization", transport.authentication.authorization);
+  const authorization = await resolveAuthorization(transport.authentication, binding.address, { forceRefresh: false, signal: options.signal });
+  if (authorization !== undefined) headers.set("authorization", authorization);
 
 
   const body = encodeBindingBody(binding, input, headers, registry);

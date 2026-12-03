@@ -52,8 +52,17 @@ export interface CallOptions {
   readonly keepalive?: boolean;
 }
 
+export interface AuthorizationRequestOptions {
+  readonly forceRefresh?: boolean;
+  readonly signal?: AbortSignal;
+}
+
+export type AuthorizationProvider = (
+  options?: AuthorizationRequestOptions,
+) => string | undefined | Promise<string | undefined>;
+
 export interface AuthenticationOptions {
-  readonly authorization?: string;
+  readonly authorization?: string | AuthorizationProvider;
   readonly credentials?: RequestCredentials;
 }
 

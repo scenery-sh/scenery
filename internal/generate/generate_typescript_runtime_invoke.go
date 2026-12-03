@@ -62,7 +62,8 @@ async function invokeRequest(
   if (options.keepalive !== undefined && typeof options.keepalive !== "boolean") throw new ClientError("invalid_options", binding.address, "keepalive must be a boolean");
   const path = buildBindingPath(binding, input, registry);
   const headers = mergeHeaders(transport.headers, options.headers, binding.address);
-  if (transport.authentication?.authorization !== undefined) headers.set("authorization", transport.authentication.authorization);
+  const authorization = await resolveAuthorization(transport.authentication, binding.address, { forceRefresh: false, signal: options.signal });
+  if (authorization !== undefined) headers.set("authorization", authorization);
 /*__scenery_runtime_request_header_start__*/
   for (const mapping of binding.headers ?? []) {
     appendHeader(headers, mapping.name, bindingInputField(input, mapping.property), mapping.encoding, mapping.value, registry);

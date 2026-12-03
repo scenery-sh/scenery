@@ -336,7 +336,35 @@ test("Eve 0.71 holds an approval in its original turn and publishes one concrete
   const history = await stream(eve, sessionID);
   assert.deepEqual(terminals(history), ["run.completed:run_1", "run.completed:run_2"]);
   assert.equal(history.filter((event) => event.type === "capability.proposal").length, 1);
-  assert.deepEqual(history.filter((event) => event.type === "capability.completed").map((event) => event.capability_name), ["scenery__house__process_scene"]);
+  assert.deepEqual(
+    history
+      .filter((event) => event.type === "capability.completed")
+      .map((event) => ({ capability: event.capability_name, ok: event.data.ok })),
+    [{ capability: "scenery__house__process_scene", ok: true }],
+  );
+});
+
+test("Eve action.result carries ok=false for denied and failed tool calls", async () => {
+  const eve = new FakeEve();
+  const conversation = await created(eve, "first", "run_1", "sha256:conversation-denied");
+  const sessionID = conversation.private_session_id;
+  const session = eve.session(sessionID);
+  const first = eve.startTurn(sessionID);
+  eve.emit(session, { type: "actions.requested", data: { turnId: first, actions: [{ kind: "tool-call", callId: "denied_call", toolName: "connection_execute", input: { connection: "scenery", tool: "house__register_scene", input: {} } }] } });
+  eve.emit(session, { type: "action.result", data: { turnId: first, status: "denied", result: { callId: "denied_call", toolName: "connection_execute" } } });
+  eve.emit(session, { type: "actions.requested", data: { turnId: first, actions: [{ kind: "tool-call", callId: "failed_call", toolName: "connection_execute", input: { connection: "scenery", tool: "house__process_scene", input: {} } }] } });
+  eve.emit(session, { type: "action.result", data: { turnId: first, status: "failed", result: { callId: "failed_call", toolName: "connection_execute" } } });
+  eve.complete(sessionID, first);
+  const history = await stream(eve, sessionID);
+  assert.deepEqual(
+    history
+      .filter((event) => event.type === "capability.completed")
+      .map((event) => ({ capability: event.capability_name, ok: event.data.ok })),
+    [
+      { capability: "scenery__house__register_scene", ok: false },
+      { capability: "scenery__house__process_scene", ok: false },
+    ],
+  );
 });
 
 test("cancelling a queued run never sends it, and cancelling a parked run denies its approvals", async () => {

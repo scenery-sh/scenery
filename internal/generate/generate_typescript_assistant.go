@@ -114,6 +114,7 @@ func renderAssistantTypeScriptContracts() string {
   | "assistant.approval.required"
   | "assistant.capability.started"
   | "assistant.capability.completed"
+  | "assistant.capability.failed"
   | "assistant.run.completed"
   | "assistant.run.cancelled"
   | "assistant.run.failed"
@@ -126,6 +127,7 @@ export interface AssistantCapabilityProposed { readonly type: "assistant.capabil
 export interface AssistantApprovalRequired { readonly type: "assistant.approval.required"; readonly assistant: string; readonly conversationId: string; readonly runId: string; readonly sequence: number; readonly occurredAt: string; readonly data: { readonly capability: string; readonly approvalId: string } }
 export interface AssistantCapabilityStarted { readonly type: "assistant.capability.started"; readonly assistant: string; readonly conversationId: string; readonly runId: string; readonly sequence: number; readonly occurredAt: string; readonly data: { readonly capability: string } }
 export interface AssistantCapabilityCompleted { readonly type: "assistant.capability.completed"; readonly assistant: string; readonly conversationId: string; readonly runId: string; readonly sequence: number; readonly occurredAt: string; readonly data: { readonly capability: string; readonly state: "completed" } }
+export interface AssistantCapabilityFailed { readonly type: "assistant.capability.failed"; readonly assistant: string; readonly conversationId: string; readonly runId: string; readonly sequence: number; readonly occurredAt: string; readonly data: { readonly capability: string; readonly state: "failed" } }
 export interface AssistantRunCompleted { readonly type: "assistant.run.completed"; readonly assistant: string; readonly conversationId: string; readonly runId: string; readonly sequence: number; readonly occurredAt: string; readonly data: { readonly state: "completed" } }
 export interface AssistantRunCancelled { readonly type: "assistant.run.cancelled"; readonly assistant: string; readonly conversationId: string; readonly runId: string; readonly sequence: number; readonly occurredAt: string; readonly data: { readonly state: "cancelled" } }
 export interface AssistantRunFailed { readonly type: "assistant.run.failed"; readonly assistant: string; readonly conversationId: string; readonly runId: string; readonly sequence: number; readonly occurredAt: string; readonly data: { readonly code: string; readonly message: string } }
@@ -139,6 +141,7 @@ export type AssistantEvent =
   | AssistantApprovalRequired
   | AssistantCapabilityStarted
   | AssistantCapabilityCompleted
+  | AssistantCapabilityFailed
   | AssistantRunCompleted
   | AssistantRunCancelled
   | AssistantRunFailed
@@ -168,7 +171,7 @@ func renderAssistantTypeScriptImplementation() string {
 	return strings.ReplaceAll(`
 const assistantEventTypes = new Set<string>([
   "assistant.run.started", "assistant.message.delta", "assistant.message.completed", "assistant.capability.proposed",
-  "assistant.approval.required", "assistant.capability.started", "assistant.capability.completed", "assistant.run.completed",
+  "assistant.approval.required", "assistant.capability.started", "assistant.capability.completed", "assistant.capability.failed", "assistant.run.completed",
   "assistant.run.cancelled", "assistant.run.failed", "assistant.runtime.restarting",
 ]);
 const assistantRunID = /^run_[0-9a-f]+$/;
@@ -233,34 +236,53 @@ function assistantURL(baseUrl: string, path: string, binding: string): string {
   } catch (cause) { throw assistantFailure(binding, "assistant base URL is invalid", cause); }
 }
 
-function assistantHeaders(defaultHeaders: Readonly<Record<string, string>> | undefined, options: AssistantRequestOptions | undefined, authentication: Runtime.AuthenticationOptions | undefined, binding: string): Headers {
+function assistantHeaders(defaultHeaders: Readonly<Record<string, string>> | undefined, options: AssistantRequestOptions | undefined, authorization: string | undefined, jsonContentType: boolean, binding: string): Headers {
   const headers = Runtime.mergeHeaders(defaultHeaders, options?.headers, binding);
-  if (authentication?.authorization !== undefined) headers.set("authorization", authentication.authorization);
-  headers.set("content-type", "application/json");
+  if (authorization !== undefined) headers.set("authorization", authorization);
+  if (jsonContentType) headers.set("content-type", "application/json");
   return headers;
 }
 
-async function assistantRequest(fetcher: typeof globalThis.fetch, url: string, init: RequestInit, binding: string, signal?: AbortSignal): Promise<Response> {
+async function assistantAuthorizedRequest(
+  fetcher: typeof globalThis.fetch,
+  url: string,
+  init: Omit<RequestInit, "headers">,
+  defaultHeaders: Readonly<Record<string, string>> | undefined,
+  options: AssistantRequestOptions | undefined,
+  authentication: Runtime.AuthenticationOptions | undefined,
+  jsonContentType: boolean,
+  binding: string,
+  signal?: AbortSignal,
+): Promise<Response> {
   if (signal?.aborted) throw new Runtime.ClientError("cancelled", binding, "request cancelled");
-  try {
-    const response = await fetcher(url, init);
-    if (response.ok) return response;
-    let code = "internal";
-    let message = §assistant request failed (${response.status})§;
+  const send = async (authorization: string | undefined): Promise<Response> => {
+    const headers = assistantHeaders(defaultHeaders, options, authorization, jsonContentType, binding);
     try {
-      const parsed = Runtime.parseExactJSON(await response.text());
-      const body = assistantObject(parsed, binding, "error");
-      assistantExactKeys(body, ["code", "message"], binding, "error");
-      code = assistantString(body.code, binding, "error.code", 256);
-      message = assistantString(body.message, binding, "error.message", 8192);
+      return await fetcher(url, { ...init, headers });
     } catch (cause) {
-      if (cause instanceof Runtime.ClientError && cause.code === "cancelled") throw cause;
+      if (cause instanceof Runtime.ClientError) throw cause;
+      throw new Runtime.ClientError(signal?.aborted ? "cancelled" : "network", binding, "request failed", cause);
     }
-    throw new Runtime.ClientError(code, binding, message);
-  } catch (cause) {
-    if (cause instanceof Runtime.ClientError) throw cause;
-    throw new Runtime.ClientError(signal?.aborted ? "cancelled" : "network", binding, "request failed", cause);
+  };
+  let response = await send(await Runtime.resolveAuthorization(authentication, binding, { forceRefresh: false, signal }));
+  if (response.status === 401 && typeof authentication?.authorization === "function") {
+    try { await response.body?.cancel(); } catch { /* Ignore cleanup failure on unauthorized response. */ }
+    response = await send(await Runtime.resolveAuthorization(authentication, binding, { forceRefresh: true, signal }));
   }
+  if (response.ok) return response;
+  let code = response.status === 401 ? "unauthenticated" : "internal";
+  let message = §assistant request failed (${response.status})§;
+  try {
+    const parsed = Runtime.parseExactJSON(await response.text());
+    const body = assistantObject(parsed, binding, "error");
+    assistantExactKeys(body, ["code", "message"], binding, "error");
+    const parsedCode = assistantString(body.code, binding, "error.code", 256);
+    if (response.status !== 401) code = parsedCode;
+    message = assistantString(body.message, binding, "error.message", 8192);
+  } catch (cause) {
+    if (cause instanceof Runtime.ClientError && cause.code === "cancelled") throw cause;
+  }
+  throw new Runtime.ClientError(code, binding, message);
 }
 
 async function assistantJSON(response: Response, binding: string): Promise<Record<string, unknown>> {
@@ -329,6 +351,11 @@ function assistantDecodeEvent(line: string, expectedAssistant: string, expectedC
       if (data.state !== "completed") throw assistantFailure(binding, "event.data state is invalid");
       decoded = { capability: assistantString(data.capability, binding, "event.data.capability"), state: "completed" }; break;
     }
+    case "assistant.capability.failed": {
+      assistantExactKeys(data, ["capability", "state"], binding, "event.data");
+      if (data.state !== "failed") throw assistantFailure(binding, "event.data state is invalid");
+      decoded = { capability: assistantString(data.capability, binding, "event.data.capability"), state: "failed" }; break;
+    }
     case "assistant.run.completed": decoded = state("completed"); break;
     case "assistant.run.cancelled": decoded = state("cancelled"); break;
     case "assistant.runtime.restarting": decoded = state("restarting"); break;
@@ -370,14 +397,14 @@ class GeneratedAssistantConversationClient implements AssistantConversationClien
   }
   async createConversation(input: CreateConversationInput, options: AssistantRequestOptions = {}): Promise<AssistantConversation> {
     const binding = §assistant/${this.name}/conversation.create§;
-	const response = await assistantRequest(this.#fetch, assistantURL(this.#baseUrl, §${this.#path}/v1/conversations§, binding), { method: "POST", signal: options.signal, headers: assistantHeaders(this.#headers, options, this.#authentication, binding), body: JSON.stringify({ message: assistantMessage(input.message, binding) }), credentials: this.#authentication?.credentials }, binding, options.signal);
+    const response = await assistantAuthorizedRequest(this.#fetch, assistantURL(this.#baseUrl, §${this.#path}/v1/conversations§, binding), { method: "POST", signal: options.signal, body: JSON.stringify({ message: assistantMessage(input.message, binding) }), credentials: this.#authentication?.credentials }, this.#headers, options, this.#authentication, true, binding, options.signal);
     return assistantConversation(await assistantJSON(response, binding), binding);
   }
   async sendTurn(conversationId: string, input: SendTurnInput, options: AssistantRequestOptions = {}): Promise<AssistantRun> {
     const binding = §assistant/${this.name}/conversation.turn§;
     const id = assistantPathSegment(conversationId, binding, "conversation_id");
     if (!assistantConversationID.test(conversationId)) throw new Runtime.ClientError("invalid_input", binding, "conversation_id is invalid");
-	const response = await assistantRequest(this.#fetch, assistantURL(this.#baseUrl, §${this.#path}/v1/conversations/${id}/turns§, binding), { method: "POST", signal: options.signal, headers: assistantHeaders(this.#headers, options, this.#authentication, binding), body: JSON.stringify({ message: assistantMessage(input.message, binding) }), credentials: this.#authentication?.credentials }, binding, options.signal);
+    const response = await assistantAuthorizedRequest(this.#fetch, assistantURL(this.#baseUrl, §${this.#path}/v1/conversations/${id}/turns§, binding), { method: "POST", signal: options.signal, body: JSON.stringify({ message: assistantMessage(input.message, binding) }), credentials: this.#authentication?.credentials }, this.#headers, options, this.#authentication, true, binding, options.signal);
     return assistantRun(await assistantJSON(response, binding), binding);
   }
   async *streamEvents(conversationId: string, options: AssistantStreamOptions = {}): AsyncIterable<AssistantEvent> {
@@ -393,9 +420,7 @@ class GeneratedAssistantConversationClient implements AssistantConversationClien
       let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
       try {
         const path = §${this.#path}/v1/conversations/${encodeURIComponent(conversationId)}/events§;
-        const headers = Runtime.mergeHeaders(this.#headers, options.headers, binding);
-        if (this.#authentication?.authorization !== undefined) headers.set("authorization", this.#authentication.authorization);
-        const response = await assistantRequest(this.#fetch, §${assistantURL(this.#baseUrl, path, binding)}?after=${cursor}§, { method: "GET", signal: controller.signal, headers, credentials: this.#authentication?.credentials }, binding, options.signal);
+        const response = await assistantAuthorizedRequest(this.#fetch, §${assistantURL(this.#baseUrl, path, binding)}?after=${cursor}§, { method: "GET", signal: controller.signal, credentials: this.#authentication?.credentials }, this.#headers, options, this.#authentication, false, binding, controller.signal);
         const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
         const mediaType = contentType.split(";", 1)[0]!.trim();
         if (mediaType !== "application/x-ndjson") {
@@ -447,7 +472,7 @@ class GeneratedAssistantConversationClient implements AssistantConversationClien
     const binding = §assistant/${this.name}/conversation.approval§;
     if (!assistantConversationID.test(conversationId) || !assistantApprovalID.test(approvalId)) throw new Runtime.ClientError("invalid_input", binding, "assistant identifier is invalid");
     if (decision !== "approve" && decision !== "deny") throw new Runtime.ClientError("invalid_input", binding, "approval decision is invalid");
-	const response = await assistantRequest(this.#fetch, assistantURL(this.#baseUrl, §${this.#path}/v1/conversations/${encodeURIComponent(conversationId)}/approvals/${encodeURIComponent(approvalId)}§, binding), { method: "POST", signal: options.signal, headers: assistantHeaders(this.#headers, options, this.#authentication, binding), body: JSON.stringify({ decision }), credentials: this.#authentication?.credentials }, binding, options.signal);
+    const response = await assistantAuthorizedRequest(this.#fetch, assistantURL(this.#baseUrl, §${this.#path}/v1/conversations/${encodeURIComponent(conversationId)}/approvals/${encodeURIComponent(approvalId)}§, binding), { method: "POST", signal: options.signal, body: JSON.stringify({ decision }), credentials: this.#authentication?.credentials }, this.#headers, options, this.#authentication, true, binding, options.signal);
     const body = await assistantJSON(response, binding);
     assistantExactKeys(body, ["approval_id", "decision"], binding, "approval");
     if (body.approval_id !== approvalId || body.decision !== decision) throw assistantFailure(binding, "approval response contradicts the request");
@@ -455,7 +480,7 @@ class GeneratedAssistantConversationClient implements AssistantConversationClien
   async cancelRun(conversationId: string, runId: string, options: AssistantRequestOptions = {}): Promise<void> {
     const binding = §assistant/${this.name}/conversation.cancel§;
     if (!assistantConversationID.test(conversationId) || !assistantRunID.test(runId)) throw new Runtime.ClientError("invalid_input", binding, "assistant identifier is invalid");
-	const response = await assistantRequest(this.#fetch, assistantURL(this.#baseUrl, §${this.#path}/v1/conversations/${encodeURIComponent(conversationId)}/runs/${encodeURIComponent(runId)}/cancel§, binding), { method: "POST", signal: options.signal, headers: assistantHeaders(this.#headers, options, this.#authentication, binding), credentials: this.#authentication?.credentials }, binding, options.signal);
+    const response = await assistantAuthorizedRequest(this.#fetch, assistantURL(this.#baseUrl, §${this.#path}/v1/conversations/${encodeURIComponent(conversationId)}/runs/${encodeURIComponent(runId)}/cancel§, binding), { method: "POST", signal: options.signal, credentials: this.#authentication?.credentials }, this.#headers, options, this.#authentication, true, binding, options.signal);
     const body = await assistantJSON(response, binding);
     assistantExactKeys(body, ["run_id", "state"], binding, "cancel");
     if (body.run_id !== runId || body.state !== "cancelled") throw assistantFailure(binding, "cancel response contradicts the request");

@@ -40,7 +40,7 @@ func runHarnessAssistantHelperProbe(ctx context.Context, repoRoot string, resp *
 		return
 	}
 	files := []string{"internal/assistantadapter/eve/testdata/helper-protocol.test.mjs"}
-	expected := 11
+	expected := 12
 	step := runHarnessJUnitStep(ctx, overlay, harnessAssistantHelperProbeName, "bun", files, &expected, artifacts, func(report string) []string {
 		// The generated modules share state; keep the protocol cases serial.
 		return []string{"bun", "test", "--timeout=20000", "--max-concurrency=1", "--reporter=junit", "--reporter-outfile=" + report,

@@ -265,7 +265,7 @@ func renderTypeScriptTargetWithCatalog(result *Result, target Resource, root str
 	projectionResources := typescriptProjectionResources(resources, bindings, reachable, target)
 	revision := typescriptRevision(target, projectionResources)
 	runtimeCapabilities := tsRuntimeCapabilitiesFor(target, bindings, resources)
-	indexRuntimeTypes := "AuthenticationOptions, CallOptions, ClientTraceEvent, ClientTraceObserver"
+	indexRuntimeTypes := "AuthenticationOptions, AuthorizationProvider, AuthorizationRequestOptions, CallOptions, ClientTraceEvent, ClientTraceObserver"
 	if runtimeCapabilities.retry {
 		indexRuntimeTypes += ", RetryRuntime"
 	}

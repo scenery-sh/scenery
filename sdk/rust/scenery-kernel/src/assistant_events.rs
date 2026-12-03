@@ -334,10 +334,19 @@ impl EventStream {
                 "capability.started",
                 json!({"capability":redact(capability)}),
             ),
-            "capability.completed" => (
-                "capability.completed",
-                json!({"capability":redact(capability),"state":"completed"}),
-            ),
+            "capability.completed" => {
+                if event.data["ok"].as_bool() == Some(true) {
+                    (
+                        "capability.completed",
+                        json!({"capability":redact(capability),"state":"completed"}),
+                    )
+                } else {
+                    (
+                        "capability.failed",
+                        json!({"capability":redact(capability),"state":"failed"}),
+                    )
+                }
+            }
             "run.completed" | "run.cancelled" => {
                 self.host.assistants.finish(&run);
                 let state = if event.typ == "run.completed" {

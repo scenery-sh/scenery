@@ -24,6 +24,7 @@
         "assistant.approval.required",
         "assistant.capability.started",
         "assistant.capability.completed",
+        "assistant.capability.failed",
         "assistant.run.completed",
         "assistant.run.cancelled",
         "assistant.run.failed",

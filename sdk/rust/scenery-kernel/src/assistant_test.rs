@@ -284,9 +284,35 @@ async fn exercise() -> anyhow::Result<()> {
     assert!(!stream.contains("private-provider-session"));
     assert!(stream.contains("assistant runtime"));
     assert!(!stream.contains("eve/runtime"));
-    let approval = stream
+    let parsed_events: Vec<Value> = stream
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect();
+    let capability_outcomes: Vec<(&str, &str)> = parsed_events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event["type"].as_str(),
+                Some("assistant.capability.completed" | "assistant.capability.failed")
+            )
+        })
+        .map(|event| {
+            (
+                event["type"].as_str().unwrap(),
+                event["data"]["state"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        capability_outcomes,
+        vec![
+            ("assistant.capability.completed", "completed"),
+            ("assistant.capability.failed", "failed"),
+            ("assistant.capability.failed", "failed"),
+        ]
+    );
+    let approval = parsed_events
+        .iter()
         .find(|event| event["type"] == "assistant.approval.required")
         .unwrap();
     let conversation = create["conversation_id"].as_str().unwrap();
@@ -403,6 +429,9 @@ async fn fake_control(
             ("text.delta", json!({"text":"/eve/"})),
             ("text.delta", json!({"text":"runtime"})),
             ("approval.wait", json!({"input":{"message":"hello"}})),
+            ("capability.completed", json!({"ok":true})),
+            ("capability.completed", json!({"ok":false})),
+            ("capability.completed", json!({})),
         ];
         // About 17 MiB of deltas, then the event the client is waiting for.
         let filler = json!({"text":"a".repeat(900 << 10)});

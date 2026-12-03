@@ -754,6 +754,202 @@ describe("Scenery TypeScript client exact codecs", () => {
 		})()).rejects.toMatchObject({ code: "contract_violation" });
 	});
 
+	test("resolves async authorization per attempt and retries once after 401 in streamEvents, resolveApproval, and cancelRun", async () => {
+		const runID = "run_11111111111111111111111111111111";
+		const approvalID = "appr1_abcd";
+		let version = 1;
+		const refreshFlags: boolean[] = [];
+		const sentHeaders: string[] = [];
+		let streamCalls = 0;
+		let approvalCalls = 0;
+		let cancelCalls = 0;
+		const controller = new AbortController();
+		const event = (sequence: number) => JSON.stringify({
+			type: sequence === 1 ? "assistant.run.started" : "assistant.run.completed",
+			assistant: "support",
+			conversation_id: "conv1_abcd",
+			run_id: runID,
+			sequence,
+			occurred_at: "2026-08-04T00:00:00Z",
+			data: { state: sequence === 1 ? "started" : "completed" },
+		});
+		const client = new PublicApiClient({
+			baseUrl: "https://example.test" as URLString,
+			authentication: {
+				authorization: async (options) => {
+					const forceRefresh = options?.forceRefresh === true;
+					refreshFlags.push(forceRefresh);
+					if (forceRefresh) version++;
+					return `Bearer token-${version}`;
+				},
+			},
+			fetch: async (input, init) => {
+				const url = String(input);
+				const auth = new Headers(init?.headers).get("authorization") ?? "";
+				sentHeaders.push(`${init?.method ?? "GET"} ${new URL(url).pathname} ${auth}`);
+				if (url.includes("/events")) {
+					streamCalls++;
+					if (streamCalls === 1) return new Response(`${event(1)}\n`, { headers: { "content-type": "application/x-ndjson" } });
+					if (streamCalls === 2) return new Response(JSON.stringify({ code: "unauthenticated", message: "expired" }), { status: 401, headers: { "content-type": "application/json" } });
+					return new Response(`${event(2)}\n`, { headers: { "content-type": "application/x-ndjson" } });
+				}
+				if (url.includes("/approvals/")) {
+					approvalCalls++;
+					if (approvalCalls === 1) return new Response(JSON.stringify({ code: "unauthenticated", message: "expired" }), { status: 401, headers: { "content-type": "application/json" } });
+					return new Response(JSON.stringify({ approval_id: approvalID, decision: "approve" }), { headers: { "content-type": "application/json" } });
+				}
+				if (url.includes("/cancel")) {
+					cancelCalls++;
+					if (cancelCalls === 1) return new Response(JSON.stringify({ code: "unauthenticated", message: "expired" }), { status: 401, headers: { "content-type": "application/json" } });
+					return new Response(JSON.stringify({ run_id: runID, state: "cancelled" }), { headers: { "content-type": "application/json" } });
+				}
+				throw new Error(`unexpected request ${url}`);
+			},
+		});
+
+		const received: number[] = [];
+		await expect((async () => {
+			for await (const item of client.assistants.support.streamEvents("conv1_abcd", { signal: controller.signal })) {
+				received.push(item.sequence);
+				if (item.sequence === 2) controller.abort();
+			}
+		})()).rejects.toMatchObject({ code: "cancelled" });
+		expect(received).toEqual([1, 2]);
+
+		await client.assistants.support.resolveApproval("conv1_abcd", approvalID, "approve");
+		await client.assistants.support.cancelRun("conv1_abcd", runID);
+
+		expect(refreshFlags).toEqual([false, false, true, false, true, false, true]);
+		expect(sentHeaders).toEqual([
+			"GET /assistants/support/v1/conversations/conv1_abcd/events Bearer token-1",
+			"GET /assistants/support/v1/conversations/conv1_abcd/events Bearer token-1",
+			"GET /assistants/support/v1/conversations/conv1_abcd/events Bearer token-2",
+			`POST /assistants/support/v1/conversations/conv1_abcd/approvals/${approvalID} Bearer token-2`,
+			`POST /assistants/support/v1/conversations/conv1_abcd/approvals/${approvalID} Bearer token-3`,
+			`POST /assistants/support/v1/conversations/conv1_abcd/runs/${runID}/cancel Bearer token-3`,
+			`POST /assistants/support/v1/conversations/conv1_abcd/runs/${runID}/cancel Bearer token-4`,
+		]);
+	});
+
+	test("stops streamEvents after one failed 401 refresh instead of looping", async () => {
+		let calls = 0;
+		const client = new PublicApiClient({
+			baseUrl: "https://example.test" as URLString,
+			authentication: { authorization: async ({ forceRefresh } = {}) => forceRefresh ? "Bearer refreshed" : "Bearer expired" },
+			fetch: async () => {
+				calls++;
+				return new Response(JSON.stringify({ code: "unavailable", message: "token rejected" }), { status: 401, headers: { "content-type": "application/json" } });
+			},
+		});
+		await expect((async () => {
+			for await (const _item of client.assistants.support.streamEvents("conv1_abcd")) {
+				// never reached
+			}
+		})()).rejects.toMatchObject({ code: "unauthenticated", message: "token rejected" });
+		expect(calls).toBe(2);
+
+		let providerCalls = 0;
+		const failingProviderClient = new PublicApiClient({
+			baseUrl: "https://example.test" as URLString,
+			authentication: {
+				authorization: async ({ forceRefresh } = {}) => {
+					providerCalls++;
+					if (forceRefresh) throw new ClientError("network", "auth", "refresh offline");
+					return "Bearer expired";
+				},
+			},
+			fetch: async () => new Response("unauthorized", { status: 401 }),
+		});
+		await expect((async () => {
+			for await (const _item of failingProviderClient.assistants.support.streamEvents("conv1_abcd")) {
+				// never reached
+			}
+		})()).rejects.toMatchObject({ code: "unauthenticated" });
+		expect(providerCalls).toBe(2);
+	});
+
+	test("aborts streamEvents while awaiting a stalled authorization provider", async () => {
+		const controller = new AbortController();
+		let fetchCalls = 0;
+		const client = new PublicApiClient({
+			baseUrl: "https://example.test" as URLString,
+			authentication: { authorization: () => new Promise<string>(() => {}) },
+			fetch: async () => {
+				fetchCalls++;
+				return new Response("", { status: 200 });
+			},
+		});
+		const pending = (async () => {
+			for await (const _item of client.assistants.support.streamEvents("conv1_abcd", { signal: controller.signal })) {
+				// never reached
+			}
+		})();
+		controller.abort();
+		await expect(pending).rejects.toMatchObject({ code: "cancelled" });
+		expect(fetchCalls).toBe(0);
+	});
+
+	test("rejects non-ByteString and NUL authorization headers as terminal invalid_options before fetch", async () => {
+		for (const bad of ["Bearer ač", "Bearer a\u0000b"]) {
+			let fetchCalls = 0;
+			const client = new PublicApiClient({
+				baseUrl: "https://example.test" as URLString,
+				authentication: { authorization: async () => bad },
+				fetch: async () => {
+					fetchCalls++;
+					return new Response("", { status: 200 });
+				},
+			});
+			await expect((async () => {
+				for await (const _item of client.assistants.support.streamEvents("conv1_abcd")) {
+					// never reached
+				}
+			})()).rejects.toMatchObject({ code: "invalid_options" });
+			expect(fetchCalls).toBe(0);
+		}
+	});
+
+	test("decodes assistant.capability.completed and assistant.capability.failed distinctly and rejects mismatched states", async () => {
+		const runID = "run_11111111111111111111111111111111";
+		const controller = new AbortController();
+		const lines = [
+			JSON.stringify({ type: "assistant.capability.completed", assistant: "support", conversation_id: "conv1_abcd", run_id: runID, sequence: 1, occurred_at: "2026-08-04T00:00:00Z", data: { capability: "house__process_scene", state: "completed" } }),
+			JSON.stringify({ type: "assistant.capability.failed", assistant: "support", conversation_id: "conv1_abcd", run_id: runID, sequence: 2, occurred_at: "2026-08-04T00:00:01Z", data: { capability: "house__register_scene", state: "failed" } }),
+		];
+		const client = new PublicApiClient({
+			baseUrl: "https://example.test" as URLString,
+			fetch: async () => new Response(`${lines.join("\n")}\n`, { headers: { "content-type": "application/x-ndjson" } }),
+		});
+		const seen: Array<{ type: string; state: string; capability: string }> = [];
+		await expect((async () => {
+			for await (const item of client.assistants.support.streamEvents("conv1_abcd", { signal: controller.signal })) {
+				if (item.type === "assistant.capability.completed" || item.type === "assistant.capability.failed") {
+					seen.push({ type: item.type, state: item.data.state, capability: item.data.capability });
+				}
+				if (item.sequence === 2) controller.abort();
+			}
+		})()).rejects.toMatchObject({ code: "cancelled" });
+		expect(seen).toEqual([
+			{ type: "assistant.capability.completed", state: "completed", capability: "house__process_scene" },
+			{ type: "assistant.capability.failed", state: "failed", capability: "house__register_scene" },
+		]);
+
+		for (const bad of [
+			JSON.stringify({ type: "assistant.capability.completed", assistant: "support", conversation_id: "conv1_abcd", run_id: runID, sequence: 1, occurred_at: "2026-08-04T00:00:00Z", data: { capability: "house__register_scene", state: "failed" } }),
+			JSON.stringify({ type: "assistant.capability.failed", assistant: "support", conversation_id: "conv1_abcd", run_id: runID, sequence: 1, occurred_at: "2026-08-04T00:00:00Z", data: { capability: "house__register_scene", state: "completed" } }),
+		]) {
+			const invalidClient = new PublicApiClient({
+				baseUrl: "https://example.test" as URLString,
+				fetch: async () => new Response(`${bad}\n`, { headers: { "content-type": "application/x-ndjson" } }),
+			});
+			await expect((async () => {
+				for await (const _item of invalidClient.assistants.support.streamEvents("conv1_abcd")) {
+					// never reached
+				}
+			})()).rejects.toMatchObject({ code: "contract_violation" });
+		}
+	});
+
 });
 
 
