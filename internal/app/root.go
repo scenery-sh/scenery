@@ -356,11 +356,16 @@ type AuthConfig struct {
 	Enabled               bool                           `json:"enabled"`
 	AutoBootstrapDatabase bool                           `json:"auto_bootstrap_database"`
 	GoogleOAuth           AuthGoogleConfig               `json:"google_oauth"`
+	EmailPassword         AuthEmailPasswordConfig        `json:"email_password"`
 	Connections           []connectionapi.ProviderConfig `json:"connections,omitempty"`
 	DevBootstrap          AuthDevBootstrap               `json:"dev_bootstrap"`
 }
 
 type AuthGoogleConfig struct {
+	Enabled bool `json:"enabled"`
+}
+
+type AuthEmailPasswordConfig struct {
 	Enabled bool `json:"enabled"`
 }
 

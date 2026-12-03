@@ -28,7 +28,10 @@ func (bundle *workerBundle) projectConfig(result *compiler.Result, env *app.Reso
 	}
 	if cfg.Auth.Enabled {
 		bundle.Auth = &workerplan.StandardAuth{
-			Enabled: true, GoogleOAuth: workerplan.GoogleOAuth{Enabled: cfg.Auth.GoogleOAuth.Enabled}, Connections: cfg.Auth.Connections,
+			Enabled:       true,
+			GoogleOAuth:   workerplan.GoogleOAuth{Enabled: cfg.Auth.GoogleOAuth.Enabled},
+			EmailPassword: workerplan.EmailPassword{Enabled: cfg.Auth.EmailPassword.Enabled},
+			Connections:   cfg.Auth.Connections,
 			DevBootstrap: workerplan.DevBootstrap{
 				Enabled: env != nil && env.DevBootstrap, DefaultUserEmail: cfg.Auth.DevBootstrap.DefaultUserEmail,
 				DefaultTenantID: cfg.Auth.DevBootstrap.DefaultTenantID,

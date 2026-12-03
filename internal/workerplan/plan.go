@@ -292,14 +292,19 @@ const (
 // StandardAuth configures the host's standard authentication. BootstrapSQL,
 // when present, is the schema the host applies before it serves.
 type StandardAuth struct {
-	Enabled      bool
-	GoogleOAuth  GoogleOAuth
-	Connections  []connectionapi.ProviderConfig
-	DevBootstrap DevBootstrap
-	BootstrapSQL string `json:"bootstrap_sql,omitempty"`
+	Enabled       bool
+	GoogleOAuth   GoogleOAuth
+	EmailPassword EmailPassword
+	Connections   []connectionapi.ProviderConfig
+	DevBootstrap  DevBootstrap
+	BootstrapSQL  string `json:"bootstrap_sql,omitempty"`
 }
 
 type GoogleOAuth struct {
+	Enabled bool
+}
+
+type EmailPassword struct {
 	Enabled bool
 }
 

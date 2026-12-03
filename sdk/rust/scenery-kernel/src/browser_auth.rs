@@ -64,9 +64,17 @@ pub(crate) fn route<'a>(host: &Host, method: &Method, path: &'a str) -> Option<R
     let config = host.bundle.auth.as_ref().filter(|plan| plan.enabled)?;
     let path: Vec<_> = path.strip_prefix('/')?.split('/').collect();
     match (method, path.as_slice()) {
-        (&Method::POST, ["auth", "signup", "email"]) => Some(Route::Signup),
-        (&Method::POST, ["auth", "email-verification", "confirm"]) => Some(Route::VerifyEmail),
-        (&Method::POST, ["auth", "login", "email"]) => Some(Route::Login),
+        (&Method::POST, ["auth", "signup", "email"]) if config.email_password.enabled => {
+            Some(Route::Signup)
+        }
+        (&Method::POST, ["auth", "email-verification", "confirm"])
+            if config.email_password.enabled =>
+        {
+            Some(Route::VerifyEmail)
+        }
+        (&Method::POST, ["auth", "login", "email"]) if config.email_password.enabled => {
+            Some(Route::Login)
+        }
         (&Method::POST, ["auth", "refresh"]) => Some(Route::Refresh),
         (&Method::POST, ["auth", "logout"]) => Some(Route::Logout),
         (&Method::GET, ["auth", "me"]) => Some(Route::Me),

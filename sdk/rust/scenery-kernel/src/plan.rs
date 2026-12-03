@@ -75,6 +75,8 @@ pub(crate) struct Auth {
     pub enabled: bool,
     #[serde(rename = "GoogleOAuth")]
     pub google_o_auth: GoogleOAuth,
+    #[serde(rename = "EmailPassword", default)]
+    pub email_password: EmailPassword,
     pub dev_bootstrap: Bootstrap,
     #[serde(deserialize_with = "nullable")]
     pub connections: Vec<crate::connections::Provider>,
@@ -83,6 +85,12 @@ pub(crate) struct Auth {
 #[derive(Deserialize)]
 pub(crate) struct GoogleOAuth {
     #[serde(rename = "Enabled")]
+    pub enabled: bool,
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct EmailPassword {
+    #[serde(rename = "Enabled", default)]
     pub enabled: bool,
 }
 

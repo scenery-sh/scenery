@@ -53,9 +53,11 @@ pub(crate) async fn serve(
                 "Google OAuth is unavailable",
             ));
         }
+        let callback_url = Url::parse(&callback).map_err(Fault::internal)?;
         let state = random::<32>()?;
         let verifier = random::<48>()?;
         let nonce = random::<24>()?;
+        let binding = random::<32>()?;
         let db = browser.connect().await?;
         db.execute(
             "DELETE FROM scenery.scenery_auth_oauth_states WHERE expires_at<now()",
@@ -63,11 +65,23 @@ pub(crate) async fn serve(
         )
         .await
         .map_err(Fault::internal)?;
-        db.execute("INSERT INTO scenery.scenery_auth_oauth_states (id,state_hash,pkce_verifier,nonce_hash,redirect_path,expires_at)
-            VALUES(gen_random_uuid(),$1,$2,$3,$4,now()+interval '10 minutes')",
-            &[&token_hash(&state),&verifier,&token_hash(&nonce),&safe_redirect(get("redirect_path"))])
-            .await.map_err(Fault::internal)?;
-        return redirect(authorize(client, &callback, &state, &nonce, &verifier)?.as_str());
+        db.execute(
+            "INSERT INTO scenery.scenery_auth_oauth_states (id,state_hash,pkce_verifier,nonce_hash,browser_hash,redirect_path,expires_at)
+             VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,now()+interval '10 minutes')",
+            &[
+                &token_hash(&state),
+                &verifier,
+                &token_hash(&nonce),
+                &token_hash(&binding),
+                &safe_redirect(get("redirect_path")),
+            ],
+        )
+        .await
+        .map_err(Fault::internal)?;
+        let mut reply =
+            redirect(authorize(client, &callback, &state, &nonce, &verifier)?.as_str())?;
+        set_binding_cookie(&mut reply, &callback_url, &binding);
+        return Ok(reply);
     }
     let error = |code: &str| redirect(&format!("{app_url}/sign-in?error={code}"));
     if !get("error").is_empty() {
@@ -80,21 +94,39 @@ pub(crate) async fn serve(
     if client.is_empty() || secret.is_empty() || api_url.is_empty() {
         return fallback();
     }
+    let Ok(callback_url) = Url::parse(&callback) else {
+        return fallback();
+    };
+    let binding = browser.cookie(&binding_cookie_name(&callback_url));
+    if binding.is_empty() {
+        return error("oauth_state");
+    }
     let Ok(mut db) = browser.connect().await else {
         return fallback();
     };
     let state = match db
         .query_opt(
             "UPDATE scenery.scenery_auth_oauth_states SET consumed_at=now()
-        WHERE state_hash=$1 AND purpose='login' AND consumed_at IS NULL AND expires_at>now()
+        WHERE state_hash=$1 AND browser_hash=$2 AND browser_hash<>'' AND purpose='login'
+          AND consumed_at IS NULL AND expires_at>now()
         RETURNING pkce_verifier,nonce_hash,redirect_path",
-            &[&token_hash(state)],
+            &[&token_hash(state), &token_hash(binding)],
         )
         .await
     {
         Ok(Some(row)) => row,
         Ok(None) => return error("oauth_state"),
         Err(_) => return fallback(),
+    };
+    let clear_error = |code: &str| {
+        let mut reply = error(code)?;
+        set_binding_cookie(&mut reply, &callback_url, "");
+        Ok(reply)
+    };
+    let clear_fallback = || {
+        let mut reply = fallback()?;
+        set_binding_cookie(&mut reply, &callback_url, "");
+        Ok(reply)
     };
     let http = Client::builder()
         .timeout(Duration::from_secs(15))
@@ -103,25 +135,26 @@ pub(crate) async fn serve(
         .map_err(Fault::internal)?;
     let token = match exchange(&http, TOKEN, client, &secret, &callback, code, state.get(0)).await {
         Ok(token) => token,
-        Err(_) => return error("google_token"),
+        Err(_) => return clear_error("google_token"),
     };
     let claims = match verify_id_token(&http, JWKS, &token).await {
         Ok(claims) if valid_claims(&claims, client, state.get(1)) => claims,
-        _ => return error("google_id_token"),
+        _ => return clear_error("google_id_token"),
     };
     if claims["email_verified"] != true {
-        return error("google_email_unverified");
+        return clear_error("google_email_unverified");
     }
     let auth = match finish(browser, &mut db, &claims).await {
         Ok(auth) => auth,
         Err(fault) if fault.code == "failed_precondition" => {
-            return error("google_link_precondition");
+            return clear_error("google_link_precondition");
         }
-        Err(_) => return fallback(),
+        Err(_) => return clear_fallback(),
     };
     let mut response = redirect(&format!("{app_url}{}", safe_redirect(state.get(2))))?;
-    if let Some(cookie) = auth.headers().get("set-cookie") {
-        response.headers_mut().insert("set-cookie", cookie.clone());
+    set_binding_cookie(&mut response, &callback_url, "");
+    for cookie in auth.headers().get_all("set-cookie") {
+        response.headers_mut().append("set-cookie", cookie.clone());
     }
     Ok(response)
 }
@@ -230,15 +263,52 @@ async fn finish(
         let id: String = if let Some(existing) = existing {
             let id: String = existing.get(0);
             if !existing.get::<_, bool>("verified") {
-                let linked: bool = tx.query_one("SELECT EXISTS(SELECT 1 FROM scenery.scenery_auth_auth_identities WHERE user_id=$1::text::uuid)",
-                    &[&id]).await.map_err(Fault::internal)?.get(0);
-                if linked {
+                let non_email_linked: bool = tx
+                    .query_one(
+                        "SELECT EXISTS(SELECT 1 FROM scenery.scenery_auth_auth_identities WHERE user_id=$1::text::uuid AND provider<>'email')",
+                        &[&id],
+                    )
+                    .await
+                    .map_err(Fault::internal)?
+                    .get(0);
+                if non_email_linked {
                     return Err(precondition(
                         "verify the existing account before linking Google",
                     ));
                 }
-                tx.execute("UPDATE scenery.scenery_auth_users SET email_verified_at=now(),updated_at=now() WHERE id=$1::text::uuid",
-                    &[&id]).await.map_err(Fault::internal)?;
+                // Drop unproven email/password identities and verification tokens so an
+                // unauthenticated signup cannot lock out or hijack a Google-verified owner.
+                tx.execute(
+                    "DELETE FROM scenery.scenery_auth_auth_identities WHERE user_id=$1::text::uuid AND provider='email'",
+                    &[&id],
+                )
+                .await
+                .map_err(Fault::internal)?;
+                tx.execute(
+                    "DELETE FROM scenery.scenery_auth_one_time_tokens WHERE user_id=$1::text::uuid AND purpose='email_verification'",
+                    &[&id],
+                )
+                .await
+                .map_err(Fault::internal)?;
+                tx.execute(
+                    "UPDATE scenery.scenery_auth_refresh_sessions
+                     SET revoked_at=now(), revoked_reason='identity_reclaimed', updated_at=now()
+                     WHERE user_id=$1::text::uuid AND revoked_at IS NULL",
+                    &[&id],
+                )
+                .await
+                .map_err(Fault::internal)?;
+                tx.execute(
+                    "UPDATE scenery.scenery_auth_users
+                     SET email_verified_at=now(),
+                         display_name=COALESCE(NULLIF($2,''),display_name),
+                         avatar_url=COALESCE(NULLIF($3,''),avatar_url),
+                         updated_at=now()
+                     WHERE id=$1::text::uuid",
+                    &[&id, &display_name(&normalized, name), &avatar],
+                )
+                .await
+                .map_err(Fault::internal)?;
             }
             id
         } else {
@@ -283,6 +353,35 @@ fn resolved_urls(
         format!("{api_url}/auth/google/callback")
     };
     (api_url, app_url, callback)
+}
+
+fn binding_cookie_name(callback: &Url) -> String {
+    let suffix = &token_hash(callback.authority())[..16];
+    if callback.scheme() == "https" {
+        format!("__Host-app_oauth_{suffix}")
+    } else {
+        format!("app_oauth_{suffix}")
+    }
+}
+
+fn set_binding_cookie(reply: &mut Reply, callback: &Url, value: &str) {
+    let expiry = if value.is_empty() {
+        "Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
+    } else {
+        "Max-Age=600"
+    };
+    let (path, secure) = if callback.scheme() == "https" {
+        ("/", "; Secure")
+    } else {
+        (callback.path(), "")
+    };
+    let cookie = format!(
+        "{}={value}; Path={path}; {expiry}; HttpOnly; SameSite=Lax{secure}",
+        binding_cookie_name(callback),
+    );
+    if let Ok(header_value) = hyper::header::HeaderValue::from_str(&cookie) {
+        reply.headers_mut().append("set-cookie", header_value);
+    }
 }
 
 fn redirect(location: &str) -> AuthResult<Reply> {
@@ -441,6 +540,50 @@ mod tests {
             prefix_with_api("/api", &hyper::HeaderMap::new(), Some(&api)),
             "/api"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn binding_cookie_sets_and_clears_without_overwriting_session_cookie() -> Result<()> {
+        let https_cb = Url::parse("https://app.example.test/api/auth/google/callback")?;
+        let http_cb = Url::parse("http://127.0.0.1:4747/auth/google/callback")?;
+        let name = binding_cookie_name(&https_cb);
+        assert!(name.starts_with("__Host-app_oauth_"));
+        assert!(!name.to_ascii_lowercase().contains("scenery"));
+
+        let mut start_reply = empty(StatusCode::FOUND);
+        set_binding_cookie(&mut start_reply, &https_cb, "nonce-token");
+        let start_cookie = start_reply.headers()["set-cookie"].to_str()?;
+        assert!(start_cookie.starts_with(&format!("{name}=nonce-token;")));
+        assert!(start_cookie.contains("Path=/;"));
+        assert!(!start_cookie.contains("Domain="));
+        assert!(start_cookie.contains("Max-Age=600"));
+        assert!(start_cookie.contains("HttpOnly"));
+        assert!(start_cookie.contains("SameSite=Lax"));
+        assert!(start_cookie.contains("; Secure"));
+
+        let local_name = binding_cookie_name(&http_cb);
+        assert!(local_name.starts_with("app_oauth_"));
+        let mut local_reply = empty(StatusCode::FOUND);
+        set_binding_cookie(&mut local_reply, &http_cb, "local-token");
+        let local_cookie = local_reply.headers()["set-cookie"].to_str()?;
+        assert!(local_cookie.contains("Path=/auth/google/callback;"));
+        assert!(!local_cookie.contains("; Secure"));
+
+        let mut callback_reply = empty(StatusCode::FOUND);
+        set_binding_cookie(&mut callback_reply, &https_cb, "");
+        callback_reply
+            .headers_mut()
+            .append("set-cookie", "app_refresh=sess; HttpOnly".parse()?);
+        let cookies: Vec<&str> = callback_reply
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .map(|value| value.to_str().unwrap())
+            .collect();
+        assert_eq!(cookies.len(), 2);
+        assert!(cookies[0].contains("Max-Age=0"));
+        assert_eq!(cookies[1], "app_refresh=sess; HttpOnly");
         Ok(())
     }
 }

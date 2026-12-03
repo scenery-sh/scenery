@@ -312,6 +312,7 @@ mod tests {
             bootstrap_sql: String::new(),
             enabled: true,
             google_o_auth: crate::plan::GoogleOAuth { enabled: false },
+            email_password: crate::plan::EmailPassword { enabled: false },
             dev_bootstrap: crate::plan::Bootstrap {
                 enabled: false,
                 default_user_email: String::new(),

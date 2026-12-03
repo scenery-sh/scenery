@@ -38,6 +38,22 @@ pub(crate) async fn signup(browser: &Browser<'_>, input: &Value) -> AuthResult<R
     .map_err(Fault::internal)??;
     let mut db = browser.connect().await?;
     let tx = db.transaction().await.map_err(Fault::internal)?;
+    tx.execute(
+        "DELETE FROM scenery.scenery_auth_users AS u
+         WHERE u.email_verified_at IS NULL
+           AND u.created_at < now() - interval '24 hours'
+           AND NOT EXISTS (
+               SELECT 1 FROM scenery.scenery_auth_auth_identities AS i
+               WHERE i.user_id = u.id AND i.provider <> 'email'
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM scenery.scenery_auth_organization_memberships AS m
+               WHERE m.user_id = u.id
+           )",
+        &[],
+    )
+    .await
+    .map_err(Fault::internal)?;
     let user = tx.query_one("INSERT INTO scenery.scenery_auth_users (id,primary_email,normalized_primary_email,display_name)
         VALUES (gen_random_uuid(),$1,$2,$3) RETURNING id::text",
         &[&address,&normalized,&display_name(&normalized,text(input,"display_name"))]).await.map_err(duplicate_email)?;
@@ -108,20 +124,45 @@ pub(crate) async fn login(browser: &Browser<'_>, input: &Value) -> AuthResult<Re
         .ok_or_else(wrong)?
     };
     let hash: String = identity.get(1);
+    let check_hash = hash.clone();
     let permit = PASSWORD_SLOTS.acquire().await.map_err(Fault::internal)?;
     let upgrade = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        password_check(&password, &hash)
+        password_check(&password, &check_hash)
     })
     .await
     .map_err(Fault::internal)??;
+    let identity_id: String = identity.get(2);
+    let user_id: String = identity.get(0);
     let mut db = browser.connect().await?;
     let tx = db.transaction().await.map_err(Fault::internal)?;
+    // Serialize against concurrent Google account reclamation on the same address
+    // and re-check that the password identity still exists with the verified hash.
+    tx.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 733))",
+        &[&normalized],
+    )
+    .await
+    .map_err(Fault::internal)?;
+    let current_hash: String = tx
+        .query_opt(
+            "SELECT password_hash FROM scenery.scenery_auth_auth_identities
+             WHERE id=$1::text::uuid AND user_id=$2::text::uuid AND provider='email' AND provider_subject=$3
+             FOR UPDATE",
+            &[&identity_id, &user_id, &normalized],
+        )
+        .await
+        .map_err(Fault::internal)?
+        .ok_or_else(wrong)?
+        .get(0);
+    if !bool::from(current_hash.as_bytes().ct_eq(hash.as_bytes())) {
+        return Err(wrong());
+    }
     if let Some(updated) = upgrade {
         tx.execute("UPDATE scenery.scenery_auth_auth_identities SET password_hash=$2,updated_at=now() WHERE id=$1::text::uuid",
-            &[&identity.get::<_,String>(2),&updated]).await.map_err(Fault::internal)?;
+            &[&identity_id,&updated]).await.map_err(Fault::internal)?;
     }
-    let reply = sign_in(browser, &tx, &identity.get::<_, String>(0), "login_email").await?;
+    let reply = sign_in(browser, &tx, &user_id, "login_email").await?;
     tx.commit().await.map_err(Fault::internal)?;
     Ok(reply)
 }

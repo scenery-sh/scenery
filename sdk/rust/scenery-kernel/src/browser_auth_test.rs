@@ -23,7 +23,7 @@ use crate::{assistant, durable, gateway, transport};
 async fn auth_routes_refuse_cross_site_forms_and_answer_trusted_origins() -> Result<()> {
     let app = TcpListener::bind("127.0.0.1:0").await?;
     let base = format!("http://{}", app.local_addr()?);
-    let (host, generation) = auth_host(&base, "http://127.0.0.1:9")?;
+    let (host, generation) = auth_host_with_options(&base, "http://127.0.0.1:9", true, false, true)?;
     let mut host = Arc::try_unwrap(host).ok().expect("unshared host");
     host.origins = gateway::Origins::new("https://app.example", false);
     let host = Arc::new(host);
@@ -103,6 +103,45 @@ async fn auth_routes_refuse_cross_site_forms_and_answer_trusted_origins() -> Res
         refused.headers()["access-control-allow-origin"],
         "https://app.example"
     );
+    app_server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn email_password_routes_are_disabled_by_default_and_google_callback_requires_binding_cookie() -> Result<()> {
+    let app = TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", app.local_addr()?);
+    let (host, generation) = auth_host_with_options(&base, "http://127.0.0.1:9", false, true, false)?;
+    let app_server = serve(app, move |request| {
+        let (host, generation) = (host.clone(), generation.clone());
+        async move { gateway::ingress(&host, generation, request, false).await }
+    });
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    for route in ["signup/email", "login/email", "email-verification/confirm"] {
+        let response = http
+            .post(format!("{base}/auth/{route}"))
+            .header("content-type", "application/json")
+            .body(r#"{"email":"user@example.test","password":"secret-password-123"}"#)
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{route}");
+    }
+    let csrf = http
+        .get(format!("{base}/auth/google/callback?state=forged-state&code=forged-code"))
+        .send()
+        .await?;
+    assert_eq!(csrf.status(), StatusCode::FOUND);
+    assert!(
+        csrf.headers()["location"]
+            .to_str()?
+            .ends_with("/sign-in?error=oauth_state"),
+        "unexpected redirect: {:?}",
+        csrf.headers().get("location")
+    );
+    assert!(csrf.headers().get("set-cookie").is_none());
     app_server.abort();
     Ok(())
 }
@@ -311,7 +350,7 @@ async fn development_email_session_and_oauth_connection_routes() -> Result<()> {
 
 /// Builds a host with the standard auth routes and one OAuth connection.
 fn auth_host(base: &str, issuer_url: &str) -> Result<(Arc<Host>, Arc<Generation>)> {
-    auth_host_with_bootstrap(base, issuer_url, true)
+    auth_host_with_options(base, issuer_url, true, false, true)
 }
 
 fn auth_host_with_bootstrap(
@@ -319,13 +358,25 @@ fn auth_host_with_bootstrap(
     issuer_url: &str,
     dev_bootstrap_enabled: bool,
 ) -> Result<(Arc<Host>, Arc<Generation>)> {
+    auth_host_with_options(base, issuer_url, dev_bootstrap_enabled, false, false)
+}
+
+fn auth_host_with_options(
+    base: &str,
+    issuer_url: &str,
+    dev_bootstrap_enabled: bool,
+    google_oauth_enabled: bool,
+    email_password_enabled: bool,
+) -> Result<(Arc<Host>, Arc<Generation>)> {
     let bundle: Bundle = serde_json::from_value(json!({
         "version":1,"contract_revision":"contract","programs":[],
         "reports":{"schema_revision":"sha256:fixture","producer_version":"test"},
         "host":{"Name":"connections","Workers":[]},"types":{},
         "host_config_keys":["auth.jwt_secret"],
         "auth":{
-            "Enabled":true,"GoogleOAuth":{"Enabled":false},
+            "Enabled":true,
+            "GoogleOAuth":{"Enabled":google_oauth_enabled},
+            "EmailPassword":{"Enabled":email_password_enabled},
             "DevBootstrap":{"Enabled":dev_bootstrap_enabled,"DefaultUserEmail":"Developer@example.test","DefaultTenantID":""},
             "Connections":[{
                 "id":"files","protocol":"oauth2","issuer":issuer_url,"client_auth":"none",
@@ -353,9 +404,11 @@ fn auth_host_with_bootstrap(
         json!({
             "secrets":{
                 "auth.jwt_secret":STANDARD.encode("test-key"),
+                "auth.google_client_secret":STANDARD.encode("google-secret"),
                 "auth.token_cipher_key":STANDARD.encode(STANDARD.encode([9;32])),
             },
             "values":{
+                "auth.google_client_id":"google-client",
                 "auth.connections.files.client_id":"example-client",
                 "auth.connections.files.callback_uri":format!("{base}/auth/connections/files/callback"),
             },

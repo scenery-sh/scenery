@@ -144,6 +144,9 @@
         "google_oauth": {
           "$ref": "#/$defs/authGoogleOAuth"
         },
+        "email_password": {
+          "$ref": "#/$defs/authEmailPassword"
+        },
         "dev_bootstrap": {
           "$ref": "#/$defs/authDevBootstrap"
         },
@@ -523,6 +526,15 @@
       "additionalProperties": false
     },
     "authGoogleOAuth": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "authEmailPassword": {
       "type": "object",
       "properties": {
         "enabled": {

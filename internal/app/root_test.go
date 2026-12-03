@@ -337,6 +337,28 @@ func TestDiscoverRootRejectsRemovedStandardAuthConfigFields(t *testing.T) {
 	}
 }
 
+func TestDiscoverRootParsesEmailPasswordOptIn(t *testing.T) {
+	defaultRoot := t.TempDir()
+	writeAppTestFile(t, defaultRoot, ".scenery.json", `{"name":"authapp","auth":{"enabled":true,"google_oauth":{"enabled":true}}}`)
+	_, cfg, err := DiscoverRoot(defaultRoot)
+	if err != nil {
+		t.Fatalf("DiscoverRoot default email_password: %v", err)
+	}
+	if cfg.Auth.EmailPassword.Enabled {
+		t.Fatal("auth.email_password.enabled should default to false")
+	}
+
+	optInRoot := t.TempDir()
+	writeAppTestFile(t, optInRoot, ".scenery.json", `{"name":"authapp","auth":{"enabled":true,"email_password":{"enabled":true}}}`)
+	_, cfg, err = DiscoverRoot(optInRoot)
+	if err != nil {
+		t.Fatalf("DiscoverRoot opt-in email_password: %v", err)
+	}
+	if !cfg.Auth.EmailPassword.Enabled {
+		t.Fatal("auth.email_password.enabled should be true when explicitly enabled")
+	}
+}
+
 func TestDiscoverRootRejectsInvalidWatchIgnoreConfig(t *testing.T) {
 	tests := []struct {
 		name    string

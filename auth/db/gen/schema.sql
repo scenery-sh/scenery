@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS scenery.scenery_auth_oauth_states (
   state_hash text NOT NULL,
   pkce_verifier text NOT NULL,
   nonce_hash text NOT NULL DEFAULT '',
+  browser_hash text NOT NULL DEFAULT '',
   user_id uuid,
   purpose text NOT NULL DEFAULT 'login',
   redirect_path text NOT NULL DEFAULT '',
@@ -26,6 +27,7 @@ CREATE TABLE IF NOT EXISTS scenery.scenery_auth_oauth_states (
 CREATE UNIQUE INDEX IF NOT EXISTS oauth_states_state_hash_key ON scenery.scenery_auth_oauth_states (state_hash);
 ALTER TABLE scenery.scenery_auth_oauth_states ADD COLUMN IF NOT EXISTS user_id uuid;
 ALTER TABLE scenery.scenery_auth_oauth_states ADD COLUMN IF NOT EXISTS purpose text NOT NULL DEFAULT 'login';
+ALTER TABLE scenery.scenery_auth_oauth_states ADD COLUMN IF NOT EXISTS browser_hash text NOT NULL DEFAULT '';
 
 CREATE TABLE IF NOT EXISTS scenery.scenery_auth_users (
   id uuid PRIMARY KEY NOT NULL,
