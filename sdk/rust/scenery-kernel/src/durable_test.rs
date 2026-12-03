@@ -287,3 +287,162 @@ fn effective_timeout_and_lease_normalize_zero_and_clamp_lease_to_timeout() {
     assert_eq!(effective_timeout(&sub_ms_timeout), Duration::from_millis(1));
     assert_eq!(effective_lease(&sub_ms_timeout), Duration::from_millis(1));
 }
+
+#[tokio::test]
+async fn durable_heartbeats_survive_transient_db_failures_and_cancel_only_when_lease_lost() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Two transient heartbeat errors followed by recovery keep the handler running until completion.
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let recovered = Arc::new(Notify::new());
+    let attempts_renew = attempts.clone();
+    let recovered_renew = recovered.clone();
+    let now = Instant::now();
+    let outcome = run_with_lease_heartbeats(
+        async {
+            recovered.notified().await;
+            "ok"
+        },
+        std::future::pending::<()>(),
+        Duration::from_millis(15),
+        Duration::from_millis(200),
+        now + Duration::from_millis(200),
+        now + Duration::from_secs(5),
+        move |remaining| {
+            let attempts = attempts_renew.clone();
+            let recovered = recovered_renew.clone();
+            async move {
+                assert!(!remaining.is_zero());
+                let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                if n <= 2 {
+                    LeaseAttempt::Retryable(anyhow::anyhow!("connection terminated"))
+                } else {
+                    recovered.notify_one();
+                    LeaseAttempt::Confirmed(())
+                }
+            }
+        },
+    )
+    .await;
+    match outcome {
+        LeaseRunOutcome::Finished(value, _) => assert_eq!(value, "ok"),
+        _ => panic!("expected handler to finish after transient heartbeat errors"),
+    }
+    assert!(attempts.load(Ordering::SeqCst) >= 3);
+
+    // 2. Confirmed lease loss (0 rows affected) cancels immediately.
+    let now = Instant::now();
+    let lost = run_with_lease_heartbeats(
+        std::future::pending::<()>(),
+        std::future::pending::<()>(),
+        Duration::from_millis(15),
+        Duration::from_secs(5),
+        now + Duration::from_secs(5),
+        now + Duration::from_secs(10),
+        |_| async { LeaseAttempt::Lost },
+    )
+    .await;
+    assert!(matches!(lost, LeaseRunOutcome::LeaseLost));
+
+    // 3. Unrecovered DB failures cancel when the last confirmed lease_deadline elapses.
+    let now = Instant::now();
+    let expired = run_with_lease_heartbeats(
+        std::future::pending::<()>(),
+        std::future::pending::<()>(),
+        Duration::from_millis(15),
+        Duration::from_millis(60),
+        now + Duration::from_millis(60),
+        now + Duration::from_secs(5),
+        |_| async { LeaseAttempt::Retryable(anyhow::anyhow!("db down")) },
+    )
+    .await;
+    assert!(matches!(expired, LeaseRunOutcome::LeaseLost));
+}
+
+#[tokio::test]
+async fn durable_completion_write_retries_until_lease_deadline_and_stops_on_loss() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Transient failures retry and succeed before lease deadline.
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_op = attempts.clone();
+    let confirmed = retry_lease_write(
+        Instant::now() + Duration::from_secs(1),
+        Duration::from_millis(10),
+        Duration::from_millis(40),
+        move |remaining| {
+            let attempts = attempts_op.clone();
+            async move {
+                assert!(!remaining.is_zero());
+                if attempts.fetch_add(1, Ordering::SeqCst) < 2 {
+                    LeaseAttempt::Retryable(anyhow::anyhow!("pg restart"))
+                } else {
+                    LeaseAttempt::Confirmed(())
+                }
+            }
+        },
+    )
+    .await?;
+    assert!(confirmed);
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+    // Confirmed lease loss stops immediately after 1 attempt without waiting for deadline.
+    let lost_attempts = Arc::new(AtomicUsize::new(0));
+    let lost_op = lost_attempts.clone();
+    let confirmed = retry_lease_write(
+        Instant::now() + Duration::from_secs(10),
+        Duration::from_millis(10),
+        Duration::from_millis(40),
+        move |_| {
+            let lost_attempts = lost_op.clone();
+            async move {
+                lost_attempts.fetch_add(1, Ordering::SeqCst);
+                LeaseAttempt::Lost
+            }
+        },
+    )
+    .await?;
+    assert!(!confirmed);
+    assert_eq!(lost_attempts.load(Ordering::SeqCst), 1);
+
+    // Exhausting the deadline returns the last retryable error without starting a write past deadline.
+    let expired_calls = Arc::new(AtomicUsize::new(0));
+    let expired_calls_op = expired_calls.clone();
+    let deadline = Instant::now() + Duration::from_millis(35);
+    let failed = retry_lease_write(
+        deadline,
+        Duration::from_millis(10),
+        Duration::from_millis(20),
+        move |remaining| {
+            let expired_calls = expired_calls_op.clone();
+            async move {
+                expired_calls.fetch_add(1, Ordering::SeqCst);
+                assert!(Instant::now() < deadline && !remaining.is_zero());
+                LeaseAttempt::Retryable(anyhow::anyhow!("still down"))
+            }
+        },
+    )
+    .await;
+    assert!(failed.is_err());
+    assert!(expired_calls.load(Ordering::SeqCst) >= 1);
+
+    // An already-expired deadline does not start any write.
+    let zero_calls = Arc::new(AtomicUsize::new(0));
+    let zero_op = zero_calls.clone();
+    let ran = retry_lease_write(
+        Instant::now(),
+        Duration::from_millis(10),
+        Duration::from_millis(20),
+        move |_| {
+            let zero_calls = zero_op.clone();
+            async move {
+                zero_calls.fetch_add(1, Ordering::SeqCst);
+                LeaseAttempt::Confirmed(())
+            }
+        },
+    )
+    .await?;
+    assert!(!ran);
+    assert_eq!(zero_calls.load(Ordering::SeqCst), 0);
+    Ok(())
+}
