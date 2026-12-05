@@ -87,6 +87,31 @@ func InvocationFromContext(ctx context.Context) (Invocation, bool) {
 	return contract.InvocationFromContext(ctx)
 }
 
+// CancelReason classifies why an invocation context was canceled.
+type CancelReason = contract.CancelReason
+
+const (
+	CancelNone      = contract.CancelNone
+	CancelTimeout   = contract.CancelTimeout
+	CancelShutdown  = contract.CancelShutdown
+	CancelLeaseLost = contract.CancelLeaseLost
+	CancelExplicit  = contract.CancelExplicit
+)
+
+var (
+	ErrCanceledTimeout   = contract.ErrCanceledTimeout
+	ErrCanceledShutdown  = contract.ErrCanceledShutdown
+	ErrCanceledLeaseLost = contract.ErrCanceledLeaseLost
+	ErrCanceled          = contract.ErrCanceled
+)
+
+// CancelCause returns the typed reason ctx was canceled, or CancelNone if ctx
+// is still active.
+func CancelCause(ctx context.Context) CancelReason { return contract.CancelCause(ctx) }
+
+// CancelError returns the canonical sentinel error for a CancelReason.
+func CancelError(reason CancelReason) error { return contract.CancelError(reason) }
+
 // Registry is the generated-adapter registration boundary.
 type Registry = runtimeapi.Registry
 

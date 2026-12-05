@@ -14,8 +14,13 @@ use tokio::time::{Instant, interval, sleep, sleep_until, timeout};
 use tokio_postgres::{Client, GenericClient, NoTls, Row};
 use tokio_util::sync::CancellationToken;
 
+use scenery_wire::CancelCause;
+
 use crate::abi::Outcome;
 use crate::auth::Claims;
+use crate::durable_lifecycle::{
+    AttemptCompletion, TIMEOUT_ERROR_JSON, expire_stale_jobs, record_attempt_completion,
+};
 use crate::host::{Call, Fault, Host, Reply, json_reply};
 use crate::plan::{Durable, Key, Registration, Schedule, Service};
 use crate::process::{DRAIN_TIMEOUT, random_hex};
@@ -471,13 +476,13 @@ struct DevRequest {
 }
 
 pub(crate) struct Job {
-    id: String,
-    state: String,
-    attempt: i32,
-    output: Option<Vec<u8>>,
-    error: Option<Vec<u8>>,
-    input: Vec<u8>,
-    memo: Value,
+    pub(crate) id: String,
+    pub(crate) state: String,
+    pub(crate) attempt: i32,
+    pub(crate) output: Option<Vec<u8>>,
+    pub(crate) error: Option<Vec<u8>>,
+    pub(crate) input: Vec<u8>,
+    pub(crate) memo: Value,
 }
 
 impl Job {
@@ -904,33 +909,7 @@ async fn execute_next(
     let reg = &plan.registration;
     let lease_id = random_hex::<16>()?;
     let owner = std::process::id().to_string();
-    let expire_result = timeout(
-        DB_STEP_TIMEOUT,
-        client.execute(
-            "WITH expired AS (
-                UPDATE scenery.durable_jobs SET state=CASE WHEN attempt < max_attempts THEN 'queued' ELSE 'failed' END,
-                    run_after=now(), error_codec='text', error_blob='durable lease or timeout expired'::bytea,
-                    lease_id=NULL, lease_owner=NULL, lease_token_hash=NULL, lease_until=NULL, timeout_at=NULL,
-                    completed_at=CASE WHEN attempt < max_attempts THEN NULL ELSE now() END, updated_at=now()
-                WHERE service=$1 AND task_name=$2 AND state='running' AND (lease_until <= now() OR timeout_at <= now())
-                RETURNING service,id,attempt
-             ) INSERT INTO scenery.durable_job_events (service,job_id,attempt,event_type)
-               SELECT service,id,attempt,'job.lease_expired' FROM expired",
-            &[&reg.service, &reg.external_name],
-        ),
-    )
-    .await;
-    match expire_result {
-        Ok(Ok(_)) => {}
-        Ok(Err(error)) => {
-            host.engine.reset_connection(&client);
-            return Err(error.into());
-        }
-        Err(_) => {
-            host.engine.reset_connection(&client);
-            return Err(anyhow::anyhow!("durable expire query timed out"));
-        }
-    }
+    expire_stale_jobs(host, service, plan, &client, DB_STEP_TIMEOUT).await?;
     if stop.is_cancelled() {
         return Ok(false);
     }
@@ -1049,9 +1028,11 @@ async fn execute_next(
     let in_flight_ref = &in_flight_heartbeat;
     let job_id = job.id.as_str();
     let lease_ref = lease_id.as_str();
+    let call_for_cancel = call.clone();
     let run_outcome = run_with_lease_heartbeats(
         execute,
         drained,
+        move |cause| call_for_cancel.cancel_with(cause),
         heartbeat_period,
         lease,
         initial_lease_deadline,
@@ -1093,7 +1074,28 @@ async fn execute_next(
             *in_flight_ref.lock().expect("heartbeat client slot") = None;
             match result {
                 Ok(Ok(updated)) if updated > 0 => LeaseAttempt::Confirmed(()),
-                Ok(Ok(_)) => LeaseAttempt::Lost,
+                Ok(Ok(_)) => {
+                    // Distinguish attempt timeout on Postgres's clock from lease loss.
+                    let timed_out = timeout(
+                        Duration::from_secs(2),
+                        client.query_opt(
+                            "SELECT timeout_at IS NOT NULL AND timeout_at <= now()
+                             FROM scenery.durable_jobs
+                             WHERE service=$1 AND id=$2 AND lease_id=$3 AND state='running'",
+                            &[&reg.service, &job_id, &lease_ref],
+                        ),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|res| res.ok())
+                    .flatten()
+                    .is_some_and(|row| row.get::<_, bool>(0));
+                    if timed_out {
+                        LeaseAttempt::TimedOut
+                    } else {
+                        LeaseAttempt::Lost
+                    }
+                }
                 Ok(Err(error)) => {
                     host.engine.reset_connection(&client);
                     LeaseAttempt::Retryable(error.into())
@@ -1117,10 +1119,55 @@ async fn execute_next(
     {
         host.engine.reset_connection(&wedged);
     }
-    let (outcome, lease_deadline) = match run_outcome {
-        LeaseRunOutcome::Finished(result, deadline) => (result, deadline),
+    let (completion, lease_deadline) = match run_outcome {
+        LeaseRunOutcome::Finished(Ok(value), deadline) => (
+            AttemptCompletion::Succeeded(values::encode(&value.json()).into_bytes()),
+            deadline,
+        ),
+        LeaseRunOutcome::Finished(Err(fault), deadline) if fault.code == "deadline_exceeded" => (
+            AttemptCompletion::Failed {
+                error_blob: TIMEOUT_ERROR_JSON.to_vec(),
+                error_message: "durable attempt timed out".into(),
+                retryable: reg.retry_on_timeout,
+                timed_out: true,
+                reason: "timeout",
+            },
+            deadline,
+        ),
+        LeaseRunOutcome::Finished(Err(fault), deadline) => {
+            let report = host.telemetry.fault_failure(&fault, fault.code);
+            let error_message = match &report {
+                Some(token) => format!("execution failed (report {token})"),
+                None => "execution failed".into(),
+            };
+            (
+                AttemptCompletion::Failed {
+                    error_blob: values::encode(&json!({
+                        "code": "SCN9000",
+                        "message": "execution failed",
+                        "report_token": report,
+                    }))
+                    .into_bytes(),
+                    error_message,
+                    retryable: true,
+                    timed_out: false,
+                    reason: "exhausted",
+                },
+                deadline,
+            )
+        }
+        LeaseRunOutcome::TimedOut(deadline) => (
+            AttemptCompletion::Failed {
+                error_blob: TIMEOUT_ERROR_JSON.to_vec(),
+                error_message: "durable attempt timed out".into(),
+                retryable: reg.retry_on_timeout,
+                timed_out: true,
+                reason: "timeout",
+            },
+            deadline,
+        ),
         LeaseRunOutcome::Drained(deadline) => {
-            call.cancel.cancel();
+            call.cancel_with(CancelCause::Shutdown);
             let release_deadline = deadline.min(Instant::now() + Duration::from_secs(5));
             retry_lease_write(
                 release_deadline,
@@ -1166,102 +1213,54 @@ async fn execute_next(
             return Ok(true);
         }
         LeaseRunOutcome::LeaseLost => {
-            call.cancel.cancel();
+            call.cancel_with(CancelCause::LeaseLost);
             return Ok(true);
         }
     };
-    let (output, error) = match outcome {
-        Ok(value) => (Some(values::encode(&value.json()).into_bytes()), None),
-        Err(fault) => {
-            let report = host.telemetry.fault_failure(&fault, fault.code);
-            (None, Some(values::encode(&json!({"code": "SCN9000", "message": "execution failed", "report_token": report})).into_bytes()))
-        }
-    };
     let delay = retry_delay(reg, job.attempt);
-    let output_ref = &output;
-    let error_ref = &error;
-    retry_lease_write(
+    record_attempt_completion(
+        host,
+        service,
+        plan,
+        &job,
+        lease_ref,
         lease_deadline,
-        Duration::from_millis(250),
-        Duration::from_secs(2),
-        |remaining| async move {
-            let connect_budget = Duration::from_secs(5).min(remaining);
-            let client = match timeout(connect_budget, host.engine.connection()).await {
-                Ok(Ok(client)) => client,
-                Ok(Err(error)) => return LeaseAttempt::Retryable(error),
-                Err(_) => {
-                    return LeaseAttempt::Retryable(anyhow::anyhow!(
-                        "durable completion connect timed out"
-                    ));
-                }
-            };
-            let Some(query_budget) = lease_deadline
-                .checked_duration_since(Instant::now())
-                .filter(|d| !d.is_zero())
-                .map(|d| Duration::from_secs(5).min(d))
-            else {
-                return LeaseAttempt::Retryable(anyhow::anyhow!(
-                    "durable completion budget exhausted"
-                ));
-            };
-            match timeout(
-                query_budget,
-                client.execute(
-                    "WITH completed AS (
-                        UPDATE scenery.durable_jobs SET
-                          state=CASE WHEN $4::bytea IS NOT NULL THEN 'succeeded'
-                                     WHEN attempt < max_attempts THEN 'queued' ELSE 'failed' END,
-                          result_codec=CASE WHEN $4 IS NOT NULL THEN 'json' ELSE NULL END, result_blob=$4,
-                          error_codec=CASE WHEN $5::bytea IS NOT NULL THEN 'json' ELSE NULL END, error_blob=$5,
-                          lease_id=NULL,lease_owner=NULL,lease_token_hash=NULL,lease_until=NULL,timeout_at=NULL,
-                          run_after=now() + ($6::bigint * interval '1 millisecond'),
-                          completed_at=CASE WHEN $4 IS NOT NULL OR attempt >= max_attempts THEN now() ELSE NULL END,
-                          updated_at=now()
-                        WHERE service=$1 AND id=$2 AND lease_id=$3 AND state='running' AND lease_until > now()
-                        RETURNING service,id,attempt,state
-                     ) INSERT INTO scenery.durable_job_events(service,job_id,attempt,event_type,payload_blob)
-                       SELECT service,id,attempt,CASE WHEN state='queued' THEN 'job.retry_scheduled' ELSE 'job.' || state END,COALESCE($4,$5)
-                       FROM completed",
-                    &[&reg.service, &job_id, &lease_ref, output_ref, error_ref, &delay],
-                ),
-            )
-            .await
-            {
-                Ok(Ok(updated)) if updated > 0 => LeaseAttempt::Confirmed(()),
-                Ok(Ok(_)) => LeaseAttempt::Lost,
-                Ok(Err(error)) => {
-                    host.engine.reset_connection(&client);
-                    LeaseAttempt::Retryable(error.into())
-                }
-                Err(_) => {
-                    host.engine.reset_connection(&client);
-                    LeaseAttempt::Retryable(anyhow::anyhow!(
-                        "durable completion query timed out"
-                    ))
-                }
-            }
-        },
+        delay,
+        &completion,
     )
     .await?;
     Ok(true)
 }
 
 #[derive(Debug)]
-enum LeaseAttempt<T> {
+pub(crate) enum LeaseAttempt<T> {
     Confirmed(T),
     Lost,
+    TimedOut,
     Retryable(anyhow::Error),
 }
 
 enum LeaseRunOutcome<T> {
     Finished(T, Instant),
+    TimedOut(Instant),
     Drained(Instant),
     LeaseLost,
 }
 
-async fn run_with_lease_heartbeats<T, Exec, Drain, Renew, RenewFut>(
+async fn cancel_and_finish<T, Exec: std::future::Future<Output = T>>(
+    execute: &mut std::pin::Pin<&mut Exec>,
+    on_cancel: impl FnOnce(CancelCause),
+    cause: CancelCause,
+) {
+    on_cancel(cause);
+    let _ = timeout(Duration::from_millis(500), execute.as_mut()).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_with_lease_heartbeats<T, Exec, Drain, Cancel, Renew, RenewFut>(
     execute: Exec,
     drained: Drain,
+    on_cancel: Cancel,
     heartbeat_period: Duration,
     lease: Duration,
     initial_lease_deadline: Instant,
@@ -1271,6 +1270,7 @@ async fn run_with_lease_heartbeats<T, Exec, Drain, Renew, RenewFut>(
 where
     Exec: std::future::Future<Output = T>,
     Drain: std::future::Future<Output = ()>,
+    Cancel: FnOnce(CancelCause),
     Renew: FnMut(Duration) -> RenewFut,
     RenewFut: std::future::Future<Output = LeaseAttempt<()>>,
 {
@@ -1285,25 +1285,46 @@ where
     loop {
         let _should_renew = tokio::select! {
             result = &mut execute => return LeaseRunOutcome::Finished(result, lease_deadline),
-            () = &mut drained => return LeaseRunOutcome::Drained(lease_deadline),
-            () = sleep_until(lease_deadline) => {
+            () = &mut drained => {
+                cancel_and_finish(&mut execute, on_cancel, CancelCause::Shutdown).await;
+                return LeaseRunOutcome::Drained(lease_deadline);
+            }
+            () = sleep_until(timeout_deadline) => {
+                cancel_and_finish(&mut execute, on_cancel, CancelCause::Timeout).await;
+                return LeaseRunOutcome::TimedOut(lease_deadline);
+            }
+            () = sleep_until(lease_deadline), if lease_deadline < timeout_deadline => {
                 eprintln!("durable lease expired before renewal succeeded; cancelling attempt");
+                cancel_and_finish(&mut execute, on_cancel, CancelCause::LeaseLost).await;
                 return LeaseRunOutcome::LeaseLost;
             }
             _ = heartbeat.tick(), if retry_at.is_none() => true,
             () = sleep_until(retry_at.unwrap_or(lease_deadline)), if retry_at.is_some() => true,
         };
         let started = Instant::now();
+        if started >= timeout_deadline {
+            cancel_and_finish(&mut execute, on_cancel, CancelCause::Timeout).await;
+            return LeaseRunOutcome::TimedOut(lease_deadline);
+        }
         let remaining = lease_deadline.saturating_duration_since(started);
         if remaining.is_zero() {
             eprintln!("durable lease expired before renewal started; cancelling attempt");
+            cancel_and_finish(&mut execute, on_cancel, CancelCause::LeaseLost).await;
             return LeaseRunOutcome::LeaseLost;
         }
         let attempt = tokio::select! {
             result = &mut execute => return LeaseRunOutcome::Finished(result, lease_deadline),
-            () = &mut drained => return LeaseRunOutcome::Drained(lease_deadline),
-            () = sleep_until(lease_deadline) => {
+            () = &mut drained => {
+                cancel_and_finish(&mut execute, on_cancel, CancelCause::Shutdown).await;
+                return LeaseRunOutcome::Drained(lease_deadline);
+            }
+            () = sleep_until(timeout_deadline) => {
+                cancel_and_finish(&mut execute, on_cancel, CancelCause::Timeout).await;
+                return LeaseRunOutcome::TimedOut(lease_deadline);
+            }
+            () = sleep_until(lease_deadline), if lease_deadline < timeout_deadline => {
                 eprintln!("durable lease expired while renewing; cancelling attempt");
+                cancel_and_finish(&mut execute, on_cancel, CancelCause::LeaseLost).await;
                 return LeaseRunOutcome::LeaseLost;
             }
             attempt = renew(remaining) => attempt,
@@ -1316,7 +1337,14 @@ where
                 }
                 retry_delay = Duration::from_millis(250).min(heartbeat_period);
             }
-            LeaseAttempt::Lost => return LeaseRunOutcome::LeaseLost,
+            LeaseAttempt::TimedOut => {
+                cancel_and_finish(&mut execute, on_cancel, CancelCause::Timeout).await;
+                return LeaseRunOutcome::TimedOut(lease_deadline);
+            }
+            LeaseAttempt::Lost => {
+                cancel_and_finish(&mut execute, on_cancel, CancelCause::LeaseLost).await;
+                return LeaseRunOutcome::LeaseLost;
+            }
             LeaseAttempt::Retryable(error) => {
                 eprintln!("durable lease heartbeat failed; retrying until lease deadline: {error:#}");
                 let now = Instant::now();
@@ -1329,7 +1357,7 @@ where
     }
 }
 
-async fn retry_lease_write<Op, OpFut>(
+pub(crate) async fn retry_lease_write<Op, OpFut>(
     deadline: Instant,
     initial_backoff: Duration,
     max_backoff: Duration,
@@ -1354,7 +1382,7 @@ where
         };
         match op(remaining).await {
             LeaseAttempt::Confirmed(()) => return Ok(true),
-            LeaseAttempt::Lost => return Ok(false),
+            LeaseAttempt::Lost | LeaseAttempt::TimedOut => return Ok(false),
             LeaseAttempt::Retryable(error) => {
                 let now = Instant::now();
                 let Some(left) = deadline

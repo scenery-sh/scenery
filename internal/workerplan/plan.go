@@ -81,6 +81,7 @@ type WorkerDurablePlan struct {
 	Registration ContractDurableRegistration
 	Dedupe       []WorkerKeyField
 	Concurrency  []WorkerKeyField
+	OnFailure    string `json:",omitempty"`
 }
 
 type WorkerSchedulePlan struct {
@@ -264,6 +265,7 @@ type ContractDurableRegistration struct {
 	RetryMax               time.Duration
 	RetryBackoff           float64
 	RetryJitter            float64
+	RetryOnTimeout         bool
 	SuccessRetention       time.Duration
 	FailureRetention       time.Duration
 	MaxConcurrency         int

@@ -60,9 +60,14 @@ operation + binding + execution + policy
   and admission/transport failures using standard HTTP codecs). Durable
   execution supports `enqueue` and `wait`.
 - **execution**: `mode = "direct"` (timeout) or `mode = "durable"` (`engine`,
-  `external_name`, `revision`, `timeout`, `lease`, `attempts`, `retry`,
-  `retention`, `deduplication`, `concurrency`). Changing persisted input while
-  keeping `external_name` requires bumping `revision`.
+  `external_name`, `revision`, `timeout`, `lease`, `attempts`, `retry` with
+  optional `on_timeout` defaulting to `false` so attempt timeouts are terminal
+  unless opted in, `retention`, `deduplication`, `concurrency`, and optional
+  `on_failure { execution = execution.<name> }` targeting a same-service
+  durable execution whose input is a closed record with `job_id: string`,
+  `task_name: string`, `attempt: int32`, `reason: string`, `error: string`, and
+  `input` matching the failed operation's input wire type). Changing persisted
+  input while keeping `external_name` requires bumping `revision`.
 - **policy**: explicit `authentication`, `authorization` (rules evaluated by
   `internal/contractpolicy` against snake_case `principal.*`: `uid`, `id`,
   `authenticated`, `tenant_id`, `session_id`, `actor_uid`, `impersonating`,

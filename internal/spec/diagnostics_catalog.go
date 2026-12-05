@@ -209,6 +209,7 @@ SCN2207|durable_timing|Durable timeout lease or attempts are invalid
 SCN2208|durable_retry_retention|Durable retry or retention policy is invalid
 SCN2209|durable_concurrency|Durable concurrency key or limit is invalid
 SCN2210|durable_external_name|A durable external name is duplicated within its engine
+SCN2211|durable_on_failure|A durable execution on_failure target is invalid
 SCN2301|schedule_trigger|A schedule trigger does not define every
 SCN2302|schedule_invoke_shape|A schedule invocation is incomplete
 SCN2303|schedule_invoke_contract|A schedule invocation has inconsistent typed references or input

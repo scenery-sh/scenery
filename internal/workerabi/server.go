@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 
+	"scenery.sh/internal/contract"
 	"scenery.sh/internal/redact"
 )
 
@@ -49,6 +50,7 @@ func ReadLaunch(args []string) (Launch, error) {
 // Handler serves an initialized worker. It rejects mismatches before calling
 // the operation adapter and keeps the request context alive through streaming.
 func (launch Launch) Handler(invoke func(context.Context, Invocation) (Result, error)) http.Handler {
+	var active sync.Map // map[string]context.CancelCauseFunc
 	return http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		auth := request.Header.Values("Authorization")
 		if len(auth) != 1 || subtle.ConstantTimeCompare([]byte(auth[0]), []byte("Bearer "+launch.Token)) != 1 {
@@ -62,14 +64,36 @@ func (launch Launch) Handler(invoke func(context.Context, Invocation) (Result, e
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(launch.Identity)
 		case request.Method == http.MethodPost && request.URL.Path == InvokePath:
-			launch.serveInvocation(w, request, invoke)
+			launch.serveInvocation(w, request, invoke, &active)
+		case request.Method == http.MethodPost && request.URL.Path == CancelPath:
+			launch.serveCancel(w, request, &active)
 		default:
 			writeFault(w, http.StatusNotFound)
 		}
 	})
 }
 
-func (launch Launch) serveInvocation(w http.ResponseWriter, request *http.Request, invoke func(context.Context, Invocation) (Result, error)) {
+func (launch Launch) serveCancel(w http.ResponseWriter, request *http.Request, active *sync.Map) {
+	var req CancelRequest
+	body, err := io.ReadAll(http.MaxBytesReader(w, request.Body, 4096))
+	if err != nil || jsonv2.Unmarshal(body, &req, jsonv2.RejectUnknownMembers(true)) != nil || req.Scope == "" {
+		writeFault(w, http.StatusBadRequest)
+		return
+	}
+	reason, ok := contract.ParseCancelReason(req.Cause)
+	if !ok {
+		writeFault(w, http.StatusBadRequest)
+		return
+	}
+	if entry, found := active.Load(req.Scope); found {
+		if cancel, ok := entry.(context.CancelCauseFunc); ok {
+			cancel(contract.CancelError(reason))
+		}
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (launch Launch) serveInvocation(w http.ResponseWriter, request *http.Request, invoke func(context.Context, Invocation) (Result, error), active *sync.Map) {
 	var invocation Invocation
 	body, err := io.ReadAll(http.MaxBytesReader(w, request.Body, MaxMetadataBytes))
 	if err != nil || jsonv2.Unmarshal(body, &invocation, jsonv2.RejectUnknownMembers(true)) != nil || len(invocation.Input) == 0 {
@@ -84,10 +108,15 @@ func (launch Launch) serveInvocation(w http.ResponseWriter, request *http.Reques
 		writeFault(w, http.StatusBadRequest)
 		return
 	}
-	ctx := request.Context()
+	ctx, cancelScope := context.WithCancelCause(request.Context())
+	active.Store(invocation.Context.Scope, cancelScope)
+	defer func() {
+		active.Delete(invocation.Context.Scope)
+		cancelScope(nil)
+	}()
 	if deadline := invocation.Context.Deadline; deadline != nil {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, *deadline)
+		ctx, cancel = context.WithDeadlineCause(ctx, *deadline, contract.ErrCanceledTimeout)
 		defer cancel()
 	}
 	result, err := callOperation(ctx, invocation, invoke)

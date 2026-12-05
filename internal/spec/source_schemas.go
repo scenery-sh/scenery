@@ -121,10 +121,11 @@ var (
 		[]string{"gateway", "path", "authentication", "authorization", "pipeline", "session_access", "client"}, nil)
 
 	executionRetrySourceSchema = sourceSchema("scenery.execution.retry", 0,
-		[]string{"strategy", "initial", "factor", "maximum", "jitter"}, []string{"strategy"}, nil)
+		[]string{"strategy", "initial", "factor", "maximum", "jitter", "on_timeout"}, []string{"strategy"}, nil)
 	executionConcurrencySourceSchema   = sourceSchema("scenery.execution.concurrency", 0, []string{"key", "limit"}, []string{"key", "limit"}, nil)
 	executionRetentionSourceSchema     = sourceSchema("scenery.execution.retention", 0, []string{"success", "failure"}, []string{"success", "failure"}, nil)
 	executionDeduplicationSourceSchema = sourceSchema("scenery.execution.deduplication", 0, []string{"retention", "conflict"}, []string{"retention", "conflict"}, nil)
+	executionOnFailureSourceSchema     = sourceSchema("scenery.execution.on-failure", 0, []string{"execution"}, []string{"execution"}, nil)
 
 	httpPathParameterSourceSchema  = sourceSchema("scenery.binding.http.path-parameter", 1, []string{"to"}, []string{"to"}, nil)
 	httpPathTailSourceSchema       = sourceSchema("scenery.binding.http.path-tail", 1, []string{"to"}, []string{"to"}, nil)
@@ -250,7 +251,7 @@ var authoredResourceChildren = map[string]map[string]authoredChildSchema{
 	"enum":              {"value": repeated(enumValueSourceSchema)},
 	"union":             {"variant": repeated(unionVariantSourceSchema)},
 	"operation":         {"handler": singleton(operationHandlerSourceSchema), "result": repeated(operationOutcomeSourceSchema), "error": repeated(operationOutcomeSourceSchema), "idempotency": singleton(operationIdempotencySourceSchema), "http": singleton(operationHTTPSourceSchema)},
-	"execution":         {"retry": singleton(executionRetrySourceSchema), "concurrency": singleton(executionConcurrencySourceSchema), "retention": singleton(executionRetentionSourceSchema), "deduplication": singleton(executionDeduplicationSourceSchema)},
+	"execution":         {"retry": singleton(executionRetrySourceSchema), "concurrency": singleton(executionConcurrencySourceSchema), "retention": singleton(executionRetentionSourceSchema), "deduplication": singleton(executionDeduplicationSourceSchema), "on_failure": singleton(executionOnFailureSourceSchema)},
 	"binding":           {"http": singleton(httpSourceSchema), "internal": singleton(internalSourceSchema), "mcp": singleton(mcpBindingSourceSchema)},
 	"event":             {"idempotency": singleton(eventIdempotencySourceSchema)},
 	"subscription":      {"invoke": singleton(subscriptionInvokeSourceSchema)},

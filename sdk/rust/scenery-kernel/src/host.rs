@@ -11,7 +11,7 @@ use hyper::body::Incoming;
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use scenery_wire::{
-    BindingCall, Delivery, Invocation, InvocationContext, MAX_METADATA, SCOPE_HEADER,
+    BindingCall, CancelCause, Delivery, Invocation, InvocationContext, MAX_METADATA, SCOPE_HEADER,
 };
 use serde_json::{Value, json, value::RawValue};
 use subtle::ConstantTimeEq;
@@ -184,6 +184,7 @@ pub(crate) struct Call {
     pub event_depth: u32,
     pub stack: Vec<String>,
     pub cancel: CancellationToken,
+    pub cancel_cause: Arc<std::sync::OnceLock<CancelCause>>,
     pub deadline: Instant,
     pub started: OffsetDateTime,
     pub method: String,
@@ -217,6 +218,7 @@ impl Call {
             // A call ends with its caller, its deadline or the worker that
             // serves it, not with the generation it started in.
             cancel: CancellationToken::new(),
+            cancel_cause: Arc::new(std::sync::OnceLock::new()),
             generation,
             principal: None,
             workload: None,
@@ -239,6 +241,22 @@ impl Call {
             raw_body: None,
             has_http_body: false,
         })
+    }
+
+    pub(crate) fn cancel_with(&self, cause: CancelCause) {
+        let _ = self.cancel_cause.set(cause);
+        self.cancel.cancel();
+    }
+
+    pub(crate) fn resolved_cancel_cause(&self) -> CancelCause {
+        if let Some(&cause) = self.cancel_cause.get() {
+            return cause;
+        }
+        if Instant::now() >= self.deadline {
+            CancelCause::Timeout
+        } else {
+            CancelCause::Cancel
+        }
     }
 
     pub(crate) fn child_span(&self) -> Result<Self, Fault> {
@@ -922,6 +940,7 @@ impl Host {
         };
         let metadata =
             worker_invocation_metadata(&self.telemetry, call, service, &scope.endpoint, mode);
+        let scope_for_cancel = scope_id.clone();
         let invocation = Invocation {
             service: service.address.clone(),
             operation: address.into(),
@@ -948,10 +967,18 @@ impl Host {
             input: RawValue::from_string(values::encode(input)).map_err(Fault::internal)?,
         };
         let started = Instant::now();
+        let invoke_fut = worker.invoke(invocation, guard);
+        tokio::pin!(invoke_fut);
         let result = tokio::select! {
-            () = abi::cancelled(call.cancel.clone(), call.deadline) => Err(Fault::deadline()),
-            () = worker.retired.cancelled() => Err(Fault::deadline()),
-            result = worker.invoke(invocation, guard) => result,
+            () = abi::cancelled(call.cancel.clone(), call.deadline) => {
+                worker.cancel(&scope_for_cancel, call.resolved_cancel_cause()).await;
+                Err(Fault::deadline())
+            }
+            () = worker.retired.cancelled() => {
+                worker.cancel(&scope_for_cancel, CancelCause::Shutdown).await;
+                Err(Fault::deadline())
+            }
+            result = &mut invoke_fut => result,
         };
         let code = match &result {
             Ok(outcome) if outcome.kind == "error" => outcome.name.as_str(),

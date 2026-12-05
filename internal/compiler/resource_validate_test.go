@@ -1,6 +1,10 @@
 package compiler
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 func TestOperationIdempotencyRequiresOrderedTypedKeyComponents(t *testing.T) {
 	tests := []struct {
@@ -115,4 +119,216 @@ func TestProfileValidationRejectsIncompleteUIResources(t *testing.T) {
 			t.Errorf("missing %s in %#v", code, diagnostics)
 		}
 	}
+}
+
+func TestDurableRetryOnTimeoutAndOnFailureValidation(t *testing.T) {
+	t.Parallel()
+
+	compile := func(t *testing.T, extra string) *Result {
+		t.Helper()
+		root := t.TempDir()
+		app := `application "durable_hooks" {}
+provider "durable" { source = "registry.scenery.dev/core/durable" }
+execution_engine "tasks" {
+  provider = provider.durable
+  lifecycle = "managed"
+  require_capabilities = ["execution.durable/v1"]
+}
+module "jobs" {
+  source = "./jobs"
+  inputs = { tasks = execution_engine.tasks }
+}
+`
+		pkg := `package "jobs" {
+  go_contract { import_path = "example.test/durable/jobs" }
+}
+input "tasks" {
+  type = resource_ref("execution_engine")
+  phase = "deployment"
+  requires = ["execution.durable/v1"]
+}
+service "jobs" {
+  runtime = "go"
+  implementation { constructor = "NewService" }
+}
+record "job_input" {
+  field "run_id" { type = string }
+}
+record "job_failed_input" {
+  field "job_id" { type = string }
+  field "task_name" { type = string }
+  field "attempt" { type = int32 }
+  field "reason" { type = string }
+  field "error" { type = string }
+  field "input" { type = record.job_input }
+}
+operation "run" {
+  service = service.jobs
+  input = record.job_input
+  handler { method = "Run" }
+  result "ok" { type = std.type.unit }
+}
+operation "run_failed" {
+  service = service.jobs
+  input = record.job_failed_input
+  handler { method = "RunFailed" }
+  result "ok" { type = std.type.unit }
+}
+execution "run_failed_durable" {
+  operation = operation.run_failed
+  mode = "durable"
+  engine = var.tasks
+  revision = 1
+  timeout = "1m"
+  lease = "30s"
+  attempts = 2
+  retry { strategy = "none" }
+  retention {
+    success = "1d"
+    failure = "7d"
+  }
+}
+` + extra
+		if err := os.WriteFile(filepath.Join(root, appFilename), []byte(app), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(root, "jobs"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "jobs", packageFilename), []byte(pkg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		lockPlan, err := PlanBuiltinProviderLocks(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "app.lock.scn"), lockPlan.After, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		res, err := Compile(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+
+	t.Run("valid retry.on_timeout and on_failure", func(t *testing.T) {
+		res := compile(t, `
+execution "run_durable" {
+  operation = operation.run
+  mode = "durable"
+  engine = var.tasks
+  revision = 1
+  timeout = "1m"
+  lease = "30s"
+  attempts = 3
+  retry {
+    strategy = "exponential"
+    initial = "1s"
+    factor = 2
+    maximum = "10s"
+    on_timeout = true
+  }
+  retention {
+    success = "1d"
+    failure = "7d"
+  }
+  on_failure { execution = execution.run_failed_durable }
+}
+`)
+		if !res.Valid() {
+			t.Fatalf("expected valid, got diagnostics: %#v", res.Diagnostics)
+		}
+	})
+
+	t.Run("rejects retry.on_timeout with strategy none", func(t *testing.T) {
+		res := compile(t, `
+execution "run_durable" {
+  operation = operation.run
+  mode = "durable"
+  engine = var.tasks
+  revision = 1
+  timeout = "1m"
+  lease = "30s"
+  attempts = 2
+  retry {
+    strategy = "none"
+    on_timeout = true
+  }
+  retention {
+    success = "1d"
+    failure = "7d"
+  }
+}
+`)
+		if !hasDiagnostic(res.Diagnostics, "SCN2208") {
+			t.Fatalf("expected SCN2208, got %#v", res.Diagnostics)
+		}
+	})
+
+	t.Run("rejects self-targeting on_failure", func(t *testing.T) {
+		res := compile(t, `
+execution "run_durable" {
+  operation = operation.run
+  mode = "durable"
+  engine = var.tasks
+  revision = 1
+  timeout = "1m"
+  lease = "30s"
+  attempts = 2
+  retry { strategy = "none" }
+  retention {
+    success = "1d"
+    failure = "7d"
+  }
+  on_failure { execution = execution.run_durable }
+}
+`)
+		if !hasDiagnostic(res.Diagnostics, "SCN2211") {
+			t.Fatalf("expected SCN2211, got %#v", res.Diagnostics)
+		}
+	})
+
+	t.Run("rejects mismatched on_failure input record", func(t *testing.T) {
+		res := compile(t, `
+operation "bad_failed" {
+  service = service.jobs
+  input = record.job_input
+  handler { method = "BadFailed" }
+  result "ok" { type = std.type.unit }
+}
+execution "bad_failed_durable" {
+  operation = operation.bad_failed
+  mode = "durable"
+  engine = var.tasks
+  revision = 1
+  timeout = "1m"
+  lease = "30s"
+  attempts = 1
+  retry { strategy = "none" }
+  retention {
+    success = "1d"
+    failure = "7d"
+  }
+}
+execution "run_durable" {
+  operation = operation.run
+  mode = "durable"
+  engine = var.tasks
+  revision = 1
+  timeout = "1m"
+  lease = "30s"
+  attempts = 2
+  retry { strategy = "none" }
+  retention {
+    success = "1d"
+    failure = "7d"
+  }
+  on_failure { execution = execution.bad_failed_durable }
+}
+`)
+		if !hasDiagnostic(res.Diagnostics, "SCN2211") {
+			t.Fatalf("expected SCN2211, got %#v", res.Diagnostics)
+		}
+	})
 }

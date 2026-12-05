@@ -449,6 +449,8 @@ func authoredAttributeType(revision, name string) (map[string]any, string) {
 			return primitive("duration")
 		case "factor", "jitter":
 			return primitive("number")
+		case "on_timeout":
+			return primitive("bool")
 		default:
 			return primitive("string")
 		}
@@ -462,6 +464,8 @@ func authoredAttributeType(revision, name string) (map[string]any, string) {
 			return primitive("string")
 		}
 		return primitive("duration")
+	case "scenery.execution.on-failure":
+		return resourceRef("execution")
 	case "scenery.source.schedule":
 		if name == "overlap" {
 			return map[string]any{"primitive": "string"}, "exact"

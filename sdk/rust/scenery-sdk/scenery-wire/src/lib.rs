@@ -19,6 +19,7 @@ pub const VERSION: u32 = 1;
 pub const MAX_METADATA: usize = 32 << 20;
 pub const READY_PATH: &str = "/worker/v1/ready";
 pub const INVOKE_PATH: &str = "/worker/v1/invoke";
+pub const CANCEL_PATH: &str = "/worker/v1/cancel";
 pub const CAPABILITY_PREFIX: &str = "/host/v1/";
 pub const CONTRACT_HEADER: &str = "x-worker-contract";
 pub const IMPLEMENTATION_HEADER: &str = "x-worker-implementation";
@@ -42,6 +43,22 @@ pub struct RawEvent {
 pub enum Delivery {
     NotSent,
     Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CancelCause {
+    Timeout,
+    Shutdown,
+    LeaseLost,
+    Cancel,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CancelRequest {
+    pub scope: String,
+    pub cause: CancelCause,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

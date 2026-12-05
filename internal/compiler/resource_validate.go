@@ -111,6 +111,9 @@ func validateExecution(resource Resource) []Diagnostic {
 		return []Diagnostic{resourceDiagnostic("SCN2200", "execution requires operation and mode", resource)}
 	}
 	if mode != "durable" {
+		if resource.Spec["on_failure"] != nil {
+			return []Diagnostic{resourceDiagnostic("SCN2211", "on_failure is only supported on durable executions", resource)}
+		}
 		return nil
 	}
 	var diagnostics []Diagnostic
@@ -209,15 +212,90 @@ func validateDurableExecutions(resources []Resource, byAddress map[string]Resour
 				diagnostics = append(diagnostics, resourceDiagnostic("SCN2209", "durable concurrency requires an input field key and positive limit", execution))
 			}
 		}
+		if onFailure, ok := execution.Spec["on_failure"].(map[string]any); ok {
+			diagnostics = append(diagnostics, validateDurableOnFailure(execution, operation, onFailure, byAddress)...)
+		}
 	}
 	return diagnostics
 }
 
+func validateDurableOnFailure(execution, operation Resource, onFailure map[string]any, byAddress map[string]Resource) []Diagnostic {
+	targetAddress := resolveResourceRef(execution, refString(onFailure["execution"]), "execution")
+	target, ok := byAddress[targetAddress]
+	if !ok || target.Kind != "scenery.execution" || stringValue(target.Spec["mode"]) != "durable" || target.Module != execution.Module {
+		return []Diagnostic{resourceDiagnostic("SCN2211", "on_failure must reference a durable execution in the same module", execution)}
+	}
+	if target.Address == execution.Address {
+		return []Diagnostic{resourceDiagnostic("SCN2211", "on_failure cannot target the same execution", execution)}
+	}
+	if target.Spec["on_failure"] != nil {
+		return []Diagnostic{resourceDiagnostic("SCN2211", "on_failure target execution cannot declare its own on_failure hook", execution)}
+	}
+	targetOp := byAddress[resolveResourceRef(target, refString(target.Spec["operation"]), "operation")]
+	if targetOp.Kind != "scenery.operation" {
+		return []Diagnostic{resourceDiagnostic("SCN2211", "on_failure target execution must reference a declared operation", execution)}
+	}
+	opService := resolveResourceRef(operation, refString(operation.Spec["service"]), "service")
+	targetService := resolveResourceRef(targetOp, refString(targetOp.Spec["service"]), "service")
+	if opService == "" || opService != targetService {
+		return []Diagnostic{resourceDiagnostic("SCN2211", "on_failure target execution must belong to the same service", execution)}
+	}
+	if !validDurableFailureRecord(byAddress, operation, targetOp) {
+		return []Diagnostic{resourceDiagnostic("SCN2211", "on_failure target operation input must be a closed record with fields job_id (string), task_name (string), attempt (int32), reason (string), error (string), and input matching the failed operation input", execution)}
+	}
+	return nil
+}
+
+func validDurableFailureRecord(resources map[string]Resource, failedOp, targetOp Resource) bool {
+	targetRecord := resources[resolveResourceRef(targetOp, typeExpression(targetOp.Spec["input"]), "")]
+	if targetRecord.Kind != "scenery.record" || targetRecord.Spec["open"] == true {
+		return false
+	}
+	if defaultString(stringValue(targetRecord.Spec["unknown_fields"]), "reject") != "reject" {
+		return false
+	}
+	fields := namedChildren(targetRecord.Spec, "field")
+	if len(fields) != 6 {
+		return false
+	}
+	byWire := make(map[string]map[string]any, len(fields))
+	for _, field := range fields {
+		wire := stringValue(field["name"])
+		if custom, ok := field["wire_name"].(string); ok {
+			wire = custom
+		}
+		byWire[wire] = field
+	}
+	expectedScalars := map[string]string{
+		"job_id":    "string",
+		"task_name": "string",
+		"attempt":   "int32",
+		"reason":    "string",
+		"error":     "string",
+	}
+	for name, wantType := range expectedScalars {
+		field := byWire[name]
+		if field == nil || strings.TrimSpace(typeExpression(field["type"])) != wantType {
+			return false
+		}
+	}
+	inputField := byWire["input"]
+	if inputField == nil {
+		return false
+	}
+	return matchingEventWireType(resources, failedOp, typeExpression(failedOp.Spec["input"]), targetRecord, typeExpression(inputField["type"]), map[[2]string]bool{})
+}
+
 func validDurableRetry(retry map[string]any) bool {
+	if raw, present := retry["on_timeout"]; present {
+		if _, ok := raw.(bool); !ok {
+			return false
+		}
+	}
 	strategy := stringValue(retry["strategy"])
 	switch strategy {
 	case "none":
-		return retry["initial"] == nil && retry["maximum"] == nil && retry["factor"] == nil && retry["jitter"] == nil
+		return retry["initial"] == nil && retry["maximum"] == nil && retry["factor"] == nil && retry["jitter"] == nil && retry["on_timeout"] != true
 	case "exponential":
 		initial, initialErr := scenery.ParseDuration(stringValue(retry["initial"]))
 		maximum, maximumErr := scenery.ParseDuration(stringValue(retry["maximum"]))

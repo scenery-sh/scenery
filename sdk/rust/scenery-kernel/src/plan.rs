@@ -177,6 +177,14 @@ pub(crate) struct Durable {
     pub dedupe: Vec<Key>,
     #[serde(deserialize_with = "nullable")]
     pub concurrency: Vec<Key>,
+    #[serde(default)]
+    pub on_failure: Option<String>,
+}
+
+impl Durable {
+    pub(crate) fn on_failure_address(&self) -> Option<&str> {
+        self.on_failure.as_deref().filter(|value| !value.is_empty())
+    }
 }
 
 #[derive(Deserialize)]
@@ -194,6 +202,8 @@ pub(crate) struct Registration {
     pub retry_max: i64,
     pub retry_backoff: f32,
     pub retry_jitter: f32,
+    #[serde(default)]
+    pub retry_on_timeout: bool,
     pub success_retention: i64,
     pub failure_retention: i64,
     pub max_concurrency: i32,
@@ -506,6 +516,7 @@ impl Bundle {
             assistant.verify(&self.host.mcp_servers)?;
         }
         crate::events::verify_events(&self.host.events, &self.host.workers)?;
+        crate::durable_lifecycle::verify_durable(&self.host.workers)?;
 
         let mut names = std::collections::BTreeSet::new();
         for program in &self.programs {

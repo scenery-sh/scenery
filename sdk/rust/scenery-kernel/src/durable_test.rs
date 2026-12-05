@@ -246,6 +246,7 @@ fn effective_timeout_and_lease_normalize_zero_and_clamp_lease_to_timeout() {
         retry_max: 2_000_000_000,
         retry_backoff: 2.0,
         retry_jitter: 0.0,
+        retry_on_timeout: false,
         success_retention: 0,
         failure_retention: 0,
         max_concurrency: 1,
@@ -304,6 +305,7 @@ async fn durable_heartbeats_survive_transient_db_failures_and_cancel_only_when_l
             "ok"
         },
         std::future::pending::<()>(),
+        |_| {},
         Duration::from_millis(15),
         Duration::from_millis(200),
         now + Duration::from_millis(200),
@@ -330,11 +332,21 @@ async fn durable_heartbeats_survive_transient_db_failures_and_cancel_only_when_l
     }
     assert!(attempts.load(Ordering::SeqCst) >= 3);
 
-    // 2. Confirmed lease loss (0 rows affected) cancels immediately.
+    // 2. Confirmed lease loss (0 rows affected) cancels immediately with LeaseLost.
     let now = Instant::now();
+    let cancel_token = CancellationToken::new();
+    let seen_cause = Arc::new(std::sync::Mutex::new(None));
+    let cancel_for_cb = cancel_token.clone();
+    let cause_for_cb = seen_cause.clone();
     let lost = run_with_lease_heartbeats(
+        async move {
+            cancel_token.cancelled().await;
+        },
         std::future::pending::<()>(),
-        std::future::pending::<()>(),
+        move |cause| {
+            *cause_for_cb.lock().unwrap() = Some(cause);
+            cancel_for_cb.cancel();
+        },
         Duration::from_millis(15),
         Duration::from_secs(5),
         now + Duration::from_secs(5),
@@ -343,12 +355,23 @@ async fn durable_heartbeats_survive_transient_db_failures_and_cancel_only_when_l
     )
     .await;
     assert!(matches!(lost, LeaseRunOutcome::LeaseLost));
+    assert_eq!(*seen_cause.lock().unwrap(), Some(CancelCause::LeaseLost));
 
-    // 3. Unrecovered DB failures cancel when the last confirmed lease_deadline elapses.
+    // 3. Unrecovered DB failures cancel with LeaseLost when the last confirmed lease_deadline elapses.
     let now = Instant::now();
+    let cancel_token = CancellationToken::new();
+    let seen_cause = Arc::new(std::sync::Mutex::new(None));
+    let cancel_for_cb = cancel_token.clone();
+    let cause_for_cb = seen_cause.clone();
     let expired = run_with_lease_heartbeats(
+        async move {
+            cancel_token.cancelled().await;
+        },
         std::future::pending::<()>(),
-        std::future::pending::<()>(),
+        move |cause| {
+            *cause_for_cb.lock().unwrap() = Some(cause);
+            cancel_for_cb.cancel();
+        },
         Duration::from_millis(15),
         Duration::from_millis(60),
         now + Duration::from_millis(60),
@@ -357,6 +380,59 @@ async fn durable_heartbeats_survive_transient_db_failures_and_cancel_only_when_l
     )
     .await;
     assert!(matches!(expired, LeaseRunOutcome::LeaseLost));
+    assert_eq!(*seen_cause.lock().unwrap(), Some(CancelCause::LeaseLost));
+
+    // 4. Timeout deadline cancels with Timeout (not LeaseLost) and returns TimedOut.
+    let now = Instant::now();
+    let cancel_token = CancellationToken::new();
+    let seen_cause = Arc::new(std::sync::Mutex::new(None));
+    let cancel_for_cb = cancel_token.clone();
+    let cause_for_cb = seen_cause.clone();
+    let timed_out = run_with_lease_heartbeats(
+        async move {
+            cancel_token.cancelled().await;
+        },
+        std::future::pending::<()>(),
+        move |cause| {
+            *cause_for_cb.lock().unwrap() = Some(cause);
+            cancel_for_cb.cancel();
+        },
+        Duration::from_secs(5),
+        Duration::from_millis(50),
+        now + Duration::from_millis(50),
+        now + Duration::from_millis(50),
+        |_| async { LeaseAttempt::Confirmed(()) },
+    )
+    .await;
+    assert!(matches!(timed_out, LeaseRunOutcome::TimedOut(_)));
+    assert_eq!(*seen_cause.lock().unwrap(), Some(CancelCause::Timeout));
+
+    // 5. Graceful drain cancels with Shutdown and returns Drained.
+    let now = Instant::now();
+    let cancel_token = CancellationToken::new();
+    let seen_cause = Arc::new(std::sync::Mutex::new(None));
+    let cancel_for_cb = cancel_token.clone();
+    let cause_for_cb = seen_cause.clone();
+    let drained = run_with_lease_heartbeats(
+        async move {
+            cancel_token.cancelled().await;
+        },
+        async {
+            sleep(Duration::from_millis(20)).await;
+        },
+        move |cause| {
+            *cause_for_cb.lock().unwrap() = Some(cause);
+            cancel_for_cb.cancel();
+        },
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+        now + Duration::from_secs(5),
+        now + Duration::from_secs(10),
+        |_| async { LeaseAttempt::Confirmed(()) },
+    )
+    .await;
+    assert!(matches!(drained, LeaseRunOutcome::Drained(_)));
+    assert_eq!(*seen_cause.lock().unwrap(), Some(CancelCause::Shutdown));
 }
 
 #[tokio::test]
@@ -445,4 +521,73 @@ async fn durable_completion_write_retries_until_lease_deadline_and_stops_on_loss
     assert!(!ran);
     assert_eq!(zero_calls.load(Ordering::SeqCst), 0);
     Ok(())
+}
+
+#[test]
+fn verify_durable_validates_on_failure_targets() {
+    let make_plan = |addr: &str, on_failure: Option<&str>| -> Durable {
+        serde_json::from_value(json!({
+            "Operation": "orders/operation/ship",
+            "Registration": {
+                "Address": addr, "EngineAddress": "orders/engine/main",
+                "ExternalName": addr, "Service": "orders", "Revision": 1,
+                "DefaultTimeout": 60_000_000_000_u64, "DefaultLease": 30_000_000_000_u64,
+                "MaxAttempts": 3, "RetryInitial": 1_000_000_000, "RetryMax": 2_000_000_000,
+                "RetryBackoff": 2.0, "RetryJitter": 0.0, "SuccessRetention": 0, "FailureRetention": 0,
+                "MaxConcurrency": 1, "DeduplicationRetention": 0, "DeduplicationConflict": "return_existing"
+            },
+            "Dedupe": [], "Concurrency": [],
+            "OnFailure": on_failure,
+        }))
+        .unwrap()
+    };
+    let make_service = |plans: Vec<(&str, Option<&str>)>| -> Service {
+        let mut service: Service = serde_json::from_value(json!({
+            "Address": "orders/service/orders", "Module": "orders", "Name": "orders",
+            "Process": "worker-orders", "Runtime": "go",
+            "Operations": {}, "Clients": {}, "Bindings": [], "Durable": {},
+            "Schedules": [], "Stores": {},
+        }))
+        .unwrap();
+        for (addr, hook) in plans {
+            service
+                .durable
+                .insert(addr.to_owned(), make_plan(addr, hook));
+        }
+        service
+    };
+
+    // Valid target without chained hook succeeds.
+    assert!(
+        crate::durable_lifecycle::verify_durable(&[make_service(vec![
+            ("orders/execution/work", Some("orders/execution/failed")),
+            ("orders/execution/failed", None),
+        ])])
+        .is_ok()
+    );
+    // Self-target fails.
+    assert!(
+        crate::durable_lifecycle::verify_durable(&[make_service(vec![(
+            "orders/execution/work",
+            Some("orders/execution/work")
+        )])])
+        .is_err()
+    );
+    // Missing target fails.
+    assert!(
+        crate::durable_lifecycle::verify_durable(&[make_service(vec![(
+            "orders/execution/work",
+            Some("orders/execution/missing")
+        )])])
+        .is_err()
+    );
+    // Chained on_failure fails.
+    assert!(
+        crate::durable_lifecycle::verify_durable(&[make_service(vec![
+            ("orders/execution/a", Some("orders/execution/b")),
+            ("orders/execution/b", Some("orders/execution/c")),
+            ("orders/execution/c", None),
+        ])])
+        .is_err()
+    );
 }

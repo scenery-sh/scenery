@@ -11,6 +11,7 @@ const (
 	Version              = 1
 	ReadyPath            = "/worker/v1/ready"
 	InvokePath           = "/worker/v1/invoke"
+	CancelPath           = "/worker/v1/cancel"
 	CapabilityPrefix     = "/host/v1/"
 	ContractHeader       = "X-Worker-Contract"
 	ImplementationHeader = "X-Worker-Implementation"
@@ -49,6 +50,12 @@ type Invocation struct {
 	Mode      string            `json:"mode"`
 	Context   InvocationContext `json:"context"`
 	Input     json.RawMessage   `json:"input"`
+}
+
+// CancelRequest asks a worker to cancel an active invocation with a typed cause.
+type CancelRequest struct {
+	Scope string `json:"scope"`
+	Cause string `json:"cause"`
 }
 
 const (

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"scenery.sh/internal/contract"
 )
 
 func TestWorkerHandlerAttestsBeforeDispatch(t *testing.T) {
@@ -139,5 +141,83 @@ func TestWorkerHandlerLogsUnexpectedErrorAndPanicWithoutLeakingToWire(t *testing
 	}
 	if strings.Contains(panicLog, "panic-pass-secret") {
 		t.Fatalf("panic log leaked password:\n%s", panicLog)
+	}
+}
+
+func TestWorkerHandlerDeliversTypedCancelCause(t *testing.T) {
+	t.Parallel()
+
+	identity := Identity{ABI: Version, Service: "solar/service/api", ContractRevision: "contract", ImplementationRevision: "implementation"}
+	launch := Launch{Token: "private-test-token", Identity: identity}
+
+	for _, want := range []contract.CancelReason{
+		contract.CancelShutdown,
+		contract.CancelLeaseLost,
+		contract.CancelTimeout,
+		contract.CancelExplicit,
+	} {
+		started := make(chan struct{})
+		observed := make(chan contract.CancelReason, 1)
+		handler := launch.Handler(func(ctx context.Context, _ Invocation) (Result, error) {
+			close(started)
+			<-ctx.Done()
+			observed <- contract.CancelCause(ctx)
+			return Result{}, context.Cause(ctx)
+		})
+
+		scope := "scope-" + string(want)
+		invData, err := json.Marshal(Invocation{
+			Service:   identity.Service,
+			Operation: "solar/operation/simulate",
+			Mode:      "durable",
+			Context:   InvocationContext{ContractRevision: identity.ContractRevision, InvocationID: "inv-" + string(want), Scope: scope},
+			Input:     json.RawMessage(`{}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, InvokePath, bytes.NewReader(invData))
+			req.Header.Set("Authorization", "Bearer "+launch.Token)
+			handler.ServeHTTP(httptest.NewRecorder(), req)
+		}()
+
+		<-started
+		cancelData, err := json.Marshal(CancelRequest{Scope: scope, Cause: string(want)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cancelReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, CancelPath, bytes.NewReader(cancelData))
+		cancelReq.Header.Set("Authorization", "Bearer "+launch.Token)
+		cancelRec := httptest.NewRecorder()
+		handler.ServeHTTP(cancelRec, cancelReq)
+		if cancelRec.Code != http.StatusNoContent {
+			t.Fatalf("cancel(%s) status = %d, want 204", want, cancelRec.Code)
+		}
+
+		if got := <-observed; got != want {
+			t.Fatalf("observed cancel cause = %q, want %q", got, want)
+		}
+		<-done
+
+		// Canceling an already-completed scope is idempotent (204).
+		againReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, CancelPath, bytes.NewReader(cancelData))
+		againReq.Header.Set("Authorization", "Bearer "+launch.Token)
+		againRec := httptest.NewRecorder()
+		handler.ServeHTTP(againRec, againReq)
+		if againRec.Code != http.StatusNoContent {
+			t.Fatalf("repeat cancel status = %d, want 204", againRec.Code)
+		}
+	}
+
+	// Unknown cancel cause returns 400.
+	badReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, CancelPath, strings.NewReader(`{"scope":"s","cause":"bogus"}`))
+	badReq.Header.Set("Authorization", "Bearer "+launch.Token)
+	badRec := httptest.NewRecorder()
+	launch.Handler(func(context.Context, Invocation) (Result, error) { return Result{}, nil }).ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid cancel cause status = %d, want 400", badRec.Code)
 	}
 }

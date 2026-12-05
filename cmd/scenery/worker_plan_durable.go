@@ -17,10 +17,13 @@ func (p workerPlanProjection) durable(service workerplan.WorkerServicePlan, exec
 	retention, _ := spec["retention"].(map[string]any)
 	concurrency, _ := spec["concurrency"].(map[string]any)
 	dedupe, _ := spec["deduplication"].(map[string]any)
+	onFailure, _ := spec["on_failure"].(map[string]any)
 	factor, _ := strconv.ParseFloat(cp.StringValue(retry["factor"]), 64)
 	jitter, _ := strconv.ParseFloat(cp.StringValue(retry["jitter"]), 64)
+	retryOnTimeout, _ := retry["on_timeout"].(bool)
 	plan := workerplan.WorkerDurablePlan{
 		Operation: operation.Address,
+		OnFailure: workerReference(execution, onFailure["execution"], "execution"),
 		Registration: workerplan.ContractDurableRegistration{
 			// Like the native runtime, an unnamed durable execution is its own task:
 			// executions sharing one empty name would lease each other's jobs.
@@ -29,6 +32,7 @@ func (p workerPlanProjection) durable(service workerplan.WorkerServicePlan, exec
 			DefaultTimeout: time.Duration(workerDuration(spec["timeout"])), DefaultLease: time.Duration(workerDuration(spec["lease"])),
 			MaxAttempts: int(workerInt(spec["attempts"])), RetryInitial: time.Duration(workerDuration(retry["initial"])),
 			RetryMax: time.Duration(workerDuration(retry["maximum"])), RetryBackoff: factor, RetryJitter: jitter,
+			RetryOnTimeout:   retryOnTimeout,
 			SuccessRetention: time.Duration(workerDuration(retention["success"])), FailureRetention: time.Duration(workerDuration(retention["failure"])),
 			MaxConcurrency: int(workerInt(concurrency["limit"])), DeduplicationRetention: time.Duration(workerDuration(dedupe["retention"])),
 			DeduplicationConflict: cp.StringValue(dedupe["conflict"]),

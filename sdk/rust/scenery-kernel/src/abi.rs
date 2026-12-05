@@ -7,8 +7,9 @@ use http_body_util::BodyExt;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::{Method, StatusCode};
 use scenery_wire::{
-    CONTRACT_HEADER, Delivery, EVENTS_MEDIA_TYPE, IMPLEMENTATION_HEADER, INVOKE_PATH, Invocation,
-    InvocationOutcome, MAX_METADATA, STREAM_MEDIA_TYPE, STREAM_SIZE_HEADER,
+    CANCEL_PATH, CONTRACT_HEADER, CancelCause, CancelRequest, Delivery, EVENTS_MEDIA_TYPE,
+    IMPLEMENTATION_HEADER, INVOKE_PATH, Invocation, InvocationOutcome, MAX_METADATA,
+    STREAM_MEDIA_TYPE, STREAM_SIZE_HEADER,
 };
 use serde_json::Value;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
@@ -43,6 +44,20 @@ impl Outcome {
 }
 
 impl Worker {
+    pub(crate) async fn cancel(&self, scope: &str, cause: CancelCause) {
+        let Ok(data) = serde_json::to_vec(&CancelRequest {
+            scope: scope.to_owned(),
+            cause,
+        }) else {
+            return;
+        };
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            self.client.exchange(Method::POST, CANCEL_PATH, data),
+        )
+        .await;
+    }
+
     pub(crate) async fn invoke(
         &self,
         invitation: Invocation,

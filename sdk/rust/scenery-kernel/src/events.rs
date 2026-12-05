@@ -73,11 +73,11 @@ impl TxPool {
 }
 
 impl TxClient {
-    fn client_mut(&mut self) -> &mut Client {
+    pub(crate) fn client_mut(&mut self) -> &mut Client {
         self.client.as_mut().expect("active transaction client")
     }
 
-    fn release(mut self) {
+    pub(crate) fn release(mut self) {
         if let Some(client) = self.client.take()
             && !client.is_closed()
         {

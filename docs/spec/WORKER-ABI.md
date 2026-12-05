@@ -32,6 +32,10 @@ its cookie paths and callback URLs.
   `contract_revision`, and `implementation_revision`. It succeeds after the
   service constructor and startup have completed. The Host checks the response
   against the launch descriptor before publishing the worker in a generation.
+- `POST /worker/v1/cancel` delivers a typed cancellation reason
+  (`{"scope":"...","cause":"timeout"|"shutdown"|"lease_lost"|"cancel"}`) to an
+  active invocation before the Host resets its HTTP/2 stream, returning `204`
+  idempotently whether the scope is still running or already completed.
 - `POST /worker/v1/invoke` receives the following JSON envelope.
 
 ```json
