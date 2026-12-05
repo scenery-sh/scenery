@@ -263,7 +263,7 @@ pub(crate) async fn refresh(browser: &Browser<'_>, db: &mut Client) -> AuthResul
         CASE WHEN previous_token_expires_at>now() THEN previous_token_hash ELSE '' END,
         GREATEST(0, FLOOR(EXTRACT(EPOCH FROM expires_at-now())))::bigint,
         COALESCE(source_session_id::text,''),
-        (operator_mode_until IS NOT NULL AND operator_mode_until>now())
+        (operator_mode_until IS NOT NULL)
         FROM scenery.scenery_auth_refresh_sessions WHERE id=$1::text::uuid FOR UPDATE",
             &[&id],
         )
@@ -274,12 +274,14 @@ pub(crate) async fn refresh(browser: &Browser<'_>, db: &mut Client) -> AuthResul
         return Err(unauthorized("refresh session is expired"));
     }
     let actor: String = session.get(2);
-    let operator_active: bool = session.get(10);
-    if operator_active || !actor.is_empty() {
-        // Never rotate an operator/impersonation session cookie or mint its
-        // bearer token for a CORS-only origin (e.g. a same-site sister
-        // subdomain listed in SCENERY_CORS_ALLOW_ORIGINS).
-        browser.require_same_origin()?;
+    let source_session_id: String = session.get(9);
+    let has_operator_window: bool = session.get(10);
+    // Standard cookie refresh (/auth/refresh) is strictly limited to
+    // unprivileged browser sessions. Elevated operator and impersonation
+    // sessions are tab-isolated and refresh exclusively through
+    // POST /auth/operator/refresh.
+    if has_operator_window || !actor.is_empty() || !source_session_id.is_empty() {
+        return Err(unauthorized("refresh session is invalid"));
     }
     let hash = token_hash(raw);
     let matching = [session.get::<_, String>(6), session.get(7)]
@@ -295,50 +297,15 @@ pub(crate) async fn refresh(browser: &Browser<'_>, db: &mut Client) -> AuthResul
         user: session.get(0),
         tenant: session.get(1),
         session: id.into(),
-        actor,
-        impersonation_id: session.get(3),
         ..Claims::default()
     };
-    let source_session_id: String = session.get(9);
-    if claims.actor.is_empty() {
-        claims.tenant = active_tenant(&tx, &claims.user, &claims.tenant).await?;
-    } else {
-        let actor = user(&tx, &claims.actor).await?;
-        let target = user(&tx, &claims.user).await?;
-        let source_live: bool = if source_session_id.is_empty() {
-            false
-        } else {
-            tx.query_one(
-                "SELECT EXISTS (
-                    SELECT 1 FROM scenery.scenery_auth_refresh_sessions
-                    WHERE id=$1::text::uuid AND user_id=$2::text::uuid AND actor_user_id IS NULL
-                      AND revoked_at IS NULL AND expires_at>now()
-                      AND operator_mode_until IS NOT NULL AND operator_mode_until>now()
-                )",
-                &[&source_session_id, &claims.actor],
-            )
-            .await
-            .map_err(Fault::internal)?
-            .get(0)
-        };
-        if actor.get::<_, bool>("disabled")
-            || !actor.get::<_, bool>("verified")
-            || !actor.get::<_, bool>("is_superadmin")
-            || target.get::<_, bool>("is_superadmin")
-            || !operator_active
-            || !source_live
-        {
-            revoke(&tx, id, "operator_mode_expired").await?;
-            tx.commit().await.map_err(Fault::internal)?;
-            return Err(unauthorized("operator session is no longer active"));
-        }
-    }
+    claims.tenant = active_tenant(&tx, &claims.user, &claims.tenant).await?;
     let next = format!("{id}.{}", random::<32>()?);
     tx.execute("UPDATE scenery.scenery_auth_refresh_sessions SET previous_token_hash=token_hash,
         previous_token_expires_at=now()+interval '30 seconds', token_hash=$2, active_tenant_id=$3::text::uuid,
         rotated_at=now(), updated_at=now() WHERE id=$1::text::uuid", &[&id,&token_hash(&next),&claims.tenant])
         .await.map_err(Fault::internal)?;
-    let data = bootstrap(browser, &tx, &claims, session.get(4)).await?;
+    let data = bootstrap(browser, &tx, &claims, "").await?;
     audit(&tx, browser, "refresh", &claims, &json!({})).await?;
     tx.commit().await.map_err(Fault::internal)?;
     let mut reply = ok(&data);
@@ -350,8 +317,9 @@ pub(crate) async fn logout(browser: &Browser<'_>, db: &Client) -> AuthResult<Rep
     let raw = browser.refresh_token();
     if let Some(id) = session_id(raw) {
         let changed = db.execute("UPDATE scenery.scenery_auth_refresh_sessions SET revoked_at=now(),revoked_reason='logout',updated_at=now()
-            WHERE id=$1::text::uuid AND revoked_at IS NULL AND (token_hash=$2 OR
-                 (previous_token_hash=$2 AND previous_token_expires_at>now()))", &[&id,&token_hash(raw)])
+            WHERE id=$1::text::uuid AND revoked_at IS NULL
+              AND actor_user_id IS NULL AND operator_mode_until IS NULL AND source_session_id IS NULL
+              AND (token_hash=$2 OR (previous_token_hash=$2 AND previous_token_expires_at>now()))", &[&id,&token_hash(raw)])
             .await.map_err(Fault::internal)?;
         if changed > 0 {
             revoke_derived_sessions(db, id, "logout").await?;
@@ -362,27 +330,72 @@ pub(crate) async fn logout(browser: &Browser<'_>, db: &Client) -> AuthResult<Rep
     Ok(reply)
 }
 
-pub(crate) fn verify_refresh_cookie_for_session(
-    browser: &Browser<'_>,
+pub(crate) fn verify_refresh_secret_for_session(
+    raw: &str,
     expected_session_id: &str,
     token_hash_stored: &str,
     prev_hash_stored: &str,
 ) -> AuthResult<()> {
-    let raw = browser.refresh_token();
     let Some(id) = session_id(raw) else {
-        return Err(unauthorized("refresh session cookie is required"));
+        return Err(unauthorized("refresh credential is required"));
     };
     if id != expected_session_id {
-        return Err(unauthorized("refresh session cookie does not match"));
+        return Err(unauthorized("refresh credential does not match"));
     }
     let hash = token_hash(raw);
     let matching = [token_hash_stored, prev_hash_stored].iter().any(|expected| {
         !expected.is_empty() && bool::from(expected.as_bytes().ct_eq(hash.as_bytes()))
     });
     if !matching {
-        return Err(unauthorized("refresh session cookie is invalid"));
+        return Err(unauthorized("refresh credential is invalid"));
     }
     Ok(())
+}
+
+pub(crate) fn verify_refresh_cookie_for_session(
+    browser: &Browser<'_>,
+    expected_session_id: &str,
+    token_hash_stored: &str,
+    prev_hash_stored: &str,
+) -> AuthResult<()> {
+    verify_refresh_secret_for_session(
+        browser.refresh_token(),
+        expected_session_id,
+        token_hash_stored,
+        prev_hash_stored,
+    )
+}
+
+pub(crate) async fn verify_root_cookie_session(
+    browser: &Browser<'_>,
+    db: &impl GenericClient,
+    root_session_id: &str,
+    expected_user: &str,
+) -> AuthResult<u64> {
+    if root_session_id.is_empty() {
+        return Err(unauthorized("refresh session cookie is required"));
+    }
+    let root = db
+        .query_opt(
+            "SELECT token_hash,
+                    CASE WHEN previous_token_expires_at>now() THEN previous_token_hash ELSE '' END,
+                    GREATEST(1, FLOOR(EXTRACT(EPOCH FROM expires_at-now())))::bigint
+             FROM scenery.scenery_auth_refresh_sessions
+             WHERE id=$1::text::uuid AND user_id=$2::text::uuid
+               AND actor_user_id IS NULL AND operator_mode_until IS NULL
+               AND revoked_at IS NULL AND expires_at>now()",
+            &[&root_session_id, &expected_user],
+        )
+        .await
+        .map_err(Fault::internal)?
+        .ok_or_else(|| unauthorized("refresh session is invalid"))?;
+    verify_refresh_cookie_for_session(
+        browser,
+        root_session_id,
+        root.get::<_, &str>(0),
+        root.get::<_, &str>(1),
+    )?;
+    Ok((root.get::<_, i64>(2) as u64).min(SESSION_TTL).max(1))
 }
 
 pub(crate) async fn start_operator_mode(
@@ -394,11 +407,15 @@ pub(crate) async fn start_operator_mode(
     if !claims.actor.is_empty() {
         return Err(denied("cannot start operator mode while impersonating"));
     }
+    if claims.operator_mode {
+        return Err(precondition("operator mode is already active"));
+    }
     let reason = text(input, "reason");
     if reason.len() > 500 || reason.contains(char::is_control) {
         return Err(invalid("reason must be at most 500 printable bytes"));
     }
     let redirect_path = safe_redirect(text(input, "redirect_path"));
+    let client_challenge = text(input, "client_challenge");
     let account = user(db, &claims.user).await?;
     if account.get::<_, bool>("disabled")
         || !account.get::<_, bool>("verified")
@@ -406,6 +423,10 @@ pub(crate) async fn start_operator_mode(
     {
         return Err(denied("superadmin permission is required"));
     }
+    // Bind elevation to the caller's live unprivileged browser session cookie
+    // without overwriting or revoking it, so other tabs stay unprivileged.
+    let remaining_ttl =
+        verify_root_cookie_session(browser, db, &claims.session, &claims.user).await?;
     let google_enabled = browser
         .host
         .bundle
@@ -419,6 +440,7 @@ pub(crate) async fn start_operator_mode(
             claims,
             reason,
             redirect_path,
+            client_challenge,
         )
         .await;
     }
@@ -428,35 +450,12 @@ pub(crate) async fn start_operator_mode(
         ));
     }
     let tx = db.transaction().await.map_err(Fault::internal)?;
-    let current = tx
-        .query_opt(
-            "SELECT token_hash,
-                    CASE WHEN previous_token_expires_at>now() THEN previous_token_hash ELSE '' END,
-                    GREATEST(1, FLOOR(EXTRACT(EPOCH FROM expires_at-now())))::bigint
-             FROM scenery.scenery_auth_refresh_sessions
-             WHERE id=$1::text::uuid AND user_id=$2::text::uuid AND actor_user_id IS NULL
-               AND revoked_at IS NULL AND expires_at>now()
-             FOR UPDATE",
-            &[&claims.session, &claims.user],
-        )
-        .await
-        .map_err(Fault::internal)?
-        .ok_or_else(|| unauthorized("refresh session is invalid"))?;
-    verify_refresh_cookie_for_session(
-        browser,
-        &claims.session,
-        current.get::<_, &str>(0),
-        current.get::<_, &str>(1),
-    )?;
-    let remaining_ttl = (current.get::<_, i64>(2) as u64).min(SESSION_TTL).max(1);
-    revoke(&tx, &claims.session, "operator_mode_started").await?;
-    revoke_derived_sessions(&tx, &claims.session, "operator_mode_started").await?;
+    let operator_ttl = OPERATOR_MODE_TTL.min(remaining_ttl);
     let mut next = Claims {
         user: claims.user.clone(),
         tenant: claims.tenant.clone(),
         ..Claims::default()
     };
-    let operator_ttl = OPERATOR_MODE_TTL.min(remaining_ttl);
     let (mut data, raw) = create_session_record(
         browser,
         &tx,
@@ -464,8 +463,8 @@ pub(crate) async fn start_operator_mode(
         "",
         OperatorExpiry::SecondsFromNow(operator_ttl),
         reason,
-        "",
-        remaining_ttl,
+        &claims.session,
+        operator_ttl,
     )
     .await?;
     audit(
@@ -473,30 +472,262 @@ pub(crate) async fn start_operator_mode(
         browser,
         "operator_mode_enabled",
         &next,
-        &json!({"reason": reason, "method": "development"}),
+        &json!({"reason": reason, "method": "development", "source_session_id": claims.session}),
     )
     .await?;
     tx.commit().await.map_err(Fault::internal)?;
     data["mode"] = json!("active");
-    let mut reply = ok(&data);
-    browser.set_cookie(&mut reply, &raw, remaining_ttl);
-    Ok(reply)
+    data["operator_refresh_token"] = json!(raw);
+    Ok(ok(&data))
+}
+
+pub(crate) async fn exchange_operator_mode(
+    browser: &Browser<'_>,
+    db: &mut Client,
+    claims: &Claims,
+    input: &Value,
+) -> AuthResult<Reply> {
+    if !claims.actor.is_empty() || claims.operator_mode {
+        return Err(precondition("must exchange from a standard session"));
+    }
+    let code = text(input, "code");
+    let code_verifier = text(input, "code_verifier");
+    if code.is_empty()
+        || !(43..=128).contains(&code_verifier.len())
+        || !code_verifier
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~'))
+    {
+        return Err(invalid("code and valid PKCE code_verifier are required"));
+    }
+    let account = user(db, &claims.user).await?;
+    if account.get::<_, bool>("disabled")
+        || !account.get::<_, bool>("verified")
+        || !account.get::<_, bool>("is_superadmin")
+    {
+        return Err(denied("superadmin permission is required"));
+    }
+    let tx = db.transaction().await.map_err(Fault::internal)?;
+    let remaining_ttl =
+        verify_root_cookie_session(browser, &tx, &claims.session, &claims.user).await?;
+    let consumed = tx
+        .query_opt(
+            "UPDATE scenery.scenery_auth_one_time_tokens SET consumed_at=now()
+             WHERE token_hash=$1 AND purpose='operator_exchange'
+               AND user_id=$2::text::uuid AND consumed_at IS NULL AND expires_at>now()
+             RETURNING metadata",
+            &[&token_hash(code), &claims.user],
+        )
+        .await
+        .map_err(Fault::internal)?
+        .ok_or_else(|| unauthorized("operator exchange code is invalid or expired"))?;
+    let metadata: Value =
+        serde_json::from_slice(consumed.get::<_, &[u8]>(0)).map_err(Fault::internal)?;
+    let expected_source = text(&metadata, "source_session_id");
+    let expected_challenge = text(&metadata, "client_challenge");
+    let reason = text(&metadata, "reason");
+    let preferred_tenant = text(&metadata, "tenant_id");
+    if expected_source.is_empty()
+        || expected_source != claims.session
+        || expected_challenge.is_empty()
+        || !bool::from(
+            expected_challenge
+                .as_bytes()
+                .ct_eq(token_hash(code_verifier).as_bytes()),
+        )
+    {
+        tx.commit().await.map_err(Fault::internal)?;
+        return Err(denied("operator exchange verification failed"));
+    }
+    let tenant = active_tenant(&tx, &claims.user, &preferred_tenant).await?;
+    let operator_ttl = OPERATOR_MODE_TTL.min(remaining_ttl);
+    let mut next = Claims {
+        user: claims.user.clone(),
+        tenant,
+        ..Claims::default()
+    };
+    let (mut data, raw) = create_session_record(
+        browser,
+        &tx,
+        &mut next,
+        "",
+        OperatorExpiry::SecondsFromNow(operator_ttl),
+        reason,
+        &claims.session,
+        operator_ttl,
+    )
+    .await?;
+    audit(
+        &tx,
+        browser,
+        "operator_mode_enabled",
+        &next,
+        &json!({"reason": reason, "method": "google_step_up", "source_session_id": claims.session}),
+    )
+    .await?;
+    tx.commit().await.map_err(Fault::internal)?;
+    data["mode"] = json!("active");
+    data["operator_refresh_token"] = json!(raw);
+    Ok(ok(&data))
+}
+
+pub(crate) async fn refresh_operator_mode(
+    browser: &Browser<'_>,
+    db: &mut Client,
+    input: &Value,
+) -> AuthResult<Reply> {
+    let raw = text(input, "operator_refresh_token");
+    let id = session_id(raw).ok_or_else(|| unauthorized("operator refresh token is invalid"))?;
+    let tx = db.transaction().await.map_err(Fault::internal)?;
+    let session = tx
+        .query_opt(
+            "SELECT user_id::text, COALESCE(active_tenant_id::text,''),
+        COALESCE(actor_user_id::text,''), COALESCE(impersonation_id::text,''), impersonation_reason,
+        (revoked_at IS NULL AND expires_at>now()), token_hash,
+        CASE WHEN previous_token_expires_at>now() THEN previous_token_hash ELSE '' END,
+        COALESCE(source_session_id::text,''),
+        (operator_mode_until IS NOT NULL AND operator_mode_until>now()),
+        CASE WHEN previous_token_expires_at IS NOT NULL AND previous_token_expires_at<=now()
+             THEN previous_token_hash ELSE '' END
+        FROM scenery.scenery_auth_refresh_sessions WHERE id=$1::text::uuid FOR UPDATE",
+            &[&id],
+        )
+        .await
+        .map_err(Fault::internal)?
+        .ok_or_else(|| unauthorized("operator session is invalid"))?;
+    let operator_active: bool = session.get(9);
+    let source_session_id: String = session.get(8);
+    if !session.get::<_, bool>(5) || !operator_active || source_session_id.is_empty() {
+        return Err(unauthorized("operator session is expired"));
+    }
+    let mut claims = Claims {
+        user: session.get(0),
+        tenant: session.get(1),
+        session: id.into(),
+        actor: session.get(2),
+        impersonation_id: session.get(3),
+        ..Claims::default()
+    };
+    let (root_session_id, operator_user, parent_live) = if claims.actor.is_empty() {
+        (source_session_id.clone(), claims.user.clone(), true)
+    } else {
+        let parent = tx
+            .query_opt(
+                "SELECT COALESCE(source_session_id::text,''),
+                        (revoked_at IS NULL AND expires_at>now()
+                         AND operator_mode_until IS NOT NULL AND operator_mode_until>now())
+                 FROM scenery.scenery_auth_refresh_sessions
+                 WHERE id=$1::text::uuid AND user_id=$2::text::uuid AND actor_user_id IS NULL",
+                &[&source_session_id, &claims.actor],
+            )
+            .await
+            .map_err(Fault::internal)?
+            .ok_or_else(|| unauthorized("operator session is no longer active"))?;
+        (
+            parent.get::<_, String>(0),
+            claims.actor.clone(),
+            parent.get::<_, bool>(1),
+        )
+    };
+    // Verify the live root browser cookie session BEFORE checking replay or
+    // mutating/revoking any privileged session row so a caller knowing only
+    // the session ID from a JWT cannot revoke an active operator chain.
+    verify_root_cookie_session(browser, &tx, &root_session_id, &operator_user).await?;
+    let hash = token_hash(raw);
+    let current_hash: String = session.get(6);
+    let prev_live_hash: String = session.get(7);
+    let prev_expired_hash: String = session.get(10);
+    let matching = [current_hash.as_str(), prev_live_hash.as_str()]
+        .iter()
+        .any(|expected| {
+            !expected.is_empty() && bool::from(expected.as_bytes().ct_eq(hash.as_bytes()))
+        });
+    if !matching {
+        // Only revoke on provable replay of a previously issued rotated token;
+        // reject unknown secrets with 401 without disrupting the live session.
+        if !prev_expired_hash.is_empty()
+            && bool::from(prev_expired_hash.as_bytes().ct_eq(hash.as_bytes()))
+        {
+            revoke(&tx, id, "operator_refresh_replay").await?;
+            revoke_derived_sessions(&tx, id, "operator_refresh_replay").await?;
+            tx.commit().await.map_err(Fault::internal)?;
+        }
+        return Err(unauthorized("operator refresh token is invalid"));
+    }
+    if !claims.actor.is_empty() {
+        if !parent_live {
+            revoke(&tx, id, "operator_mode_expired").await?;
+            tx.commit().await.map_err(Fault::internal)?;
+            return Err(unauthorized("operator session is no longer active"));
+        }
+        let target = user(&tx, &claims.user).await?;
+        let target_member: bool = tx
+            .query_one(
+                "SELECT EXISTS (
+                    SELECT 1 FROM scenery.scenery_auth_organization_memberships m
+                    JOIN scenery.scenery_auth_tenants t ON t.id = m.tenant_id
+                    WHERE m.tenant_id=$1::text::uuid AND m.user_id=$2::text::uuid
+                      AND m.disabled_at IS NULL AND t.deleted_at IS NULL
+                )",
+                &[&claims.tenant, &claims.user],
+            )
+            .await
+            .map_err(Fault::internal)?
+            .get(0);
+        if target.get::<_, bool>("disabled")
+            || target.get::<_, bool>("is_superadmin")
+            || !target_member
+        {
+            revoke(&tx, id, "operator_mode_expired").await?;
+            tx.commit().await.map_err(Fault::internal)?;
+            return Err(unauthorized("operator session is no longer active"));
+        }
+    }
+    let operator_account = user(&tx, &operator_user).await?;
+    if operator_account.get::<_, bool>("disabled")
+        || !operator_account.get::<_, bool>("verified")
+        || !operator_account.get::<_, bool>("is_superadmin")
+    {
+        revoke(&tx, id, "superadmin_revoked").await?;
+        revoke_derived_sessions(&tx, id, "superadmin_revoked").await?;
+        tx.commit().await.map_err(Fault::internal)?;
+        return Err(unauthorized("operator session is no longer active"));
+    }
+    if claims.actor.is_empty() {
+        claims.tenant = active_tenant(&tx, &claims.user, &claims.tenant).await?;
+    }
+    let next = format!("{id}.{}", random::<32>()?);
+    tx.execute(
+        "UPDATE scenery.scenery_auth_refresh_sessions SET previous_token_hash=token_hash,
+         previous_token_expires_at=now()+interval '30 seconds', token_hash=$2,
+         active_tenant_id=$3::text::uuid, rotated_at=now(), updated_at=now()
+         WHERE id=$1::text::uuid",
+        &[&id, &token_hash(&next), &claims.tenant],
+    )
+    .await
+    .map_err(Fault::internal)?;
+    let mut data = bootstrap(browser, &tx, &claims, session.get(4)).await?;
+    audit(&tx, browser, "operator_refresh", &claims, &json!({})).await?;
+    tx.commit().await.map_err(Fault::internal)?;
+    data["operator_refresh_token"] = json!(next);
+    Ok(ok(&data))
 }
 
 pub(crate) async fn stop_operator_mode(
     browser: &Browser<'_>,
     db: &mut Client,
     claims: &Claims,
+    input: &Value,
 ) -> AuthResult<Reply> {
     if !claims.superadmin || !claims.operator_mode {
         return Err(precondition("operator mode is not active"));
     }
+    let raw_operator = text(input, "operator_refresh_token");
     let tx = db.transaction().await.map_err(Fault::internal)?;
     let current = tx
         .query_opt(
             "SELECT token_hash,
                     CASE WHEN previous_token_expires_at>now() THEN previous_token_hash ELSE '' END,
-                    GREATEST(1, FLOOR(EXTRACT(EPOCH FROM expires_at-now())))::bigint,
                     (operator_mode_until IS NOT NULL AND operator_mode_until>now()),
                     COALESCE(source_session_id::text,'')
              FROM scenery.scenery_auth_refresh_sessions
@@ -507,61 +738,50 @@ pub(crate) async fn stop_operator_mode(
         )
         .await
         .map_err(Fault::internal)?
-        .ok_or_else(|| unauthorized("refresh session is invalid"))?;
-    if !current.get::<_, bool>(3) {
+        .ok_or_else(|| unauthorized("operator session is invalid"))?;
+    if !current.get::<_, bool>(2) {
         return Err(precondition("operator mode is not active"));
     }
-    verify_refresh_cookie_for_session(
-        browser,
+    verify_refresh_secret_for_session(
+        raw_operator,
         &claims.session,
         current.get::<_, &str>(0),
         current.get::<_, &str>(1),
     )?;
-    let target_user: String;
-    let target_tenant: String;
-    let remaining_ttl: u64;
-    if claims.actor.is_empty() {
-        remaining_ttl = (current.get::<_, i64>(2) as u64).min(SESSION_TTL).max(1);
-        revoke(&tx, &claims.session, "operator_mode_stopped").await?;
-        revoke_derived_sessions(&tx, &claims.session, "operator_mode_stopped").await?;
-        target_user = claims.user.clone();
-        target_tenant = active_tenant(&tx, &target_user, &claims.tenant).await?;
+    let source_id: String = current.get(3);
+    let (root_session_id, operator_user) = if claims.actor.is_empty() {
+        (source_id.clone(), claims.user.clone())
     } else {
-        let source_id: String = current.get(4);
-        if source_id.is_empty() {
-            return Err(unauthorized("operator session is no longer active"));
-        }
-        let source = tx
+        let parent = tx
             .query_opt(
-                "SELECT COALESCE(active_tenant_id::text,''),
-                        GREATEST(1, FLOOR(EXTRACT(EPOCH FROM expires_at-now())))::bigint
+                "SELECT COALESCE(source_session_id::text,'')
                  FROM scenery.scenery_auth_refresh_sessions
                  WHERE id=$1::text::uuid AND user_id=$2::text::uuid AND actor_user_id IS NULL
-                   AND revoked_at IS NULL AND expires_at>now()
-                 FOR UPDATE",
+                   AND revoked_at IS NULL AND expires_at>now()",
                 &[&source_id, &claims.actor],
             )
             .await
             .map_err(Fault::internal)?
             .ok_or_else(|| unauthorized("operator session is no longer active"))?;
-        let preferred_tenant: String = source.get(0);
-        remaining_ttl = (source.get::<_, i64>(1) as u64).min(SESSION_TTL).max(1);
-        revoke(&tx, &claims.session, "operator_mode_stopped").await?;
-        revoke(&tx, &source_id, "operator_mode_stopped").await?;
-        revoke_derived_sessions(&tx, &source_id, "operator_mode_stopped").await?;
-        audit(&tx, browser, "impersonation_stopped", claims, &json!({})).await?;
-        target_user = claims.actor.clone();
-        target_tenant = active_tenant(&tx, &target_user, &preferred_tenant).await?;
-    }
-    let mut next = Claims {
-        user: target_user,
-        tenant: target_tenant,
-        ..Claims::default()
+        (parent.get::<_, String>(0), claims.actor.clone())
     };
-    let reply = create_session(browser, &tx, &mut next, "", remaining_ttl).await?;
-    audit(&tx, browser, "operator_mode_disabled", &next, &json!({})).await?;
+    verify_root_cookie_session(browser, &tx, &root_session_id, &operator_user).await?;
+    if claims.actor.is_empty() {
+        revoke(&tx, &claims.session, "operator_mode_stopped").await?;
+        revoke_derived_sessions(&tx, &claims.session, "operator_mode_stopped").await?;
+    } else {
+        revoke(&tx, &claims.session, "operator_mode_stopped").await?;
+        if !source_id.is_empty() {
+            revoke(&tx, &source_id, "operator_mode_stopped").await?;
+            revoke_derived_sessions(&tx, &source_id, "operator_mode_stopped").await?;
+        }
+        audit(&tx, browser, "impersonation_stopped", claims, &json!({})).await?;
+    }
+    audit(&tx, browser, "operator_mode_disabled", claims, &json!({})).await?;
     tx.commit().await.map_err(Fault::internal)?;
-    Ok(reply)
+    // Normal browser session cookie stays untouched; the tab simply drops its
+    // isolated in-memory operator token and returns to its normal session.
+    Ok(ok(&json!({"ok": true})))
 }
 
 pub(crate) async fn me(browser: &Browser<'_>, db: &Client, claims: &Claims) -> AuthResult<Reply> {
@@ -593,8 +813,16 @@ pub(crate) async fn revoke_derived_sessions(
     reason: &str,
 ) -> AuthResult<()> {
     db.execute(
-        "UPDATE scenery.scenery_auth_refresh_sessions SET revoked_at=now(),revoked_reason=$2,updated_at=now()
-        WHERE source_session_id=$1::text::uuid AND revoked_at IS NULL",
+        "WITH RECURSIVE derived AS (
+            SELECT id FROM scenery.scenery_auth_refresh_sessions
+            WHERE source_session_id=$1::text::uuid AND revoked_at IS NULL
+            UNION ALL
+            SELECT child.id FROM scenery.scenery_auth_refresh_sessions AS child
+            JOIN derived ON child.source_session_id = derived.id
+            WHERE child.revoked_at IS NULL
+        )
+        UPDATE scenery.scenery_auth_refresh_sessions SET revoked_at=now(),revoked_reason=$2,updated_at=now()
+        WHERE id IN (SELECT id FROM derived)",
         &[&source_id, &reason],
     )
     .await
@@ -752,7 +980,7 @@ pub(crate) async fn bootstrap(
     let impersonation = if claims.actor.is_empty() {
         json!({})
     } else {
-        json!({"actor_user_id":claims.actor, "impersonation_id":claims.impersonation_id, "reason":reason})
+        json!({"active":true, "actor_user_id":claims.actor, "impersonation_id":claims.impersonation_id, "reason":reason})
     };
     let user_is_superadmin =
         user.get::<_, bool>("is_superadmin") && user.get::<_, bool>("verified");
@@ -772,22 +1000,36 @@ pub(crate) async fn bootstrap(
                 s.operator_mode_until IS NOT NULL
                     AND s.operator_mode_until > now()
                     AND (
-                        s.actor_user_id IS NULL
-                        OR (
-                            src.id IS NOT NULL
+                        (s.actor_user_id IS NULL
+                            AND s.source_session_id IS NOT NULL
+                            AND src.id IS NOT NULL
+                            AND src.user_id = s.user_id
+                            AND src.actor_user_id IS NULL
+                            AND src.operator_mode_until IS NULL
+                            AND src.revoked_at IS NULL
+                            AND src.expires_at > now())
+                        OR (s.actor_user_id IS NOT NULL
+                            AND src.id IS NOT NULL
+                            AND src.user_id = s.actor_user_id
+                            AND src.actor_user_id IS NULL
                             AND src.revoked_at IS NULL
                             AND src.expires_at > now()
                             AND src.operator_mode_until IS NOT NULL
                             AND src.operator_mode_until > now()
-                        )
+                            AND root.id IS NOT NULL
+                            AND root.user_id = s.actor_user_id
+                            AND root.actor_user_id IS NULL
+                            AND root.operator_mode_until IS NULL
+                            AND root.revoked_at IS NULL
+                            AND root.expires_at > now())
                     ),
                 COALESCE(to_char(s.operator_mode_until AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), ''),
                 s.operator_mode_reason
             FROM scenery.scenery_auth_refresh_sessions AS s
             LEFT JOIN scenery.scenery_auth_refresh_sessions AS src
                 ON s.source_session_id = src.id
-               AND src.user_id = s.actor_user_id
-               AND src.actor_user_id IS NULL
+            LEFT JOIN scenery.scenery_auth_refresh_sessions AS root
+                ON src.source_session_id = root.id
             WHERE s.id = $1::text::uuid",
             &[&claims.session],
         )
@@ -972,5 +1214,33 @@ mod tests {
         assert!(hash.starts_with("$argon2id$v=19$m=65536,t=2,p=1$"));
         assert!(matches!(password_check("sample password", &hash), Ok(None)));
         assert!(password_check("wrong password", &hash).is_err());
+    }
+
+    #[test]
+    fn verify_refresh_secret_matches_current_or_previous_hash_for_same_session() {
+        let session_id = "11111111-1111-1111-1111-111111111111";
+        let current = format!("{session_id}.current-secret");
+        let previous = format!("{session_id}.previous-secret");
+        let other = "22222222-2222-2222-2222-222222222222.current-secret";
+        let current_hash = token_hash(&current);
+        let prev_hash = token_hash(&previous);
+        assert!(
+            verify_refresh_secret_for_session(&current, session_id, &current_hash, &prev_hash)
+                .is_ok()
+        );
+        assert!(
+            verify_refresh_secret_for_session(&previous, session_id, &current_hash, &prev_hash)
+                .is_ok()
+        );
+        assert!(
+            verify_refresh_secret_for_session(&previous, session_id, &current_hash, "").is_err()
+        );
+        assert!(
+            verify_refresh_secret_for_session(other, session_id, &current_hash, &prev_hash)
+                .is_err()
+        );
+        assert!(
+            verify_refresh_secret_for_session("", session_id, &current_hash, &prev_hash).is_err()
+        );
     }
 }

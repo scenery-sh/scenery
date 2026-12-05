@@ -166,6 +166,11 @@ pub(crate) async fn ingress(
         return attest(empty(StatusCode::NOT_FOUND), &generation, None);
     }
     let cors_origin = request.headers().get("origin").cloned();
+    let request_authority = request
+        .uri()
+        .authority()
+        .map(|authority| authority.as_str().to_owned())
+        .unwrap_or_else(|| crate::browser_auth::header_value(request.headers(), "host").to_owned());
     // A preflight asks about the method it announces, not about OPTIONS.
     let requested = request
         .headers()
@@ -180,6 +185,25 @@ pub(crate) async fn ingress(
             crate::browser_auth::route(host, asked, mounted_path?).map(|route| (route, "/api"))
         });
     if let Some((route, mount)) = auth_route {
+        if route.same_origin_only() {
+            let mut response = if preflight {
+                same_origin_preflight(
+                    host,
+                    &request_authority,
+                    cors_origin.as_ref(),
+                    asked.as_str(),
+                )
+            } else {
+                crate::browser_auth::serve(host, route, request, mount).await
+            };
+            add_same_origin_cors(
+                response.headers_mut(),
+                host,
+                &request_authority,
+                cors_origin.as_ref(),
+            );
+            return attest(response, &generation, None);
+        }
         let mut response = if preflight {
             cors_preflight(
                 &host.origins,
@@ -220,13 +244,22 @@ pub(crate) async fn ingress(
         .or_else(|| assistant_route(mounted_path?).map(|(plan, route)| (plan, route, "/api")))
     {
         if preflight {
-            let reply = cors_preflight(
-                &host.origins,
-                Some(&plan.policy),
-                cors_origin.as_ref(),
-                match_method,
-                request.headers(),
-            );
+            let reply = if plan.policy.authorization_strategy == "operator" {
+                same_origin_preflight(
+                    host,
+                    &request_authority,
+                    cors_origin.as_ref(),
+                    match_method,
+                )
+            } else {
+                cors_preflight(
+                    &host.origins,
+                    Some(&plan.policy),
+                    cors_origin.as_ref(),
+                    match_method,
+                    request.headers(),
+                )
+            };
             return attest(reply, &generation, None);
         }
         if let Some(deadlines) = request
@@ -238,14 +271,21 @@ pub(crate) async fn ingress(
         let mut response =
             crate::assistant::Gateway::serve(host, plan, route, request, mount, generation.clone())
                 .await;
-        add_cors(
-            response.headers_mut(),
-            &host.origins,
-            Some(&plan.policy),
-            cors_origin.as_ref(),
-        );
         if plan.policy.authorization_strategy == "operator" {
+            add_same_origin_cors(
+                response.headers_mut(),
+                host,
+                &request_authority,
+                cors_origin.as_ref(),
+            );
             header(response.headers_mut(), "cache-control", "no-store");
+        } else {
+            add_cors(
+                response.headers_mut(),
+                &host.origins,
+                Some(&plan.policy),
+                cors_origin.as_ref(),
+            );
         }
         return attest(response, &generation, None);
     }
@@ -261,17 +301,23 @@ pub(crate) async fn ingress(
         deadlines.apply_policy(policy);
     }
     if preflight {
-        return attest(
+        let reply = if policy.authorization_strategy == "operator" {
+            same_origin_preflight(
+                host,
+                &request_authority,
+                cors_origin.as_ref(),
+                match_method,
+            )
+        } else {
             cors_preflight(
                 &host.origins,
                 Some(policy),
                 cors_origin.as_ref(),
                 match_method,
                 request.headers(),
-            ),
-            &generation,
-            None,
-        );
+            )
+        };
+        return attest(reply, &generation, None);
     }
     if selected.route.request.body.is_none() {
         crate::http_timeout::request_body_finished(request.extensions());
@@ -314,16 +360,23 @@ pub(crate) async fn ingress(
     if method == Method::HEAD {
         *response.body_mut() = body(Bytes::new());
     }
-    add_cors(
-        response.headers_mut(),
-        &host.origins,
-        Some(policy),
-        cors_origin.as_ref(),
-    );
-    header(response.headers_mut(), "x-trace-id", &call.trace_id);
     if policy.authorization_strategy == "operator" {
+        add_same_origin_cors(
+            response.headers_mut(),
+            host,
+            &request_authority,
+            cors_origin.as_ref(),
+        );
         header(response.headers_mut(), "cache-control", "no-store");
+    } else {
+        add_cors(
+            response.headers_mut(),
+            &host.origins,
+            Some(policy),
+            cors_origin.as_ref(),
+        );
     }
+    header(response.headers_mut(), "x-trace-id", &call.trace_id);
     host.telemetry.http_span(
         &call,
         selected.service,
@@ -711,6 +764,67 @@ fn allowed_origin(
                 .iter()
                 .any(|value| value == "*" || value.eq_ignore_ascii_case(origin))
         }),
+    }
+}
+
+fn same_origin_allowed(host: &Host, authority: &str, origin: Option<&HeaderValue>) -> bool {
+    origin
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .is_some_and(|origin| host.same_origin_matches(authority, origin))
+}
+
+/// Preflight handler for privileged operator/impersonation routes: only accepts
+/// the application's trusted same-origin boundary (never CORS allowlist
+/// subdomains) and never reflects arbitrary requested headers.
+fn same_origin_preflight(
+    host: &Host,
+    authority: &str,
+    origin: Option<&HeaderValue>,
+    method: &str,
+) -> Reply {
+    let allowed = same_origin_allowed(host, authority, origin);
+    let status = if allowed {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::FORBIDDEN
+    };
+    let mut reply = empty(status);
+    add_same_origin_cors(reply.headers_mut(), host, authority, origin);
+    if allowed {
+        header(reply.headers_mut(), "access-control-allow-methods", method);
+        header(
+            reply.headers_mut(),
+            "access-control-allow-headers",
+            "authorization, content-type",
+        );
+    }
+    reply
+}
+
+fn add_same_origin_cors(
+    headers: &mut HeaderMap,
+    host: &Host,
+    authority: &str,
+    origin: Option<&HeaderValue>,
+) {
+    headers.remove("access-control-allow-origin");
+    headers.remove("access-control-allow-credentials");
+    if !headers
+        .get_all("vary")
+        .iter()
+        .any(|value| value.as_bytes().eq_ignore_ascii_case(b"origin"))
+    {
+        headers.append("vary", HeaderValue::from_static("Origin"));
+    }
+    if let Some(origin) = origin.filter(|value| same_origin_allowed(host, authority, Some(value))) {
+        headers.insert("access-control-allow-origin", origin.clone());
+        headers.insert(
+            "access-control-allow-credentials",
+            HeaderValue::from_static("true"),
+        );
+        header(headers, "access-control-expose-headers", "X-Trace-Id");
     }
 }
 

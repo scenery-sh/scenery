@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS scenery.scenery_auth_oauth_states (
   session_id uuid,
   purpose text NOT NULL DEFAULT 'login',
   reason text NOT NULL DEFAULT '',
+  client_challenge text NOT NULL DEFAULT '',
   redirect_path text NOT NULL DEFAULT '',
   expires_at timestamptz NOT NULL,
   consumed_at timestamptz,
@@ -31,6 +32,7 @@ ALTER TABLE scenery.scenery_auth_oauth_states ADD COLUMN IF NOT EXISTS user_id u
 ALTER TABLE scenery.scenery_auth_oauth_states ADD COLUMN IF NOT EXISTS session_id uuid;
 ALTER TABLE scenery.scenery_auth_oauth_states ADD COLUMN IF NOT EXISTS purpose text NOT NULL DEFAULT 'login';
 ALTER TABLE scenery.scenery_auth_oauth_states ADD COLUMN IF NOT EXISTS reason text NOT NULL DEFAULT '';
+ALTER TABLE scenery.scenery_auth_oauth_states ADD COLUMN IF NOT EXISTS client_challenge text NOT NULL DEFAULT '';
 ALTER TABLE scenery.scenery_auth_oauth_states ADD COLUMN IF NOT EXISTS browser_hash text NOT NULL DEFAULT '';
 
 CREATE TABLE IF NOT EXISTS scenery.scenery_auth_users (

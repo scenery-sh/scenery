@@ -103,6 +103,64 @@ async fn auth_routes_refuse_cross_site_forms_and_answer_trusted_origins() -> Res
         refused.headers()["access-control-allow-origin"],
         "https://app.example"
     );
+
+    // Privileged operator/impersonation routes must reject CORS-allowlisted
+    // cross-origin requests even when X-Forwarded-Host is spoofed, and only
+    // grant preflight to the real same-origin boundary with safe headers.
+    let op_preflight_cors = http
+        .request(Method::OPTIONS, format!("{base}/auth/operator/refresh"))
+        .header("origin", "https://app.example")
+        .header("access-control-request-method", "POST")
+        .header("access-control-request-headers", "content-type, x-forwarded-host")
+        .send()
+        .await?;
+    assert_eq!(op_preflight_cors.status(), StatusCode::FORBIDDEN);
+    assert!(
+        op_preflight_cors
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none()
+    );
+    let op_spoofed_forwarded = http
+        .post(format!("{base}/auth/operator/refresh"))
+        .header("origin", "https://app.example")
+        .header("x-forwarded-host", "app.example")
+        .header("x-forwarded-proto", "https")
+        .header("content-type", "application/json")
+        .body(r#"{"operator_refresh_token":"00000000-0000-0000-0000-000000000001.secret"}"#)
+        .send()
+        .await?;
+    assert_eq!(op_spoofed_forwarded.status(), StatusCode::FORBIDDEN);
+    assert!(
+        op_spoofed_forwarded
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none()
+    );
+    let op_preflight_same = http
+        .request(Method::OPTIONS, format!("{base}/auth/operator/refresh"))
+        .header("origin", &base)
+        .header("access-control-request-method", "POST")
+        .header("access-control-request-headers", "content-type, x-forwarded-host")
+        .send()
+        .await?;
+    assert_eq!(op_preflight_same.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        op_preflight_same.headers()["access-control-allow-origin"],
+        base.as_str()
+    );
+    assert_eq!(
+        op_preflight_same.headers()["access-control-allow-headers"],
+        "authorization, content-type"
+    );
+    let cross_origin_logout = http
+        .post(format!("{base}/auth/logout"))
+        .header("origin", "https://app.example")
+        .header("x-forwarded-host", "app.example")
+        .send()
+        .await?;
+    assert_eq!(cross_origin_logout.status(), StatusCode::FORBIDDEN);
+    assert!(cross_origin_logout.headers().get("set-cookie").is_none());
     app_server.abort();
     Ok(())
 }

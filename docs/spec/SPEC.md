@@ -70,9 +70,12 @@ operation + binding + execution + policy
   a live, bearer-authenticated `principal.superadmin && principal.operator_mode`
   session and adds `Cache-Control: no-store`), and `pipeline` middleware
   ordering. Superadmin grants are managed via `scenery auth superadmin`
-  (never over HTTP); time-boxed rotated operator sessions (`POST /auth/operator/start`,
-  `POST /auth/operator/stop`) require interactive Google OAuth step-up confirmation
-  in production (`prompt=select_account consent`, freshly issued nonce-bound ID token).
+  (never over HTTP); time-boxed tab-isolated operator sessions
+  (`POST /auth/operator/start`, `POST /auth/operator/exchange`,
+  `POST /auth/operator/refresh`, `POST /auth/operator/stop`) stay separate from
+  the shared `app_refresh` browser cookie and require interactive Google OAuth
+  step-up confirmation with per-tab PKCE binding in production
+  (`prompt=select_account consent`, freshly issued nonce-bound ID token).
 
 ### Domain events
 

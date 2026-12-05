@@ -34,6 +34,8 @@ pub(crate) enum Route<'a> {
     Impersonate,
     StopImpersonation,
     OperatorStart,
+    OperatorExchange,
+    OperatorRefresh,
     OperatorStop,
     GoogleStart,
     GoogleCallback,
@@ -54,6 +56,7 @@ impl Route<'_> {
                 | Self::Impersonate
                 | Self::StopImpersonation
                 | Self::OperatorStart
+                | Self::OperatorExchange
                 | Self::OperatorStop
                 | Self::Connection(
                     connection_browser::Route::Start(_)
@@ -69,6 +72,20 @@ impl Route<'_> {
             Self::Impersonate
                 | Self::StopImpersonation
                 | Self::OperatorStart
+                | Self::OperatorExchange
+                | Self::OperatorStop
+        )
+    }
+
+    pub(crate) fn same_origin_only(self) -> bool {
+        matches!(
+            self,
+            Self::Logout
+                | Self::Impersonate
+                | Self::StopImpersonation
+                | Self::OperatorStart
+                | Self::OperatorExchange
+                | Self::OperatorRefresh
                 | Self::OperatorStop
         )
     }
@@ -109,6 +126,8 @@ pub(crate) fn route<'a>(host: &Host, method: &Method, path: &'a str) -> Option<R
         (&Method::POST, ["auth", "impersonation", "start"]) => Some(Route::Impersonate),
         (&Method::POST, ["auth", "impersonation", "stop"]) => Some(Route::StopImpersonation),
         (&Method::POST, ["auth", "operator", "start"]) => Some(Route::OperatorStart),
+        (&Method::POST, ["auth", "operator", "exchange"]) => Some(Route::OperatorExchange),
+        (&Method::POST, ["auth", "operator", "refresh"]) => Some(Route::OperatorRefresh),
         (&Method::POST, ["auth", "operator", "stop"]) => Some(Route::OperatorStop),
         (&Method::GET, ["auth", "google", "start"]) if config.google_o_auth.enabled => {
             Some(Route::GoogleStart)
@@ -148,8 +167,6 @@ async fn dispatch(
             | Route::Logout
             | Route::Me
             | Route::Members(_)
-            | Route::StopImpersonation
-            | Route::OperatorStop
             | Route::Connection(
                 connection_browser::Route::Callback(_)
                     | connection_browser::Route::Status(_)
@@ -163,12 +180,15 @@ async fn dispatch(
     if matches!(route, Route::GoogleStart | Route::GoogleCallback) {
         return auth_google::serve(&browser, route, parts.uri.query()).await;
     }
+    if route.same_origin_only() {
+        browser.require_same_origin()?;
+    }
     let user = if route.authenticated() {
         browser.principal(route.bearer_only()).await?
     } else {
         Claims::default()
     };
-    if route.bearer_only() || user.operator_mode || !user.actor.is_empty() {
+    if user.operator_mode || !user.actor.is_empty() {
         browser.require_same_origin()?;
     }
     let input = if !has_body {
@@ -203,7 +223,15 @@ async fn dispatch(
         Route::OperatorStart => {
             auth_sessions::start_operator_mode(&browser, &mut db, &user, &input).await
         }
-        Route::OperatorStop => auth_sessions::stop_operator_mode(&browser, &mut db, &user).await,
+        Route::OperatorExchange => {
+            auth_sessions::exchange_operator_mode(&browser, &mut db, &user, &input).await
+        }
+        Route::OperatorRefresh => {
+            auth_sessions::refresh_operator_mode(&browser, &mut db, &input).await
+        }
+        Route::OperatorStop => {
+            auth_sessions::stop_operator_mode(&browser, &mut db, &user, &input).await
+        }
         _ => auth_organizations::serve(&browser, &mut db, &user, route, &input).await,
     }
 }

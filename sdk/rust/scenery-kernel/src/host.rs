@@ -576,6 +576,54 @@ impl Host {
         self.authenticate(call, headers, private).await
     }
 
+    /// Checks whether `origin` matches the application's trusted same-origin
+    /// boundary derived from configured public app/API URLs (or the HTTP `Host`
+    /// authority when unconfigured / in local development). Never trusts
+    /// client-supplied `X-Forwarded-Host` or CORS allowlist origins.
+    pub(crate) fn same_origin_matches(&self, authority: &str, origin: &str) -> bool {
+        let origin = origin.trim();
+        if origin.is_empty() {
+            return false;
+        }
+        let configured_app = crate::browser_auth::config_url("SCENERY_PUBLIC_APP_URL")
+            .ok()
+            .flatten();
+        let configured_api = crate::browser_auth::config_url("SCENERY_API_BASE_URL")
+            .ok()
+            .flatten();
+        if let Some(app) = configured_app.as_ref()
+            && origin.eq_ignore_ascii_case(&app.origin().ascii_serialization())
+        {
+            return true;
+        }
+        if let Some(api) = configured_api.as_ref()
+            && origin.eq_ignore_ascii_case(&api.origin().ascii_serialization())
+        {
+            return true;
+        }
+        if self.development || (configured_app.is_none() && configured_api.is_none()) {
+            let authority = authority.trim();
+            if !authority.is_empty() {
+                let schemes: &[&str] = if self.development {
+                    &["http", "https"]
+                } else {
+                    &["https"]
+                };
+                for scheme in schemes {
+                    if let Ok(url) = url::Url::parse(&format!("{scheme}://{authority}"))
+                        && url.path() == "/"
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                        && origin.eq_ignore_ascii_case(&url.origin().ascii_serialization())
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     pub(crate) fn require_same_origin(
         &self,
         headers: &HeaderMap,
@@ -589,23 +637,8 @@ impl Host {
         else {
             return Ok(());
         };
-        let configured_api = crate::browser_auth::config_url("SCENERY_API_BASE_URL")
-            .ok()
-            .flatten();
-        let expected = crate::browser_auth::external_origin_with_api(
-            self.development,
-            headers,
-            authority,
-            configured_api.as_ref(),
-        );
-        if !expected.is_empty() && origin.eq_ignore_ascii_case(&expected) {
+        if self.same_origin_matches(authority, origin) {
             return Ok(());
-        }
-        if let Ok(Some(app)) = crate::browser_auth::config_url("SCENERY_PUBLIC_APP_URL") {
-            let app_origin = app.origin().ascii_serialization();
-            if origin.eq_ignore_ascii_case(&app_origin) {
-                return Ok(());
-            }
         }
         Err(Fault::new(
             403,

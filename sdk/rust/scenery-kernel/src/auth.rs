@@ -201,8 +201,9 @@ impl Claims {
         })
     }
 
-    /// Validates that the session, subject, and (when impersonating) the actor's
-    /// source operator session are live, and returns live privilege flags from DB.
+    /// Validates that the session, subject, and any parent source sessions
+    /// (normal browser session -> operator session -> impersonation session)
+    /// are live, and returns live privilege flags from DB.
     pub(crate) async fn check_session(
         &self,
         client: &tokio_postgres::Client,
@@ -217,29 +218,50 @@ impl Claims {
                     CASE
                         WHEN s.actor_user_id IS NULL THEN
                             (u.is_superadmin AND u.email_verified_at IS NOT NULL
-                             AND s.operator_mode_until IS NOT NULL AND s.operator_mode_until > now())
+                             AND s.operator_mode_until IS NOT NULL AND s.operator_mode_until > now()
+                             AND s.source_session_id IS NOT NULL
+                             AND src.id IS NOT NULL AND src.user_id = s.user_id
+                             AND src.actor_user_id IS NULL AND src.operator_mode_until IS NULL
+                             AND src.revoked_at IS NULL AND src.expires_at > now())
                         ELSE
                             (COALESCE(a.is_superadmin, false) AND a.email_verified_at IS NOT NULL
                              AND s.operator_mode_until IS NOT NULL AND s.operator_mode_until > now()
-                             AND src.id IS NOT NULL AND src.revoked_at IS NULL AND src.expires_at > now()
-                             AND src.operator_mode_until IS NOT NULL AND src.operator_mode_until > now())
+                             AND src.id IS NOT NULL AND src.user_id = s.actor_user_id
+                             AND src.actor_user_id IS NULL
+                             AND src.revoked_at IS NULL AND src.expires_at > now()
+                             AND src.operator_mode_until IS NOT NULL AND src.operator_mode_until > now()
+                             AND root.id IS NOT NULL AND root.user_id = s.actor_user_id
+                             AND root.actor_user_id IS NULL AND root.operator_mode_until IS NULL
+                             AND root.revoked_at IS NULL AND root.expires_at > now())
                     END AS operator_mode
                 FROM scenery.scenery_auth_refresh_sessions AS s
                 JOIN scenery.scenery_auth_users AS u ON s.user_id = u.id
                 LEFT JOIN scenery.scenery_auth_users AS a ON s.actor_user_id = a.id
                 LEFT JOIN scenery.scenery_auth_refresh_sessions AS src
                     ON s.source_session_id = src.id
-                   AND src.user_id = s.actor_user_id
-                   AND src.actor_user_id IS NULL
+                LEFT JOIN scenery.scenery_auth_refresh_sessions AS root
+                    ON src.source_session_id = root.id
                 WHERE s.id = CAST(NULLIF($1::text, '') AS uuid)
                   AND s.user_id::text = $2 AND s.active_tenant_id::text = $3
                   AND COALESCE(s.actor_user_id::text, '') = $4
                   AND COALESCE(s.impersonation_id::text, '') = $5
                   AND s.revoked_at IS NULL AND s.expires_at > now() AND u.disabled_at IS NULL
                   AND (
-                    s.actor_user_id IS NULL
+                    (s.actor_user_id IS NULL AND s.operator_mode_until IS NULL)
                     OR (
-                        a.id IS NOT NULL
+                        s.actor_user_id IS NULL
+                        AND s.operator_mode_until IS NOT NULL
+                        AND s.source_session_id IS NOT NULL
+                        AND src.id IS NOT NULL
+                        AND src.user_id = s.user_id
+                        AND src.actor_user_id IS NULL
+                        AND src.operator_mode_until IS NULL
+                        AND src.revoked_at IS NULL
+                        AND src.expires_at > now()
+                    )
+                    OR (
+                        s.actor_user_id IS NOT NULL
+                        AND a.id IS NOT NULL
                         AND a.disabled_at IS NULL
                         AND a.is_superadmin
                         AND a.email_verified_at IS NOT NULL
@@ -252,10 +274,19 @@ impl Claims {
                         )
                         AND s.source_session_id IS NOT NULL
                         AND src.id IS NOT NULL
+                        AND src.user_id = s.actor_user_id
+                        AND src.actor_user_id IS NULL
                         AND src.revoked_at IS NULL
                         AND src.expires_at > now()
                         AND src.operator_mode_until IS NOT NULL
                         AND src.operator_mode_until > now()
+                        AND src.source_session_id IS NOT NULL
+                        AND root.id IS NOT NULL
+                        AND root.user_id = s.actor_user_id
+                        AND root.actor_user_id IS NULL
+                        AND root.operator_mode_until IS NULL
+                        AND root.revoked_at IS NULL
+                        AND root.expires_at > now()
                         AND s.operator_mode_until IS NOT NULL
                         AND s.operator_mode_until > now()
                     )

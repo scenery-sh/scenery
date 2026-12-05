@@ -8,14 +8,11 @@ use time::OffsetDateTime;
 use url::Url;
 
 use crate::auth::Claims;
-use crate::auth_sessions::{
-    OPERATOR_MODE_TTL, OperatorExpiry, SESSION_TTL, active_tenant, create_session_with_operator,
-    display_name, revoke, revoke_derived_sessions, sign_in, user,
-};
+use crate::auth_sessions::{active_tenant, display_name, sign_in, user};
 use crate::browser_auth::{
     AuthResult, Browser, Route, audit, config_url, denied, email, external_origin_with_api,
-    has_forwarded_origin, ok, precondition, prefix_with_api, random, safe_redirect, text,
-    token_hash, unauthorized,
+    has_forwarded_origin, invalid, issue_once, ok, precondition, prefix_with_api, random,
+    safe_redirect, text, token_hash, unauthorized,
 };
 use crate::connections::{limited, valid_audience, verify_id_token};
 use crate::host::{Fault, Reply, empty, header};
@@ -115,7 +112,7 @@ pub(crate) async fn serve(
             "UPDATE scenery.scenery_auth_oauth_states SET consumed_at=now()
         WHERE state_hash=$1 AND browser_hash=$2 AND browser_hash<>'' AND purpose IN ('login', 'operator_elevation')
           AND consumed_at IS NULL AND expires_at>now()
-        RETURNING pkce_verifier,nonce_hash,redirect_path,purpose,COALESCE(user_id::text,''),COALESCE(session_id::text,''),reason,FLOOR(EXTRACT(EPOCH FROM created_at))::bigint",
+        RETURNING pkce_verifier,nonce_hash,redirect_path,purpose,COALESCE(user_id::text,''),COALESCE(session_id::text,''),reason,FLOOR(EXTRACT(EPOCH FROM created_at))::bigint,client_challenge",
             &[&token_hash(state), &token_hash(binding)],
         )
         .await
@@ -177,27 +174,33 @@ pub(crate) async fn serve(
         let expected_user: String = state.get(4);
         let expected_session: String = state.get(5);
         let reason: String = state.get(6);
-        let auth = match finish_operator_elevation(
+        let client_challenge: String = state.get(8);
+        let exchange_code = match finish_operator_elevation(
             browser,
             &mut db,
             &claims,
             &expected_user,
             &expected_session,
             &reason,
+            &client_challenge,
         )
         .await
         {
-            Ok(auth) => auth,
+            Ok(code) => code,
             Err(fault) if fault.status == 403 || fault.status == 401 => {
                 return clear_error("operator_denied");
             }
             Err(_) => return clear_fallback(),
         };
-        let mut response = redirect(&format!("{app_url}{redirect_path}"))?;
+        // Deliver the single-use exchange code in the URL fragment so it never
+        // leaves the browser (not sent to servers or Referer), and never touch
+        // the shared app_refresh cookie: only the initiating tab holds the
+        // matching PKCE code_verifier in sessionStorage.
+        let base_redirect = redirect_path.split('#').next().unwrap_or("/");
+        let mut response = redirect(&format!(
+            "{app_url}{base_redirect}#operator_exchange={exchange_code}"
+        ))?;
         set_binding_cookie(&mut response, &callback_url, "");
-        for cookie in auth.headers().get_all("set-cookie") {
-            response.headers_mut().append("set-cookie", cookie.clone());
-        }
         return Ok(response);
     }
     let auth = match finish(browser, &mut db, &claims).await {
@@ -221,7 +224,11 @@ pub(crate) async fn start_operator_step_up(
     claims: &Claims,
     reason: &str,
     redirect_path: &str,
+    client_challenge: &str,
 ) -> AuthResult<Reply> {
+    if !valid_client_challenge(client_challenge) {
+        return Err(invalid("valid PKCE client_challenge is required for operator step-up"));
+    }
     let client = browser.string("auth.google_client_id");
     let secret = browser.secret("auth.google_client_secret");
     let api = config_url("SCENERY_API_BASE_URL").map_err(Fault::internal)?;
@@ -264,8 +271,8 @@ pub(crate) async fn start_operator_step_up(
     .map_err(Fault::internal)?;
     db.execute(
         "INSERT INTO scenery.scenery_auth_oauth_states
-            (id,state_hash,pkce_verifier,nonce_hash,browser_hash,user_id,session_id,purpose,reason,redirect_path,expires_at)
-         VALUES(gen_random_uuid(),$1,$2,$3,$4,$5::text::uuid,$6::text::uuid,'operator_elevation',$7,$8,now()+interval '5 minutes')",
+            (id,state_hash,pkce_verifier,nonce_hash,browser_hash,user_id,session_id,purpose,reason,client_challenge,redirect_path,expires_at)
+         VALUES(gen_random_uuid(),$1,$2,$3,$4,$5::text::uuid,$6::text::uuid,'operator_elevation',$7,$8,$9,now()+interval '5 minutes')",
         &[
             &token_hash(&state),
             &verifier,
@@ -274,6 +281,7 @@ pub(crate) async fn start_operator_step_up(
             &claims.user,
             &claims.session,
             &reason,
+            &client_challenge,
             &safe_redirect(redirect_path),
         ],
     )
@@ -357,6 +365,14 @@ fn append_query_param(location: &str, key: &str, value: &str) -> String {
     format!("{location}{sep}{key}={value}")
 }
 
+pub(crate) fn valid_client_challenge(value: &str) -> bool {
+    let trimmed = value.trim();
+    (43..=128).contains(&trimmed.len())
+        && trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
 async fn finish_operator_elevation(
     browser: &Browser<'_>,
     db: &mut tokio_postgres::Client,
@@ -364,9 +380,14 @@ async fn finish_operator_elevation(
     expected_user: &str,
     expected_session: &str,
     reason: &str,
-) -> AuthResult<Reply> {
+    client_challenge: &str,
+) -> AuthResult<String> {
     let subject = text(claims, "sub");
-    if expected_user.is_empty() || expected_session.is_empty() || subject.is_empty() {
+    if expected_user.is_empty()
+        || expected_session.is_empty()
+        || subject.is_empty()
+        || !valid_client_challenge(client_challenge)
+    {
         return Err(denied("operator re-authentication failed"));
     }
     let tx = db.transaction().await.map_err(Fault::internal)?;
@@ -393,7 +414,8 @@ async fn finish_operator_elevation(
         .query_opt(
             "SELECT COALESCE(active_tenant_id::text,'')
              FROM scenery.scenery_auth_refresh_sessions
-             WHERE id=$1::text::uuid AND user_id=$2::text::uuid AND actor_user_id IS NULL
+             WHERE id=$1::text::uuid AND user_id=$2::text::uuid
+               AND actor_user_id IS NULL AND operator_mode_until IS NULL
                AND revoked_at IS NULL AND expires_at>now()
              FOR UPDATE",
             &[&expected_session, &expected_user],
@@ -402,35 +424,45 @@ async fn finish_operator_elevation(
         .map_err(Fault::internal)?
         .ok_or_else(|| unauthorized("refresh session is invalid"))?;
     let preferred_tenant: String = session_row.get(0);
-    revoke(&tx, expected_session, "operator_mode_started").await?;
-    revoke_derived_sessions(&tx, expected_session, "operator_mode_started").await?;
     let tenant = active_tenant(&tx, expected_user, &preferred_tenant).await?;
-    let mut next = Claims {
+    tx.execute(
+        "DELETE FROM scenery.scenery_auth_one_time_tokens
+         WHERE purpose='operator_exchange' AND (expires_at<now() OR consumed_at IS NOT NULL)",
+        &[],
+    )
+    .await
+    .map_err(Fault::internal)?;
+    let audit_claims = Claims {
         user: expected_user.into(),
-        tenant,
+        tenant: tenant.clone(),
+        session: expected_session.into(),
         ..Claims::default()
     };
-    let reply = create_session_with_operator(
-        browser,
+    let exchange_code = issue_once(
         &tx,
-        &mut next,
+        "operator_exchange",
+        &audit_claims,
         "",
-        OperatorExpiry::SecondsFromNow(OPERATOR_MODE_TTL),
-        reason,
         "",
-        SESSION_TTL,
+        json!({
+            "source_session_id": expected_session,
+            "client_challenge": client_challenge.trim(),
+            "reason": reason,
+            "tenant_id": tenant,
+        }),
+        60,
     )
     .await?;
     audit(
         &tx,
         browser,
-        "operator_mode_enabled",
-        &next,
+        "operator_step_up_verified",
+        &audit_claims,
         &json!({"reason": reason, "method": "google_step_up"}),
     )
     .await?;
     tx.commit().await.map_err(Fault::internal)?;
-    Ok(reply)
+    Ok(exchange_code)
 }
 
 fn authorize(
@@ -915,6 +947,13 @@ mod tests {
             now
         ));
         assert!(!valid_step_up_issued_at(&json!({}), challenge_created, now));
+        assert!(valid_client_challenge(&token_hash(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+        )));
+        assert!(!valid_client_challenge("short"));
+        assert!(!valid_client_challenge(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ="
+        ));
         Ok(())
     }
 }
