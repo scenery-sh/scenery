@@ -9,6 +9,7 @@ import type {
   DurationString,
   JsonNumber,
   JsonValue,
+  Problem,
   RelativePathString,
   URLString,
   UUIDString,
@@ -29,6 +30,66 @@ export class ClientError extends Error {
   toJSON(): Readonly<{ name: string; code: string; bindingAddress: string; message: string; traceId?: string }> {
     return Object.freeze({ name: this.name, code: this.code, bindingAddress: this.bindingAddress, message: this.message, ...(this.traceId ? { traceId: this.traceId } : {}) });
   }
+}
+
+export class ProblemError extends Error {
+  readonly outcomeKind: "error" | "failure";
+  readonly outcomeName: string;
+  readonly problem: Problem;
+  readonly code: string;
+  readonly path?: string;
+  constructor(
+    outcomeKind: "error" | "failure",
+    outcomeName: string,
+    problem: Problem,
+    message?: string,
+  ) {
+    super(message ?? (problem.message || problem.code || outcomeName));
+    this.name = "ProblemError";
+    this.outcomeKind = outcomeKind;
+    this.outcomeName = outcomeName;
+    this.problem = Object.freeze({ ...problem });
+    this.code = problem.code || outcomeName;
+    this.path = problem.path;
+  }
+
+  toJSON(): Readonly<{ name: string; outcomeKind: "error" | "failure"; outcomeName: string; code: string; message: string; path?: string }> {
+    return Object.freeze({
+      name: this.name,
+      outcomeKind: this.outcomeKind,
+      outcomeName: this.outcomeName,
+      code: this.code,
+      message: this.message,
+      ...(this.path !== undefined ? { path: this.path } : {}),
+    });
+  }
+}
+
+export function isProblemError(error: unknown): error is ProblemError {
+  return error instanceof ProblemError;
+}
+
+export type OutcomeValue<T> =
+  T extends { readonly kind: "result"; readonly value: infer V } ? V :
+  T extends { readonly kind: "result"; readonly events: infer E } ? E :
+  T extends { readonly kind: "enqueue"; readonly receipt: infer R } ? R :
+  never;
+
+export function unwrap<T extends { readonly kind: string; readonly name: string }>(outcome: T): OutcomeValue<T> {
+  if (outcome.kind === "result") {
+    if ("value" in outcome) return outcome.value as OutcomeValue<T>;
+    if ("events" in outcome) return outcome.events as OutcomeValue<T>;
+  }
+  if (outcome.kind === "enqueue" && "receipt" in outcome) {
+    return outcome.receipt as OutcomeValue<T>;
+  }
+  const raw = "problem" in outcome ? outcome.problem : undefined;
+  const problem: Problem = typeof raw === "object" && raw !== null && typeof (raw as { code?: unknown }).code === "string" && typeof (raw as { message?: unknown }).message === "string"
+    ? (typeof (raw as { path?: unknown }).path === "string"
+        ? { code: (raw as { code: string }).code, message: (raw as { message: string }).message, path: (raw as { path: string }).path }
+        : { code: (raw as { code: string }).code, message: (raw as { message: string }).message })
+    : { code: outcome.name, message: outcome.name };
+  throw new ProblemError(outcome.kind === "failure" ? "failure" : "error", outcome.name, problem);
 }
 
 /** Framework request lifecycle. It contains identities and timings, never bodies or credentials. */

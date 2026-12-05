@@ -409,13 +409,15 @@ func compileSources(root string, sources []*Source, lockfile *Lockfile) (*Manife
 	}
 
 	sourceNative := cloneResourceView(sourceResources)
+	resources, resourceDiagnostics := expandHTTPDefaultsAndShorthands(resources)
+	diagnostics = append(diagnostics, resourceDiagnostics...)
 	// Contextual provenance compares specs only; the before-image does not need origins.
 	preContextNative := make([]Resource, len(resources))
 	for index, resource := range resources {
 		preContextNative[index].Address = resource.Address
 		preContextNative[index].Spec, _ = cloneResourceValue(resource.Spec).(map[string]any)
 	}
-	resources, resourceDiagnostics := contextualizeResourceScalars(resources)
+	resources, resourceDiagnostics = contextualizeResourceScalars(resources)
 	markContextualScalarProvenance(preContextNative, resources)
 	diagnostics = append(diagnostics, resourceDiagnostics...)
 	applyHTTPEffectiveDefaults(resources)

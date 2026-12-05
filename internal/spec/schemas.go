@@ -67,7 +67,7 @@ var resourceSchemas = map[string]resourceSchema{
 	"scenery.record":       {"contract", nil, []string{"unknown_fields"}, nil},
 	"scenery.enum":         {"contract", []string{"value"}, []string{"open"}, nil},
 	"scenery.union":        {"contract", []string{"variant", "discriminator"}, []string{"open", "discriminator", "unknown_variant"}, nil},
-	"scenery.operation":    {"contract", []string{"input", "handler"}, []string{"service", "input"}, nil},
+	"scenery.operation":    {"contract", []string{"input", "handler"}, []string{"service", "input", "problems"}, nil},
 	"scenery.execution":    {"contract", []string{"operation", "mode"}, []string{"operation", "mode", "engine", "revision", "timeout", "lease", "attempts", "external_name"}, nil},
 	"scenery.binding":      {"contract", []string{"operation", "execution", "protocol", "delivery", "authentication", "authorization", "pipeline"}, []string{"gateway", "operation", "execution", "protocol", "delivery", "exposure", "authentication", "authorization", "pipeline"}, nil},
 	"scenery.mcp-server":   {"contract", []string{"capability", "max_input_bytes", "max_result_bytes"}, []string{"max_input_bytes", "max_result_bytes"}, nil},
@@ -99,7 +99,7 @@ var resourceConditionalRequirements = map[string][]resourceConditionalRequiremen
 var authoredConditionalRequirements = map[string][]resourceConditionalRequirement{
 	"scenery.event.idempotency":     {{Field: "mode", Equals: "keyed", Required: []string{"key"}}},
 	"scenery.operation.idempotency": {{Field: "mode", Equals: "keyed", Required: []string{"key"}}},
-	"scenery.source.binding":        resourceConditionalRequirements["scenery.binding"],
+	"scenery.source.binding":        {{Field: "protocol", Equals: "mcp", Required: []string{"mcp"}}},
 }
 
 var dynamicResourceRevisionDomains = map[string]map[string]dynamicRevisionDomain{

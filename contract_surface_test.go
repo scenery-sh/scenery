@@ -31,6 +31,7 @@ func TestContractFacadeTypeIdentity(t *testing.T) {
 		{"Unit", scenery.Unit{}, contract.Unit{}},
 		{"SecretRef", scenery.SecretRef{}, contract.SecretRef{}},
 		{"Problem", scenery.Problem{}, contract.Problem{}},
+		{"ProblemError", scenery.ProblemError{}, contract.ProblemError{}},
 		{"Optional", scenery.Optional[int]{}, contract.Optional[int]{}},
 		{"Nullable", scenery.Nullable[int]{}, contract.Nullable[int]{}},
 		{"Set", scenery.Set[int]{}, contract.Set[int]{}},

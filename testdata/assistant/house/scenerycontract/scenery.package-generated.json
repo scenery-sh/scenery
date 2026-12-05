@@ -1,7 +1,7 @@
 {
   "artifact_kind": "go_package_contract",
   "capability_interface_abi_ranges": {},
-  "content_digest": "sha256:4d86b27abc49b242c82198a8b8d2a0e01b11a16a38c7ad49fab8ee210e4ecaac",
+  "content_digest": "sha256:f64d4f344b94a283c0cb1a20a554d9ab55a2f7350e36596fd01c221f31d8ea91",
   "covered": [
     "binding.process_scene_mcp",
     "execution.process_scene_direct",
@@ -22,14 +22,14 @@
   "package_contract_abi_revision": "sha256:7dad4c4e4896c9b8de8b3eab27221407c2a0273feac0fa7518b57cea8fa61f55",
   "package_identity": "house",
   "producer": {
-    "version": "v0.3.7-0.20261126181844-df79c8aef155+dirty",
-    "commit": "df79c8aef1553e620fd319666450d4f6a17450b6",
-    "built_at": "2026-11-26T18:18:44Z",
+    "version": "v0.3.7-0.20261203221050-a5ff79e501cd+dirty",
+    "commit": "a5ff79e501cd9853402d6ba4e95d1518071e43b5",
+    "built_at": "2026-12-03T22:10:50Z",
     "toolchain": {
       "go_version": "go1.27.0"
     }
   },
   "runtime_abi_range": "scenery.go-runtime/v1",
   "schema_revision": "sha256:fa325f0aa48e8489c7ae85ab996efe2bd50962483ba9a3fcfc0e162384ffdca0",
-  "spec_revision": "sha256:b04bbd9da40b860548ca2f08495693d42a65fd53aa21dd6aa1f0129592e87c97"
+  "spec_revision": "sha256:5726929b26c06a5aa408e68820da6e881416aed21eed2284c8247c599587282c"
 }

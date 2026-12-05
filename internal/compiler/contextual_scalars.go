@@ -48,6 +48,9 @@ func contextualizeResourceScalars(resources []Resource) ([]Resource, []Diagnosti
 			})
 		case "scenery.service":
 			diagnostics = append(diagnostics, contextualizeConfig(resource, byAddress)...)
+			if httpDefaults, ok := resource.Spec["http_defaults"].(map[string]any); ok {
+				convert(httpDefaults, "timeout", "duration")
+			}
 		case "scenery.data-source", "scenery.execution-engine", "scenery.secret-store":
 			provider := byAddress[resolveResourceRef(*resource, refString(resource.Spec["provider"]), "provider")]
 			diagnostics = append(diagnostics, contextualizeConfigWithSchema(resource, provider.Spec["config_schema"], byAddress)...)

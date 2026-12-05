@@ -258,7 +258,7 @@ func publicHTTPBindings(resources []Resource, target Resource) []Resource {
 		}
 	}
 	for _, binding := range resources {
-		if binding.Kind != "scenery.binding" || binding.Origin.Kind != "authored" || stringValue(binding.Spec["protocol"]) != "http" {
+		if binding.Kind != "scenery.binding" || (binding.Origin.Kind != "authored" && !IsOperationExpandedHTTPBinding(binding)) || stringValue(binding.Spec["protocol"]) != "http" {
 			continue
 		}
 		operationRef := refString(binding.Spec["operation"])

@@ -59,10 +59,19 @@ func TestAgentSchemaDescribesStructuredResourceAuthoring(t *testing.T) {
 	}
 	binding, _ := CoreSchema("scenery.binding")
 	bindingFields, _ := binding["fields"].(map[string]any)
+	canonicalRequired, _ := binding["required"].([]string)
 	for _, name := range []string{"operation", "execution", "protocol", "delivery", "authentication", "authorization", "pipeline"} {
+		if !containsExactString(canonicalRequired, name) {
+			t.Errorf("binding canonical required missing %s: %v", name, canonicalRequired)
+		}
+	}
+	if opField, _ := bindingFields["operation"].(map[string]any); opField["required"] != true {
+		t.Errorf("binding field operation required = %#v", opField["required"])
+	}
+	for _, name := range []string{"execution", "protocol", "delivery", "authentication", "authorization", "pipeline"} {
 		field, _ := bindingFields[name].(map[string]any)
-		if field["required"] != true {
-			t.Errorf("binding field %s required = %#v", name, field["required"])
+		if field["required"] != false {
+			t.Errorf("binding authored field %s required = %#v, want false (inheritable/defaultable)", name, field["required"])
 		}
 	}
 	gateway, _ := bindingFields["gateway"].(map[string]any)
@@ -87,7 +96,7 @@ func TestAgentSchemaDescribesStructuredResourceAuthoring(t *testing.T) {
 	}
 	sourceBinding, _ := AgentSchema(sourceSchemaRevisionForInternalName("scenery.source.binding"))
 	sourceConditional, _ := sourceBinding["conditional_requirements"].([]any)
-	if len(sourceConditional) != 2 {
+	if len(sourceConditional) != 1 {
 		t.Fatalf("source binding conditional requirement = %#v", sourceBinding)
 	}
 }

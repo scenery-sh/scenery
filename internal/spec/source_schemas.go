@@ -87,12 +87,14 @@ var (
 		[]string{"constructor"}, nil, nil)
 	serviceDependencySourceSchema = sourceSchema("scenery.service.dependency", 1,
 		[]string{"instance", "requires"}, []string{"instance"}, nil)
-	serviceConfigSourceSchema      = serviceConfigSchema()
-	servicePublisherSourceSchema   = sourceSchema("scenery.service.publisher", 1, []string{"event"}, []string{"event"}, nil)
-	eventIdempotencySourceSchema   = sourceSchema("scenery.event.idempotency", 0, []string{"mode", "key"}, []string{"mode"}, nil)
-	subscriptionInvokeSourceSchema = sourceSchema("scenery.subscription.invoke", 0, []string{"operation", "execution", "authorization", "pipeline"}, []string{"operation", "execution", "authorization", "pipeline"}, nil)
-	serviceClientSourceSchema      = sourceSchema("scenery.service.client", 1, []string{"binding"}, []string{"binding"}, nil)
-	serviceLifecycleSourceSchema   = sourceSchema("scenery.service.lifecycle", 0, []string{"start", "stop"}, nil, nil)
+	serviceConfigSourceSchema       = serviceConfigSchema()
+	servicePublisherSourceSchema    = sourceSchema("scenery.service.publisher", 1, []string{"event"}, []string{"event"}, nil)
+	eventIdempotencySourceSchema    = sourceSchema("scenery.event.idempotency", 0, []string{"mode", "key"}, []string{"mode"}, nil)
+	subscriptionInvokeSourceSchema  = sourceSchema("scenery.subscription.invoke", 0, []string{"operation", "execution", "authorization", "pipeline"}, []string{"operation", "execution", "authorization", "pipeline"}, nil)
+	serviceClientSourceSchema       = sourceSchema("scenery.service.client", 1, []string{"binding"}, []string{"binding"}, nil)
+	serviceLifecycleSourceSchema    = sourceSchema("scenery.service.lifecycle", 0, []string{"start", "stop"}, nil, nil)
+	serviceHTTPDefaultsSourceSchema = sourceSchema("scenery.service.http-defaults", 0,
+		[]string{"gateway", "authentication", "authorization", "pipeline", "codec_profile", "exposure", "timeout"}, nil, nil)
 
 	recordFieldSourceSchema = sourceSchema("scenery.record.field", 1,
 		[]string{"type", "wire_name", "default", "minimum", "maximum", "min_length", "max_length", "pattern", "format", "min_items", "max_items", "unique_items", "sensitive", "immutable", "deprecated", "replacement", "description", "examples"}, []string{"type"}, nil)
@@ -144,7 +146,15 @@ var (
 	httpResponseSourceSchema = sourceSchema("scenery.binding.http.response", 1,
 		[]string{"when", "status"}, []string{"when", "status"}, map[string]authoredChildSchema{"header": repeated(httpResponseHeaderSourceSchema), "cookie": repeated(httpResponseCookieSourceSchema), "body": singleton(httpResponseBodySourceSchema)})
 	httpSourceSchema = sourceSchema("scenery.binding.http", 0,
-		[]string{"method", "path", "codec_profile", "guarantee", "request_limit", "response_limit", "timeouts"}, []string{"method", "path", "codec_profile"},
+		[]string{"method", "path", "codec_profile", "guarantee", "request_limit", "response_limit", "timeouts"}, []string{"method", "path"},
+		map[string]authoredChildSchema{
+			"path_parameter": repeated(httpPathParameterSourceSchema), "path_tail": repeated(httpPathTailSourceSchema), "query_parameter": repeated(httpQueryParameterSourceSchema),
+			"header": repeated(httpHeaderSourceSchema), "cookie": repeated(httpCookieSourceSchema),
+			"context": repeated(httpContextSourceSchema), "body": singleton(httpBodySourceSchema), "response": repeated(httpResponseSourceSchema),
+		})
+	operationHTTPSourceSchema = sourceSchema("scenery.operation.http", 0,
+		[]string{"name", "method", "path", "gateway", "authentication", "authorization", "pipeline", "exposure", "delivery", "execution", "timeout", "codec_profile", "guarantee", "request_limit", "response_limit", "timeouts"},
+		[]string{"method", "path"},
 		map[string]authoredChildSchema{
 			"path_parameter": repeated(httpPathParameterSourceSchema), "path_tail": repeated(httpPathTailSourceSchema), "query_parameter": repeated(httpQueryParameterSourceSchema),
 			"header": repeated(httpHeaderSourceSchema), "cookie": repeated(httpCookieSourceSchema),
@@ -235,11 +245,11 @@ var authoredResourceChildren = map[string]map[string]authoredChildSchema{
 	"authorization":     {"rule": ordered(authorizationRuleSourceSchema)},
 	"pipeline":          {"step": ordered(pipelineStepSourceSchema)},
 	"typescript_client": {"retry": singleton(typescriptRetrySourceSchema), "react": singleton(typescriptReactSourceSchema)},
-	"service":           {"implementation": singleton(serviceImplementationSourceSchema), "dependency": repeated(serviceDependencySourceSchema), "config": singleton(serviceConfigSourceSchema), "client": repeated(serviceClientSourceSchema), "publisher": repeated(servicePublisherSourceSchema), "lifecycle": singleton(serviceLifecycleSourceSchema)},
+	"service":           {"implementation": singleton(serviceImplementationSourceSchema), "dependency": repeated(serviceDependencySourceSchema), "config": singleton(serviceConfigSourceSchema), "client": repeated(serviceClientSourceSchema), "publisher": repeated(servicePublisherSourceSchema), "lifecycle": singleton(serviceLifecycleSourceSchema), "http_defaults": singleton(serviceHTTPDefaultsSourceSchema)},
 	"record":            {"field": repeated(recordFieldSourceSchema)},
 	"enum":              {"value": repeated(enumValueSourceSchema)},
 	"union":             {"variant": repeated(unionVariantSourceSchema)},
-	"operation":         {"handler": singleton(operationHandlerSourceSchema), "result": repeated(operationOutcomeSourceSchema), "error": repeated(operationOutcomeSourceSchema), "idempotency": singleton(operationIdempotencySourceSchema)},
+	"operation":         {"handler": singleton(operationHandlerSourceSchema), "result": repeated(operationOutcomeSourceSchema), "error": repeated(operationOutcomeSourceSchema), "idempotency": singleton(operationIdempotencySourceSchema), "http": singleton(operationHTTPSourceSchema)},
 	"execution":         {"retry": singleton(executionRetrySourceSchema), "concurrency": singleton(executionConcurrencySourceSchema), "retention": singleton(executionRetentionSourceSchema), "deduplication": singleton(executionDeduplicationSourceSchema)},
 	"binding":           {"http": singleton(httpSourceSchema), "internal": singleton(internalSourceSchema), "mcp": singleton(mcpBindingSourceSchema)},
 	"event":             {"idempotency": singleton(eventIdempotencySourceSchema)},
@@ -279,11 +289,17 @@ func buildAuthoredResourceSchemas() map[string]*authoredBlockSchema {
 	schemas := make(map[string]*authoredBlockSchema, len(resourceSchemas))
 	for kind, resource := range resourceSchemas {
 		blockType := blockTypeForKind(kind)
+		required := resource.Required
+		// Authored bindings may omit HTTP defaults and implicit direct executions;
+		// canonical resource validation still requires the full effective shape.
+		if kind == "scenery.binding" {
+			required = []string{"operation"}
+		}
 		schemas[blockType] = sourceSchema(
 			"scenery.source."+blockType,
 			1,
 			resource.Attributes,
-			resource.Required,
+			required,
 			authoredResourceChildren[blockType],
 		)
 	}

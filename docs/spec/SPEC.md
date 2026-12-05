@@ -39,11 +39,20 @@ JavaScript/TypeScript, and Python services are workers of one host bundle.
 operation + binding + execution + policy
 ```
 
-- **operation**: logical capability bound to a `service`, with typed `input`,
-  named `result` variants (`outcomes`), optional `error` variants, optional
-  `idempotency` (`mode = "keyed"`, `key = [...]`), and `handler { method = ... }`.
+- **operation**: logical capability bound to a `service` (defaulting to the
+  module's sole `service` when omitted), with typed `input`, named `result`
+  variants (`outcomes`), optional `error` variants (or `problems = [...]`
+  shorthand for standard `std.type.problem` errors), optional `idempotency`
+  (`mode = "keyed"`, `key = [...]`), `handler { method = ... }`, and an
+  optional inline `http { ... }` block that lowers into a canonical HTTP
+  `binding` (and direct `execution` when `execution` is omitted).
 - **binding**: exposes an operation via `protocol = "http"` (on an
-  `http_gateway`), `protocol = "internal"` (`visibility = "application" |
+  `http_gateway`, inheriting omitted `gateway`, `authentication`,
+  `authorization`, `pipeline`, `exposure`, and `codec_profile` from
+  `service.http_defaults`, defaulting `protocol = "http"`, `delivery = "call"`,
+  `codec_profile = std.codec.http_json_v1`, implicit direct `execution`,
+  standard `problem_json` error responses, and single-result `200`/`204`
+  responses), `protocol = "internal"` (`visibility = "application" |
   "package"`), or `protocol = "mcp"` (for `mcp_server` capabilities and
   `assistant` surfaces). Direct execution supports `call`, HTTP `stream`
   (exact-length byte body), and HTTP `stream_out` (typed Server-Sent Events via
@@ -112,6 +121,11 @@ Composites: `list(T)`, `set(T)`, `map(T)` (string keys), `tuple(T1, T2, ...)`,
 - Service constructor (named by `service.implementation.constructor`, e.g.
   `NewService`): `func <Constructor>(context.Context, contract.<Service>ConstructorInput) (*Service, error)`.
 - Operation handler: `func (*Service) <Method>(context.Context, contract.<Op>Input) (contract.<Op>Outcome, error)`.
+  Handlers may also return a `*scenery.ProblemError` (e.g. `scenery.NotFound(...)`,
+  `scenery.InvalidInput(...)`, `scenery.Conflict(...)`) via `error`; the
+  generated worker adapter dispatches matching declared `std.type.problem`
+  error variants onto their typed wire outcome while undeclared variants remain
+  internal failures.
 - `internal/parse` verifies constructor and handler signatures against the
   compiled graph. Operation-to-operation calls across services go through
   generated `service.client` bindings so auth, policy, tracing, and generation
@@ -190,7 +204,8 @@ Composites: `list(T)`, `set(T)`, `map(T)` (string keys), `tuple(T1, T2, ...)`,
 ## 6. Generated TypeScript Clients & UI
 
 - `typescript_client` targets emit typed ESM `fetch` clients matching declared
-  `http_gateway` bindings, exact wire codecs, retry policies, and optional
+  `http_gateway` bindings, exact wire codecs, retry policies, brand-neutral
+  `ProblemError`/`unwrap`/`client.orThrow` ergonomics, and optional
   `dev-runtime.ts` (development RPC) and React page adapters (`@scenery/ui`
   Astryx + StyleX catalog).
 - Generated outputs live only beneath `workspace.managed_generated_roots` and

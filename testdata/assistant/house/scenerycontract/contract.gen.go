@@ -102,3 +102,16 @@ func CloneProcessSceneOutcome(value ProcessSceneOutcome) (ProcessSceneOutcome, e
 	}
 	return UnmarshalProcessSceneOutcome(raw)
 }
+
+func MatchProcessSceneProblemError(err error) (ProcessSceneOutcome, bool) {
+	problemErr, ok := scenery.AsProblemError(err)
+	if !ok {
+		return nil, false
+	}
+	switch problemErr.Variant {
+	case "invalid_scene":
+		return ProcessSceneInvalidScene{Problem: problemErr.NormalizedProblem()}, true
+	default:
+		return nil, false
+	}
+}

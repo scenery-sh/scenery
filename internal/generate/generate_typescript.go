@@ -265,11 +265,11 @@ func renderTypeScriptTargetWithCatalog(result *Result, target Resource, root str
 	projectionResources := typescriptProjectionResources(resources, bindings, reachable, target)
 	revision := typescriptRevision(target, projectionResources)
 	runtimeCapabilities := tsRuntimeCapabilitiesFor(target, bindings, resources)
-	indexRuntimeTypes := "AuthenticationOptions, AuthorizationProvider, AuthorizationRequestOptions, CallOptions, ClientTraceEvent, ClientTraceObserver"
+	indexRuntimeTypes := "AuthenticationOptions, AuthorizationProvider, AuthorizationRequestOptions, CallOptions, ClientTraceEvent, ClientTraceObserver, OutcomeValue"
 	if runtimeCapabilities.retry {
 		indexRuntimeTypes += ", RetryRuntime"
 	}
-	indexSource := "// Code generated for the application. DO NOT EDIT.\nexport * from \"./client.js\";\nexport * from \"./types.js\";\nexport { date, dateTime, decimal, duration, jsonNumber, isJsonNumber, relativePath, ClientError, url, uuid } from \"./runtime.js\";\nexport type { " + indexRuntimeTypes + " } from \"./runtime.js\";\nexport * from \"./metadata.js\";\n"
+	indexSource := "// Code generated for the application. DO NOT EDIT.\nexport * from \"./client.js\";\nexport * from \"./types.js\";\nexport { date, dateTime, decimal, duration, jsonNumber, isJsonNumber, relativePath, ClientError, ProblemError, isProblemError, unwrap, url, uuid } from \"./runtime.js\";\nexport type { " + indexRuntimeTypes + " } from \"./runtime.js\";\nexport * from \"./metadata.js\";\n"
 	if len(assistants) > 0 {
 		indexSource += "export * from \"./assistant.js\";\n"
 	}
@@ -420,7 +420,7 @@ func publicHTTPBindings(resources []Resource, target Resource) []Resource {
 		if r.Kind != "scenery.binding" {
 			continue
 		}
-		if r.Origin.Kind != "authored" && r.Origin.Kind != "framework" && !reactPageBindings[r.Address] {
+		if r.Origin.Kind != "authored" && r.Origin.Kind != "framework" && !compiler.IsOperationExpandedHTTPBinding(r) && !reactPageBindings[r.Address] {
 			continue
 		}
 		opRef := refString(r.Spec["operation"])
@@ -818,8 +818,14 @@ func renderTSClient(target Resource, bindings, resources []Resource, assistantSu
 	if len(methods) > 0 {
 		b.WriteString(renderTSBindingsTable(methods))
 	}
+	fmt.Fprintf(&b, "\nexport interface %sThrowing {\n", className)
+	for _, method := range methods {
+		fmt.Fprintf(&b, "  readonly %s: (%s: Types.%sInput, options?: Runtime.CallOptions) => Promise<Runtime.OutcomeValue<Types.%sOutcome>>;\n", method.name, method.inputName, method.operationName, method.operationName)
+	}
+	b.WriteString("}\n")
 	fmt.Fprintf(&b, "\nexport class %s {\n", className)
 	b.WriteString("  readonly #baseUrl: string;\n  readonly #fetch: typeof globalThis.fetch;\n  readonly #headers: Readonly<Record<string, string>>;\n  readonly #authentication?: Runtime.AuthenticationOptions;\n")
+	fmt.Fprintf(&b, "  readonly orThrow: %sThrowing;\n", className)
 	if len(assistants) > 0 {
 		b.WriteString("  readonly assistants: AssistantClients;\n")
 	}
@@ -844,6 +850,9 @@ func renderTSClient(target Resource, bindings, resources []Resource, assistantSu
 			fmt.Fprintf(&b, ", retryRuntime: this.#retryRuntime, retry: { maximumAttempts: %d, statuses: %s, maximumDelayMilliseconds: %d }", retry.MaximumAttempts, retry.StatusesLiteral, retry.MaximumDelayMilliseconds)
 		}
 		b.WriteString(" };\n")
+		fmt.Fprintf(&b, "    this.orThrow = Runtime.createThrowingClient<%s, %sThrowing>(this, Object.keys(bindings));\n", className, className)
+	} else {
+		fmt.Fprintf(&b, "    this.orThrow = Object.freeze({}) as %sThrowing;\n", className)
 	}
 	b.WriteString("  }\n")
 	for _, method := range methods {

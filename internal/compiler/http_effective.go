@@ -1,6 +1,10 @@
 package compiler
 
-import "strconv"
+import (
+	"strconv"
+
+	"scenery.sh/internal/spec"
+)
 
 func applyHTTPEffectiveDefaults(resources []Resource) {
 	byAddress := map[string]*Resource{}
@@ -42,6 +46,7 @@ func applyHTTPEffectiveDefaults(resources []Resource) {
 				}
 			}
 		}
+		applyHTTPOperationOutcomeDefaults(binding, httpSpec, byAddress)
 		applyHTTPStandardResponses(binding, httpSpec)
 		applyHTTPResponseDefaults(binding, httpSpec)
 	}
@@ -127,6 +132,95 @@ func inheritedHTTPField(gateway *Resource, path string) FieldProvenance {
 
 func durationSemanticScalar(nanoseconds int64) map[string]any {
 	return map[string]any{"$scalar": "duration", "nanoseconds": strconv.FormatInt(nanoseconds, 10)}
+}
+
+func applyHTTPOperationOutcomeDefaults(binding *Resource, httpSpec map[string]any, byAddress map[string]*Resource) {
+	operation := byAddress[resolveResourceRef(*binding, refString(binding.Spec["operation"]), "operation")]
+	if operation == nil {
+		return
+	}
+	delivery := stringValue(binding.Spec["delivery"])
+	if delivery != "call" && delivery != "wait" && delivery != "stream" && delivery != "stream_out" {
+		return
+	}
+	existing := map[string]bool{}
+	for _, response := range namedChildren(httpSpec, "response") {
+		existing[refOrString(response["when"])] = true
+	}
+	for _, errVariant := range namedChildren(operation.Spec, "error") {
+		name := stringValue(errVariant["name"])
+		if name == "" {
+			continue
+		}
+		when := "error." + name
+		if existing[when] || refOrString(errVariant["type"]) != "std.type.problem" {
+			continue
+		}
+		status, ok := spec.StandardProblemHTTPStatus(name)
+		if !ok {
+			continue
+		}
+		appendHTTPResponse(binding, httpSpec, map[string]any{
+			"name":   name,
+			"when":   map[string]any{"$ref": when},
+			"status": integerString(status),
+			"body": map[string]any{
+				"codec": "problem_json",
+				"from":  map[string]any{"$ref": when},
+			},
+		})
+		for _, candidate := range provenanceNamedChildren(httpSpec, "response", "/spec/http") {
+			if refOrString(candidate.Value["when"]) == when {
+				setFieldProvenance(&binding.Origin, candidate.Path, candidate.Value, httpDefaultField())
+				break
+			}
+		}
+		existing[when] = true
+	}
+	if delivery != "call" && delivery != "wait" {
+		return
+	}
+	results := namedChildren(operation.Spec, "result")
+	if len(results) != 1 {
+		return
+	}
+	name := stringValue(results[0]["name"])
+	if name == "" {
+		return
+	}
+	when := "result." + name
+	if existing[when] {
+		return
+	}
+	resultType := results[0]["type"]
+	var response map[string]any
+	switch {
+	case refOrString(resultType) == "std.type.unit":
+		response = map[string]any{
+			"name":   name,
+			"when":   map[string]any{"$ref": when},
+			"status": "204",
+		}
+	case httpResponseBodyCodecSupports("json", resultType):
+		response = map[string]any{
+			"name":   name,
+			"when":   map[string]any{"$ref": when},
+			"status": "200",
+			"body": map[string]any{
+				"codec": "json",
+				"from":  map[string]any{"$ref": when},
+			},
+		}
+	default:
+		return
+	}
+	appendHTTPResponse(binding, httpSpec, response)
+	for _, candidate := range provenanceNamedChildren(httpSpec, "response", "/spec/http") {
+		if refOrString(candidate.Value["when"]) == when {
+			setFieldProvenance(&binding.Origin, candidate.Path, candidate.Value, httpDefaultField())
+			break
+		}
+	}
 }
 
 func applyHTTPStandardResponses(binding *Resource, httpSpec map[string]any) {

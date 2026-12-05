@@ -175,6 +175,7 @@ SCN2001|http_binding_shape|An HTTP binding is missing its gateway method or path
 SCN2002|http_route_identity|Two HTTP bindings own the same route
 SCN2003|operation_idempotency|An operation idempotency declaration has an invalid mode or key shape
 SCN2004|operation_owner|An operation does not declare its service owner
+SCN2005|operation_problems|An operation problems list contains an unknown or duplicate standard problem name
 SCN2101|http_method|An HTTP method is not canonical uppercase
 SCN2102|http_path|An HTTP path is not absolute normalized and wildcard-free
 SCN2103|http_raw_codec|The raw HTTP codec is outside the claimed profile

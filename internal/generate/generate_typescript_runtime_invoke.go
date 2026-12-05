@@ -305,5 +305,14 @@ function bindingCompletionOutcome(candidate: BindingResponseCase, payload: unkno
   return { kind: "result", name: candidate.name, value: payload };
 }
 
+export function createThrowingClient<T extends object, R>(client: T, methodNames: readonly string[]): R {
+  const api: Record<string, (input: unknown, options?: CallOptions) => Promise<unknown>> = Object.create(null);
+  const record = client as unknown as Record<string, (input: unknown, options?: CallOptions) => Promise<{ readonly kind: string; readonly name: string }>>;
+  for (const name of methodNames) {
+    api[name] = async (input: unknown, options?: CallOptions) => unwrap(await record[name].call(client, input, options));
+  }
+  return Object.freeze(api) as R;
+}
+
 `
 }

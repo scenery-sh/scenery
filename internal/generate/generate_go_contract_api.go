@@ -225,6 +225,24 @@ func renderOperationAPI(b *strings.Builder, op Resource, typeName func(any) stri
 	}
 	b.WriteString("\tdefault: return nil, fmt.Errorf(\"unknown operation outcome %s.%s\", kind, name)\n\t}\n}\n\n")
 	fmt.Fprintf(b, "func Clone%sOutcome(value %sOutcome) (%sOutcome, error) {\n\traw, err := Marshal%sOutcome(value); if err != nil { return nil, err }; return Unmarshal%sOutcome(raw)\n}\n\n", name, name, name, name, name)
+	if problemWrappers := operationProblemErrorWrappers(name, op); len(problemWrappers) > 0 {
+		fmt.Fprintf(b, "func Match%sProblemError(err error) (%sOutcome, bool) {\n", name, name)
+		b.WriteString("\tproblemErr, ok := scenery.AsProblemError(err)\n\tif !ok {\n\t\treturn nil, false\n\t}\n\tswitch problemErr.Variant {\n")
+		for _, entry := range problemWrappers {
+			fmt.Fprintf(b, "\tcase %q:\n\t\treturn %s{Problem: problemErr.NormalizedProblem()}, true\n", entry.VariantName, entry.WrapperName)
+		}
+		b.WriteString("\tdefault:\n\t\treturn nil, false\n\t}\n}\n\n")
+	}
+}
+
+func operationProblemErrorWrappers(name string, op Resource) []operationVariantWrapper {
+	var out []operationVariantWrapper
+	for _, entry := range operationVariantWrappers(name, op) {
+		if entry.Kind == "error" && refString(entry.Spec["type"]) == "std.type.problem" {
+			out = append(out, entry)
+		}
+	}
+	return out
 }
 
 func goType(value any) string {

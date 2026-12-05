@@ -202,6 +202,29 @@ func authoredAttributeType(revision, name string) (map[string]any, string) {
 			return resourceRef("service")
 		case "input":
 			return typeExpression()
+		case "problems":
+			return list("string")
+		}
+	case "scenery.operation.http":
+		switch name {
+		case "gateway":
+			return resourceRef("http_gateway")
+		case "authentication":
+			return resourceRef("authentication")
+		case "authorization":
+			return resourceRef("authorization")
+		case "pipeline":
+			return resourceRef("pipeline")
+		case "execution":
+			return resourceRef("execution")
+		case "codec_profile":
+			return map[string]any{"resource_ref": "std.codec"}, "exact"
+		case "timeout":
+			return primitive("duration")
+		case "request_limit", "response_limit", "timeouts":
+			return object("scenery.http-effective-policy")
+		default:
+			return primitive("string")
 		}
 	case "scenery.operation.handler":
 		return primitive("string")
@@ -244,6 +267,23 @@ func authoredAttributeType(revision, name string) (map[string]any, string) {
 		return list("string")
 	case "scenery.service.lifecycle":
 		return primitive("string")
+	case "scenery.service.http-defaults":
+		switch name {
+		case "gateway":
+			return resourceRef("http_gateway")
+		case "authentication":
+			return resourceRef("authentication")
+		case "authorization":
+			return resourceRef("authorization")
+		case "pipeline":
+			return resourceRef("pipeline")
+		case "codec_profile":
+			return map[string]any{"resource_ref": "std.codec"}, "exact"
+		case "timeout":
+			return primitive("duration")
+		default:
+			return primitive("string")
+		}
 	case "scenery.source.binding":
 		switch name {
 		case "gateway":

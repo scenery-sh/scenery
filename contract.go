@@ -53,6 +53,28 @@ type EventReceipt = contract.EventReceipt
 
 type Problem = contract.Problem
 
+// ProblemError represents a declared `std.type.problem` operation error variant
+// that a Go handler may return directly via `error`.
+type ProblemError = contract.ProblemError
+
+func NewProblemError(variant, message string) *ProblemError {
+	return contract.NewProblemError(variant, message)
+}
+func AsProblemError(err error) (*ProblemError, bool)   { return contract.AsProblemError(err) }
+func InvalidInput(message string) *ProblemError        { return contract.InvalidInput(message) }
+func Unauthorized(message string) *ProblemError        { return contract.Unauthorized(message) }
+func Forbidden(message string) *ProblemError           { return contract.Forbidden(message) }
+func NotFound(message string) *ProblemError            { return contract.NotFound(message) }
+func Conflict(message string) *ProblemError            { return contract.Conflict(message) }
+func FailedPrecondition(message string) *ProblemError  { return contract.FailedPrecondition(message) }
+func UnprocessableEntity(message string) *ProblemError { return contract.UnprocessableEntity(message) }
+func PreconditionRequired(message string) *ProblemError {
+	return contract.PreconditionRequired(message)
+}
+func RateLimited(message string) *ProblemError { return contract.RateLimited(message) }
+func Unavailable(message string) *ProblemError { return contract.Unavailable(message) }
+func Timeout(message string) *ProblemError     { return contract.Timeout(message) }
+
 type Invocation = runtimeapi.Invocation
 
 type StandaloneInvocation = contract.StandaloneInvocation
