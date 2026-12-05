@@ -106,7 +106,7 @@ operation + binding + execution + policy
 
 Scalar types: `string`, `bool`, `int` / `int32` / `int64`, `uint32` / `uint64`,
 `float32` / `float64`, `decimal`, `bytes`, `uuid`, `date`, `datetime`,
-`duration`, `size`, `url`, `relative_path`, `json`. Deployment-phase package
+`duration`, `size`, `url`, `relative_path`, `json`, `exact_json`. Deployment-phase package
 inputs may also declare `host_path`.
 Composites: `list(T)`, `set(T)`, `map(T)` (string keys), `tuple(T1, T2, ...)`,
 `optional(T)`, `nullable(T)`, `record`, `enum`, `union`.
@@ -114,9 +114,15 @@ Composites: `list(T)`, `set(T)`, `map(T)` (string keys), `tuple(T1, T2, ...)`,
 - `optional(nullable(T))` preserves the distinction between absent fields and
   explicit `null`.
 - Unknown fields are rejected by default (`unknown_fields = "reject"`).
-- Integers wider than 32 bits (`int`, `int64`, `uint64`) and `decimal` preserve
-  exact precision on the JSON wire and in TypeScript (`bigint` / exact string
-  representations).
+- `int32` and `uint32` encode as JSON numbers (`number` in TypeScript, `int32`/
+  `uint32` in Go) and are preferred for bounded counts, pagination, versions,
+  and dimensions that fit in 32 bits. Integers wider than 32 bits (`int`,
+  `int64`, `uint64`) and `decimal` preserve exact precision on the JSON wire
+  and in TypeScript (`bigint` / exact string representations).
+- `json` carries arbitrary canonical JSON with empty arrays (`[]`) preserved
+  and decodes numbers as plain JavaScript `number` (`JsonValue`) in TypeScript;
+  opt into `exact_json` (`ExactJsonValue` / `JsonNumber`) when arbitrary
+  decimal precision is required in JavaScript.
 - Floats use the shortest text that reads back as the same `float32` or
   `float64`, in Go `strconv.FormatFloat(v, 'g', -1, bits)` form (`1`, `0.1`,
   `1e+06`, `1.5e-07`). NaN, infinities and negative zero are invalid.
@@ -202,6 +208,12 @@ Composites: `list(T)`, `set(T)`, `map(T)` (string keys), `tuple(T1, T2, ...)`,
 - End-user HTTP surfaces (URLs, headers, cookies, bodies, errors, emitted
   OpenAPI 3.1.1 specifications, and generated browser clients/assets) MUST NOT
   contain `"scenery"` (case-insensitive).
+- Generated TypeScript clients automatically replay replayable requests once on
+  `401` when `authentication.authorization` is a function (calling it with
+  `{ forceRefresh: true }`), and export a brand-neutral browser authentication
+  helper (`createBrowserAuth`, `createReauthorizingFetch`) covering
+  single-flight refresh, cross-tab Web Locks + BroadcastChannel coordination,
+  401 replay, and principal-change hooks.
 - `scenery openapi` and `scenery generate openapi` project declared
   `http_gateway` bindings (including exact scalar wire schemas, multipart
   uploads, binary streams, SSE `stream_out` event streams, and standard failure

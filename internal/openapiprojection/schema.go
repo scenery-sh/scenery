@@ -392,7 +392,7 @@ func primitiveSchema(expression string) (map[string]any, bool) {
 		return map[string]any{"type": "string", "format": "uri"}, true
 	case "relative_path":
 		return map[string]any{"type": "string"}, true
-	case "json":
+	case "json", "exact_json":
 		return map[string]any{}, true
 	default:
 		return nil, false

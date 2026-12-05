@@ -107,7 +107,7 @@ func exampleWireValue(value any, typeExpression, module string, resources map[st
 			return exampleUnionWire(value, resource, resources)
 		}
 	}
-	if typeExpression == "json" {
+	if typeExpression == "json" || typeExpression == "exact_json" {
 		return plainJSONValue(value)
 	}
 	if scalar, ok := value.(map[string]any); typeExpression == "bytes" && ok && scalar["$scalar"] == "bytes" {

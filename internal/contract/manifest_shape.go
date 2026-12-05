@@ -71,7 +71,7 @@ func (types ManifestTypes) normalize(t contractWireType, raw []byte, constraints
 			result[name] = encoded
 		}
 		return joinContractJSONObject(result)
-	case "json":
+	case "json", "exact_json":
 		return canonicalizeExactJSON(raw)
 	default:
 		if shape, exists := types[t.name]; exists {

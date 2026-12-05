@@ -7,6 +7,7 @@ import type {
   DateTimeString,
   DecimalString,
   DurationString,
+  ExactJsonValue,
   JsonNumber,
   JsonValue,
   Problem,

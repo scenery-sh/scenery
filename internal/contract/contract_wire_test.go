@@ -227,3 +227,45 @@ func TestContractBytesNilSliceEncodesAsEmptyBase64AndRejectsNull(t *testing.T) {
 		t.Fatal("accepted null for bytes")
 	}
 }
+
+func TestContractJSONAndExactJSONPreserveEmptyArrays(t *testing.T) {
+	for _, typeExpr := range []string{"json", "exact_json"} {
+		for _, raw := range []string{`[]`, `{"kinks":[]}`, `{"nested":[[],{}]}`} {
+			encoded, err := MarshalContractValue(JSON(raw), typeExpr)
+			if err != nil {
+				t.Fatalf("%s marshal %s: %v", typeExpr, raw, err)
+			}
+			if string(encoded) != raw {
+				t.Fatalf("%s marshal %s = %s", typeExpr, raw, encoded)
+			}
+			var decoded JSON
+			if err := UnmarshalContractValue(encoded, &decoded, typeExpr); err != nil {
+				t.Fatalf("%s unmarshal %s: %v", typeExpr, raw, err)
+			}
+			if string(decoded) != raw {
+				t.Fatalf("%s unmarshal %s = %s", typeExpr, raw, decoded)
+			}
+		}
+	}
+}
+
+func TestContractInt32AndUint32RejectNonCanonicalForms(t *testing.T) {
+	var i32 int32
+	if err := UnmarshalContractValue([]byte("-2147483648"), &i32, "int32"); err != nil || i32 != -2147483648 {
+		t.Fatalf("int32 min = %d, %v", i32, err)
+	}
+	for _, invalid := range []string{"-0", "1.0", `"1"`, "2147483648", "-2147483649"} {
+		if err := UnmarshalContractValue([]byte(invalid), &i32, "int32"); err == nil {
+			t.Fatalf("accepted invalid int32 %s", invalid)
+		}
+	}
+	var u32 uint32
+	if err := UnmarshalContractValue([]byte("4294967295"), &u32, "uint32"); err != nil || u32 != 4294967295 {
+		t.Fatalf("uint32 max = %d, %v", u32, err)
+	}
+	for _, invalid := range []string{"-0", "-1", "1.0", `"1"`, "4294967296"} {
+		if err := UnmarshalContractValue([]byte(invalid), &u32, "uint32"); err == nil {
+			t.Fatalf("accepted invalid uint32 %s", invalid)
+		}
+	}
+}

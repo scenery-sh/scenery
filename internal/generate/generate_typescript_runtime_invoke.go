@@ -63,7 +63,6 @@ async function invokeRequest(
   const path = buildBindingPath(binding, input, registry);
   const headers = mergeHeaders(transport.headers, options.headers, binding.address);
   const authorization = await resolveAuthorization(transport.authentication, binding.address, { forceRefresh: false, signal: options.signal });
-  if (authorization !== undefined) headers.set("authorization", authorization);
 /*__scenery_runtime_request_header_start__*/
   for (const mapping of binding.headers ?? []) {
     appendHeader(headers, mapping.name, bindingInputField(input, mapping.property), mapping.encoding, mapping.value, registry);
@@ -100,36 +99,71 @@ async function invokeRequest(
     }
   };
 /*__scenery_runtime_sse_end__*/
-  const requestInit: RequestInit = {
-    method: binding.method,
+  const sendRequest = async (authHeader: string | undefined): Promise<Response> => {
+    const attemptHeaders = new Headers(headers);
+    if (authHeader !== undefined) attemptHeaders.set("authorization", authHeader);
+    else attemptHeaders.delete("authorization");
+    let attemptBody = body;
+    if (attemptBody instanceof ArrayBuffer) attemptBody = attemptBody.slice(0);
+    else if (attemptBody instanceof Uint8Array) attemptBody = new Uint8Array(attemptBody);
+    else if (attemptBody instanceof URLSearchParams) attemptBody = new URLSearchParams(attemptBody);
+    const requestInit: RequestInit = {
+      method: binding.method,
 /*__scenery_runtime_sse_start__*/
-    signal: fetchSignal,
+      signal: fetchSignal,
 /*__scenery_runtime_sse_end__*/
 /*__scenery_runtime_no_sse_start__*/
-    signal: options.signal,
+      signal: options.signal,
 /*__scenery_runtime_no_sse_end__*/
-    headers,
-    body,
-    credentials: transport.authentication?.credentials,
-    ...(options.keepalive === true ? { keepalive: true } : {}),
+      headers: attemptHeaders,
+      body: attemptBody,
+      credentials: transport.authentication?.credentials,
+      ...(options.keepalive === true ? { keepalive: true } : {}),
+    };
+/*__scenery_runtime_retry_start__*/
+    if (transport.retry !== undefined && transport.retryRuntime !== undefined) {
+      return fetchWithRetry(transport.fetch, transport.baseUrl + path, requestInit, options.signal, transport.retryRuntime, transport.retry);
+    }
+    return transport.fetch(transport.baseUrl + path, requestInit);
+/*__scenery_runtime_retry_end__*/
+/*__scenery_runtime_no_retry_start__*/
+    return transport.fetch(transport.baseUrl + path, requestInit);
+/*__scenery_runtime_no_retry_end__*/
   };
   let response: Response;
   try {
-/*__scenery_runtime_retry_start__*/
-    if (transport.retry !== undefined && transport.retryRuntime !== undefined) {
-      response = await fetchWithRetry(transport.fetch, transport.baseUrl + path, requestInit, options.signal, transport.retryRuntime, transport.retry);
-    } else {
-      response = await transport.fetch(transport.baseUrl + path, requestInit);
-    }
-/*__scenery_runtime_retry_end__*/
-/*__scenery_runtime_no_retry_start__*/
-    response = await transport.fetch(transport.baseUrl + path, requestInit);
-/*__scenery_runtime_no_retry_end__*/
+    response = await sendRequest(authorization);
   } catch (cause) {
 /*__scenery_runtime_sse_start__*/
     cleanupStreamAbort();
 /*__scenery_runtime_sse_end__*/
     throw new ClientError(options.signal?.aborted ? "cancelled" : "network", binding.address, "request failed", cause);
+  }
+  const canReplay401 = response.status === 401
+    && typeof transport.authentication?.authorization === "function"
+    && !(typeof ReadableStream !== "undefined" && body instanceof ReadableStream)
+    && !options.signal?.aborted;
+  if (canReplay401) {
+    let refreshed: string | undefined;
+    try {
+      refreshed = await resolveAuthorization(transport.authentication, binding.address, { forceRefresh: true, signal: options.signal });
+    } catch (cause) {
+/*__scenery_runtime_sse_start__*/
+      cleanupStreamAbort();
+/*__scenery_runtime_sse_end__*/
+      throw cause;
+    }
+    if (refreshed !== undefined && refreshed !== "" && refreshed !== authorization) {
+      try { await response.body?.cancel(); } catch { /* Ignore cleanup failure on unauthorized response. */ }
+      try {
+        response = await sendRequest(refreshed);
+      } catch (cause) {
+/*__scenery_runtime_sse_start__*/
+        cleanupStreamAbort();
+/*__scenery_runtime_sse_end__*/
+        throw new ClientError(options.signal?.aborted ? "cancelled" : "network", binding.address, "request failed", cause);
+      }
+    }
   }
 /*__scenery_runtime_sse_start__*/
   let handedOff = false;

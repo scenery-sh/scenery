@@ -4,6 +4,7 @@ import type {
   DateTimeString,
   DecimalString,
   DurationString,
+  ExactJsonValue,
   JsonNumber,
   JsonValue,
   Problem,
@@ -308,7 +309,7 @@ export function relativePath(value: string): RelativePathString {
   return value as RelativePathString;
 }
 
-export function parseExactJSON(source: string): JsonValue {
+export function parseExactJSON(source: string): ExactJsonValue {
   let offset = 0;
   const stringSpecial = /["\\\u0000-\u001f\ud800-\udfff]/g;
   const numberToken = /-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/y;
@@ -352,13 +353,13 @@ export function parseExactJSON(source: string): JsonValue {
     }
     return fail("unterminated JSON string");
   };
-  const parseValue = (): JsonValue => {
+  const parseValue = (): ExactJsonValue => {
     whitespace();
     const character = source[offset];
     if (character === '"') return parseString();
     if (character === "[") {
       offset++;
-      const values: JsonValue[] = [];
+      const values: ExactJsonValue[] = [];
       whitespace();
       if (source[offset] === "]") {
         offset++;
@@ -377,7 +378,7 @@ export function parseExactJSON(source: string): JsonValue {
     }
     if (character === "{") {
       offset++;
-      const value = Object.create(null) as Record<string, JsonValue>;
+      const value = Object.create(null) as Record<string, ExactJsonValue>;
       const names = new Set<string>();
       whitespace();
       if (source[offset] === "}") {
@@ -429,8 +430,12 @@ export function parseExactJSON(source: string): JsonValue {
   return value;
 }
 
-export function encodeJSON(value: JsonValue): string {
-  return encodeExactJSON(value, "$");
+export function encodeJSON(value: JsonValue | ExactJsonValue): string {
+  return encodePlainJSON(value, "$");
+}
+
+export function toPlainJson(value: ExactJsonValue): JsonValue {
+  return toPlainJsonValue(value, "$");
 }
 
 export function encodeTypedJSON(value: unknown, descriptor: TypeDescriptor, registry: TypeRegistry): string {
@@ -838,7 +843,7 @@ function encodeTypedValue(
     let encodedPayload: string;
     if (variant === undefined) {
       if (!descriptor.open || value.unknown !== true) invalid(path, "unknown closed-union variant");
-      encodedPayload = encodeExactJSON(value.value as JsonValue, `${path}.value`);
+      encodedPayload = encodePlainJSON(value.value, `${path}.value`);
     } else {
       if (value.unknown === true) invalid(path, "known union variant cannot be unknown");
       encodedPayload = encodeTypedValue(value.value, variant, registry, `${path}.value`, resolving);
@@ -870,7 +875,7 @@ function encodeTypedValue(
       for (const key of Object.keys(unknown).sort()) {
         assertSafeKey(key);
         if (members.has(key)) invalid(`${path}.unknownFields.${key}`, "unknown field collides with a declared wire name");
-        members.set(key, encodeExactJSON(unknown[key] as JsonValue, `${path}.unknownFields.${key}`));
+        members.set(key, encodePlainJSON(unknown[key], `${path}.unknownFields.${key}`));
       }
     }
   }
@@ -938,7 +943,7 @@ function encodeTypedHTTPValue(value: unknown, descriptor: TypeDescriptor, regist
     if (typeof value !== "string" || (!descriptor.open && !descriptor.values.includes(value))) invalid("$", "invalid HTTP enum value");
     return value;
   }
-  if (descriptor.kind !== "primitive" || descriptor.name === "json" || descriptor.name === "bytes" || descriptor.name === "problem") invalid("$", "type has no scalar HTTP codec");
+  if (descriptor.kind !== "primitive" || descriptor.name === "json" || descriptor.name === "exact_json" || descriptor.name === "bytes" || descriptor.name === "problem") invalid("$", "type has no scalar HTTP codec");
   const encoded = encodePrimitive(value, descriptor.name, "$");
   if (descriptor.name === "int32" || descriptor.name === "uint32" || descriptor.name === "float32" || descriptor.name === "float64") return encoded;
   return encodeHTTPValue(value);
@@ -1053,7 +1058,7 @@ function decodeTypedValue(
     if (!Array.isArray(value)) invalid(path, "expected an array");
     const decoded = value.map((item, index) => decodeTypedValue(item, descriptor.value, registry, `${path}[${index}]`, resolving));
     if (descriptor.kind === "set") {
-      const canonical = value.map((item, index) => encodeExactJSON(item as JsonValue, `${path}[${index}]`));
+      const canonical = value.map((item, index) => encodeExactJSON(item as ExactJsonValue, `${path}[${index}]`));
       for (let index = 1; index < canonical.length; index++) {
         if (compareUTF8Bytewise(canonical[index - 1] ?? "", canonical[index] ?? "") >= 0) invalid(path, "set is not in unique canonical order");
       }
@@ -1084,7 +1089,7 @@ function decodeTypedValue(
     const variant = descriptor.variants[tag];
     if (variant === undefined) {
       if (!descriptor.open) invalid(path, "unknown closed-union variant");
-      return Object.freeze({ kind: tag, value: Object.freeze(payload) as JsonValue, unknown: true });
+      return Object.freeze({ kind: tag, value: toPlainJsonValue(payload, `${path}.value`), unknown: true });
     }
     return Object.freeze({ kind: tag, value: decodeTypedValue(Object.freeze(payload), variant, registry, `${path}.value`, resolving) });
   }
@@ -1096,7 +1101,7 @@ function decodeTypedValue(
     const field = byWire.get(wire);
     if (field === undefined) {
       if (!descriptor.preserveUnknown) invalid(`${path}.${wire}`, "unknown record field");
-      unknown[wire] = item as JsonValue;
+      unknown[wire] = toPlainJsonValue(item, `${path}.${wire}`);
       continue;
     }
     const decodedValue = decodeTypedValue(item, field.value, registry, `${path}.${field.property}`, resolving);
@@ -1113,7 +1118,9 @@ function decodeTypedValue(
 function encodePrimitive(value: unknown, name: string, path: string): string {
   switch (name) {
     case "json":
-      return encodeExactJSON(value as JsonValue, path);
+      return encodePlainJSON(value, path);
+    case "exact_json":
+      return encodeExactJSON(value as ExactJsonValue, path);
     case "bool":
       if (typeof value !== "boolean") invalid(path, "expected bool");
       return value ? "true" : "false";
@@ -1182,6 +1189,8 @@ function encodePrimitive(value: unknown, name: string, path: string): string {
 function decodePrimitive(value: unknown, name: string, path: string): unknown {
   switch (name) {
     case "json":
+      return toPlainJsonValue(value, path);
+    case "exact_json":
       return value;
     case "bool":
       if (typeof value !== "boolean") invalid(path, "expected bool");
@@ -1319,7 +1328,53 @@ function checkBigInt64(value: bigint, path: string, unsigned: boolean): void {
   if (value < minimum || value > maximum) invalid(path, "integer is out of range");
 }
 
-function encodeExactJSON(value: JsonValue, path: string): string {
+function toPlainJsonValue(value: unknown, path: string): JsonValue {
+  if (value === null || typeof value === "boolean" || typeof value === "string") return value;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) invalid(path, "invalid JSON number");
+    return Object.is(value, -0) ? 0 : value;
+  }
+  if (isJsonNumber(value)) {
+    const decoded = Number(renderJsonNumber(value));
+    if (!Number.isFinite(decoded)) invalid(path, "JSON number exceeds JavaScript number range");
+    return Object.is(decoded, -0) ? 0 : decoded;
+  }
+  if (Array.isArray(value)) return Object.freeze(value.map((item, index) => toPlainJsonValue(item, `${path}[${index}]`)));
+  if (!isObject(value)) invalid(path, "invalid JSON value");
+  const decoded = Object.create(null) as Record<string, JsonValue>;
+  for (const key of Object.keys(value)) {
+    assertSafeKey(key);
+    decoded[key] = toPlainJsonValue(value[key], `${path}.${key}`);
+  }
+  return Object.freeze(decoded);
+}
+
+function encodePlainJSON(value: unknown, path: string): string {
+  if (value === null) return "null";
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) invalid(path, "JSON number must be finite");
+    if (Object.is(value, -0)) return "0";
+    return renderJsonNumber(jsonNumberFromToken(String(value)));
+  }
+  if (typeof value === "string") {
+    assertUnicodeScalarString(value);
+    return JSON.stringify(value);
+  }
+  if (isJsonNumber(value)) return renderJsonNumber(value);
+  if (Array.isArray(value)) return `[${value.map((item, index) => encodePlainJSON(item, `${path}[${index}]`)).join(",")}]`;
+  if (!isObject(value)) invalid(path, "invalid JSON value");
+  const members: string[] = [];
+  for (const key of Object.keys(value).sort()) {
+    assertSafeKey(key);
+    const entry = value[key];
+    if (entry === undefined) continue;
+    members.push(`${JSON.stringify(key)}:${encodePlainJSON(entry, `${path}.${key}`)}`);
+  }
+  return `{${members.join(",")}}`;
+}
+
+function encodeExactJSON(value: ExactJsonValue, path: string): string {
   if (value === null) return "null";
   if (typeof value === "boolean") return value ? "true" : "false";
   if (typeof value === "string") {
@@ -1332,7 +1387,7 @@ function encodeExactJSON(value: JsonValue, path: string): string {
   const members: string[] = [];
   for (const key of Object.keys(value).sort()) {
     assertSafeKey(key);
-    members.push(`${JSON.stringify(key)}:${encodeExactJSON(value[key] as JsonValue, `${path}.${key}`)}`);
+    members.push(`${JSON.stringify(key)}:${encodeExactJSON(value[key] as ExactJsonValue, `${path}.${key}`)}`);
   }
   return `{${members.join(",")}}`;
 }
@@ -1523,31 +1578,62 @@ async function invokeRequest(
   const path = buildBindingPath(binding, input, registry);
   const headers = mergeHeaders(transport.headers, options.headers, binding.address);
   const authorization = await resolveAuthorization(transport.authentication, binding.address, { forceRefresh: false, signal: options.signal });
-  if (authorization !== undefined) headers.set("authorization", authorization);
 
 
   const body = encodeBindingBody(binding, input, headers, registry);
 
-  const requestInit: RequestInit = {
-    method: binding.method,
+  const sendRequest = async (authHeader: string | undefined): Promise<Response> => {
+    const attemptHeaders = new Headers(headers);
+    if (authHeader !== undefined) attemptHeaders.set("authorization", authHeader);
+    else attemptHeaders.delete("authorization");
+    let attemptBody = body;
+    if (attemptBody instanceof ArrayBuffer) attemptBody = attemptBody.slice(0);
+    else if (attemptBody instanceof Uint8Array) attemptBody = new Uint8Array(attemptBody);
+    else if (attemptBody instanceof URLSearchParams) attemptBody = new URLSearchParams(attemptBody);
+    const requestInit: RequestInit = {
+      method: binding.method,
 
 
-    signal: options.signal,
+      signal: options.signal,
 
-    headers,
-    body,
-    credentials: transport.authentication?.credentials,
-    ...(options.keepalive === true ? { keepalive: true } : {}),
+      headers: attemptHeaders,
+      body: attemptBody,
+      credentials: transport.authentication?.credentials,
+      ...(options.keepalive === true ? { keepalive: true } : {}),
+    };
+
+
+    return transport.fetch(transport.baseUrl + path, requestInit);
+
   };
   let response: Response;
   try {
-
-
-    response = await transport.fetch(transport.baseUrl + path, requestInit);
-
+    response = await sendRequest(authorization);
   } catch (cause) {
 
     throw new ClientError(options.signal?.aborted ? "cancelled" : "network", binding.address, "request failed", cause);
+  }
+  const canReplay401 = response.status === 401
+    && typeof transport.authentication?.authorization === "function"
+    && !(typeof ReadableStream !== "undefined" && body instanceof ReadableStream)
+    && !options.signal?.aborted;
+  if (canReplay401) {
+    let refreshed: string | undefined;
+    try {
+      refreshed = await resolveAuthorization(transport.authentication, binding.address, { forceRefresh: true, signal: options.signal });
+    } catch (cause) {
+
+      throw cause;
+    }
+    if (refreshed !== undefined && refreshed !== "" && refreshed !== authorization) {
+      try { await response.body?.cancel(); } catch { /* Ignore cleanup failure on unauthorized response. */ }
+      try {
+        response = await sendRequest(refreshed);
+      } catch (cause) {
+
+        throw new ClientError(options.signal?.aborted ? "cancelled" : "network", binding.address, "request failed", cause);
+      }
+    }
   }
 
 

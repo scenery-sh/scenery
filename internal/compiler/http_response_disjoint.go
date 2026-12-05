@@ -140,7 +140,7 @@ func httpObservableTypeShape(value any, resources map[string]Resource, resolving
 
 func httpObservablePrimitiveShape(name string) map[string]any {
 	switch name {
-	case "json":
+	case "json", "exact_json":
 		return map[string]any{"kind": "any"}
 	case "bool":
 		return map[string]any{"kind": "scalar", "class": "bool"}

@@ -52,6 +52,8 @@ func TSType(value any) string {
 			return "RelativePathString"
 		case "json":
 			return "JsonValue"
+		case "exact_json":
+			return "ExactJsonValue"
 		}
 	}
 	if m, ok := value.(map[string]any); ok {

@@ -16,7 +16,7 @@ var primitiveTypes = map[string]bool{
 	"uint32": true, "uint64": true, "decimal": true, "float32": true,
 	"float64": true, "string": true, "bytes": true, "uuid": true,
 	"date": true, "datetime": true, "duration": true, "size": true,
-	"url": true, "relative_path": true, "json": true,
+	"url": true, "relative_path": true, "json": true, "exact_json": true,
 }
 
 func isCanonicalSHA256Digest(value string) bool { return graph.IsCanonicalSHA256Digest(value) }

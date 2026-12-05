@@ -66,7 +66,7 @@ export function relativePath(value: string): RelativePathString {
   return value as RelativePathString;
 }
 
-export function parseExactJSON(source: string): JsonValue {
+export function parseExactJSON(source: string): ExactJsonValue {
   let offset = 0;
   const stringSpecial = /["\\\u0000-\u001f\ud800-\udfff]/g;
   const numberToken = /-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/y;
@@ -110,13 +110,13 @@ export function parseExactJSON(source: string): JsonValue {
     }
     return fail("unterminated JSON string");
   };
-  const parseValue = (): JsonValue => {
+  const parseValue = (): ExactJsonValue => {
     whitespace();
     const character = source[offset];
     if (character === '"') return parseString();
     if (character === "[") {
       offset++;
-      const values: JsonValue[] = [];
+      const values: ExactJsonValue[] = [];
       whitespace();
       if (source[offset] === "]") {
         offset++;
@@ -135,7 +135,7 @@ export function parseExactJSON(source: string): JsonValue {
     }
     if (character === "{") {
       offset++;
-      const value = Object.create(null) as Record<string, JsonValue>;
+      const value = Object.create(null) as Record<string, ExactJsonValue>;
       const names = new Set<string>();
       whitespace();
       if (source[offset] === "}") {
@@ -187,8 +187,12 @@ export function parseExactJSON(source: string): JsonValue {
   return value;
 }
 
-export function encodeJSON(value: JsonValue): string {
-  return encodeExactJSON(value, "$");
+export function encodeJSON(value: JsonValue | ExactJsonValue): string {
+  return encodePlainJSON(value, "$");
+}
+
+export function toPlainJson(value: ExactJsonValue): JsonValue {
+  return toPlainJsonValue(value, "$");
 }
 
 export function encodeTypedJSON(value: unknown, descriptor: TypeDescriptor, registry: TypeRegistry): string {

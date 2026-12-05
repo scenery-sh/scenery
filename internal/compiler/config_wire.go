@@ -17,7 +17,7 @@ func ConfigWireJSON(value any, typeExpression string) ([]byte, error) {
 	if strings.HasPrefix(typeExpression, "optional(") && strings.HasSuffix(typeExpression, ")") {
 		typeExpression = strings.TrimSpace(typeExpression[len("optional(") : len(typeExpression)-1])
 	}
-	if typeExpression == "json" {
+	if typeExpression == "json" || typeExpression == "exact_json" {
 		plain, err := plainJSONValue(value)
 		if err != nil {
 			return nil, err

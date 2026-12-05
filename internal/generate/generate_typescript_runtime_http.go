@@ -162,6 +162,7 @@ function responseHTTPWireValue(value: string, descriptor: TypeDescriptor, regist
     case "float64":
       return parseExactJSON(value);
     case "json":
+    case "exact_json":
       return parseExactJSON(value);
     default:
       return value;

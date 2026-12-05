@@ -56,7 +56,7 @@ const tsRuntimeEncoding = `function encodeTypedValue(
     let encodedPayload: string;
     if (variant === undefined) {
       if (!descriptor.open || value.unknown !== true) invalid(path, "unknown closed-union variant");
-      encodedPayload = encodeExactJSON(value.value as JsonValue, §${path}.value§);
+      encodedPayload = encodePlainJSON(value.value, §${path}.value§);
     } else {
       if (value.unknown === true) invalid(path, "known union variant cannot be unknown");
       encodedPayload = encodeTypedValue(value.value, variant, registry, §${path}.value§, resolving);
@@ -88,7 +88,7 @@ const tsRuntimeEncoding = `function encodeTypedValue(
       for (const key of Object.keys(unknown).sort()) {
         assertSafeKey(key);
         if (members.has(key)) invalid(§${path}.unknownFields.${key}§, "unknown field collides with a declared wire name");
-        members.set(key, encodeExactJSON(unknown[key] as JsonValue, §${path}.unknownFields.${key}§));
+        members.set(key, encodePlainJSON(unknown[key], §${path}.unknownFields.${key}§));
       }
     }
   }

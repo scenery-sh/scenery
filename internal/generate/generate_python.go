@@ -699,7 +699,7 @@ func (p pythonProjection) renderExpression(expression string) string {
 		return "URL"
 	case "relative_path":
 		return "RelativePath"
-	case "json":
+	case "json", "exact_json":
 		return "JsonValue"
 	case "std.type.problem":
 		return "Problem"

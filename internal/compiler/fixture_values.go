@@ -199,7 +199,7 @@ func validateFixtureValue(value any, typeExpression, module string, resources ma
 		if stringValue(scalar["$scalar"]) != typeExpression {
 			return fmt.Errorf("value must be a %s", typeExpression)
 		}
-	case "json":
+	case "json", "exact_json":
 		if refString(value) != "" {
 			return fmt.Errorf("JSON fixture value cannot be a resource reference")
 		}

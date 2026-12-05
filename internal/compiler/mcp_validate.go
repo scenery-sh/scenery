@@ -457,7 +457,7 @@ func mcpTypeSupported(value any, module string, resources map[string]Resource, v
 
 func mcpPrimitiveJSONType(expression string) bool {
 	switch expression {
-	case "bool", "int", "int32", "int64", "uint32", "uint64", "decimal", "float32", "float64", "string", "bytes", "uuid", "date", "datetime", "duration", "size", "url", "relative_path", "json", "std.type.unit", "std.type.problem", "std.type.execution_receipt":
+	case "bool", "int", "int32", "int64", "uint32", "uint64", "decimal", "float32", "float64", "string", "bytes", "uuid", "date", "datetime", "duration", "size", "url", "relative_path", "json", "exact_json", "std.type.unit", "std.type.problem", "std.type.execution_receipt":
 		return true
 	default:
 		return false

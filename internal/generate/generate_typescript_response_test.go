@@ -302,7 +302,7 @@ func TestTypeScriptRuntimeOmitsUnusedCapabilities(t *testing.T) {
 			t.Fatalf("minimal runtime retained unused capability %q", fragment)
 		}
 	}
-	if !strings.Contains(runtimeSource, "response = await transport.fetch(transport.baseUrl + path, requestInit)") {
+	if !strings.Contains(runtimeSource, "return transport.fetch(transport.baseUrl + path, requestInit)") {
 		t.Fatal("minimal runtime omitted the direct fetch path")
 	}
 }

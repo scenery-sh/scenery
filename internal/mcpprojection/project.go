@@ -597,7 +597,7 @@ func primitiveSchema(expression string) (any, bool) {
 		return map[string]any{"type": "string", "format": format}, true
 	case "int", "int64", "uint64", "decimal", "size":
 		return map[string]any{"type": "string", "format": "scenery-" + expression}, true
-	case "json":
+	case "json", "exact_json":
 		return map[string]any{}, true
 	case "std.type.problem":
 		return map[string]any{"type": "object", "properties": map[string]any{"code": map[string]any{"type": "string"}, "message": map[string]any{"type": "string"}, "path": map[string]any{"type": "string"}}, "required": []string{"code", "message"}, "additionalProperties": false}, true

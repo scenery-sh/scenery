@@ -351,7 +351,7 @@ func tsType(value any) string {
 			"bool": "boolean", "int": "bigint", "int64": "bigint", "uint64": "bigint", "size": "bigint",
 			"int32": "number", "uint32": "number", "float32": "number", "float64": "number", "decimal": "DecimalString",
 			"string": "string", "bytes": "Uint8Array", "uuid": "UUIDString", "date": "DateString",
-			"datetime": "DateTimeString", "duration": "DurationString", "url": "URLString", "relative_path": "RelativePathString", "json": "JsonValue",
+			"datetime": "DateTimeString", "duration": "DurationString", "url": "URLString", "relative_path": "RelativePathString", "json": "JsonValue", "exact_json": "ExactJsonValue",
 		}
 		if name := primitive[ref]; name != "" {
 			return name
@@ -406,7 +406,7 @@ func goType(value any) string {
 			"int64": "int64", "uint32": "uint32", "uint64": "uint64", "decimal": "scenery.Decimal",
 			"float32": "float32", "float64": "float64", "bytes": "[]byte", "uuid": "scenery.UUID",
 			"date": "scenery.Date", "datetime": "scenery.DateTime", "duration": "scenery.Duration",
-			"size": "scenery.Size", "url": "scenery.URL", "relative_path": "scenery.RelativePath", "host_path": "scenery.HostPath", "json": "scenery.JSON",
+			"size": "scenery.Size", "url": "scenery.URL", "relative_path": "scenery.RelativePath", "host_path": "scenery.HostPath", "json": "scenery.JSON", "exact_json": "scenery.JSON",
 		}
 		if name := primitive[ref]; name != "" {
 			return name

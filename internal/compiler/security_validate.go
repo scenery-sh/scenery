@@ -93,7 +93,7 @@ func authorizationTypeSample(value any, module string, resources map[string]Reso
 			return true
 		case "int", "int32", "int64", "uint32", "uint64", "float32", "float64", "decimal", "size":
 			return json.Number("1")
-		case "json":
+		case "json", "exact_json":
 			return map[string]any{}
 		case "bytes":
 			return "AA=="

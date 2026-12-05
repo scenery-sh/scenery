@@ -302,7 +302,7 @@ func goType(value any) string {
 			return "scenery.RelativePath"
 		case "host_path":
 			return "scenery.HostPath"
-		case "json":
+		case "json", "exact_json":
 			return "scenery.JSON"
 		}
 	}

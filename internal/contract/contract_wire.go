@@ -227,7 +227,7 @@ func marshalContractReflect(value reflect.Value, typeValue contractWireType) ([]
 			items[index] = encoded
 		}
 		return joinContractJSONArray(items), nil
-	case "json":
+	case "json", "exact_json":
 		if value.IsValid() && value.Type() == reflect.TypeFor[json.RawMessage]() {
 			return canonicalizeExactJSON(append([]byte(nil), value.Bytes()...))
 		}
@@ -376,7 +376,7 @@ func unmarshalContractReflect(data []byte, target reflect.Value, typeValue contr
 			}
 		}
 		return nil
-	case "json":
+	case "json", "exact_json":
 		canonical, err := canonicalizeExactJSON(data)
 		if err != nil {
 			return err
@@ -385,6 +385,22 @@ func unmarshalContractReflect(data []byte, target reflect.Value, typeValue contr
 			return json.Unmarshal(canonical, target.Addr().Interface())
 		}
 		target.SetBytes(append([]byte(nil), canonical...))
+		return nil
+	case "int32":
+		text := strings.TrimSpace(string(data))
+		parsed, err := strconv.ParseInt(text, 10, 32)
+		if err != nil || strconv.FormatInt(parsed, 10) != text {
+			return fmt.Errorf("invalid canonical int32 %q", text)
+		}
+		target.SetInt(parsed)
+		return nil
+	case "uint32":
+		text := strings.TrimSpace(string(data))
+		parsed, err := strconv.ParseUint(text, 10, 32)
+		if err != nil || strconv.FormatUint(parsed, 10) != text {
+			return fmt.Errorf("invalid canonical uint32 %q", text)
+		}
+		target.SetUint(parsed)
 		return nil
 	case "int64":
 		var text string

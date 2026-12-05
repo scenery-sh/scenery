@@ -62,7 +62,7 @@ function encodeTypedHTTPValue(value: unknown, descriptor: TypeDescriptor, regist
     if (typeof value !== "string" || (!descriptor.open && !descriptor.values.includes(value))) invalid("$", "invalid HTTP enum value");
     return value;
   }
-  if (descriptor.kind !== "primitive" || descriptor.name === "json" || descriptor.name === "bytes" || descriptor.name === "problem") invalid("$", "type has no scalar HTTP codec");
+  if (descriptor.kind !== "primitive" || descriptor.name === "json" || descriptor.name === "exact_json" || descriptor.name === "bytes" || descriptor.name === "problem") invalid("$", "type has no scalar HTTP codec");
   const encoded = encodePrimitive(value, descriptor.name, "$");
   if (descriptor.name === "int32" || descriptor.name === "uint32" || descriptor.name === "float32" || descriptor.name === "float64") return encoded;
   return encodeHTTPValue(value);
@@ -197,7 +197,7 @@ function decodeTypedValue(
     if (!Array.isArray(value)) invalid(path, "expected an array");
     const decoded = value.map((item, index) => decodeTypedValue(item, descriptor.value, registry, §${path}[${index}]§, resolving));
     if (descriptor.kind === "set") {
-      const canonical = value.map((item, index) => encodeExactJSON(item as JsonValue, §${path}[${index}]§));
+      const canonical = value.map((item, index) => encodeExactJSON(item as ExactJsonValue, §${path}[${index}]§));
       for (let index = 1; index < canonical.length; index++) {
         if (compareUTF8Bytewise(canonical[index - 1] ?? "", canonical[index] ?? "") >= 0) invalid(path, "set is not in unique canonical order");
       }
@@ -228,7 +228,7 @@ function decodeTypedValue(
     const variant = descriptor.variants[tag];
     if (variant === undefined) {
       if (!descriptor.open) invalid(path, "unknown closed-union variant");
-      return Object.freeze({ kind: tag, value: Object.freeze(payload) as JsonValue, unknown: true });
+      return Object.freeze({ kind: tag, value: toPlainJsonValue(payload, §${path}.value§), unknown: true });
     }
     return Object.freeze({ kind: tag, value: decodeTypedValue(Object.freeze(payload), variant, registry, §${path}.value§, resolving) });
   }
@@ -240,7 +240,7 @@ function decodeTypedValue(
     const field = byWire.get(wire);
     if (field === undefined) {
       if (!descriptor.preserveUnknown) invalid(§${path}.${wire}§, "unknown record field");
-      unknown[wire] = item as JsonValue;
+      unknown[wire] = toPlainJsonValue(item, §${path}.${wire}§);
       continue;
     }
     const decodedValue = decodeTypedValue(item, field.value, registry, §${path}.${field.property}§, resolving);
@@ -257,7 +257,9 @@ function decodeTypedValue(
 function encodePrimitive(value: unknown, name: string, path: string): string {
   switch (name) {
     case "json":
-      return encodeExactJSON(value as JsonValue, path);
+      return encodePlainJSON(value, path);
+    case "exact_json":
+      return encodeExactJSON(value as ExactJsonValue, path);
     case "bool":
       if (typeof value !== "boolean") invalid(path, "expected bool");
       return value ? "true" : "false";
@@ -326,6 +328,8 @@ function encodePrimitive(value: unknown, name: string, path: string): string {
 function decodePrimitive(value: unknown, name: string, path: string): unknown {
   switch (name) {
     case "json":
+      return toPlainJsonValue(value, path);
+    case "exact_json":
       return value;
     case "bool":
       if (typeof value !== "boolean") invalid(path, "expected bool");
@@ -463,7 +467,53 @@ function checkBigInt64(value: bigint, path: string, unsigned: boolean): void {
   if (value < minimum || value > maximum) invalid(path, "integer is out of range");
 }
 
-function encodeExactJSON(value: JsonValue, path: string): string {
+function toPlainJsonValue(value: unknown, path: string): JsonValue {
+  if (value === null || typeof value === "boolean" || typeof value === "string") return value;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) invalid(path, "invalid JSON number");
+    return Object.is(value, -0) ? 0 : value;
+  }
+  if (isJsonNumber(value)) {
+    const decoded = Number(renderJsonNumber(value));
+    if (!Number.isFinite(decoded)) invalid(path, "JSON number exceeds JavaScript number range");
+    return Object.is(decoded, -0) ? 0 : decoded;
+  }
+  if (Array.isArray(value)) return Object.freeze(value.map((item, index) => toPlainJsonValue(item, §${path}[${index}]§)));
+  if (!isObject(value)) invalid(path, "invalid JSON value");
+  const decoded = Object.create(null) as Record<string, JsonValue>;
+  for (const key of Object.keys(value)) {
+    assertSafeKey(key);
+    decoded[key] = toPlainJsonValue(value[key], §${path}.${key}§);
+  }
+  return Object.freeze(decoded);
+}
+
+function encodePlainJSON(value: unknown, path: string): string {
+  if (value === null) return "null";
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) invalid(path, "JSON number must be finite");
+    if (Object.is(value, -0)) return "0";
+    return renderJsonNumber(jsonNumberFromToken(String(value)));
+  }
+  if (typeof value === "string") {
+    assertUnicodeScalarString(value);
+    return JSON.stringify(value);
+  }
+  if (isJsonNumber(value)) return renderJsonNumber(value);
+  if (Array.isArray(value)) return §[${value.map((item, index) => encodePlainJSON(item, §${path}[${index}]§)).join(",")}]§;
+  if (!isObject(value)) invalid(path, "invalid JSON value");
+  const members: string[] = [];
+  for (const key of Object.keys(value).sort()) {
+    assertSafeKey(key);
+    const entry = value[key];
+    if (entry === undefined) continue;
+    members.push(§${JSON.stringify(key)}:${encodePlainJSON(entry, §${path}.${key}§)}§);
+  }
+  return §{${members.join(",")}}§;
+}
+
+function encodeExactJSON(value: ExactJsonValue, path: string): string {
   if (value === null) return "null";
   if (typeof value === "boolean") return value ? "true" : "false";
   if (typeof value === "string") {
@@ -476,7 +526,7 @@ function encodeExactJSON(value: JsonValue, path: string): string {
   const members: string[] = [];
   for (const key of Object.keys(value).sort()) {
     assertSafeKey(key);
-    members.push(§${JSON.stringify(key)}:${encodeExactJSON(value[key] as JsonValue, §${path}.${key}§)}§);
+    members.push(§${JSON.stringify(key)}:${encodeExactJSON(value[key] as ExactJsonValue, §${path}.${key}§)}§);
   }
   return §{${members.join(",")}}§;
 }

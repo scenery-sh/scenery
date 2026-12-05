@@ -1,6 +1,6 @@
 // Code generated for the application. DO NOT EDIT.
 import * as Runtime from "./runtime.js";
-import type { JsonValue } from "./types.js";
+import type { ExactJsonValue, JsonValue } from "./types.js";
 
 export type AssistantEventType =
   | "assistant.run.started"
@@ -103,7 +103,7 @@ function assistantText(value: unknown, binding: string, label: string): string {
 
 function assistantSequence(value: unknown, binding: string): number {
   if (!Runtime.isJsonNumber(value)) throw assistantFailure(binding, "event sequence must be an exact JSON integer");
-  const encoded = Runtime.encodeJSON(value as JsonValue);
+  const encoded = Runtime.encodeJSON(value as ExactJsonValue);
   if (!/^[1-9][0-9]*$/.test(encoded)) throw assistantFailure(binding, "event sequence must be a positive integer");
   const parsed = Number(encoded);
   if (!Number.isSafeInteger(parsed)) throw assistantFailure(binding, "event sequence exceeds the safe integer range");
@@ -232,7 +232,7 @@ function assistantDecodeEvent(line: string, expectedAssistant: string, expectedC
       assistantExactKeys(data, ["capability", "approval_id", "input"], binding, "event.data");
       const approvalId = assistantString(data.approval_id, binding, "event.data.approval_id", 16384);
       if (!assistantApprovalID.test(approvalId) || (approvalId.length - 6) % 2 !== 0) throw assistantFailure(binding, "event.data approval_id is invalid");
-      decoded = { capability: assistantString(data.capability, binding, "event.data.capability"), approvalId, input: data.input as JsonValue }; break;
+      decoded = { capability: assistantString(data.capability, binding, "event.data.capability"), approvalId, input: Runtime.toPlainJson(data.input as ExactJsonValue) }; break;
     }
     case "assistant.approval.required": {
       assistantExactKeys(data, ["capability", "approval_id"], binding, "event.data");

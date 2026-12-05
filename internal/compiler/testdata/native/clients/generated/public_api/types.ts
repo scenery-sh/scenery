@@ -1,7 +1,8 @@
 // Code generated for the application. DO NOT EDIT.
 
 declare const jsonNumberBrand: unique symbol;
-export type JsonValue = null | boolean | string | JsonNumber | readonly JsonValue[] | { readonly [key: string]: JsonValue };
+export type JsonValue = null | boolean | number | string | readonly JsonValue[] | { readonly [key: string]: JsonValue };
+export type ExactJsonValue = null | boolean | string | JsonNumber | readonly ExactJsonValue[] | { readonly [key: string]: ExactJsonValue };
 export interface JsonNumber { readonly coefficient: string; readonly scale: number; readonly [jsonNumberBrand]: true }
 export type Unit = Readonly<Record<never, never>>;
 export type UUIDString = string & { readonly __uuid: unique symbol };

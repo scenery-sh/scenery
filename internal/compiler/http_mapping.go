@@ -201,7 +201,7 @@ func validateHTTPBodyDetails(resources map[string]Resource, binding, operation R
 		}
 		switch kind {
 		case "text":
-			if typeName == "bytes" || typeName == "json" {
+			if typeName == "bytes" || typeName == "json" || typeName == "exact_json" {
 				diagnostics = append(diagnostics, Diagnostic{Code: "SCN2118", Severity: "error", Message: "text multipart part target has no text scalar codec", Address: binding.Address})
 			}
 		case "bytes":
@@ -338,7 +338,7 @@ func httpPathScalarType(value any, resources map[string]Resource, module string)
 		_, ok := resources[resourceAddress(module, "enum", after)]
 		return ok
 	}
-	return primitiveTypes[expression] && expression != "json" && expression != "bytes"
+	return primitiveTypes[expression] && expression != "json" && expression != "exact_json" && expression != "bytes"
 }
 
 func httpMappedTypeSupported(value any, encoding string, resources map[string]Resource, module string) bool {

@@ -139,7 +139,7 @@ fn normalize_value(
         "optional" | "nullable" => {
             normalize_value(types, first()?, value, rules, depth + 1, budget)
         }
-        "json" => normalize_json(value, budget),
+        "json" | "exact_json" => normalize_json(value, budget),
         "list" | "set" | "tuple" => {
             let Value::Array(items) = value else {
                 bail!("expected array")
@@ -657,6 +657,11 @@ mod tests {
             encode(&value),
             r#"{"a":9007199254740993,"b":0,"c":0.0000000002103}"#
         );
+        for ty in ["json", "exact_json"] {
+            let empty_arrays = parse(br#"{"kinks":[],"nested":[[]]}"#).unwrap();
+            let normalized = normalize(&types, ty, empty_arrays).unwrap();
+            assert_eq!(encode(&normalized), r#"{"kinks":[],"nested":[[]]}"#);
+        }
         assert!(parse(br#"{"object":{"same":1,"same":2}}"#).is_err());
         assert!(normalize(&types, "float64", parse(b"1e+06").unwrap()).is_ok());
         assert!(normalize(&types, "float64", parse(b"1000000").unwrap()).is_err());
