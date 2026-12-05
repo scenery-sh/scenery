@@ -739,6 +739,10 @@ func reverseProxyForLocalBackend(backend localagent.Backend) *httputil.ReversePr
 			request.SetURL(target)
 			request.Out.Host = request.In.Host
 			request.SetXForwarded()
+			request.Out.Header.Del("X-Scenery-Client-IP")
+			if host, _, err := net.SplitHostPort(strings.TrimSpace(request.In.RemoteAddr)); err == nil && host != "" {
+				request.Out.Header.Set("X-Scenery-Client-IP", host)
+			}
 		},
 	}
 	if strings.TrimSpace(backend.Network) == "unix" {

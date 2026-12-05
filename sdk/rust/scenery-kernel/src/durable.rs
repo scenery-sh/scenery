@@ -607,6 +607,9 @@ pub(crate) fn dispatch_memo(call: &Call) -> Value {
         "workload": call.workload,
         "schedule_target": call.schedule_target,
         "tenant_id": call.principal.as_ref().map(|claims| &claims.tenant),
+        "auth_method": call.principal.as_ref().map(|claims| &claims.auth_method),
+        "api_key_id": call.principal.as_ref().map(|claims| &claims.api_key_id),
+        "scopes": call.principal.as_ref().map(|claims| &claims.scopes),
         "cron_idempotency_key": call.cron_idempotency_key,
         "event_depth": call.event_depth,
     })
@@ -990,9 +993,30 @@ async fn execute_next(
         call.workload = Some(job.memo["workload"].clone());
     }
     if let Some(user) = job.memo["principal"].as_str().filter(|v| !v.is_empty()) {
+        let auth_method = job.memo["auth_method"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .unwrap_or("unknown")
+            .to_owned();
+        let api_key_id = job.memo["api_key_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let scopes = job.memo["scopes"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
         call.principal = Some(Claims {
             user: user.into(),
             tenant: job.memo["tenant_id"].as_str().unwrap_or_default().into(),
+            auth_method,
+            api_key_id,
+            scopes,
             ..Claims::default()
         });
     }

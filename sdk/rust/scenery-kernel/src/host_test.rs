@@ -352,3 +352,73 @@ fn operator_same_origin_check_rejects_foreign_origins_and_allows_matching() {
             .is_ok()
     );
 }
+
+#[test]
+fn api_key_principal_scopes_and_rate_limit_fault_work_as_declared() {
+    let generation = Arc::new(Generation {
+        number: 1,
+        identity: crate::process::BuildIdentity {
+            contract_revision: String::new(),
+            implementation_revision: String::new(),
+            build_input_digest: String::new(),
+            go_target: String::new(),
+        },
+        workers: std::collections::BTreeMap::new(),
+        retired: CancellationToken::new(),
+    });
+    let scoped_policy: Policy = serde_json::from_value(json!({
+        "BindingAddress": "api",
+        "AuthorizationStrategy": "deny_unless_allowed",
+        "AuthorizationRules": [{
+            "Effect": "allow",
+            "Expression": "principal.auth_method == \"session\" || contains(principal.scopes, \"maps:read\")"
+        }],
+        "TotalInvocationTimeoutNanos": 0,
+        "MaxRequestHeaderBytes": 0,
+        "CORS": "none",
+        "AllowedOrigins": [],
+        "TransportStatuses": {},
+    }))
+    .unwrap();
+
+    let mut call = Call::new(
+        generation,
+        &HeaderMap::new(),
+        "GET",
+        "/v1/maps",
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    call.principal = Some(Claims {
+        user: "u1".into(),
+        tenant: "t1".into(),
+        auth_method: "api_key".into(),
+        api_key_id: "key-1".into(),
+        scopes: vec!["maps:read".into()],
+        ..Claims::default()
+    });
+    assert!(Host::authorize(&call, &scoped_policy, &json!({})).is_ok());
+    assert_eq!(call.principal_value()["auth_method"], "api_key");
+    assert_eq!(call.principal_value()["api_key_id"], "key-1");
+
+    // Key without required scope is forbidden.
+    call.principal.as_mut().unwrap().scopes = vec!["projects:read".into()];
+    assert!(Host::authorize(&call, &scoped_policy, &json!({})).is_err());
+
+    // Empty/unknown auth_method (e.g. legacy durable memo) is NEVER silently promoted to "session".
+    call.principal = Some(Claims {
+        user: "u1".into(),
+        tenant: "t1".into(),
+        auth_method: "unknown".into(),
+        ..Claims::default()
+    });
+    assert_eq!(call.principal_value()["auth_method"], "unknown");
+    assert!(Host::authorize(&call, &scoped_policy, &json!({})).is_err());
+
+    // Rate limit fault maps to 429 + admission.rate_limited + Retry-After.
+    let fault = Fault::rate_limited(17);
+    let (status, problem) = fault.problem(Some(&scoped_policy));
+    assert_eq!(status, 429);
+    assert_eq!(problem["code"], "admission.rate_limited");
+    assert_eq!(fault.retry_after, Some(17));
+}

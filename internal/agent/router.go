@@ -152,6 +152,10 @@ func (s *Server) proxyBackendWithOptions(w http.ResponseWriter, req *http.Reques
 		request.SetXForwarded()
 		out := request.Out
 		out.Host = req.Host
+		out.Header.Del("X-Scenery-Client-IP")
+		if host, _, err := net.SplitHostPort(strings.TrimSpace(req.RemoteAddr)); err == nil && host != "" {
+			out.Header.Set("X-Scenery-Client-IP", host)
+		}
 		out.Header.Set("X-Forwarded-Host", req.Host)
 		out.Header.Set("X-Forwarded-Proto", s.forwardedProto(req))
 		out.Header.Set("X-Forwarded-Port", s.forwardedPort(req))

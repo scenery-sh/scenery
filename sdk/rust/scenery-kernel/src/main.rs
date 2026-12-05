@@ -5,6 +5,7 @@ mod assistant_test;
 mod assistant_token;
 
 mod auth;
+mod auth_api_keys;
 mod auth_google;
 mod auth_organizations;
 mod auth_sessions;
@@ -36,6 +37,7 @@ mod otlp;
 mod plan;
 mod policy;
 mod process;
+mod rate_limit;
 mod replay;
 mod s3_storage;
 mod schedule;
@@ -368,6 +370,7 @@ async fn run(mut input: Input) -> Result<()> {
         let listener = PublicListener::bind(&input.listen)
             .await
             .with_context(|| format!("bind public application listener {}", input.listen))?;
+        validate_public_listener_rate_limits(&listener, &host)?;
         let address = listener.address()?;
         if development {
             let mut marker = std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600)
@@ -697,6 +700,29 @@ impl Drop for PublicListener {
             let _ = std::fs::remove_file(path);
         }
     }
+}
+
+fn validate_public_listener_rate_limits(listener: &PublicListener, host: &Host) -> Result<()> {
+    if !host.development && matches!(listener, PublicListener::Unix { .. }) {
+        for service in &host.bundle.host.workers {
+            for binding in &service.bindings {
+                if binding.http.is_some()
+                    && binding
+                        .policy
+                        .rate_limit
+                        .as_ref()
+                        .is_some_and(|rl| rl.key == "ip")
+                    && !rate_limit::gateway_trusts_forwarded_headers(&binding.policy)
+                {
+                    anyhow::bail!(
+                        "binding {} declares IP rate limiting on a Unix listener without trusted forwarded headers on its gateway",
+                        binding.address
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn serve_public(

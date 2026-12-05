@@ -356,6 +356,28 @@ func populateWorkerGatewayHTTPPolicy(policy *workerplan.ContractHTTPPolicy, gate
 	policy.WriteTimeoutNanos = workerDuration(timeouts["write"])
 	policy.IdleTimeoutNanos = workerDuration(timeouts["idle"])
 	policy.FrameworkGuarantee = cp.StringValue(spec["guarantee"])
+	if rl, ok := spec["rate_limit"].(map[string]any); ok {
+		perMinute := min(workerInt(rl["per_minute"]), 1_000_000)
+		if perMinute > 0 {
+			burst := min(workerInt(rl["burst"]), 1_000_000)
+			if burst <= 0 {
+				burst = perMinute
+			}
+			key := cp.StringValue(rl["key"])
+			if key == "" {
+				if policy.AuthorizationStrategy == "public" {
+					key = "ip"
+				} else {
+					key = "user"
+				}
+			}
+			policy.RateLimit = &workerplan.ContractRateLimit{
+				PerMinute: uint32(perMinute),
+				Burst:     uint32(burst),
+				Key:       key,
+			}
+		}
+	}
 	if policy.TransportStatuses == nil {
 		policy.TransportStatuses = make(map[string]int)
 	}

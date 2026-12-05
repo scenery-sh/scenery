@@ -33,6 +33,14 @@ pub(crate) struct Claims {
     pub superadmin: bool,
     #[serde(skip)]
     pub operator_mode: bool,
+    // Authoritative authentication method and API-key attributes populated by
+    // the host authenticator, never serialized into or trusted from JWT claims.
+    #[serde(skip)]
+    pub auth_method: String,
+    #[serde(skip)]
+    pub api_key_id: String,
+    #[serde(skip)]
+    pub scopes: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -153,6 +161,90 @@ impl Authentication {
         sign(&claims, &self.secret)
     }
 
+    /// Signs a short-lived, domain-separated media access token bound strictly
+    /// to a standard non-elevated root session. Uses a derived HMAC key and
+    /// non-JWT 2-segment format so it can never be accepted as a bearer JWT.
+    pub(crate) fn issue_media_token(&self, claims: &Claims, ttl_secs: i64) -> Result<(String, i64)> {
+        ensure!(
+            !self.secret.is_empty(),
+            "authentication signing is disabled"
+        );
+        ensure!(
+            !claims.user.is_empty()
+                && !claims.tenant.is_empty()
+                && !claims.session.is_empty()
+                && claims.actor.is_empty()
+                && claims.impersonation_id.is_empty()
+                && !claims.operator_mode,
+            "media access requires a standard root session"
+        );
+        let exp = OffsetDateTime::now_utc().unix_timestamp() + ttl_secs;
+        let payload = MediaAccessToken {
+            user: claims.user.clone(),
+            tenant: claims.tenant.clone(),
+            session: claims.session.clone(),
+            purpose: MEDIA_ACCESS_PURPOSE.into(),
+            exp,
+        };
+        let encoded = base64url(&serde_json::to_vec(&payload)?);
+        let key = self.media_signing_key()?;
+        let mut mac = Signature::new_from_slice(&key)?;
+        mac.update(encoded.as_bytes());
+        let sig = base64url(&mac.finalize().into_bytes());
+        Ok((format!("{encoded}.{sig}"), exp))
+    }
+
+    /// Verifies the `app_media_access` HttpOnly cookie using the domain-separated
+    /// signing key. Callers must still verify the referenced root session and
+    /// active membership live in DB via `check_root_media_session`.
+    pub(crate) fn verify_media_cookie(&self, headers: &HeaderMap) -> Result<Claims> {
+        let token = cookie(headers, MEDIA_ACCESS_COOKIE)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .context("media access cookie required")?;
+        ensure!(
+            !self.secret.is_empty() && token.len() <= 8 << 10,
+            "invalid media access cookie"
+        );
+        let (encoded, signature) = token.split_once('.').context("invalid media access cookie")?;
+        ensure!(!signature.contains('.'), "invalid media access cookie");
+        let key = self.media_signing_key()?;
+        let mut mac = Signature::new_from_slice(&key)?;
+        mac.update(encoded.as_bytes());
+        mac.verify_slice(&URL_SAFE_NO_PAD.decode(signature)?)?;
+        let payload: MediaAccessToken =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded)?)?;
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        ensure!(
+            payload.purpose == MEDIA_ACCESS_PURPOSE
+                && payload.exp > now
+                && !payload.user.trim().is_empty()
+                && !payload.tenant.trim().is_empty()
+                && !payload.session.trim().is_empty(),
+            "invalid media access cookie"
+        );
+        Ok(Claims {
+            user: payload.user.trim().into(),
+            tenant: payload.tenant.trim().into(),
+            session: payload.session.trim().into(),
+            actor: String::new(),
+            impersonation_id: String::new(),
+            exp: payload.exp,
+            nbf: None,
+            superadmin: false,
+            operator_mode: false,
+            auth_method: "media_cookie".into(),
+            api_key_id: String::new(),
+            scopes: Vec::new(),
+        })
+    }
+
+    fn media_signing_key(&self) -> Result<[u8; 32]> {
+        let mut mac = Signature::new_from_slice(&self.secret)?;
+        mac.update(b"scenery:media-access:v1");
+        Ok(mac.finalize().into_bytes().into())
+    }
+
     pub(crate) fn credentials(&self, headers: &HeaderMap, private: bool) -> Result<Claims> {
         self.credentials_with_cookie(headers, private, true)
     }
@@ -198,7 +290,44 @@ impl Claims {
             "UserID": self.user, "TenantID": self.tenant, "SessionID": self.session,
             "ActorUserID": self.actor, "ImpersonationID": self.impersonation_id,
             "Superadmin": self.superadmin, "OperatorMode": self.operator_mode,
+            "AuthMethod": self.auth_method, "APIKeyID": self.api_key_id, "Scopes": self.scopes,
         })
+    }
+
+    /// Validates that the referenced session is a live standard root session
+    /// (never operator mode or impersonation) and that the user, organization
+    /// membership, and tenant are all currently active.
+    pub(crate) async fn check_root_media_session(
+        &self,
+        client: &tokio_postgres::Client,
+    ) -> Result<bool> {
+        if !self.actor.is_empty() || !self.impersonation_id.is_empty() || self.operator_mode {
+            return Ok(false);
+        }
+        let row = client
+            .query_opt(
+                "SELECT 1
+                 FROM scenery.scenery_auth_refresh_sessions AS s
+                 JOIN scenery.scenery_auth_users AS u ON s.user_id = u.id
+                 JOIN scenery.scenery_auth_organization_memberships AS m
+                   ON m.user_id = s.user_id AND m.tenant_id = s.active_tenant_id
+                 JOIN scenery.scenery_auth_tenants AS t ON t.id = s.active_tenant_id
+                 WHERE s.id = CAST(NULLIF($1::text, '') AS uuid)
+                   AND s.user_id::text = $2
+                   AND s.active_tenant_id::text = $3
+                   AND s.actor_user_id IS NULL
+                   AND s.impersonation_id IS NULL
+                   AND s.operator_mode_until IS NULL
+                   AND s.source_session_id IS NULL
+                   AND s.revoked_at IS NULL
+                   AND s.expires_at > now()
+                   AND u.disabled_at IS NULL
+                   AND m.disabled_at IS NULL
+                   AND t.deleted_at IS NULL",
+                &[&self.session, &self.user, &self.tenant],
+            )
+            .await?;
+        Ok(row.is_some())
     }
 
     /// Validates that the session, subject, and any parent source sessions
@@ -343,6 +472,7 @@ fn verify(token: &str, key: &[u8]) -> Result<Claims> {
     claims.session = claims.session.trim().into();
     claims.actor = claims.actor.trim().into();
     claims.impersonation_id = claims.impersonation_id.trim().into();
+    claims.auth_method = "session".into();
     let now = OffsetDateTime::now_utc().unix_timestamp();
     ensure!(
         claims.exp > now
@@ -352,6 +482,60 @@ fn verify(token: &str, key: &[u8]) -> Result<Claims> {
         "invalid access token"
     );
     Ok(claims)
+}
+
+pub(crate) const MEDIA_ACCESS_COOKIE: &str = "app_media_access";
+const MEDIA_ACCESS_PURPOSE: &str = "media_access";
+
+#[derive(Deserialize, Serialize)]
+struct MediaAccessToken {
+    #[serde(rename = "sub")]
+    user: String,
+    #[serde(rename = "tenant_id")]
+    tenant: String,
+    #[serde(rename = "sid")]
+    session: String,
+    purpose: String,
+    exp: i64,
+}
+
+/// Extracts an API key credential from `X-API-Key` or from `Authorization`
+/// (`Bearer <key>` / `ApiKey <key>`) when the value starts with the configured
+/// key prefix and is not a dotted JWT.
+pub(crate) fn extract_api_key<'a>(headers: &'a HeaderMap, configured_prefix: &str) -> Option<&'a str> {
+    let prefix = if configured_prefix.trim().is_empty() {
+        "ak_"
+    } else {
+        configured_prefix.trim()
+    };
+    if let Some(raw) = headers
+        .get("x-api-key")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return valid_api_key_syntax(raw).then_some(raw);
+    }
+    let auth = headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())?;
+    let token = auth
+        .strip_prefix("Bearer ")
+        .or_else(|| auth.strip_prefix("ApiKey "))
+        .map(str::trim)?;
+    if token.starts_with(prefix) && !token.contains('.') && valid_api_key_syntax(token) {
+        Some(token)
+    } else {
+        None
+    }
+}
+
+fn valid_api_key_syntax(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 256
+        && raw
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && !byte.is_ascii_whitespace())
 }
 
 pub(crate) fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -419,6 +603,7 @@ mod tests {
             enabled: true,
             google_o_auth: crate::plan::GoogleOAuth { enabled: false },
             email_password: crate::plan::EmailPassword { enabled: false },
+            api_keys: crate::plan::ApiKeys::default(),
             dev_bootstrap: crate::plan::Bootstrap {
                 enabled: false,
                 default_user_email: String::new(),
@@ -498,5 +683,97 @@ mod tests {
         cookie_headers.insert("cookie", format!("app_access={token}").parse().unwrap());
         assert!(auth.credentials(&cookie_headers, false).is_ok());
         assert!(auth.bearer_credentials(&cookie_headers, false).is_err());
+    }
+
+    #[test]
+    fn media_access_cookie_is_domain_separated_from_jwt() {
+        let auth = Authentication {
+            secret: b"prod-secret".to_vec(),
+            dev_secret: "dev".into(),
+            dev_tenant: None,
+            dev_email: String::new(),
+        };
+        let session_claims = Claims {
+            user: "user-1".into(),
+            tenant: "tenant-1".into(),
+            session: "session-1".into(),
+            superadmin: true,
+            operator_mode: false,
+            auth_method: "session".into(),
+            ..Claims::default()
+        };
+        // Elevated operator or impersonation sessions cannot mint media cookies.
+        assert!(
+            auth.issue_media_token(
+                &Claims {
+                    operator_mode: true,
+                    ..session_claims.clone()
+                },
+                3600
+            )
+            .is_err()
+        );
+        assert!(
+            auth.issue_media_token(
+                &Claims {
+                    actor: "admin-1".into(),
+                    ..session_claims.clone()
+                },
+                3600
+            )
+            .is_err()
+        );
+        let (media_token, _) = auth.issue_media_token(&session_claims, 3600).unwrap();
+        // Media token must never be accepted as a bearer access JWT.
+        let mut bearer_headers = HeaderMap::new();
+        bearer_headers.insert(
+            "authorization",
+            format!("Bearer {media_token}").parse().unwrap(),
+        );
+        assert!(auth.credentials(&bearer_headers, false).is_err());
+
+        // Access JWT must never be accepted as a media cookie.
+        let jwt = auth.issue(session_claims.clone()).unwrap();
+        let mut forged_media_headers = HeaderMap::new();
+        forged_media_headers.insert(
+            "cookie",
+            format!("{MEDIA_ACCESS_COOKIE}={jwt}").parse().unwrap(),
+        );
+        assert!(auth.verify_media_cookie(&forged_media_headers).is_err());
+
+        // Valid media cookie verifies with auth_method = media_cookie and zero operator privileges.
+        let mut media_headers = HeaderMap::new();
+        media_headers.insert(
+            "cookie",
+            format!("{MEDIA_ACCESS_COOKIE}={media_token}").parse().unwrap(),
+        );
+        let verified = auth.verify_media_cookie(&media_headers).unwrap();
+        assert_eq!(verified.user, "user-1");
+        assert_eq!(verified.tenant, "tenant-1");
+        assert_eq!(verified.session, "session-1");
+        assert_eq!(verified.auth_method, "media_cookie");
+        assert!(!verified.superadmin);
+        assert!(!verified.operator_mode);
+    }
+
+    #[test]
+    fn extract_api_key_reads_x_api_key_and_prefixed_bearer_only() {
+        let mut h = HeaderMap::new();
+        h.insert("x-api-key", "ak_deadbeef".parse().unwrap());
+        assert_eq!(extract_api_key(&h, "ak_"), Some("ak_deadbeef"));
+
+        let mut h = HeaderMap::new();
+        h.insert("authorization", "Bearer ak_deadbeef".parse().unwrap());
+        assert_eq!(extract_api_key(&h, "ak_"), Some("ak_deadbeef"));
+
+        // Standard 3-segment JWT must never be misread as an API key even if prefix matches.
+        let mut h = HeaderMap::new();
+        h.insert("authorization", "Bearer ak_head.payload.sig".parse().unwrap());
+        assert_eq!(extract_api_key(&h, "ak_"), None);
+
+        // Wrong prefix in Authorization header is ignored so session auth handles it.
+        let mut h = HeaderMap::new();
+        h.insert("authorization", "Bearer other_deadbeef".parse().unwrap());
+        assert_eq!(extract_api_key(&h, "ak_"), None);
     }
 }

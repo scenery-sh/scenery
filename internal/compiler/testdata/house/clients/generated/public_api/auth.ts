@@ -630,6 +630,33 @@ export interface StandardAuthInviteResult {
   readonly dev_invite_token?: string;
 }
 
+export interface StandardAuthApiKey {
+  readonly id: string;
+  readonly name: string;
+  readonly key_prefix: string;
+  readonly scopes: readonly string[];
+  readonly created_by_user_id: string;
+  readonly last_used_at: string | null;
+  readonly expires_at: string | null;
+  readonly revoked_at: string | null;
+  readonly created_at: string;
+}
+
+export interface StandardAuthCreateApiKeyInput {
+  readonly name: string;
+  readonly scopes?: readonly string[];
+  readonly expires_in_days?: number | null;
+}
+
+export interface StandardAuthCreateApiKeyResult {
+  readonly api_key: StandardAuthApiKey;
+  readonly key: string;
+}
+
+export interface StandardAuthMediaAccessResult {
+  readonly expires_at: string;
+}
+
 export type StandardAuthOperatorStartResult =
   | { readonly mode: "step_up"; readonly authorizeUrl: string }
   | { readonly mode: "active"; readonly payload: BrowserAuthPayload };
@@ -669,6 +696,10 @@ export interface StandardAuthClient {
   acceptInvite(token: string): Promise<BrowserAuthPayload>;
   updateMemberRole(tenantId: string, userId: string, role: string): Promise<readonly StandardAuthOrganizationMember[]>;
   disableMember(tenantId: string, userId: string): Promise<readonly StandardAuthOrganizationMember[]>;
+  issueMediaAccess(options?: { readonly signal?: AbortSignal }): Promise<StandardAuthMediaAccessResult>;
+  listApiKeys(options?: { readonly signal?: AbortSignal }): Promise<readonly StandardAuthApiKey[]>;
+  createApiKey(input: StandardAuthCreateApiKeyInput): Promise<StandardAuthCreateApiKeyResult>;
+  revokeApiKey(keyId: string): Promise<void>;
   startOperatorMode(options?: { readonly reason?: string; readonly redirectPath?: string }): Promise<StandardAuthOperatorStartResult>;
   completeOperatorStepUpFromHash(standardAccessToken?: string): Promise<BrowserAuthPayload | null>;
   stopOperatorMode(): Promise<BrowserAuthPayload | null>;
@@ -678,7 +709,7 @@ const DEFAULT_STEP_UP_STORAGE_KEY = "app.auth.operator_step_up_verifier";
 
 /**
  * Creates a typed client for standard authentication, organization membership,
- * and tab-isolated PKCE S256 operator step-up routes.
+ * API keys, media access cookies, and tab-isolated PKCE S256 operator step-up.
  */
 export function createStandardAuthClient(options: StandardAuthClientOptions = {}): StandardAuthClient {
   const baseUrl = (options.baseUrl ?? "").replace(/\/+$/, "");
@@ -745,6 +776,14 @@ export function createStandardAuthClient(options: StandardAuthClientOptions = {}
     return [];
   };
 
+  const extractApiKeys = (payload: unknown): readonly StandardAuthApiKey[] => {
+    if (Array.isArray(payload)) return payload as readonly StandardAuthApiKey[];
+    if (typeof payload === "object" && payload !== null && Array.isArray((payload as { api_keys?: unknown }).api_keys)) {
+      return (payload as { api_keys: readonly StandardAuthApiKey[] }).api_keys;
+    }
+    return [];
+  };
+
   return {
     me: (reqOptions) => requestJson<StandardAuthMeResponse>("/auth/me", { ...(reqOptions?.signal ? { signal: reqOptions.signal } : {}), fallbackError: "Could not load current session." }),
     logout: async () => {
@@ -799,6 +838,35 @@ export function createStandardAuthClient(options: StandardAuthClientOptions = {}
         fallbackError: "Could not disable organization member.",
       });
       return extractMembers(payload);
+    },
+    issueMediaAccess: (reqOptions) => requestJson<StandardAuthMediaAccessResult>("/auth/media-access", {
+      method: "POST",
+      ...(reqOptions?.signal ? { signal: reqOptions.signal } : {}),
+      fallbackError: "Could not issue media access cookie.",
+    }),
+    listApiKeys: async (reqOptions) => {
+      const payload = await requestJson<unknown>("/auth/api-keys", {
+        ...(reqOptions?.signal ? { signal: reqOptions.signal } : {}),
+        fallbackError: "Could not load API keys.",
+      });
+      return extractApiKeys(payload);
+    },
+    createApiKey: (input) => requestJson<StandardAuthCreateApiKeyResult>("/auth/api-keys", {
+      method: "POST",
+      body: {
+        name: input.name,
+        ...(input.scopes !== undefined ? { scopes: input.scopes } : {}),
+        ...(input.expires_in_days !== undefined ? { expires_in_days: input.expires_in_days } : {}),
+      },
+      fallbackError: "Could not create API key.",
+    }),
+    revokeApiKey: async (keyId) => {
+      const response = await authedFetch(`${baseUrl}/auth/api-keys/${encodeURIComponent(keyId)}`, {
+        method: "DELETE",
+        credentials: "include",
+      });
+      if (!response.ok) throw await parseStandardAuthError(response, "Could not revoke API key.");
+      try { await response.body?.cancel(); } catch { /* Ignore cleanup failure. */ }
     },
     startOperatorMode: async (reqOptions) => {
       const redirectPath = reqOptions?.redirectPath

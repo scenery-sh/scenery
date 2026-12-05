@@ -358,6 +358,7 @@ type AuthConfig struct {
 	AutoBootstrapDatabase bool                           `json:"auto_bootstrap_database"`
 	GoogleOAuth           AuthGoogleConfig               `json:"google_oauth"`
 	EmailPassword         AuthEmailPasswordConfig        `json:"email_password"`
+	APIKeys               AuthAPIKeysConfig              `json:"api_keys"`
 	Connections           []connectionapi.ProviderConfig `json:"connections,omitempty"`
 	DevBootstrap          AuthDevBootstrap               `json:"dev_bootstrap"`
 }
@@ -368,6 +369,12 @@ type AuthGoogleConfig struct {
 
 type AuthEmailPasswordConfig struct {
 	Enabled bool `json:"enabled"`
+}
+
+type AuthAPIKeysConfig struct {
+	Enabled       bool                `json:"enabled"`
+	KeyPrefix     string              `json:"key_prefix,omitempty"`
+	AllowedScopes map[string][]string `json:"allowed_scopes,omitempty"`
 }
 
 type AuthDevBootstrap struct {
@@ -462,6 +469,9 @@ func (c Config) Validate() error {
 	if err := connectionapi.ValidateProviders(c.Auth.Connections); err != nil {
 		return err
 	}
+	if err := validateAuthAPIKeysConfig(c.Auth); err != nil {
+		return err
+	}
 	if len(c.Database.Migrations) > 0 && strings.TrimSpace(c.Database.Apply.Command) != "" {
 		return fmt.Errorf("database.migrations and database.apply.command are mutually exclusive schema owners")
 	}
@@ -475,6 +485,43 @@ func (c Config) Validate() error {
 		return err
 	}
 	return c.validateStorage()
+}
+
+func validateAuthAPIKeysConfig(auth AuthConfig) error {
+	cfg := auth.APIKeys
+	if cfg.Enabled && !auth.Enabled {
+		return errors.New("auth.api_keys.enabled requires auth.enabled = true")
+	}
+	if prefix := strings.TrimSpace(cfg.KeyPrefix); prefix != "" {
+		if len(prefix) < 2 || len(prefix) > 16 || strings.Contains(strings.ToLower(prefix), "scenery") {
+			return fmt.Errorf("auth.api_keys.key_prefix must be 2-16 lowercase alphanumeric/underscore characters without framework branding")
+		}
+		for _, r := range prefix {
+			if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '_' {
+				return fmt.Errorf("auth.api_keys.key_prefix must contain only lowercase ASCII letters, digits, or underscores")
+			}
+		}
+	}
+	for scope, roles := range cfg.AllowedScopes {
+		trimmed := strings.TrimSpace(scope)
+		if trimmed == "" || trimmed != scope || len(trimmed) > 64 {
+			return fmt.Errorf("auth.api_keys.allowed_scopes contains invalid scope %q", scope)
+		}
+		for _, r := range trimmed {
+			if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != ':' && r != '.' && r != '_' && r != '-' {
+				return fmt.Errorf("auth.api_keys.allowed_scopes scope %q contains invalid characters", scope)
+			}
+		}
+		if len(roles) == 0 {
+			return fmt.Errorf("auth.api_keys.allowed_scopes.%s must list at least one permitted organization role", scope)
+		}
+		for _, role := range roles {
+			if role != "member" && role != "owner" {
+				return fmt.Errorf("auth.api_keys.allowed_scopes.%s role %q must be \"member\" or \"owner\"", scope, role)
+			}
+		}
+	}
+	return nil
 }
 
 func validateFrameworkVersion(version string) error {

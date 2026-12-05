@@ -147,6 +147,9 @@
         "email_password": {
           "$ref": "#/$defs/authEmailPassword"
         },
+        "api_keys": {
+          "$ref": "#/$defs/authAPIKeys"
+        },
         "dev_bootstrap": {
           "$ref": "#/$defs/authDevBootstrap"
         },
@@ -542,6 +545,32 @@
       "properties": {
         "enabled": {
           "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "authAPIKeys": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "key_prefix": {
+          "type": "string"
+        },
+        "allowed_scopes": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "member",
+                "owner"
+              ]
+            },
+            "minItems": 1
+          }
         }
       },
       "additionalProperties": false

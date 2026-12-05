@@ -370,6 +370,13 @@ func authoredAttributeType(revision, name string) (map[string]any, string) {
 		default:
 			return primitive("string")
 		}
+	case "scenery.binding.http.rate-limit":
+		switch name {
+		case "per_minute", "burst":
+			return primitive("non_negative_int")
+		default:
+			return primitive("string")
+		}
 	case "scenery.binding.http.path-parameter":
 		return typedReference()
 	case "scenery.binding.http.value-parameter", "scenery.binding.http.query-parameter", "scenery.binding.http.request-header", "scenery.binding.http.request-cookie":

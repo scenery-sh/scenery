@@ -375,6 +375,18 @@ pub(crate) async fn ingress(
             Some(policy),
             cors_origin.as_ref(),
         );
+        if (selected.route.access == "auth"
+            && matches!(
+                policy.auth_scheme.as_str(),
+                "api_key" | "session_or_api_key" | "media_cookie" | "session_or_media_cookie"
+            ))
+            || call
+                .principal
+                .as_ref()
+                .is_some_and(|p| matches!(p.auth_method.as_str(), "api_key" | "media_cookie"))
+        {
+            header(response.headers_mut(), "cache-control", "no-store");
+        }
     }
     header(response.headers_mut(), "x-trace-id", &call.trace_id);
     host.telemetry.http_span(
@@ -408,7 +420,7 @@ fn worker_request(
     for name in headers.keys() {
         if matches!(
             name.as_str(),
-            "authorization" | "proxy-authorization" | "cookie" | "host"
+            "authorization" | "proxy-authorization" | "cookie" | "host" | "x-api-key"
         ) || name.as_str().starts_with("x-scenery-")
         {
             continue;
@@ -460,6 +472,7 @@ async fn serve_route(
     private: bool,
 ) -> Result<(Reply, Option<(u32, String)>, String), Fault> {
     let policy = &selected.binding.policy;
+    let peer_ip = request.extensions().get::<std::net::IpAddr>().copied();
     let headers = request.headers();
     if policy.max_request_header_bytes > 0
         && headers
@@ -473,6 +486,13 @@ async fn serve_route(
             "transport.request_header_too_large",
             "request headers exceed the declared limit",
         ));
+    }
+    // IP-keyed rate limits run BEFORE authentication so unauthenticated floods
+    // (including invalid API keys) are rejected before hitting PostgreSQL.
+    if let Some(limit) = &policy.rate_limit
+        && limit.key == "ip"
+    {
+        apply_rate_limit(host, policy, limit, None, peer_ip, headers)?;
     }
     if selected.route.access == "auth" {
         let authority = request
@@ -489,6 +509,11 @@ async fn serve_route(
             });
         host.authenticate_http_policy(call, headers, &authority, policy, private)
             .await?;
+    }
+    if let Some(limit) = &policy.rate_limit
+        && limit.key != "ip"
+    {
+        apply_rate_limit(host, policy, limit, call.principal.as_ref(), peer_ip, headers)?;
     }
     let reply_headers = headers.clone();
     let input = decode_request(request, &selected.path, &selected.route.request, call).await?;
@@ -534,6 +559,32 @@ async fn serve_route(
         encode_response(response, outcome, &reply_headers)?
     };
     Ok((reply, worker, code))
+}
+
+fn apply_rate_limit(
+    host: &Host,
+    policy: &Policy,
+    limit: &crate::plan::RateLimit,
+    principal: Option<&crate::auth::Claims>,
+    peer_ip: Option<std::net::IpAddr>,
+    headers: &HeaderMap,
+) -> Result<(), Fault> {
+    match host.rate_limiter.check(
+        policy,
+        limit,
+        principal,
+        peer_ip,
+        headers,
+        host.development,
+    ) {
+        crate::rate_limit::LimitOutcome::Allowed => Ok(()),
+        crate::rate_limit::LimitOutcome::Limited(retry_after) => {
+            Err(Fault::rate_limited(retry_after))
+        }
+        crate::rate_limit::LimitOutcome::ClientIpUnavailable => Err(Fault::internal(
+            "client IP could not be resolved for IP rate limiting",
+        )),
+    }
 }
 
 pub(crate) async fn dev_binding(
@@ -824,7 +875,11 @@ fn add_same_origin_cors(
             "access-control-allow-credentials",
             HeaderValue::from_static("true"),
         );
-        header(headers, "access-control-expose-headers", "X-Trace-Id");
+        header(
+            headers,
+            "access-control-expose-headers",
+            "X-Trace-Id, Retry-After",
+        );
     }
 }
 
@@ -883,7 +938,11 @@ fn add_cors(
             "access-control-allow-credentials",
             HeaderValue::from_static("true"),
         );
-        header(headers, "access-control-expose-headers", "X-Trace-Id");
+        header(
+            headers,
+            "access-control-expose-headers",
+            "X-Trace-Id, Retry-After",
+        );
     }
 }
 

@@ -20,6 +20,9 @@ type AuthData struct {
 	ImpersonationID string
 	Superadmin      bool
 	OperatorMode    bool
+	AuthMethod      string   `json:",omitempty"`
+	APIKeyID        string   `json:",omitempty"`
+	Scopes          []string `json:",omitempty"`
 }
 
 // AuditIdentity is the impersonation-aware identity applications persist with
@@ -42,6 +45,24 @@ func (d *AuthData) Impersonating() bool {
 // active, unexpired operator-mode session.
 func (d *AuthData) IsOperator() bool {
 	return d != nil && d.Superadmin && d.OperatorMode
+}
+
+// IsAPIKey reports whether the caller authenticated with a first-class API key.
+func (d *AuthData) IsAPIKey() bool {
+	return d != nil && d.AuthMethod == "api_key"
+}
+
+// HasScope reports whether the authenticated principal carries scope.
+func (d *AuthData) HasScope(scope string) bool {
+	if d == nil || scope == "" {
+		return false
+	}
+	for _, item := range d.Scopes {
+		if item == scope {
+			return true
+		}
+	}
+	return false
 }
 
 // AuditIdentity returns the complete audit identity carried by this auth data.

@@ -57,6 +57,7 @@ func validateBindingAuthorizationTypes(resources map[string]Resource, binding Re
 			"id": "principal", "uid": "principal", "authenticated": true, "tenant_id": "tenant",
 			"session_id": "session", "actor_uid": "", "impersonating": false,
 			"superadmin": false, "operator_mode": false,
+			"auth_method": "session", "api_key_id": "", "scopes": []any{"scope"},
 		},
 		"context": map[string]any{
 			"invocation_id": "00000000-0000-0000-0000-000000000000", "tenant_id": "tenant", "trace_id": "trace",
@@ -180,10 +181,22 @@ func validateBindingAuthentication(resources map[string]Resource, binding Resour
 		return []Diagnostic{securityDiagnostic("SCN4106", "authentication must resolve to a typed authentication resource", binding, "/spec/authentication")}
 	}
 	provider, scheme := refOrString(authentication.Spec["provider"]), stringValue(authentication.Spec["scheme"])
-	if protocol != "http" || provider != "std.provider.standard_auth" || scheme != "session" {
-		return []Diagnostic{securityDiagnostic("SCN4106", "capability_unavailable: scenery.runtime-http supports only std.provider.standard_auth session authentication", binding, "/spec/authentication")}
+	if protocol != "http" || provider != "std.provider.standard_auth" {
+		return []Diagnostic{securityDiagnostic("SCN4106", "capability_unavailable: scenery.runtime-http supports only std.provider.standard_auth authentication", binding, "/spec/authentication")}
 	}
-	return nil
+	switch scheme {
+	case "session", "api_key", "session_or_api_key":
+		return nil
+	case "media_cookie", "session_or_media_cookie":
+		httpSpec, _ := binding.Spec["http"].(map[string]any)
+		method := strings.ToUpper(stringValue(httpSpec["method"]))
+		if method != "GET" && method != "HEAD" {
+			return []Diagnostic{securityDiagnostic("SCN4106", "media_cookie authentication is permitted only on read-only GET or HEAD HTTP bindings", binding, "/spec/authentication")}
+		}
+		return nil
+	default:
+		return []Diagnostic{securityDiagnostic("SCN4106", "capability_unavailable: unsupported standard_auth scheme "+scheme, binding, "/spec/authentication")}
+	}
 }
 
 func validateAuthorizationResource(resource Resource) []Diagnostic {

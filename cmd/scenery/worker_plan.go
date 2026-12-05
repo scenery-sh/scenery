@@ -235,6 +235,10 @@ func (p workerPlanProjection) binding(service workerplan.WorkerServicePlan, bind
 
 func (p workerPlanProjection) policy(service workerplan.WorkerServicePlan, binding, operation graph.Resource) workerplan.ContractHTTPPolicy {
 	policy := workerplan.ContractHTTPPolicy{ServiceName: service.Name, OperationAddress: operation.Address, BindingAddress: binding.Address}
+	authentication := p.resources[workerReference(binding, binding.Spec["authentication"], "authentication")]
+	if scheme := cp.StringValue(authentication.Spec["scheme"]); scheme != "" {
+		policy.AuthScheme = scheme
+	}
 	auth := p.resources[workerReference(binding, binding.Spec["authorization"], "authorization")]
 	policy.AuthorizationStrategy = cp.StringValue(auth.Spec["strategy"])
 	if policy.AuthorizationStrategy == "" {

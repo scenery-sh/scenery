@@ -9,11 +9,11 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio_postgres::GenericClient;
 
-use crate::auth::{Claims, DevBootstrap, cookie};
+use crate::auth::{Claims, DevBootstrap, MEDIA_ACCESS_COOKIE, cookie};
 use crate::connections::browser as connection_browser;
 use crate::database::Session;
-use crate::host::{Fault, Host, Reply, header, json_reply};
-use crate::{auth_google, auth_organizations, auth_sessions, transport, values};
+use crate::host::{Fault, Host, Reply, append_header, header, json_reply};
+use crate::{auth_api_keys, auth_google, auth_organizations, auth_sessions, transport, values};
 
 pub(crate) type AuthResult<T> = Result<T, Fault>;
 
@@ -37,6 +37,10 @@ pub(crate) enum Route<'a> {
     OperatorExchange,
     OperatorRefresh,
     OperatorStop,
+    ApiKeysList,
+    ApiKeysCreate,
+    ApiKeysRevoke(&'a str),
+    MediaAccess,
     GoogleStart,
     GoogleCallback,
     Connection(connection_browser::Route<'a>),
@@ -58,6 +62,10 @@ impl Route<'_> {
                 | Self::OperatorStart
                 | Self::OperatorExchange
                 | Self::OperatorStop
+                | Self::ApiKeysList
+                | Self::ApiKeysCreate
+                | Self::ApiKeysRevoke(_)
+                | Self::MediaAccess
                 | Self::Connection(
                     connection_browser::Route::Start(_)
                         | connection_browser::Route::Status(_)
@@ -74,6 +82,10 @@ impl Route<'_> {
                 | Self::OperatorStart
                 | Self::OperatorExchange
                 | Self::OperatorStop
+                | Self::ApiKeysList
+                | Self::ApiKeysCreate
+                | Self::ApiKeysRevoke(_)
+                | Self::MediaAccess
         )
     }
 
@@ -87,6 +99,10 @@ impl Route<'_> {
                 | Self::OperatorExchange
                 | Self::OperatorRefresh
                 | Self::OperatorStop
+                | Self::ApiKeysList
+                | Self::ApiKeysCreate
+                | Self::ApiKeysRevoke(_)
+                | Self::MediaAccess
         )
     }
 }
@@ -129,6 +145,14 @@ pub(crate) fn route<'a>(host: &Host, method: &Method, path: &'a str) -> Option<R
         (&Method::POST, ["auth", "operator", "exchange"]) => Some(Route::OperatorExchange),
         (&Method::POST, ["auth", "operator", "refresh"]) => Some(Route::OperatorRefresh),
         (&Method::POST, ["auth", "operator", "stop"]) => Some(Route::OperatorStop),
+        (&Method::GET, ["auth", "api-keys"]) if config.api_keys.enabled => Some(Route::ApiKeysList),
+        (&Method::POST, ["auth", "api-keys"]) if config.api_keys.enabled => {
+            Some(Route::ApiKeysCreate)
+        }
+        (&Method::DELETE, ["auth", "api-keys", id]) if config.api_keys.enabled => {
+            Some(Route::ApiKeysRevoke(id))
+        }
+        (&Method::POST, ["auth", "media-access"]) => Some(Route::MediaAccess),
         (&Method::GET, ["auth", "google", "start"]) if config.google_o_auth.enabled => {
             Some(Route::GoogleStart)
         }
@@ -167,6 +191,9 @@ async fn dispatch(
             | Route::Logout
             | Route::Me
             | Route::Members(_)
+            | Route::ApiKeysList
+            | Route::ApiKeysRevoke(_)
+            | Route::MediaAccess
             | Route::Connection(
                 connection_browser::Route::Callback(_)
                     | connection_browser::Route::Status(_)
@@ -220,6 +247,7 @@ async fn dispatch(
         Route::Refresh => auth_sessions::refresh(&browser, &mut db).await,
         Route::Logout => auth_sessions::logout(&browser, &db).await,
         Route::Me => auth_sessions::me(&browser, &db, &user).await,
+        Route::MediaAccess => auth_sessions::issue_media_access(&browser, &db, &user).await,
         Route::OperatorStart => {
             auth_sessions::start_operator_mode(&browser, &mut db, &user, &input).await
         }
@@ -232,6 +260,9 @@ async fn dispatch(
         Route::OperatorStop => {
             auth_sessions::stop_operator_mode(&browser, &mut db, &user, &input).await
         }
+        Route::ApiKeysList => auth_api_keys::list(&browser, &db, &user).await,
+        Route::ApiKeysCreate => auth_api_keys::create(&browser, &mut db, &user, &input).await,
+        Route::ApiKeysRevoke(id) => auth_api_keys::revoke(&browser, &mut db, &user, id).await,
         _ => auth_organizations::serve(&browser, &mut db, &user, route, &input).await,
     }
 }
@@ -334,6 +365,7 @@ impl<'a> Browser<'a> {
         };
         claims.superadmin = state.superadmin;
         claims.operator_mode = state.operator_mode;
+        claims.auth_method = "session".into();
         Ok(claims)
     }
 
@@ -430,7 +462,39 @@ impl<'a> Browser<'a> {
             value.push_str("; Domain=");
             value.push_str(domain);
         }
-        header(reply.headers_mut(), "set-cookie", &value);
+        append_header(reply.headers_mut(), "set-cookie", &value);
+    }
+
+    pub(crate) fn set_media_cookie(&self, reply: &mut Reply, raw: &str, seconds: u64) {
+        let expires = if seconds == 0 {
+            SystemTime::UNIX_EPOCH
+        } else {
+            SystemTime::now() + Duration::from_secs(seconds)
+        };
+        let prefix = self.prefix();
+        let path = if prefix.is_empty() {
+            "/"
+        } else {
+            prefix.as_str()
+        };
+        let mut value = format!(
+            "{MEDIA_ACCESS_COOKIE}={raw}; Path={path}; Expires={}; Max-Age={seconds}; HttpOnly; SameSite=Lax",
+            httpdate::fmt_http_date(expires)
+        );
+        if self.tls() {
+            value.push_str("; Secure");
+        }
+        let domain = self.string("auth.cookie_domain");
+        if !domain.is_empty()
+            && !domain.to_ascii_lowercase().contains("scenery")
+            && domain
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
+        {
+            value.push_str("; Domain=");
+            value.push_str(domain);
+        }
+        append_header(reply.headers_mut(), "set-cookie", &value);
     }
 
     pub(crate) fn string(&self, key: &str) -> &str {

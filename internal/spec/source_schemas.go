@@ -94,7 +94,8 @@ var (
 	serviceClientSourceSchema       = sourceSchema("scenery.service.client", 1, []string{"binding"}, []string{"binding"}, nil)
 	serviceLifecycleSourceSchema    = sourceSchema("scenery.service.lifecycle", 0, []string{"start", "stop"}, nil, nil)
 	serviceHTTPDefaultsSourceSchema = sourceSchema("scenery.service.http-defaults", 0,
-		[]string{"gateway", "authentication", "authorization", "pipeline", "codec_profile", "exposure", "timeout", "auto_bind"}, nil, nil)
+		[]string{"gateway", "authentication", "authorization", "pipeline", "codec_profile", "exposure", "timeout", "auto_bind"}, nil,
+		map[string]authoredChildSchema{"rate_limit": singleton(httpRateLimitSourceSchema)})
 
 	recordFieldSourceSchema = sourceSchema("scenery.record.field", 1,
 		[]string{"type", "wire_name", "default", "minimum", "maximum", "min_length", "max_length", "pattern", "format", "min_items", "max_items", "unique_items", "sensitive", "immutable", "deprecated", "replacement", "description", "examples"}, []string{"type"}, nil)
@@ -146,12 +147,15 @@ var (
 		[]string{"from", "path", "domain", "max_age", "expires", "secure", "http_only", "same_site"}, []string{"from"}, nil), httpCookieLabelPattern, "cookie_name")
 	httpResponseSourceSchema = sourceSchema("scenery.binding.http.response", 1,
 		[]string{"when", "status"}, []string{"when", "status"}, map[string]authoredChildSchema{"header": repeated(httpResponseHeaderSourceSchema), "cookie": repeated(httpResponseCookieSourceSchema), "body": singleton(httpResponseBodySourceSchema)})
+	httpRateLimitSourceSchema = sourceSchema("scenery.binding.http.rate-limit", 0,
+		[]string{"per_minute", "burst", "key"}, []string{"per_minute"}, nil)
 	httpSourceSchema = sourceSchema("scenery.binding.http", 0,
 		[]string{"method", "path", "codec_profile", "guarantee", "request_limit", "response_limit", "timeouts", "auto_bind"}, []string{"method", "path"},
 		map[string]authoredChildSchema{
 			"path_parameter": repeated(httpPathParameterSourceSchema), "path_tail": repeated(httpPathTailSourceSchema), "query_parameter": repeated(httpQueryParameterSourceSchema),
 			"header": repeated(httpHeaderSourceSchema), "cookie": repeated(httpCookieSourceSchema),
 			"context": repeated(httpContextSourceSchema), "body": singleton(httpBodySourceSchema), "response": repeated(httpResponseSourceSchema),
+			"rate_limit": singleton(httpRateLimitSourceSchema),
 		})
 	operationHTTPSourceSchema = sourceSchema("scenery.operation.http", 0,
 		[]string{"name", "method", "path", "gateway", "authentication", "authorization", "pipeline", "exposure", "delivery", "execution", "timeout", "codec_profile", "guarantee", "request_limit", "response_limit", "timeouts", "auto_bind"},
@@ -160,6 +164,7 @@ var (
 			"path_parameter": repeated(httpPathParameterSourceSchema), "path_tail": repeated(httpPathTailSourceSchema), "query_parameter": repeated(httpQueryParameterSourceSchema),
 			"header": repeated(httpHeaderSourceSchema), "cookie": repeated(httpCookieSourceSchema),
 			"context": repeated(httpContextSourceSchema), "body": singleton(httpBodySourceSchema), "response": repeated(httpResponseSourceSchema),
+			"rate_limit": singleton(httpRateLimitSourceSchema),
 		})
 	internalSourceSchema = sourceSchema("scenery.binding.internal", 0, []string{"visibility", "principal"}, []string{"visibility", "principal"}, nil)
 

@@ -77,6 +77,8 @@ pub(crate) struct Auth {
     pub google_o_auth: GoogleOAuth,
     #[serde(rename = "EmailPassword", default)]
     pub email_password: EmailPassword,
+    #[serde(rename = "APIKeys", default)]
+    pub api_keys: ApiKeys,
     pub dev_bootstrap: Bootstrap,
     #[serde(deserialize_with = "nullable")]
     pub connections: Vec<crate::connections::Provider>,
@@ -92,6 +94,16 @@ pub(crate) struct GoogleOAuth {
 pub(crate) struct EmailPassword {
     #[serde(rename = "Enabled", default)]
     pub enabled: bool,
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct ApiKeys {
+    #[serde(rename = "Enabled", default)]
+    pub enabled: bool,
+    #[serde(rename = "KeyPrefix", default)]
+    pub key_prefix: String,
+    #[serde(rename = "AllowedScopes", default)]
+    pub allowed_scopes: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -242,6 +254,10 @@ pub(crate) struct Policy {
     pub authorization_strategy: String,
     #[serde(deserialize_with = "nullable")]
     pub authorization_rules: Vec<Rule>,
+    #[serde(default)]
+    pub auth_scheme: String,
+    #[serde(default)]
+    pub rate_limit: Option<RateLimit>,
     pub total_invocation_timeout_nanos: u64,
     #[serde(default)]
     pub read_timeout_nanos: u64,
@@ -254,8 +270,20 @@ pub(crate) struct Policy {
     pub cors: String,
     #[serde(deserialize_with = "nullable")]
     pub allowed_origins: Vec<String>,
+    #[serde(default)]
+    pub forwarded: String,
+    #[serde(default, deserialize_with = "nullable")]
+    pub trusted_proxy_prefixes: Vec<String>,
     #[serde(deserialize_with = "nullable")]
     pub transport_statuses: BTreeMap<String, u16>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct RateLimit {
+    pub per_minute: u32,
+    pub burst: u32,
+    pub key: String,
 }
 
 impl Policy {

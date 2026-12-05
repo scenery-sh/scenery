@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"reflect"
 	"testing"
 
 	"scenery.sh/internal/authbridge"
@@ -11,6 +12,7 @@ func TestStandardAuthDataCrossesProcessBoundaryWithItsType(t *testing.T) {
 		UserID: "user-1", TenantID: "tenant-1", SessionID: "session-1",
 		ActorUserID: "admin-1", ImpersonationID: "impersonation-1",
 		Superadmin: true, OperatorMode: true,
+		AuthMethod: "session",
 	}
 	kind, raw, ok, err := authbridge.EncodeData(data)
 	if err != nil || !ok || kind != "scenery.auth.standard" {
@@ -18,7 +20,7 @@ func TestStandardAuthDataCrossesProcessBoundaryWithItsType(t *testing.T) {
 	}
 	decoded, err := authbridge.DecodeData(kind, raw)
 	typed, isStandard := decoded.(*AuthData)
-	if err != nil || !isStandard || *typed != *data || typed.AuditIdentity() != data.AuditIdentity() || !typed.IsOperator() {
+	if err != nil || !isStandard || !reflect.DeepEqual(*typed, *data) || typed.AuditIdentity() != data.AuditIdentity() || !typed.IsOperator() {
 		t.Fatalf("decoded standard auth data = %#v, %v", decoded, err)
 	}
 	if _, err := RequireOperator(WithContext(t.Context(), UID(typed.UserID), typed)); err != nil {

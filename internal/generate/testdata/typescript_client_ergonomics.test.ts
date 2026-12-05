@@ -445,6 +445,18 @@ describe("JSON ergonomics, exact_json, int32, and browser auth SDK", () => {
 			if (reqUrl.endsWith("/auth/organizations/t1/invites")) {
 				return new Response(JSON.stringify({ code: "forbidden", message: "owner required" }), { status: 403, headers: { "content-type": "application/json" } });
 			}
+			if (reqUrl.endsWith("/auth/media-access")) {
+				return new Response(JSON.stringify({ expires_at: "2026-12-06T00:00:00Z" }), { status: 200, headers: { "content-type": "application/json" } });
+			}
+			if (reqUrl.endsWith("/auth/api-keys") && method === "GET") {
+				return new Response(JSON.stringify({ api_keys: [{ id: "k1", name: "CI", key_prefix: "ak_123456789", scopes: ["maps:read"], created_by_user_id: "u1", last_used_at: null, expires_at: null, revoked_at: null, created_at: "2026-12-05T00:00:00Z" }] }), { status: 200, headers: { "content-type": "application/json" } });
+			}
+			if (reqUrl.endsWith("/auth/api-keys") && method === "POST") {
+				return new Response(JSON.stringify({ api_key: { id: "k2", name: "Sync", key_prefix: "ak_abcdef012", scopes: ["maps:read"], created_by_user_id: "u1", last_used_at: null, expires_at: "2027-01-05T00:00:00Z", revoked_at: null, created_at: "2026-12-05T00:00:00Z" }, key: "ak_abcdef0123456789" }), { status: 201, headers: { "content-type": "application/json" } });
+			}
+			if (reqUrl.endsWith("/auth/api-keys/k2") && method === "DELETE") {
+				return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+			}
 			return new Response(JSON.stringify({}), { status: 200, headers: { "content-type": "application/json" } });
 		};
 		const session = createBrowserAuth({ baseUrl: "/api", fetch: authMockFetch, channel: null, now: () => 1_000_000 });
@@ -457,6 +469,16 @@ describe("JSON ergonomics, exact_json, int32, and browser auth SDK", () => {
 		const members = await stdAuth.listMembers("t1");
 		expect(members).toHaveLength(1);
 		expect(members[0]?.disabled).toBe(false);
+		const media = await stdAuth.issueMediaAccess();
+		expect(media.expires_at).toBe("2026-12-06T00:00:00Z");
+		const keys = await stdAuth.listApiKeys();
+		expect(keys).toHaveLength(1);
+		expect(keys[0]?.key_prefix).toBe("ak_123456789");
+		const created = await stdAuth.createApiKey({ name: "Sync", scopes: ["maps:read"], expires_in_days: 30 });
+		expect(created.key).toBe("ak_abcdef0123456789");
+		expect(created.api_key.id).toBe("k2");
+		await stdAuth.revokeApiKey("k2");
+		expect(calls.some((c) => c.method === "DELETE" && c.url.endsWith("/auth/api-keys/k2"))).toBe(true);
 		const started = await stdAuth.startOperatorMode({ reason: "support" });
 		expect(started.mode).toBe("active");
 		expect(session.operatorRefreshToken).toBe("op-ref-1");

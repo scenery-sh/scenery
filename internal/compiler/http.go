@@ -73,6 +73,7 @@ func validateHTTPResources(resources []Resource) []Diagnostic {
 			diagnostics = append(diagnostics, validateHTTPEffectiveLimits(binding, gateway, httpSpec)...)
 		}
 		diagnostics = append(diagnostics, validateHTTPWireLabels(binding, httpSpec)...)
+		diagnostics = append(diagnostics, validateHTTPRateLimit(binding, httpSpec, authentication)...)
 		diagnostics = append(diagnostics, validateHTTPPathMappings(binding, httpSpec, bindingPath)...)
 		if operation, ok := byAddress[resolveResourceRef(binding, refString(binding.Spec["operation"]), "operation")]; ok {
 			diagnostics = append(diagnostics, validateHTTPInputMappings(byAddress, binding, operation, httpSpec)...)
@@ -101,6 +102,36 @@ func validateHTTPResources(resources []Resource) []Diagnostic {
 			routes[key] = binding.Address
 			routeEntries = append(routeEntries, routeEntry{gateway: gatewayRef, method: canonicalMethod, shape: routeShape, address: binding.Address, pathTail: usesTail})
 		}
+	}
+	return diagnostics
+}
+
+func validateHTTPRateLimit(binding Resource, httpSpec map[string]any, authentication string) []Diagnostic {
+	raw, exists := httpSpec["rate_limit"]
+	if !exists || raw == nil {
+		return nil
+	}
+	rl, ok := raw.(map[string]any)
+	if !ok {
+		return []Diagnostic{{Code: "SCN2115", Severity: "error", Message: "HTTP rate_limit must be a block", Address: binding.Address}}
+	}
+	var diagnostics []Diagnostic
+	perMinute, ok := integerValue(rl["per_minute"])
+	if !ok || perMinute <= 0 || perMinute > 1_000_000 {
+		diagnostics = append(diagnostics, Diagnostic{Code: "SCN2115", Severity: "error", Message: "HTTP rate_limit per_minute must be an integer between 1 and 1000000", Address: binding.Address})
+	}
+	if rl["burst"] != nil {
+		burst, ok := integerValue(rl["burst"])
+		if !ok || burst <= 0 || burst > 1_000_000 {
+			diagnostics = append(diagnostics, Diagnostic{Code: "SCN2115", Severity: "error", Message: "HTTP rate_limit burst must be an integer between 1 and 1000000", Address: binding.Address})
+		}
+	}
+	key := stringValue(rl["key"])
+	if key != "" && key != "user" && key != "tenant" && key != "api_key" && key != "ip" {
+		diagnostics = append(diagnostics, Diagnostic{Code: "SCN2115", Severity: "error", Message: "HTTP rate_limit key must be one of user, tenant, api_key, or ip", Address: binding.Address})
+	}
+	if authentication == "std.authentication.none" && key != "" && key != "ip" {
+		diagnostics = append(diagnostics, Diagnostic{Code: "SCN2115", Severity: "error", Message: "anonymous HTTP bindings only support rate_limit key = \"ip\"", Address: binding.Address})
 	}
 	return diagnostics
 }

@@ -104,6 +104,65 @@ func TestResolveEnvDevBootstrapIsPerEnvironment(t *testing.T) {
 	}
 }
 
+func TestDiscoverRootAuthAPIKeysValidation(t *testing.T) {
+	valid := t.TempDir()
+	writeAppTestFile(t, valid, ".scenery.json", `{
+		"name": "keysapp",
+		"auth": {
+			"enabled": true,
+			"api_keys": {
+				"enabled": true,
+				"key_prefix": "onlv_",
+				"allowed_scopes": {
+					"maps:read": ["member", "owner"],
+					"projects:write": ["owner"]
+				}
+			}
+		}
+	}`)
+	_, cfg, err := DiscoverRoot(valid)
+	if err != nil {
+		t.Fatalf("DiscoverRoot rejected valid auth.api_keys: %v", err)
+	}
+	if !cfg.Auth.APIKeys.Enabled || cfg.Auth.APIKeys.KeyPrefix != "onlv_" || len(cfg.Auth.APIKeys.AllowedScopes) != 2 {
+		t.Fatalf("APIKeys = %+v", cfg.Auth.APIKeys)
+	}
+
+	for _, tc := range []struct {
+		name string
+		json string
+	}{
+		{
+			name: "enabled without auth.enabled",
+			json: `{"name":"a","auth":{"api_keys":{"enabled":true}}}`,
+		},
+		{
+			name: "brand prefix rejected",
+			json: `{"name":"a","auth":{"enabled":true,"api_keys":{"enabled":true,"key_prefix":"scenery_"}}}`,
+		},
+		{
+			name: "uppercase prefix rejected",
+			json: `{"name":"a","auth":{"enabled":true,"api_keys":{"enabled":true,"key_prefix":"AK_"}}}`,
+		},
+		{
+			name: "invalid scope role rejected",
+			json: `{"name":"a","auth":{"enabled":true,"api_keys":{"enabled":true,"allowed_scopes":{"maps:read":["admin"]}}}}`,
+		},
+		{
+			name: "empty scope roles rejected",
+			json: `{"name":"a","auth":{"enabled":true,"api_keys":{"enabled":true,"allowed_scopes":{"maps:read":[]}}}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeAppTestFile(t, dir, ".scenery.json", tc.json)
+			if _, _, err := DiscoverRoot(dir); err == nil {
+				t.Fatalf("DiscoverRoot accepted invalid config %s", tc.name)
+			}
+		})
+	}
+}
+
 func TestDiscoverRootAcceptsFrontendTauriConfig(t *testing.T) {
 	root := t.TempDir()
 	writeAppTestFile(t, root, ".scenery.json", `{

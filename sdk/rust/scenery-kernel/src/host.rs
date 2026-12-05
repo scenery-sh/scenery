@@ -59,11 +59,18 @@ pub(crate) fn header(headers: &mut HeaderMap, name: &'static str, value: &str) {
     }
 }
 
+pub(crate) fn append_header(headers: &mut HeaderMap, name: &'static str, value: &str) {
+    if let Ok(value) = HeaderValue::from_str(value) {
+        headers.append(HeaderName::from_static(name), value);
+    }
+}
+
 pub(crate) struct Fault {
     pub status: StatusCode,
     pub code: &'static str,
     message: &'static str,
     details: Value,
+    pub retry_after: Option<u64>,
     pub cause: Option<String>,
     pub replay: Option<Box<crate::replay::ReplayInvocation>>,
 }
@@ -75,9 +82,16 @@ impl Fault {
             code,
             message,
             details: Value::Null,
+            retry_after: None,
             cause: None,
             replay: None,
         }
+    }
+
+    pub(crate) fn rate_limited(retry_after: u64) -> Self {
+        let mut fault = Self::new(429, "admission.rate_limited", "rate limit exceeded");
+        fault.retry_after = Some(retry_after.max(1));
+        fault
     }
 
     pub(crate) fn invalid() -> Self {
@@ -157,6 +171,9 @@ impl Fault {
             "content-type",
             "application/problem+json",
         );
+        if let Some(seconds) = self.retry_after {
+            header(reply.headers_mut(), "retry-after", &seconds.to_string());
+        }
         if let Some(cause) = self.cause
             && let Some(token) = host
                 .telemetry
@@ -304,6 +321,9 @@ impl Call {
             principal["impersonating"] = json!(false);
             principal["superadmin"] = json!(false);
             principal["operator_mode"] = json!(false);
+            principal["auth_method"] = json!("");
+            principal["api_key_id"] = json!("");
+            principal["scopes"] = json!([]);
             return principal;
         }
         let Some(claims) = &self.principal else {
@@ -317,6 +337,9 @@ impl Call {
                 "impersonating": false,
                 "superadmin": false,
                 "operator_mode": false,
+                "auth_method": "",
+                "api_key_id": "",
+                "scopes": [],
             });
         };
         let mut principal = claims.data();
@@ -329,6 +352,9 @@ impl Call {
         principal["impersonating"] = json!(!claims.actor.is_empty());
         principal["superadmin"] = json!(claims.superadmin);
         principal["operator_mode"] = json!(claims.operator_mode);
+        principal["auth_method"] = json!(claims.auth_method);
+        principal["api_key_id"] = json!(claims.api_key_id);
+        principal["scopes"] = json!(claims.scopes);
         principal
     }
 
@@ -442,6 +468,8 @@ pub(crate) struct Host {
     pub engine: Engine,
     pub origins: gateway::Origins,
     pub sessions: crate::database::Pool,
+    pub rate_limiter: crate::rate_limit::RateLimiter,
+    pub api_key_auth_permits: Arc<tokio::sync::Semaphore>,
     generation: watch::Receiver<Option<Arc<Generation>>>,
     capability_scopes: Scopes,
     control_token: String,
@@ -492,6 +520,8 @@ impl Host {
             telemetry,
             engine: Engine::new(),
             sessions: crate::database::Pool::new(),
+            rate_limiter: crate::rate_limit::RateLimiter::default(),
+            api_key_auth_permits: Arc::new(tokio::sync::Semaphore::new(4)),
             origins: gateway::Origins::new(
                 &std::env::var("SCENERY_CORS_ALLOW_ORIGINS").unwrap_or_default(),
                 development,
@@ -579,6 +609,32 @@ impl Host {
         })
     }
 
+    pub(crate) fn api_keys_enabled(&self) -> bool {
+        self.bundle
+            .auth
+            .as_ref()
+            .is_some_and(|auth| auth.enabled && auth.api_keys.enabled)
+    }
+
+    pub(crate) fn api_key_prefix(&self) -> &str {
+        self.bundle
+            .auth
+            .as_ref()
+            .map(|auth| auth.api_keys.key_prefix.trim())
+            .filter(|prefix| !prefix.is_empty())
+            .unwrap_or("ak_")
+    }
+
+    pub(crate) fn api_key_allowed_scopes(
+        &self,
+    ) -> Option<&std::collections::BTreeMap<String, Vec<String>>> {
+        self.bundle
+            .auth
+            .as_ref()
+            .filter(|auth| auth.enabled && auth.api_keys.enabled)
+            .map(|auth| &auth.api_keys.allowed_scopes)
+    }
+
     pub(crate) async fn authenticate_http_policy(
         &self,
         call: &mut Call,
@@ -587,11 +643,89 @@ impl Host {
         policy: &Policy,
         private: bool,
     ) -> Result<(), Fault> {
+        let invalid = || Fault::new(401, "unauthenticated", "invalid or missing authentication");
         if policy.authorization_strategy == "operator" {
             self.require_same_origin(headers, authority)?;
             return self.authenticate_bearer(call, headers, private).await;
         }
-        self.authenticate(call, headers, private).await
+        match policy.auth_scheme.as_str() {
+            "" | "session" => self.authenticate(call, headers, private).await,
+            "api_key" => {
+                if !self.api_keys_enabled() {
+                    return Err(invalid());
+                }
+                let raw_key = crate::auth::extract_api_key(headers, self.api_key_prefix())
+                    .ok_or_else(invalid)?;
+                let claims = crate::auth_api_keys::authenticate_api_key(self, raw_key).await?;
+                call.principal = Some(claims);
+                Ok(())
+            }
+            "session_or_api_key" => {
+                if self.api_keys_enabled()
+                    && let Some(raw_key) =
+                        crate::auth::extract_api_key(headers, self.api_key_prefix())
+                {
+                    let claims = crate::auth_api_keys::authenticate_api_key(self, raw_key).await?;
+                    call.principal = Some(claims);
+                    return Ok(());
+                }
+                self.authenticate(call, headers, private).await
+            }
+            "media_cookie" => {
+                if !matches!(call.method.as_str(), "GET" | "HEAD") {
+                    return Err(invalid());
+                }
+                self.authenticate_media_cookie(call, headers).await
+            }
+            "session_or_media_cookie" => {
+                let has_session_credential = headers.contains_key("authorization")
+                    || crate::auth::cookie(headers, "app_access").is_some();
+                if has_session_credential {
+                    return self.authenticate(call, headers, private).await;
+                }
+                if matches!(call.method.as_str(), "GET" | "HEAD") {
+                    return self.authenticate_media_cookie(call, headers).await;
+                }
+                Err(invalid())
+            }
+            _ => Err(invalid()),
+        }
+    }
+
+    async fn authenticate_media_cookie(
+        &self,
+        call: &mut Call,
+        headers: &HeaderMap,
+    ) -> Result<(), Fault> {
+        let invalid = || Fault::new(401, "unauthenticated", "invalid or missing authentication");
+        let unavailable = || Fault::new(503, "unavailable", "service is unavailable");
+        let mut claims = self
+            .auth
+            .verify_media_cookie(headers)
+            .map_err(|_| invalid())?;
+        let uuid = crate::connections::valid_uuid;
+        if !uuid(&claims.session)
+            || !uuid(&claims.user)
+            || !uuid(&claims.tenant)
+            || !claims.actor.is_empty()
+            || !claims.impersonation_id.is_empty()
+        {
+            return Err(invalid());
+        }
+        self.ensure_auth_schema().await.map_err(Fault::internal)?;
+        let connection = self.sessions.acquire().await.map_err(|_| unavailable())?;
+        if !claims
+            .check_root_media_session(&connection)
+            .await
+            .map_err(Fault::internal)?
+        {
+            return Err(invalid());
+        }
+        claims.superadmin = false;
+        claims.operator_mode = false;
+        claims.auth_method = "media_cookie".into();
+        call.principal = Some(claims);
+        Ok(())
     }
 
     /// Checks whether `origin` matches the application's trusted same-origin
@@ -755,6 +889,7 @@ impl Host {
             claims.superadmin = state.superadmin;
             claims.operator_mode = state.operator_mode;
         }
+        claims.auth_method = "session".into();
         call.principal = Some(claims);
         Ok(())
     }

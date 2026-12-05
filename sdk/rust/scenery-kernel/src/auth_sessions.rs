@@ -327,6 +327,42 @@ pub(crate) async fn logout(browser: &Browser<'_>, db: &Client) -> AuthResult<Rep
     }
     let mut reply = ok(&json!({"ok":true}));
     browser.set_cookie(&mut reply, "", 0);
+    browser.set_media_cookie(&mut reply, "", 0);
+    Ok(reply)
+}
+
+const MEDIA_ACCESS_TTL_SECS: i64 = 3600;
+
+/// Issues a short-lived HttpOnly `app_media_access` cookie bound strictly to a
+/// standard non-elevated root session with an active organization membership,
+/// so browser `<img>`/`<video>`/`<audio>` elements can fetch declared
+/// `media_cookie` / `session_or_media_cookie` GET/HEAD routes without placing
+/// bearer tokens in query strings or leaking impersonation across tabs.
+pub(crate) async fn issue_media_access(
+    browser: &Browser<'_>,
+    db: &Client,
+    claims: &Claims,
+) -> AuthResult<Reply> {
+    if claims.operator_mode || !claims.actor.is_empty() || !claims.impersonation_id.is_empty() {
+        return Err(denied("media access cookie requires a standard non-elevated session"));
+    }
+    if !claims
+        .check_root_media_session(db)
+        .await
+        .map_err(Fault::internal)?
+    {
+        return Err(denied("active standard workspace membership is required"));
+    }
+    let (token, exp) = browser
+        .host
+        .auth
+        .issue_media_token(claims, MEDIA_ACCESS_TTL_SECS)
+        .map_err(Fault::internal)?;
+    let expires_at = time::OffsetDateTime::from_unix_timestamp(exp)
+        .map(crate::host::stamp)
+        .map_err(Fault::internal)?;
+    let mut reply = ok(&json!({ "expires_at": expires_at }));
+    browser.set_media_cookie(&mut reply, &token, MEDIA_ACCESS_TTL_SECS as u64);
     Ok(reply)
 }
 

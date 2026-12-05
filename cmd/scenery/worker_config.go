@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"strings"
 
 	"scenery.sh/auth"
 	"scenery.sh/internal/app"
@@ -27,11 +28,20 @@ func (bundle *workerBundle) projectConfig(result *compiler.Result, env *app.Reso
 		Tracing: workerplan.EndpointFilterConfig(cfg.Observability.Tracing),
 	}
 	if cfg.Auth.Enabled {
+		keyPrefix := strings.TrimSpace(cfg.Auth.APIKeys.KeyPrefix)
+		if keyPrefix == "" {
+			keyPrefix = "ak_"
+		}
 		bundle.Auth = &workerplan.StandardAuth{
 			Enabled:       true,
 			GoogleOAuth:   workerplan.GoogleOAuth{Enabled: cfg.Auth.GoogleOAuth.Enabled},
 			EmailPassword: workerplan.EmailPassword{Enabled: cfg.Auth.EmailPassword.Enabled},
-			Connections:   cfg.Auth.Connections,
+			APIKeys: workerplan.APIKeys{
+				Enabled:       cfg.Auth.APIKeys.Enabled,
+				KeyPrefix:     keyPrefix,
+				AllowedScopes: cfg.Auth.APIKeys.AllowedScopes,
+			},
+			Connections: cfg.Auth.Connections,
 			DevBootstrap: workerplan.DevBootstrap{
 				Enabled: env != nil && env.DevBootstrap, DefaultUserEmail: cfg.Auth.DevBootstrap.DefaultUserEmail,
 				DefaultTenantID: cfg.Auth.DevBootstrap.DefaultTenantID,
