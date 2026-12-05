@@ -189,6 +189,8 @@ func runWithCLITelemetry(args []string, telemetry *cliTelemetryInvocation) error
 		return pruneCommand(args[1:])
 	case "db":
 		return dbCommand(args[1:])
+	case "auth":
+		return authCommand(args[1:])
 	case "durable":
 		if len(args) > 1 && args[1] == "run" {
 			return runDurableCommand(context.Background(), os.Stdout, args[2:])

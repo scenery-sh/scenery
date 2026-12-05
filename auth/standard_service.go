@@ -19,12 +19,20 @@ type Service struct {
 }
 
 type UserProfile struct {
-	ID                  string `json:"id"`
-	Email               string `json:"email"`
-	DisplayName         string `json:"display_name"`
-	AvatarURL           string `json:"avatar_url"`
-	EmailVerified       bool   `json:"email_verified"`
-	CanImpersonateUsers bool   `json:"can_impersonate_users"`
+	ID            string `json:"id"`
+	Email         string `json:"email"`
+	DisplayName   string `json:"display_name"`
+	AvatarURL     string `json:"avatar_url"`
+	EmailVerified bool   `json:"email_verified"`
+	IsSuperadmin  bool   `json:"is_superadmin"`
+}
+
+type OperatorModeState struct {
+	Eligible       bool   `json:"eligible"`
+	Active         bool   `json:"active"`
+	StepUpRequired bool   `json:"step_up_required"`
+	ExpiresAt      string `json:"expires_at,omitempty"`
+	Reason         string `json:"reason,omitempty"`
 }
 
 type OrganizationSession struct {
@@ -45,6 +53,7 @@ type AuthBootstrapResponse struct {
 	CurrentTenantID string                `json:"current_tenant_id"`
 	Organizations   []OrganizationSession `json:"organizations"`
 	Impersonation   ImpersonationState    `json:"impersonation"`
+	OperatorMode    OperatorModeState     `json:"operator_mode"`
 }
 
 type AuthSessionResponse struct {
@@ -119,12 +128,12 @@ func (s *Service) beginTx(ctx context.Context) (*sql.Tx, *authdb.Queries, error)
 
 func mapUser(row authdb.SceneryAuthUser) UserProfile {
 	return UserProfile{
-		ID:                  uuidString(row.ID),
-		Email:               strings.TrimSpace(row.PrimaryEmail),
-		DisplayName:         strings.TrimSpace(row.DisplayName),
-		AvatarURL:           strings.TrimSpace(row.AvatarUrl),
-		EmailVerified:       row.EmailVerifiedAt.Valid,
-		CanImpersonateUsers: row.CanImpersonateUsers,
+		ID:            uuidString(row.ID),
+		Email:         strings.TrimSpace(row.PrimaryEmail),
+		DisplayName:   strings.TrimSpace(row.DisplayName),
+		AvatarURL:     strings.TrimSpace(row.AvatarUrl),
+		EmailVerified: row.EmailVerifiedAt.Valid,
+		IsSuperadmin:  row.IsSuperadmin && row.EmailVerifiedAt.Valid,
 	}
 }
 

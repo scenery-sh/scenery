@@ -519,6 +519,15 @@ async fn invoke(
     let mut call = Call::new(run.generation.clone(), &headers, "MCP", "/", timeout)
         .map_err(Fault::internal)?;
     call.principal = run.principal;
+    host.refresh_principal_session(&mut call).await?;
+    let assistant_plan = host
+        .bundle
+        .host
+        .assistants
+        .iter()
+        .find(|plan| plan.address == assertion.assistant_address)
+        .ok_or_else(Fault::forbidden)?;
+    Host::authorize(&call, &assistant_plan.policy, &Value::Null)?;
     call.deadline = Deadline::now() + timeout;
     if cap.approval == Approval::Always
         && !host

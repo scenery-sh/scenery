@@ -33,6 +33,8 @@ pub(crate) enum Route<'a> {
     Disable(&'a str),
     Impersonate,
     StopImpersonation,
+    OperatorStart,
+    OperatorStop,
     GoogleStart,
     GoogleCallback,
     Connection(connection_browser::Route<'a>),
@@ -51,11 +53,23 @@ impl Route<'_> {
                 | Self::Disable(_)
                 | Self::Impersonate
                 | Self::StopImpersonation
+                | Self::OperatorStart
+                | Self::OperatorStop
                 | Self::Connection(
                     connection_browser::Route::Start(_)
                         | connection_browser::Route::Status(_)
                         | connection_browser::Route::Disconnect(_)
                 )
+        )
+    }
+
+    fn bearer_only(self) -> bool {
+        matches!(
+            self,
+            Self::Impersonate
+                | Self::StopImpersonation
+                | Self::OperatorStart
+                | Self::OperatorStop
         )
     }
 }
@@ -94,6 +108,8 @@ pub(crate) fn route<'a>(host: &Host, method: &Method, path: &'a str) -> Option<R
         }
         (&Method::POST, ["auth", "impersonation", "start"]) => Some(Route::Impersonate),
         (&Method::POST, ["auth", "impersonation", "stop"]) => Some(Route::StopImpersonation),
+        (&Method::POST, ["auth", "operator", "start"]) => Some(Route::OperatorStart),
+        (&Method::POST, ["auth", "operator", "stop"]) => Some(Route::OperatorStop),
         (&Method::GET, ["auth", "google", "start"]) if config.google_o_auth.enabled => {
             Some(Route::GoogleStart)
         }
@@ -133,6 +149,7 @@ async fn dispatch(
             | Route::Me
             | Route::Members(_)
             | Route::StopImpersonation
+            | Route::OperatorStop
             | Route::Connection(
                 connection_browser::Route::Callback(_)
                     | connection_browser::Route::Status(_)
@@ -147,10 +164,13 @@ async fn dispatch(
         return auth_google::serve(&browser, route, parts.uri.query()).await;
     }
     let user = if route.authenticated() {
-        browser.principal().await?
+        browser.principal(route.bearer_only()).await?
     } else {
         Claims::default()
     };
+    if route.bearer_only() || user.operator_mode || !user.actor.is_empty() {
+        browser.require_same_origin()?;
+    }
     let input = if !has_body {
         Value::Null
     } else {
@@ -180,6 +200,10 @@ async fn dispatch(
         Route::Refresh => auth_sessions::refresh(&browser, &mut db).await,
         Route::Logout => auth_sessions::logout(&browser, &db).await,
         Route::Me => auth_sessions::me(&browser, &db, &user).await,
+        Route::OperatorStart => {
+            auth_sessions::start_operator_mode(&browser, &mut db, &user, &input).await
+        }
+        Route::OperatorStop => auth_sessions::stop_operator_mode(&browser, &mut db, &user).await,
         _ => auth_organizations::serve(&browser, &mut db, &user, route, &input).await,
     }
 }
@@ -251,15 +275,19 @@ impl<'a> Browser<'a> {
             .map_err(|_| Fault::new(503, "unavailable", "service is unavailable"))
     }
 
-    async fn principal(&self) -> AuthResult<Claims> {
-        let claims = self
-            .host
-            .auth
-            .credentials(self.headers, false)
-            .map_err(|_| unauthorized("invalid or missing authentication"))?;
+    async fn principal(&self, bearer_only: bool) -> AuthResult<Claims> {
+        let mut claims = if bearer_only {
+            self.host.auth.bearer_credentials(self.headers, false)
+        } else {
+            self.host.auth.credentials(self.headers, false)
+        }
+        .map_err(|_| unauthorized("invalid or missing authentication"))?;
         if [&claims.user, &claims.tenant, &claims.session]
             .iter()
             .any(|id| !crate::connections::valid_uuid(id))
+            || (!claims.actor.is_empty() && !crate::connections::valid_uuid(&claims.actor))
+            || (!claims.impersonation_id.is_empty()
+                && !crate::connections::valid_uuid(&claims.impersonation_id))
         {
             return Err(unauthorized("invalid or missing authentication"));
         }
@@ -273,10 +301,16 @@ impl<'a> Browser<'a> {
             .connection()
             .await
             .map_err(Fault::internal)?;
-        if !claims.check_session(&conn).await.map_err(Fault::internal)? {
+        let Some(state) = claims.check_session(&conn).await.map_err(Fault::internal)? else {
             return Err(unauthorized("invalid or missing authentication"));
-        }
+        };
+        claims.superadmin = state.superadmin;
+        claims.operator_mode = state.operator_mode;
         Ok(claims)
+    }
+
+    pub(crate) fn require_same_origin(&self) -> AuthResult<()> {
+        self.host.require_same_origin(self.headers, &self.authority)
     }
 
     pub(crate) fn tls(&self) -> bool {

@@ -110,6 +110,7 @@ func TestHelpDescriptorsDocumentEveryParserFlag(t *testing.T) {
 		}},
 		"harness":     {ignoreParse(parseHarnessArgs)},
 		"db query":    {ignoreParse(parseDBQueryArgs)},
+		"auth":        {ignoreParse(parseAuthSuperadminArgs)},
 		"durable run": {ignoreParse(parseDurableRunArgs)},
 		"add module":  {ignoreParse(parseAddModuleArgs)},
 	}

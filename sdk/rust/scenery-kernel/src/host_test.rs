@@ -211,3 +211,144 @@ async fn mcp_call_binding_over_durable_execution_attempts_durable_dispatch() {
     // taking the durable path attempts enqueue and returns dispatch.rejected when DB is absent.
     assert_eq!(err.code, "dispatch.rejected");
 }
+
+#[test]
+fn operator_authorization_and_snake_case_principal_expressions() {
+    let generation = Arc::new(Generation {
+        number: 1,
+        identity: crate::process::BuildIdentity {
+            contract_revision: String::new(),
+            implementation_revision: String::new(),
+            build_input_digest: String::new(),
+            go_target: String::new(),
+        },
+        workers: Default::default(),
+        retired: CancellationToken::new(),
+    });
+    let operator_policy: Policy = serde_json::from_value(json!({
+        "BindingAddress":"console/binding/list", "AuthorizationStrategy":"operator",
+        "AuthorizationRules":[], "TotalInvocationTimeoutNanos":0, "MaxRequestHeaderBytes":0,
+        "CORS":"none", "AllowedOrigins":[], "TransportStatuses":{},
+    }))
+    .unwrap();
+    let rule_policy: Policy = serde_json::from_value(json!({
+        "BindingAddress":"console/binding/custom", "AuthorizationStrategy":"deny_unless_allowed",
+        "AuthorizationRules":[{"Name":"op", "Effect":"allow", "Expression":"principal.superadmin && principal.operator_mode && principal.tenant_id == \"t1\" && principal.impersonating"}],
+        "TotalInvocationTimeoutNanos":0, "MaxRequestHeaderBytes":0,
+        "CORS":"none", "AllowedOrigins":[], "TransportStatuses":{},
+    }))
+    .unwrap();
+
+    let mut call = Call::new(
+        generation.clone(),
+        &HeaderMap::new(),
+        "GET",
+        "/console/requests",
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    // Unauthenticated call is denied.
+    assert!(Host::authorize(&call, &operator_policy, &json!({})).is_err());
+
+    // Superadmin without active operator mode is denied.
+    call.principal = Some(Claims {
+        user: "u1".into(),
+        tenant: "t1".into(),
+        session: "s1".into(),
+        superadmin: true,
+        operator_mode: false,
+        ..Claims::default()
+    });
+    assert!(Host::authorize(&call, &operator_policy, &json!({})).is_err());
+
+    // Superadmin with active operator mode (even while impersonating) is admitted.
+    call.principal = Some(Claims {
+        user: "target".into(),
+        tenant: "t1".into(),
+        session: "s2".into(),
+        actor: "u1".into(),
+        impersonation_id: "imp1".into(),
+        superadmin: true,
+        operator_mode: true,
+        ..Claims::default()
+    });
+    assert!(Host::authorize(&call, &operator_policy, &json!({})).is_ok());
+    assert!(Host::authorize(&call, &rule_policy, &json!({})).is_ok());
+
+    // Workload identity is never an operator.
+    let mut workload_call = Call::new(
+        generation,
+        &HeaderMap::new(),
+        "SCHEDULE",
+        "/",
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    workload_call.workload = Some(json!({"tenant_id": "t1"}));
+    assert!(Host::authorize(&workload_call, &operator_policy, &json!({})).is_err());
+    assert!(Host::authorize(&workload_call, &rule_policy, &json!({})).is_err());
+}
+
+#[test]
+fn operator_same_origin_check_rejects_foreign_origins_and_allows_matching() {
+    let (_sender, receiver) = tokio::sync::watch::channel(None);
+    let host = Host::new(
+        crate::plan::Bundle {
+            version: 1,
+            contract_revision: "c".into(),
+            host: crate::plan::HostPlan {
+                name: "app".into(),
+                workers: vec![],
+                events: vec![],
+                observability: Default::default(),
+                mcp_servers: Default::default(),
+                assistants: vec![],
+            },
+            types: Default::default(),
+            programs: vec![],
+            frontend: None,
+            auth: None,
+            host_config_keys: vec![],
+            reports: crate::plan::ReportIdentity {
+                schema_revision: "sha256:test".into(),
+                producer_version: "v1.0.0".into(),
+            },
+        },
+        Value::Null,
+        Default::default(),
+        "control".into(),
+        crate::host::Mode::Production,
+        (
+            CancellationToken::new(),
+            crate::assistant::Gateway::new(None, None, &[]).unwrap(),
+        ),
+        receiver,
+    )
+    .unwrap();
+
+    let mut same = HeaderMap::new();
+    same.insert("origin", HeaderValue::from_static("https://app.example.test"));
+    assert!(host.require_same_origin(&same, "app.example.test").is_ok());
+
+    let mut insecure = HeaderMap::new();
+    insecure.insert("origin", HeaderValue::from_static("http://app.example.test"));
+    assert_eq!(
+        host.require_same_origin(&insecure, "app.example.test")
+            .unwrap_err()
+            .status,
+        403
+    );
+
+    let mut foreign = HeaderMap::new();
+    foreign.insert("origin", HeaderValue::from_static("https://evil.example.test"));
+    let err = host
+        .require_same_origin(&foreign, "app.example.test")
+        .unwrap_err();
+    assert_eq!(err.status, 403);
+
+    // No Origin header (e.g. non-browser CLI/server call) is allowed.
+    assert!(
+        host.require_same_origin(&HeaderMap::new(), "app.example.test")
+            .is_ok()
+    );
+}

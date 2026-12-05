@@ -14,6 +14,14 @@ use crate::host::{Fault, Reply};
 static PASSWORD_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 pub(crate) const SESSION_TTL: u64 = 30 * 86400;
+pub(crate) const OPERATOR_MODE_TTL: u64 = 3600;
+
+#[derive(Clone, Copy)]
+pub(crate) enum OperatorExpiry {
+    None,
+    SecondsFromNow(u64),
+    EpochSeconds(f64),
+}
 
 pub(crate) async fn signup(browser: &Browser<'_>, input: &Value) -> AuthResult<Reply> {
     let address = text(input, "email");
@@ -253,7 +261,9 @@ pub(crate) async fn refresh(browser: &Browser<'_>, db: &mut Client) -> AuthResul
         COALESCE(actor_user_id::text,''), COALESCE(impersonation_id::text,''), impersonation_reason,
         (revoked_at IS NULL AND expires_at>now()), token_hash,
         CASE WHEN previous_token_expires_at>now() THEN previous_token_hash ELSE '' END,
-        GREATEST(0, FLOOR(EXTRACT(EPOCH FROM expires_at-now())))::bigint
+        GREATEST(0, FLOOR(EXTRACT(EPOCH FROM expires_at-now())))::bigint,
+        COALESCE(source_session_id::text,''),
+        (operator_mode_until IS NOT NULL AND operator_mode_until>now())
         FROM scenery.scenery_auth_refresh_sessions WHERE id=$1::text::uuid FOR UPDATE",
             &[&id],
         )
@@ -263,12 +273,21 @@ pub(crate) async fn refresh(browser: &Browser<'_>, db: &mut Client) -> AuthResul
     if !session.get::<_, bool>(5) {
         return Err(unauthorized("refresh session is expired"));
     }
+    let actor: String = session.get(2);
+    let operator_active: bool = session.get(10);
+    if operator_active || !actor.is_empty() {
+        // Never rotate an operator/impersonation session cookie or mint its
+        // bearer token for a CORS-only origin (e.g. a same-site sister
+        // subdomain listed in SCENERY_CORS_ALLOW_ORIGINS).
+        browser.require_same_origin()?;
+    }
     let hash = token_hash(raw);
     let matching = [session.get::<_, String>(6), session.get(7)]
         .iter()
         .any(|expected| bool::from(expected.as_bytes().ct_eq(hash.as_bytes())));
     if !matching {
         revoke(&tx, id, "refresh_replay").await?;
+        revoke_derived_sessions(&tx, id, "refresh_replay").await?;
         tx.commit().await.map_err(Fault::internal)?;
         return Err(unauthorized("refresh session is invalid"));
     }
@@ -276,16 +295,42 @@ pub(crate) async fn refresh(browser: &Browser<'_>, db: &mut Client) -> AuthResul
         user: session.get(0),
         tenant: session.get(1),
         session: id.into(),
-        actor: session.get(2),
+        actor,
         impersonation_id: session.get(3),
         ..Claims::default()
     };
+    let source_session_id: String = session.get(9);
     if claims.actor.is_empty() {
         claims.tenant = active_tenant(&tx, &claims.user, &claims.tenant).await?;
     } else {
         let actor = user(&tx, &claims.actor).await?;
-        if actor.get::<_, bool>("disabled") || !actor.get::<_, bool>("can_impersonate_users") {
-            return Err(denied("platform impersonation permission is required"));
+        let target = user(&tx, &claims.user).await?;
+        let source_live: bool = if source_session_id.is_empty() {
+            false
+        } else {
+            tx.query_one(
+                "SELECT EXISTS (
+                    SELECT 1 FROM scenery.scenery_auth_refresh_sessions
+                    WHERE id=$1::text::uuid AND user_id=$2::text::uuid AND actor_user_id IS NULL
+                      AND revoked_at IS NULL AND expires_at>now()
+                      AND operator_mode_until IS NOT NULL AND operator_mode_until>now()
+                )",
+                &[&source_session_id, &claims.actor],
+            )
+            .await
+            .map_err(Fault::internal)?
+            .get(0)
+        };
+        if actor.get::<_, bool>("disabled")
+            || !actor.get::<_, bool>("verified")
+            || !actor.get::<_, bool>("is_superadmin")
+            || target.get::<_, bool>("is_superadmin")
+            || !operator_active
+            || !source_live
+        {
+            revoke(&tx, id, "operator_mode_expired").await?;
+            tx.commit().await.map_err(Fault::internal)?;
+            return Err(unauthorized("operator session is no longer active"));
         }
     }
     let next = format!("{id}.{}", random::<32>()?);
@@ -304,13 +349,218 @@ pub(crate) async fn refresh(browser: &Browser<'_>, db: &mut Client) -> AuthResul
 pub(crate) async fn logout(browser: &Browser<'_>, db: &Client) -> AuthResult<Reply> {
     let raw = browser.refresh_token();
     if let Some(id) = session_id(raw) {
-        db.execute("UPDATE scenery.scenery_auth_refresh_sessions SET revoked_at=now(),revoked_reason='logout',updated_at=now()
+        let changed = db.execute("UPDATE scenery.scenery_auth_refresh_sessions SET revoked_at=now(),revoked_reason='logout',updated_at=now()
             WHERE id=$1::text::uuid AND revoked_at IS NULL AND (token_hash=$2 OR
                  (previous_token_hash=$2 AND previous_token_expires_at>now()))", &[&id,&token_hash(raw)])
             .await.map_err(Fault::internal)?;
+        if changed > 0 {
+            revoke_derived_sessions(db, id, "logout").await?;
+        }
     }
     let mut reply = ok(&json!({"ok":true}));
     browser.set_cookie(&mut reply, "", 0);
+    Ok(reply)
+}
+
+pub(crate) fn verify_refresh_cookie_for_session(
+    browser: &Browser<'_>,
+    expected_session_id: &str,
+    token_hash_stored: &str,
+    prev_hash_stored: &str,
+) -> AuthResult<()> {
+    let raw = browser.refresh_token();
+    let Some(id) = session_id(raw) else {
+        return Err(unauthorized("refresh session cookie is required"));
+    };
+    if id != expected_session_id {
+        return Err(unauthorized("refresh session cookie does not match"));
+    }
+    let hash = token_hash(raw);
+    let matching = [token_hash_stored, prev_hash_stored].iter().any(|expected| {
+        !expected.is_empty() && bool::from(expected.as_bytes().ct_eq(hash.as_bytes()))
+    });
+    if !matching {
+        return Err(unauthorized("refresh session cookie is invalid"));
+    }
+    Ok(())
+}
+
+pub(crate) async fn start_operator_mode(
+    browser: &Browser<'_>,
+    db: &mut Client,
+    claims: &Claims,
+    input: &Value,
+) -> AuthResult<Reply> {
+    if !claims.actor.is_empty() {
+        return Err(denied("cannot start operator mode while impersonating"));
+    }
+    let reason = text(input, "reason");
+    if reason.len() > 500 || reason.contains(char::is_control) {
+        return Err(invalid("reason must be at most 500 printable bytes"));
+    }
+    let redirect_path = safe_redirect(text(input, "redirect_path"));
+    let account = user(db, &claims.user).await?;
+    if account.get::<_, bool>("disabled")
+        || !account.get::<_, bool>("verified")
+        || !account.get::<_, bool>("is_superadmin")
+    {
+        return Err(denied("superadmin permission is required"));
+    }
+    let google_enabled = browser
+        .host
+        .bundle
+        .auth
+        .as_ref()
+        .is_some_and(|plan| plan.google_o_auth.enabled);
+    if google_enabled {
+        return crate::auth_google::start_operator_step_up(
+            browser,
+            db,
+            claims,
+            reason,
+            redirect_path,
+        )
+        .await;
+    }
+    if !browser.host.development {
+        return Err(precondition(
+            "operator mode requires Google OAuth re-authentication in production",
+        ));
+    }
+    let tx = db.transaction().await.map_err(Fault::internal)?;
+    let current = tx
+        .query_opt(
+            "SELECT token_hash,
+                    CASE WHEN previous_token_expires_at>now() THEN previous_token_hash ELSE '' END,
+                    GREATEST(1, FLOOR(EXTRACT(EPOCH FROM expires_at-now())))::bigint
+             FROM scenery.scenery_auth_refresh_sessions
+             WHERE id=$1::text::uuid AND user_id=$2::text::uuid AND actor_user_id IS NULL
+               AND revoked_at IS NULL AND expires_at>now()
+             FOR UPDATE",
+            &[&claims.session, &claims.user],
+        )
+        .await
+        .map_err(Fault::internal)?
+        .ok_or_else(|| unauthorized("refresh session is invalid"))?;
+    verify_refresh_cookie_for_session(
+        browser,
+        &claims.session,
+        current.get::<_, &str>(0),
+        current.get::<_, &str>(1),
+    )?;
+    let remaining_ttl = (current.get::<_, i64>(2) as u64).min(SESSION_TTL).max(1);
+    revoke(&tx, &claims.session, "operator_mode_started").await?;
+    revoke_derived_sessions(&tx, &claims.session, "operator_mode_started").await?;
+    let mut next = Claims {
+        user: claims.user.clone(),
+        tenant: claims.tenant.clone(),
+        ..Claims::default()
+    };
+    let operator_ttl = OPERATOR_MODE_TTL.min(remaining_ttl);
+    let (mut data, raw) = create_session_record(
+        browser,
+        &tx,
+        &mut next,
+        "",
+        OperatorExpiry::SecondsFromNow(operator_ttl),
+        reason,
+        "",
+        remaining_ttl,
+    )
+    .await?;
+    audit(
+        &tx,
+        browser,
+        "operator_mode_enabled",
+        &next,
+        &json!({"reason": reason, "method": "development"}),
+    )
+    .await?;
+    tx.commit().await.map_err(Fault::internal)?;
+    data["mode"] = json!("active");
+    let mut reply = ok(&data);
+    browser.set_cookie(&mut reply, &raw, remaining_ttl);
+    Ok(reply)
+}
+
+pub(crate) async fn stop_operator_mode(
+    browser: &Browser<'_>,
+    db: &mut Client,
+    claims: &Claims,
+) -> AuthResult<Reply> {
+    if !claims.superadmin || !claims.operator_mode {
+        return Err(precondition("operator mode is not active"));
+    }
+    let tx = db.transaction().await.map_err(Fault::internal)?;
+    let current = tx
+        .query_opt(
+            "SELECT token_hash,
+                    CASE WHEN previous_token_expires_at>now() THEN previous_token_hash ELSE '' END,
+                    GREATEST(1, FLOOR(EXTRACT(EPOCH FROM expires_at-now())))::bigint,
+                    (operator_mode_until IS NOT NULL AND operator_mode_until>now()),
+                    COALESCE(source_session_id::text,'')
+             FROM scenery.scenery_auth_refresh_sessions
+             WHERE id=$1::text::uuid AND user_id=$2::text::uuid
+               AND revoked_at IS NULL AND expires_at>now()
+             FOR UPDATE",
+            &[&claims.session, &claims.user],
+        )
+        .await
+        .map_err(Fault::internal)?
+        .ok_or_else(|| unauthorized("refresh session is invalid"))?;
+    if !current.get::<_, bool>(3) {
+        return Err(precondition("operator mode is not active"));
+    }
+    verify_refresh_cookie_for_session(
+        browser,
+        &claims.session,
+        current.get::<_, &str>(0),
+        current.get::<_, &str>(1),
+    )?;
+    let target_user: String;
+    let target_tenant: String;
+    let remaining_ttl: u64;
+    if claims.actor.is_empty() {
+        remaining_ttl = (current.get::<_, i64>(2) as u64).min(SESSION_TTL).max(1);
+        revoke(&tx, &claims.session, "operator_mode_stopped").await?;
+        revoke_derived_sessions(&tx, &claims.session, "operator_mode_stopped").await?;
+        target_user = claims.user.clone();
+        target_tenant = active_tenant(&tx, &target_user, &claims.tenant).await?;
+    } else {
+        let source_id: String = current.get(4);
+        if source_id.is_empty() {
+            return Err(unauthorized("operator session is no longer active"));
+        }
+        let source = tx
+            .query_opt(
+                "SELECT COALESCE(active_tenant_id::text,''),
+                        GREATEST(1, FLOOR(EXTRACT(EPOCH FROM expires_at-now())))::bigint
+                 FROM scenery.scenery_auth_refresh_sessions
+                 WHERE id=$1::text::uuid AND user_id=$2::text::uuid AND actor_user_id IS NULL
+                   AND revoked_at IS NULL AND expires_at>now()
+                 FOR UPDATE",
+                &[&source_id, &claims.actor],
+            )
+            .await
+            .map_err(Fault::internal)?
+            .ok_or_else(|| unauthorized("operator session is no longer active"))?;
+        let preferred_tenant: String = source.get(0);
+        remaining_ttl = (source.get::<_, i64>(1) as u64).min(SESSION_TTL).max(1);
+        revoke(&tx, &claims.session, "operator_mode_stopped").await?;
+        revoke(&tx, &source_id, "operator_mode_stopped").await?;
+        revoke_derived_sessions(&tx, &source_id, "operator_mode_stopped").await?;
+        audit(&tx, browser, "impersonation_stopped", claims, &json!({})).await?;
+        target_user = claims.actor.clone();
+        target_tenant = active_tenant(&tx, &target_user, &preferred_tenant).await?;
+    }
+    let mut next = Claims {
+        user: target_user,
+        tenant: target_tenant,
+        ..Claims::default()
+    };
+    let reply = create_session(browser, &tx, &mut next, "", remaining_ttl).await?;
+    audit(&tx, browser, "operator_mode_disabled", &next, &json!({})).await?;
+    tx.commit().await.map_err(Fault::internal)?;
     Ok(reply)
 }
 
@@ -337,6 +587,21 @@ pub(crate) async fn revoke(db: &impl GenericClient, id: &str, reason: &str) -> A
     Ok(())
 }
 
+pub(crate) async fn revoke_derived_sessions(
+    db: &impl GenericClient,
+    source_id: &str,
+    reason: &str,
+) -> AuthResult<()> {
+    db.execute(
+        "UPDATE scenery.scenery_auth_refresh_sessions SET revoked_at=now(),revoked_reason=$2,updated_at=now()
+        WHERE source_session_id=$1::text::uuid AND revoked_at IS NULL",
+        &[&source_id, &reason],
+    )
+    .await
+    .map_err(Fault::internal)?;
+    Ok(())
+}
+
 pub(crate) async fn create_session(
     browser: &Browser<'_>,
     db: &impl GenericClient,
@@ -344,26 +609,109 @@ pub(crate) async fn create_session(
     reason: &str,
     ttl: u64,
 ) -> AuthResult<Reply> {
+    create_session_with_operator(
+        browser,
+        db,
+        claims,
+        reason,
+        OperatorExpiry::None,
+        "",
+        "",
+        ttl,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn create_session_with_operator(
+    browser: &Browser<'_>,
+    db: &impl GenericClient,
+    claims: &mut Claims,
+    impersonation_reason: &str,
+    operator_expiry: OperatorExpiry,
+    operator_reason: &str,
+    source_session_id: &str,
+    ttl: u64,
+) -> AuthResult<Reply> {
+    let (data, raw) = create_session_record(
+        browser,
+        db,
+        claims,
+        impersonation_reason,
+        operator_expiry,
+        operator_reason,
+        source_session_id,
+        ttl,
+    )
+    .await?;
+    let mut reply = ok(&data);
+    browser.set_cookie(&mut reply, &raw, ttl);
+    Ok(reply)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn create_session_record(
+    browser: &Browser<'_>,
+    db: &impl GenericClient,
+    claims: &mut Claims,
+    impersonation_reason: &str,
+    operator_expiry: OperatorExpiry,
+    operator_reason: &str,
+    source_session_id: &str,
+    ttl: u64,
+) -> AuthResult<(Value, String)> {
     claims.session = db
         .query_one("SELECT gen_random_uuid()::text", &[])
         .await
         .map_err(Fault::internal)?
         .get(0);
     let raw = format!("{}.{}", claims.session, random::<32>()?);
-    db.execute("INSERT INTO scenery.scenery_auth_refresh_sessions (id,user_id,active_tenant_id,token_hash,
-        expires_at,user_agent,ip_hash,actor_user_id,impersonation_id,impersonation_reason)
-        VALUES ($1::text::uuid,$2::text::uuid,$3::text::uuid,$4,now()+make_interval(secs => $5::int),
-            $6,$7,NULLIF($8,'')::uuid,NULLIF($9,'')::uuid,$10)",
-        &[&claims.session,&claims.user,&claims.tenant,&token_hash(&raw),&(ttl as i32),&browser.user_agent(),
-            &browser.ip_hash(),&claims.actor,&claims.impersonation_id,&reason]).await.map_err(Fault::internal)?;
-    let mut reply = ok(&bootstrap(browser, db, claims, reason).await?);
-    browser.set_cookie(&mut reply, &raw, ttl);
-    Ok(reply)
+    let (op_secs, op_epoch): (Option<i32>, Option<f64>) = match operator_expiry {
+        OperatorExpiry::None => (None, None),
+        OperatorExpiry::SecondsFromNow(secs) => (Some(secs as i32), None),
+        OperatorExpiry::EpochSeconds(epoch) => (None, Some(epoch)),
+    };
+    db.execute(
+        "INSERT INTO scenery.scenery_auth_refresh_sessions (
+            id,user_id,active_tenant_id,token_hash,expires_at,user_agent,ip_hash,
+            actor_user_id,impersonation_id,impersonation_reason,
+            operator_mode_until,operator_mode_reason,source_session_id
+        ) VALUES (
+            $1::text::uuid,$2::text::uuid,$3::text::uuid,$4,now()+make_interval(secs => $5::int),
+            $6,$7,NULLIF($8,'')::uuid,NULLIF($9,'')::uuid,$10,
+            CASE
+                WHEN $11::int IS NOT NULL THEN now()+make_interval(secs => $11::int)
+                WHEN $12::double precision IS NOT NULL THEN to_timestamp($12::double precision)
+                ELSE NULL
+            END,
+            $13,NULLIF($14,'')::uuid
+        )",
+        &[
+            &claims.session,
+            &claims.user,
+            &claims.tenant,
+            &token_hash(&raw),
+            &(ttl as i32),
+            &browser.user_agent(),
+            &browser.ip_hash(),
+            &claims.actor,
+            &claims.impersonation_id,
+            &impersonation_reason,
+            &op_secs,
+            &op_epoch,
+            &operator_reason,
+            &source_session_id,
+        ],
+    )
+    .await
+    .map_err(Fault::internal)?;
+    let data = bootstrap(browser, db, claims, impersonation_reason).await?;
+    Ok((data, raw))
 }
 
 pub(crate) async fn user(db: &impl GenericClient, id: &str) -> AuthResult<Row> {
     db.query_opt("SELECT id::text, primary_email, normalized_primary_email, display_name, avatar_url,
-        email_verified_at IS NOT NULL AS verified, disabled_at IS NOT NULL AS disabled, can_impersonate_users
+        email_verified_at IS NOT NULL AS verified, disabled_at IS NOT NULL AS disabled, is_superadmin
         FROM scenery.scenery_auth_users WHERE id=$1::text::uuid", &[&id]).await.map_err(Fault::internal)?
         .ok_or_else(|| unauthorized("unknown user"))
 }
@@ -406,6 +754,73 @@ pub(crate) async fn bootstrap(
     } else {
         json!({"actor_user_id":claims.actor, "impersonation_id":claims.impersonation_id, "reason":reason})
     };
+    let user_is_superadmin =
+        user.get::<_, bool>("is_superadmin") && user.get::<_, bool>("verified");
+    let eligible = if claims.actor.is_empty() {
+        user_is_superadmin
+    } else {
+        let actor = self::user(db, &claims.actor).await?;
+        !actor.get::<_, bool>("disabled")
+            && actor.get::<_, bool>("verified")
+            && actor.get::<_, bool>("is_superadmin")
+    };
+    let (session_operator_active, expires_at, operator_reason) = if claims.session.is_empty() {
+        (false, String::new(), String::new())
+    } else if let Some(row) = db
+        .query_opt(
+            "SELECT
+                s.operator_mode_until IS NOT NULL
+                    AND s.operator_mode_until > now()
+                    AND (
+                        s.actor_user_id IS NULL
+                        OR (
+                            src.id IS NOT NULL
+                            AND src.revoked_at IS NULL
+                            AND src.expires_at > now()
+                            AND src.operator_mode_until IS NOT NULL
+                            AND src.operator_mode_until > now()
+                        )
+                    ),
+                COALESCE(to_char(s.operator_mode_until AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), ''),
+                s.operator_mode_reason
+            FROM scenery.scenery_auth_refresh_sessions AS s
+            LEFT JOIN scenery.scenery_auth_refresh_sessions AS src
+                ON s.source_session_id = src.id
+               AND src.user_id = s.actor_user_id
+               AND src.actor_user_id IS NULL
+            WHERE s.id = $1::text::uuid",
+            &[&claims.session],
+        )
+        .await
+        .map_err(Fault::internal)?
+    {
+        (row.get(0), row.get(1), row.get(2))
+    } else {
+        (false, String::new(), String::new())
+    };
+    let active = eligible && session_operator_active;
+    let step_up_required = browser
+        .host
+        .bundle
+        .auth
+        .as_ref()
+        .is_some_and(|plan| plan.google_o_auth.enabled)
+        || !browser.host.development;
+    let operator_mode = if active {
+        json!({
+            "eligible": true,
+            "active": true,
+            "step_up_required": step_up_required,
+            "expires_at": expires_at,
+            "reason": operator_reason,
+        })
+    } else {
+        json!({
+            "eligible": eligible,
+            "active": false,
+            "step_up_required": eligible && step_up_required,
+        })
+    };
     let token = browser
         .host
         .auth
@@ -413,10 +828,10 @@ pub(crate) async fn bootstrap(
         .map_err(Fault::internal)?;
     Ok(
         json!({"token":token, "current_tenant_id":claims.tenant, "organizations":organizations,
-            "impersonation":impersonation, "user":{
+            "impersonation":impersonation, "operator_mode":operator_mode, "user":{
                 "id":claims.user, "email":user.get::<_,&str>("primary_email").trim(),
                 "display_name":user.get::<_,&str>("display_name").trim(), "avatar_url":user.get::<_,&str>("avatar_url").trim(),
-                "email_verified":user.get::<_,bool>("verified"), "can_impersonate_users":user.get::<_,bool>("can_impersonate_users")
+                "email_verified":user.get::<_,bool>("verified"), "is_superadmin":user_is_superadmin
             }
         }),
     )

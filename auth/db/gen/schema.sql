@@ -18,7 +18,9 @@ CREATE TABLE IF NOT EXISTS scenery.scenery_auth_oauth_states (
   nonce_hash text NOT NULL DEFAULT '',
   browser_hash text NOT NULL DEFAULT '',
   user_id uuid,
+  session_id uuid,
   purpose text NOT NULL DEFAULT 'login',
+  reason text NOT NULL DEFAULT '',
   redirect_path text NOT NULL DEFAULT '',
   expires_at timestamptz NOT NULL,
   consumed_at timestamptz,
@@ -26,7 +28,9 @@ CREATE TABLE IF NOT EXISTS scenery.scenery_auth_oauth_states (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS oauth_states_state_hash_key ON scenery.scenery_auth_oauth_states (state_hash);
 ALTER TABLE scenery.scenery_auth_oauth_states ADD COLUMN IF NOT EXISTS user_id uuid;
+ALTER TABLE scenery.scenery_auth_oauth_states ADD COLUMN IF NOT EXISTS session_id uuid;
 ALTER TABLE scenery.scenery_auth_oauth_states ADD COLUMN IF NOT EXISTS purpose text NOT NULL DEFAULT 'login';
+ALTER TABLE scenery.scenery_auth_oauth_states ADD COLUMN IF NOT EXISTS reason text NOT NULL DEFAULT '';
 ALTER TABLE scenery.scenery_auth_oauth_states ADD COLUMN IF NOT EXISTS browser_hash text NOT NULL DEFAULT '';
 
 CREATE TABLE IF NOT EXISTS scenery.scenery_auth_users (
@@ -37,10 +41,12 @@ CREATE TABLE IF NOT EXISTS scenery.scenery_auth_users (
   normalized_primary_email text NOT NULL DEFAULT '',
   email_verified_at timestamptz,
   disabled_at timestamptz,
-  can_impersonate_users boolean NOT NULL DEFAULT false,
+  is_superadmin boolean NOT NULL DEFAULT false,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE scenery.scenery_auth_users ADD COLUMN IF NOT EXISTS is_superadmin boolean NOT NULL DEFAULT false;
+ALTER TABLE scenery.scenery_auth_users DROP COLUMN IF EXISTS can_impersonate_users;
 CREATE INDEX IF NOT EXISTS users_disabled_at_idx ON scenery.scenery_auth_users (disabled_at);
 CREATE UNIQUE INDEX IF NOT EXISTS users_normalized_primary_email_key ON scenery.scenery_auth_users (normalized_primary_email) WHERE normalized_primary_email <> '';
 
@@ -172,12 +178,20 @@ CREATE TABLE IF NOT EXISTS scenery.scenery_auth_refresh_sessions (
   actor_user_id uuid,
   impersonation_id uuid,
   impersonation_reason text NOT NULL DEFAULT '',
+  operator_mode_until timestamptz,
+  operator_mode_reason text NOT NULL DEFAULT '',
+  source_session_id uuid,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
   FOREIGN KEY (active_tenant_id) REFERENCES scenery.scenery_auth_tenants (id) ON DELETE SET NULL,
   FOREIGN KEY (actor_user_id) REFERENCES scenery.scenery_auth_users (id) ON DELETE SET NULL,
+  FOREIGN KEY (source_session_id) REFERENCES scenery.scenery_auth_refresh_sessions (id) ON DELETE SET NULL,
   FOREIGN KEY (user_id) REFERENCES scenery.scenery_auth_users (id) ON DELETE CASCADE
 );
+ALTER TABLE scenery.scenery_auth_refresh_sessions ADD COLUMN IF NOT EXISTS operator_mode_until timestamptz;
+ALTER TABLE scenery.scenery_auth_refresh_sessions ADD COLUMN IF NOT EXISTS operator_mode_reason text NOT NULL DEFAULT '';
+ALTER TABLE scenery.scenery_auth_refresh_sessions ADD COLUMN IF NOT EXISTS source_session_id uuid REFERENCES scenery.scenery_auth_refresh_sessions (id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS refresh_sessions_source_session_id_idx ON scenery.scenery_auth_refresh_sessions (source_session_id) WHERE source_session_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS refresh_sessions_active_tenant_id_idx ON scenery.scenery_auth_refresh_sessions (active_tenant_id);
 CREATE UNIQUE INDEX IF NOT EXISTS refresh_sessions_token_hash_key ON scenery.scenery_auth_refresh_sessions (token_hash);
 CREATE INDEX IF NOT EXISTS refresh_sessions_user_id_idx ON scenery.scenery_auth_refresh_sessions (user_id);

@@ -64,7 +64,15 @@ operation + binding + execution + policy
   `retention`, `deduplication`, `concurrency`). Changing persisted input while
   keeping `external_name` requires bumping `revision`.
 - **policy**: explicit `authentication`, `authorization` (rules evaluated by
-  `internal/contractpolicy`), and `pipeline` middleware ordering.
+  `internal/contractpolicy` against snake_case `principal.*`: `uid`, `id`,
+  `authenticated`, `tenant_id`, `session_id`, `actor_uid`, `impersonating`,
+  `superadmin`, `operator_mode`; built-in `std.authorization.operator` requires
+  a live, bearer-authenticated `principal.superadmin && principal.operator_mode`
+  session and adds `Cache-Control: no-store`), and `pipeline` middleware
+  ordering. Superadmin grants are managed via `scenery auth superadmin`
+  (never over HTTP); time-boxed rotated operator sessions (`POST /auth/operator/start`,
+  `POST /auth/operator/stop`) require interactive Google OAuth step-up confirmation
+  in production (`prompt=select_account consent`, freshly issued nonce-bound ID token).
 
 ### Domain events
 

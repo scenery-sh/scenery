@@ -90,6 +90,20 @@ func CurrentAuditIdentity(ctx context.Context) (AuditIdentity, error) {
 	return data.AuditIdentity(), nil
 }
 
+// RequireOperator asserts that the current request carries a live superadmin
+// session with active operator mode. Services use this as a defense-in-depth
+// check alongside std.authorization.operator in .scn.
+func RequireOperator(ctx context.Context) (*AuthData, error) {
+	data, ok := currentAuthDataFromContext(ctx)
+	if !ok || data == nil {
+		return nil, unauthenticated("authentication required")
+	}
+	if !data.IsOperator() {
+		return nil, permissionDenied("active operator mode is required")
+	}
+	return data, nil
+}
+
 func WithContext(ctx context.Context, uid UID, data any) context.Context {
 	if ctx == nil {
 		ctx = context.Background()

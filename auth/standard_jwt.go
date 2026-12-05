@@ -18,6 +18,8 @@ type AuthData struct {
 	SessionID       string
 	ActorUserID     AuthUserID
 	ImpersonationID string
+	Superadmin      bool
+	OperatorMode    bool
 }
 
 // AuditIdentity is the impersonation-aware identity applications persist with
@@ -34,6 +36,12 @@ type AuditIdentity struct {
 // Impersonating reports whether the token represents a platform impersonation session.
 func (d *AuthData) Impersonating() bool {
 	return d != nil && strings.TrimSpace(string(d.ActorUserID)) != ""
+}
+
+// IsOperator reports whether the caller holds a live superadmin grant and an
+// active, unexpired operator-mode session.
+func (d *AuthData) IsOperator() bool {
+	return d != nil && d.Superadmin && d.OperatorMode
 }
 
 // AuditIdentity returns the complete audit identity carried by this auth data.

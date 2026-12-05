@@ -35,7 +35,12 @@ func validateSecurityResources(resources []Resource) []Diagnostic {
 func validateBindingAuthorizationTypes(resources map[string]Resource, binding Resource) []Diagnostic {
 	reference := refOrString(binding.Spec["authorization"])
 	if strings.HasPrefix(reference, "std.authorization.") {
-		return nil
+		switch reference {
+		case "std.authorization.public", "std.authorization.none", "std.authorization.application", "std.authorization.scheduled", "std.authorization.operator":
+			return nil
+		default:
+			return []Diagnostic{securityDiagnostic("SCN4106", "authorization profile "+reference+" is not supported", binding, "/spec/authorization")}
+		}
 	}
 	address := resolveResourceRef(binding, refString(binding.Spec["authorization"]), "authorization")
 	authorization, ok := resources[address]
@@ -50,7 +55,8 @@ func validateBindingAuthorizationTypes(resources map[string]Resource, binding Re
 	variables := map[string]any{
 		"principal": map[string]any{
 			"id": "principal", "uid": "principal", "authenticated": true, "tenant_id": "tenant",
-			"membership": "member", "roles": []any{"member"},
+			"session_id": "session", "actor_uid": "", "impersonating": false,
+			"superadmin": false, "operator_mode": false,
 		},
 		"context": map[string]any{
 			"invocation_id": "00000000-0000-0000-0000-000000000000", "tenant_id": "tenant", "trace_id": "trace",

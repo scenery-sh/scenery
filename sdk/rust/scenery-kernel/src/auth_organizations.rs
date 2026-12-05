@@ -3,11 +3,12 @@ use tokio_postgres::{Client, GenericClient, Transaction};
 
 use crate::auth::Claims;
 use crate::auth_sessions::{
-    SESSION_TTL, active_tenant, bootstrap, create_session, impersonation_reason, revoke, user,
+    OperatorExpiry, SESSION_TTL, active_tenant, bootstrap, create_session_with_operator,
+    impersonation_reason, revoke, user, verify_refresh_cookie_for_session,
 };
 use crate::browser_auth::{
     AuthResult, Browser, Route, audit, consume_once, denied, email, invalid, issue_once, ok,
-    precondition, text, uuid,
+    precondition, text, unauthorized, uuid,
 };
 use crate::host::{Fault, Reply};
 
@@ -238,6 +239,9 @@ async fn start_impersonation(
     if !claims.actor.is_empty() {
         return Err(denied("nested impersonation is not allowed"));
     }
+    if !claims.superadmin || !claims.operator_mode {
+        return Err(denied("active operator mode is required"));
+    }
     let reason = text(input, "reason");
     if reason.is_empty() {
         return Err(invalid("reason is required"));
@@ -248,11 +252,47 @@ async fn start_impersonation(
         return Err(invalid("cannot impersonate the current user"));
     }
     let actor = user(tx, &claims.user).await?;
-    if actor.get::<_, bool>("disabled") || !actor.get::<_, bool>("can_impersonate_users") {
-        return Err(denied("platform impersonation permission is required"));
+    if actor.get::<_, bool>("disabled")
+        || !actor.get::<_, bool>("verified")
+        || !actor.get::<_, bool>("is_superadmin")
+    {
+        return Err(denied("superadmin permission is required"));
     }
-    if user(tx, target).await?.get::<_, bool>("disabled") {
+    let source_session = tx
+        .query_opt(
+            "SELECT EXTRACT(EPOCH FROM operator_mode_until)::double precision,
+                    GREATEST(0, FLOOR(EXTRACT(EPOCH FROM operator_mode_until - now())))::bigint,
+                    operator_mode_reason,
+                    token_hash,
+                    CASE WHEN previous_token_expires_at>now() THEN previous_token_hash ELSE '' END
+             FROM scenery.scenery_auth_refresh_sessions
+             WHERE id=$1::text::uuid AND user_id=$2::text::uuid AND actor_user_id IS NULL
+               AND revoked_at IS NULL AND expires_at>now()
+               AND operator_mode_until IS NOT NULL AND operator_mode_until>now()
+             FOR UPDATE",
+            &[&claims.session, &claims.user],
+        )
+        .await
+        .map_err(Fault::internal)?
+        .ok_or_else(|| denied("active operator mode is required"))?;
+    verify_refresh_cookie_for_session(
+        browser,
+        &claims.session,
+        source_session.get::<_, &str>(3),
+        source_session.get::<_, &str>(4),
+    )?;
+    let operator_until_epoch: f64 = source_session.get(0);
+    let remaining_operator_secs: i64 = source_session.get(1);
+    let operator_reason: String = source_session.get(2);
+    if remaining_operator_secs <= 0 {
+        return Err(denied("active operator mode is required"));
+    }
+    let target_user = user(tx, target).await?;
+    if target_user.get::<_, bool>("disabled") {
         return Err(denied("target user is disabled"));
+    }
+    if target_user.get::<_, bool>("is_superadmin") {
+        return Err(denied("cannot impersonate a superadmin"));
     }
     require_member(tx, target, tenant).await?;
     let id = tx
@@ -260,6 +300,7 @@ async fn start_impersonation(
         .await
         .map_err(Fault::internal)?
         .get(0);
+    let ttl = (remaining_operator_secs as u64).min(1800).max(1);
     let mut next = Claims {
         user: target.into(),
         tenant: tenant.into(),
@@ -267,13 +308,23 @@ async fn start_impersonation(
         impersonation_id: id,
         ..Claims::default()
     };
-    let reply = create_session(browser, tx, &mut next, reason, 1800).await?;
+    let reply = create_session_with_operator(
+        browser,
+        tx,
+        &mut next,
+        reason,
+        OperatorExpiry::EpochSeconds(operator_until_epoch),
+        &operator_reason,
+        &claims.session,
+        ttl,
+    )
+    .await?;
     audit(
         tx,
         browser,
         "impersonation_started",
         &next,
-        &json!({"reason":reason}),
+        &json!({"reason":reason, "source_session_id": claims.session}),
     )
     .await?;
     Ok(reply)
@@ -287,14 +338,81 @@ async fn stop_impersonation(
     if claims.actor.is_empty() {
         return Err(precondition("no impersonation session is active"));
     }
+    let current = tx
+        .query_opt(
+            "SELECT COALESCE(source_session_id::text,''),
+                    token_hash,
+                    CASE WHEN previous_token_expires_at>now() THEN previous_token_hash ELSE '' END
+             FROM scenery.scenery_auth_refresh_sessions
+             WHERE id=$1::text::uuid AND revoked_at IS NULL AND expires_at>now()
+             FOR UPDATE",
+            &[&claims.session],
+        )
+        .await
+        .map_err(Fault::internal)?
+        .ok_or_else(|| unauthorized("refresh session is invalid"))?;
+    verify_refresh_cookie_for_session(
+        browser,
+        &claims.session,
+        current.get::<_, &str>(1),
+        current.get::<_, &str>(2),
+    )?;
+    let source_id: String = current.get(0);
     revoke(tx, &claims.session, "impersonation_stopped").await?;
-    let tenant = active_tenant(tx, &claims.actor, "").await?;
+    if source_id.is_empty() {
+        return Err(unauthorized("operator session is no longer active"));
+    }
+    let source = tx
+        .query_opt(
+            "SELECT COALESCE(active_tenant_id::text,''),
+                    EXTRACT(EPOCH FROM operator_mode_until)::double precision,
+                    (operator_mode_until IS NOT NULL AND operator_mode_until > now()),
+                    operator_mode_reason,
+                    GREATEST(1, FLOOR(EXTRACT(EPOCH FROM expires_at-now())))::bigint
+             FROM scenery.scenery_auth_refresh_sessions
+             WHERE id=$1::text::uuid AND user_id=$2::text::uuid AND actor_user_id IS NULL
+               AND revoked_at IS NULL AND expires_at>now()
+             FOR UPDATE",
+            &[&source_id, &claims.actor],
+        )
+        .await
+        .map_err(Fault::internal)?
+        .ok_or_else(|| unauthorized("operator session is no longer active"))?;
+    let actor = user(tx, &claims.actor).await?;
+    if actor.get::<_, bool>("disabled")
+        || !actor.get::<_, bool>("verified")
+        || !actor.get::<_, bool>("is_superadmin")
+    {
+        revoke(tx, &source_id, "superadmin_revoked").await?;
+        return Err(unauthorized("operator session is no longer active"));
+    }
+    let preferred_tenant: String = source.get(0);
+    let operator_until_epoch: Option<f64> = source.get(1);
+    let operator_live: bool = source.get(2);
+    let operator_reason: String = source.get(3);
+    let remaining_ttl = (source.get::<_, i64>(4) as u64).min(SESSION_TTL).max(1);
+    revoke(tx, &source_id, "impersonation_stopped").await?;
+    let tenant = active_tenant(tx, &claims.actor, &preferred_tenant).await?;
     let mut next = Claims {
         user: claims.actor.clone(),
         tenant,
         ..Claims::default()
     };
-    let reply = create_session(browser, tx, &mut next, "", SESSION_TTL).await?;
+    let expiry = match (operator_live, operator_until_epoch) {
+        (true, Some(epoch)) => OperatorExpiry::EpochSeconds(epoch),
+        _ => OperatorExpiry::None,
+    };
+    let reply = create_session_with_operator(
+        browser,
+        tx,
+        &mut next,
+        "",
+        expiry,
+        if operator_live { &operator_reason } else { "" },
+        "",
+        remaining_ttl,
+    )
+    .await?;
     audit(tx, browser, "impersonation_stopped", &next, &json!({})).await?;
     Ok(reply)
 }

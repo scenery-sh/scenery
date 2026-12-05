@@ -138,5 +138,5 @@ func authSQLUserRow(user authdb.SceneryAuthUser) []driver.Value {
 	if user.DisabledAt.Valid {
 		disabled = user.DisabledAt.Time
 	}
-	return []driver.Value{uuidString(user.ID), user.DisplayName, user.AvatarUrl, user.PrimaryEmail, user.NormalizedPrimaryEmail, verified, disabled, user.CanImpersonateUsers, authSQLNow, authSQLNow}
+	return []driver.Value{uuidString(user.ID), user.DisplayName, user.AvatarUrl, user.PrimaryEmail, user.NormalizedPrimaryEmail, verified, disabled, user.IsSuperadmin, authSQLNow, authSQLNow}
 }

@@ -29,6 +29,9 @@ func PrepareImpersonationTarget(ctx context.Context, params PrepareImpersonation
 	if data.Impersonating() {
 		return UserProfile{}, permissionDenied("nested impersonation is not allowed")
 	}
+	if !data.IsOperator() {
+		return UserProfile{}, permissionDenied("active operator mode is required")
+	}
 	actorID, err := parseUUID(string(data.UserID))
 	if err != nil {
 		return UserProfile{}, unauthenticated("invalid actor user id")
@@ -56,8 +59,8 @@ func PrepareImpersonationTarget(ctx context.Context, params PrepareImpersonation
 	if err != nil {
 		return UserProfile{}, err
 	}
-	if actor.DisabledAt.Valid || !actor.CanImpersonateUsers {
-		return UserProfile{}, permissionDenied("platform impersonation permission is required")
+	if actor.DisabledAt.Valid || !actor.EmailVerifiedAt.Valid || !actor.IsSuperadmin {
+		return UserProfile{}, permissionDenied("superadmin permission is required")
 	}
 	if _, err := q.GetActiveMembership(ctx, authdb.GetActiveMembershipParams{UserID: actor.ID, TenantID: tenantID}); err != nil {
 		if isNoRows(err) {
@@ -75,6 +78,9 @@ func PrepareImpersonationTarget(ctx context.Context, params PrepareImpersonation
 	}
 	if target.DisabledAt.Valid {
 		return UserProfile{}, permissionDenied("target user is disabled")
+	}
+	if target.IsSuperadmin {
+		return UserProfile{}, permissionDenied("cannot impersonate a superadmin")
 	}
 	if _, err := q.GetActiveMembership(ctx, authdb.GetActiveMembershipParams{UserID: target.ID, TenantID: tenantID}); err != nil {
 		if !isNoRows(err) {

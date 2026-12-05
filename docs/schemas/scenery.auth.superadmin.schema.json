@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://scenery.sh/schemas/scenery.auth.superadmin.schema.json",
+  "title": "scenery.auth.superadmin",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "kind",
+    "schema_revision",
+    "action"
+  ],
+  "properties": {
+    "kind": {
+      "const": "scenery.auth.superadmin"
+    },
+    "schema_revision": {
+      "const": "sha256:ed7b30c3124b08ad3177d3db2af8da4555f11917b78dd031c2c7ba6054a94114"
+    },
+    "action": {
+      "type": "string",
+      "enum": [
+        "grant",
+        "revoke",
+        "list"
+      ]
+    },
+    "user": {
+      "$ref": "#/$defs/user"
+    },
+    "users": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/user"
+      }
+    }
+  },
+  "$defs": {
+    "user": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "user_id",
+        "email",
+        "display_name",
+        "email_verified",
+        "disabled",
+        "is_superadmin"
+      ],
+      "properties": {
+        "user_id": {
+          "type": "string"
+        },
+        "email": {
+          "type": "string"
+        },
+        "display_name": {
+          "type": "string"
+        },
+        "email_verified": {
+          "type": "boolean"
+        },
+        "disabled": {
+          "type": "boolean"
+        },
+        "is_superadmin": {
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}

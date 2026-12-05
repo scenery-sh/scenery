@@ -3,13 +3,19 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use hyper::StatusCode;
 use reqwest::Client;
-use serde_json::Value;
+use serde_json::{Value, json};
+use time::OffsetDateTime;
 use url::Url;
 
-use crate::auth_sessions::{display_name, sign_in};
+use crate::auth::Claims;
+use crate::auth_sessions::{
+    OPERATOR_MODE_TTL, OperatorExpiry, SESSION_TTL, active_tenant, create_session_with_operator,
+    display_name, revoke, revoke_derived_sessions, sign_in, user,
+};
 use crate::browser_auth::{
-    AuthResult, Browser, Route, config_url, email, external_origin_with_api, has_forwarded_origin,
-    prefix_with_api, random, safe_redirect, token_hash,
+    AuthResult, Browser, Route, audit, config_url, denied, email, external_origin_with_api,
+    has_forwarded_origin, ok, precondition, prefix_with_api, random, safe_redirect, text,
+    token_hash, unauthorized,
 };
 use crate::connections::{limited, valid_audience, verify_id_token};
 use crate::host::{Fault, Reply, empty, header};
@@ -107,9 +113,9 @@ pub(crate) async fn serve(
     let state = match db
         .query_opt(
             "UPDATE scenery.scenery_auth_oauth_states SET consumed_at=now()
-        WHERE state_hash=$1 AND browser_hash=$2 AND browser_hash<>'' AND purpose='login'
+        WHERE state_hash=$1 AND browser_hash=$2 AND browser_hash<>'' AND purpose IN ('login', 'operator_elevation')
           AND consumed_at IS NULL AND expires_at>now()
-        RETURNING pkce_verifier,nonce_hash,redirect_path",
+        RETURNING pkce_verifier,nonce_hash,redirect_path,purpose,COALESCE(user_id::text,''),COALESCE(session_id::text,''),reason,FLOOR(EXTRACT(EPOCH FROM created_at))::bigint",
             &[&token_hash(state), &token_hash(binding)],
         )
         .await
@@ -118,13 +124,31 @@ pub(crate) async fn serve(
         Ok(None) => return error("oauth_state"),
         Err(_) => return fallback(),
     };
+    let purpose: String = state.get(3);
+    let redirect_path = safe_redirect(state.get(2)).to_owned();
+    let is_elevation = purpose == "operator_elevation";
+    let error = |code: &str| {
+        if is_elevation {
+            redirect(&append_query_param(
+                &format!("{app_url}{redirect_path}"),
+                "operator_error",
+                code,
+            ))
+        } else {
+            redirect(&format!("{app_url}/sign-in?error={code}"))
+        }
+    };
     let clear_error = |code: &str| {
         let mut reply = error(code)?;
         set_binding_cookie(&mut reply, &callback_url, "");
         Ok(reply)
     };
     let clear_fallback = || {
-        let mut reply = fallback()?;
+        let mut reply = if is_elevation {
+            error("operator_internal")?
+        } else {
+            fallback()?
+        };
         set_binding_cookie(&mut reply, &callback_url, "");
         Ok(reply)
     };
@@ -144,6 +168,38 @@ pub(crate) async fn serve(
     if claims["email_verified"] != true {
         return clear_error("google_email_unverified");
     }
+    if is_elevation {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let challenge_created_at: i64 = state.get(7);
+        if !valid_step_up_issued_at(&claims, challenge_created_at, now) {
+            return clear_error("operator_reauth_required");
+        }
+        let expected_user: String = state.get(4);
+        let expected_session: String = state.get(5);
+        let reason: String = state.get(6);
+        let auth = match finish_operator_elevation(
+            browser,
+            &mut db,
+            &claims,
+            &expected_user,
+            &expected_session,
+            &reason,
+        )
+        .await
+        {
+            Ok(auth) => auth,
+            Err(fault) if fault.status == 403 || fault.status == 401 => {
+                return clear_error("operator_denied");
+            }
+            Err(_) => return clear_fallback(),
+        };
+        let mut response = redirect(&format!("{app_url}{redirect_path}"))?;
+        set_binding_cookie(&mut response, &callback_url, "");
+        for cookie in auth.headers().get_all("set-cookie") {
+            response.headers_mut().append("set-cookie", cookie.clone());
+        }
+        return Ok(response);
+    }
     let auth = match finish(browser, &mut db, &claims).await {
         Ok(auth) => auth,
         Err(fault) if fault.code == "failed_precondition" => {
@@ -151,12 +207,230 @@ pub(crate) async fn serve(
         }
         Err(_) => return clear_fallback(),
     };
-    let mut response = redirect(&format!("{app_url}{}", safe_redirect(state.get(2))))?;
+    let mut response = redirect(&format!("{app_url}{redirect_path}"))?;
     set_binding_cookie(&mut response, &callback_url, "");
     for cookie in auth.headers().get_all("set-cookie") {
         response.headers_mut().append("set-cookie", cookie.clone());
     }
     Ok(response)
+}
+
+pub(crate) async fn start_operator_step_up(
+    browser: &Browser<'_>,
+    db: &tokio_postgres::Client,
+    claims: &Claims,
+    reason: &str,
+    redirect_path: &str,
+) -> AuthResult<Reply> {
+    let client = browser.string("auth.google_client_id");
+    let secret = browser.secret("auth.google_client_secret");
+    let api = config_url("SCENERY_API_BASE_URL").map_err(Fault::internal)?;
+    let app = config_url("SCENERY_PUBLIC_APP_URL").map_err(Fault::internal)?;
+    let (api_url, _app_url, callback) = resolved_urls(
+        browser.host.development,
+        browser.headers,
+        &browser.authority,
+        browser.mount,
+        api.as_ref(),
+        app.as_ref(),
+    );
+    if client.is_empty() || secret.is_empty() || api_url.is_empty() {
+        return Err(Fault::new(
+            503,
+            "unavailable",
+            "Google OAuth is unavailable",
+        ));
+    }
+    let google_email: String = db
+        .query_opt(
+            "SELECT email FROM scenery.scenery_auth_auth_identities
+             WHERE user_id=$1::text::uuid AND provider='google' LIMIT 1",
+            &[&claims.user],
+        )
+        .await
+        .map_err(Fault::internal)?
+        .ok_or_else(|| precondition("Google account sign-in is required for operator mode"))?
+        .get(0);
+    let callback_url = Url::parse(&callback).map_err(Fault::internal)?;
+    let state = random::<32>()?;
+    let verifier = random::<48>()?;
+    let nonce = random::<24>()?;
+    let binding = random::<32>()?;
+    db.execute(
+        "DELETE FROM scenery.scenery_auth_oauth_states WHERE expires_at<now()",
+        &[],
+    )
+    .await
+    .map_err(Fault::internal)?;
+    db.execute(
+        "INSERT INTO scenery.scenery_auth_oauth_states
+            (id,state_hash,pkce_verifier,nonce_hash,browser_hash,user_id,session_id,purpose,reason,redirect_path,expires_at)
+         VALUES(gen_random_uuid(),$1,$2,$3,$4,$5::text::uuid,$6::text::uuid,'operator_elevation',$7,$8,now()+interval '5 minutes')",
+        &[
+            &token_hash(&state),
+            &verifier,
+            &token_hash(&nonce),
+            &token_hash(&binding),
+            &claims.user,
+            &claims.session,
+            &reason,
+            &safe_redirect(redirect_path),
+        ],
+    )
+    .await
+    .map_err(Fault::internal)?;
+    let authorize_url = authorize_step_up(
+        client,
+        &callback,
+        &state,
+        &nonce,
+        &verifier,
+        google_email.trim(),
+    )?;
+    let mut reply = ok(&json!({
+        "mode": "step_up",
+        "authorize_url": authorize_url.as_str(),
+    }));
+    set_binding_cookie(&mut reply, &callback_url, &binding);
+    Ok(reply)
+}
+
+fn authorize_step_up(
+    client: &str,
+    callback: &str,
+    state: &str,
+    nonce: &str,
+    verifier: &str,
+    login_hint: &str,
+) -> AuthResult<Url> {
+    let mut url = Url::parse(AUTH).map_err(Fault::internal)?;
+    {
+        let mut query = url.query_pairs_mut();
+        // Use Google's documented interactive OIDC prompt values ("select_account consent")
+        // instead of undocumented prompt=login / max_age=0 so every Google OAuth client
+        // completes interactive re-confirmation and returns a freshly issued ID token.
+        query.extend_pairs([
+            ("client_id", client),
+            ("redirect_uri", callback),
+            ("response_type", "code"),
+            ("scope", "openid email profile"),
+            ("state", state),
+            ("nonce", nonce),
+            ("code_challenge", &token_hash(verifier)),
+            ("code_challenge_method", "S256"),
+            ("prompt", "select_account consent"),
+        ]);
+        if !login_hint.is_empty() {
+            query.append_pair("login_hint", login_hint);
+        }
+    }
+    Ok(url)
+}
+
+/// Verifies the Google ID token was freshly issued after this step-up challenge
+/// began (bound by nonce, state, PKCE, and browser cookie). If Google also
+/// includes `auth_time`, validates it is a sensible non-future timestamp.
+fn valid_step_up_issued_at(claims: &Value, challenge_created_at: i64, now: i64) -> bool {
+    let Some(iat) = claims["iat"].as_i64() else {
+        return false;
+    };
+    if iat < challenge_created_at - 5 || iat > now + 60 || now - iat > 300 {
+        return false;
+    }
+    if let Some(auth_time) = claims.get("auth_time") {
+        let Some(auth_time) = auth_time.as_i64() else {
+            return false;
+        };
+        if auth_time > now + 60 {
+            return false;
+        }
+    }
+    true
+}
+
+fn append_query_param(location: &str, key: &str, value: &str) -> String {
+    if let Ok(mut parsed) = Url::parse(location) {
+        parsed.query_pairs_mut().append_pair(key, value);
+        return parsed.into();
+    }
+    let sep = if location.contains('?') { '&' } else { '?' };
+    format!("{location}{sep}{key}={value}")
+}
+
+async fn finish_operator_elevation(
+    browser: &Browser<'_>,
+    db: &mut tokio_postgres::Client,
+    claims: &Value,
+    expected_user: &str,
+    expected_session: &str,
+    reason: &str,
+) -> AuthResult<Reply> {
+    let subject = text(claims, "sub");
+    if expected_user.is_empty() || expected_session.is_empty() || subject.is_empty() {
+        return Err(denied("operator re-authentication failed"));
+    }
+    let tx = db.transaction().await.map_err(Fault::internal)?;
+    let linked: Option<String> = tx
+        .query_opt(
+            "SELECT user_id::text FROM scenery.scenery_auth_auth_identities
+             WHERE provider='google' AND provider_subject=$1",
+            &[&subject],
+        )
+        .await
+        .map_err(Fault::internal)?
+        .map(|row| row.get(0));
+    if linked.as_deref() != Some(expected_user) {
+        return Err(denied("re-authenticated account does not match signed-in user"));
+    }
+    let account = user(&tx, expected_user).await?;
+    if account.get::<_, bool>("disabled")
+        || !account.get::<_, bool>("verified")
+        || !account.get::<_, bool>("is_superadmin")
+    {
+        return Err(denied("superadmin permission is required"));
+    }
+    let session_row = tx
+        .query_opt(
+            "SELECT COALESCE(active_tenant_id::text,'')
+             FROM scenery.scenery_auth_refresh_sessions
+             WHERE id=$1::text::uuid AND user_id=$2::text::uuid AND actor_user_id IS NULL
+               AND revoked_at IS NULL AND expires_at>now()
+             FOR UPDATE",
+            &[&expected_session, &expected_user],
+        )
+        .await
+        .map_err(Fault::internal)?
+        .ok_or_else(|| unauthorized("refresh session is invalid"))?;
+    let preferred_tenant: String = session_row.get(0);
+    revoke(&tx, expected_session, "operator_mode_started").await?;
+    revoke_derived_sessions(&tx, expected_session, "operator_mode_started").await?;
+    let tenant = active_tenant(&tx, expected_user, &preferred_tenant).await?;
+    let mut next = Claims {
+        user: expected_user.into(),
+        tenant,
+        ..Claims::default()
+    };
+    let reply = create_session_with_operator(
+        browser,
+        &tx,
+        &mut next,
+        "",
+        OperatorExpiry::SecondsFromNow(OPERATOR_MODE_TTL),
+        reason,
+        "",
+        SESSION_TTL,
+    )
+    .await?;
+    audit(
+        &tx,
+        browser,
+        "operator_mode_enabled",
+        &next,
+        &json!({"reason": reason, "method": "google_step_up"}),
+    )
+    .await?;
+    tx.commit().await.map_err(Fault::internal)?;
+    Ok(reply)
 }
 
 fn authorize(
@@ -229,7 +503,6 @@ async fn finish(
     db: &mut tokio_postgres::Client,
     claims: &Value,
 ) -> AuthResult<Reply> {
-    use crate::browser_auth::{precondition, text};
     let address = text(claims, "email");
     let normalized = email(address)?;
     let subject = text(claims, "sub");
@@ -584,6 +857,64 @@ mod tests {
         assert_eq!(cookies.len(), 2);
         assert!(cookies[0].contains("Max-Age=0"));
         assert_eq!(cookies[1], "app_refresh=sess; HttpOnly");
+        Ok(())
+    }
+
+    #[test]
+    fn step_up_authorize_url_and_fresh_token_window() -> Result<()> {
+        let callback = "https://app.example.test/api/auth/google/callback";
+        let url = authorize_step_up(
+            "client-id",
+            callback,
+            "state-val",
+            "nonce-val",
+            "verifier-val",
+            "ops@example.test",
+        )
+        .map_err(|_| anyhow::anyhow!("build step-up URL"))?;
+        let query: std::collections::BTreeMap<_, _> = url.query_pairs().collect();
+        assert_eq!(query["prompt"], "select_account consent");
+        assert_eq!(query["login_hint"], "ops@example.test");
+        assert_eq!(query["redirect_uri"], callback);
+
+        let challenge_created = 1_800_000_000_i64;
+        let now = challenge_created + 15;
+        assert!(valid_step_up_issued_at(
+            &json!({"iat": challenge_created + 5}),
+            challenge_created,
+            now
+        ));
+        assert!(valid_step_up_issued_at(
+            &json!({"iat": challenge_created + 5, "auth_time": challenge_created - 3600}),
+            challenge_created,
+            now
+        ));
+        assert!(valid_step_up_issued_at(
+            &json!({"iat": challenge_created - 5}),
+            challenge_created,
+            now
+        ));
+        assert!(!valid_step_up_issued_at(
+            &json!({"iat": challenge_created - 6}),
+            challenge_created,
+            now
+        ));
+        assert!(!valid_step_up_issued_at(
+            &json!({"iat": now - 301}),
+            challenge_created - 400,
+            now
+        ));
+        assert!(!valid_step_up_issued_at(
+            &json!({"iat": now + 61}),
+            challenge_created,
+            now
+        ));
+        assert!(!valid_step_up_issued_at(
+            &json!({"iat": challenge_created + 5, "auth_time": now + 61}),
+            challenge_created,
+            now
+        ));
+        assert!(!valid_step_up_issued_at(&json!({}), challenge_created, now));
         Ok(())
     }
 }

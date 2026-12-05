@@ -34,12 +34,26 @@ func TestPrepareImpersonationTargetResolvesUnverifiedTarget(t *testing.T) {
 }
 
 func TestPrepareImpersonationTargetRequiresPrivilege(t *testing.T) {
+	t.Run("requires active operator mode before touching DB", func(t *testing.T) {
+		ctx := WithContext(t.Context(), UID(authSQLUserID), &AuthData{UserID: AuthUserID(authSQLUserID), TenantID: TenantID(authSQLTenantID), Superadmin: true, OperatorMode: false})
+		if _, err := PrepareImpersonationTarget(ctx, PrepareImpersonationTargetParams{Email: "target@example.test"}); errs.Code(err) != errs.PermissionDenied {
+			t.Fatalf("expected permission denied without operator mode, got %v", err)
+		}
+	})
 	for _, disabled := range []bool{false, true} {
 		t.Run(map[bool]string{false: "no privilege", true: "disabled actor"}[disabled], func(t *testing.T) {
-			actor := authdb.SceneryAuthUser{ID: mustParseAuthUUID(t, authSQLUserID), CanImpersonateUsers: disabled, DisabledAt: sql.NullTime{Time: authSQLNow, Valid: disabled}}
+			actor := authdb.SceneryAuthUser{
+				ID:              mustParseAuthUUID(t, authSQLUserID),
+				EmailVerifiedAt: sql.NullTime{Time: authSQLNow, Valid: true},
+				IsSuperadmin:    disabled,
+				DisabledAt:      sql.NullTime{Time: authSQLNow, Valid: disabled},
+			}
 			svc, script := authSQLService(t, authSQLStep{name: "GetUserByID", rows: [][]driver.Value{authSQLUserRow(actor)}})
 			installCurrentUserTestService(t, svc)
-			ctx := WithContext(t.Context(), UID(authSQLUserID), &AuthData{UserID: AuthUserID(authSQLUserID), TenantID: TenantID(authSQLTenantID)})
+			ctx := WithContext(t.Context(), UID(authSQLUserID), &AuthData{
+				UserID: AuthUserID(authSQLUserID), TenantID: TenantID(authSQLTenantID),
+				Superadmin: true, OperatorMode: true,
+			})
 			_, err := PrepareImpersonationTarget(ctx, PrepareImpersonationTargetParams{Email: "target@example.test"})
 			if errs.Code(err) != errs.PermissionDenied || !reflect.DeepEqual(script.events, []string{"begin", "GetUserByID", "rollback"}) {
 				t.Fatalf("privilege err=%v events=%v", err, script.events)

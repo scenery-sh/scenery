@@ -273,14 +273,44 @@ impl Call {
 
     pub(crate) fn principal_value(&self) -> Value {
         let uid = self.principal_id().unwrap_or_default();
-        let mut principal = self.workload.clone().unwrap_or_else(|| {
-            self.principal
-                .as_ref()
-                .map_or_else(|| json!({}), Claims::data)
-        });
+        if let Some(workload) = &self.workload {
+            let mut principal = workload.clone();
+            principal["authenticated"] = json!(!uid.is_empty());
+            principal["uid"] = json!(uid);
+            principal["id"] = json!(uid);
+            if principal.get("tenant_id").is_none() {
+                principal["tenant_id"] = json!("");
+            }
+            principal["session_id"] = json!("");
+            principal["actor_uid"] = json!("");
+            principal["impersonating"] = json!(false);
+            principal["superadmin"] = json!(false);
+            principal["operator_mode"] = json!(false);
+            return principal;
+        }
+        let Some(claims) = &self.principal else {
+            return json!({
+                "authenticated": false,
+                "uid": "",
+                "id": "",
+                "tenant_id": "",
+                "session_id": "",
+                "actor_uid": "",
+                "impersonating": false,
+                "superadmin": false,
+                "operator_mode": false,
+            });
+        };
+        let mut principal = claims.data();
         principal["authenticated"] = json!(!uid.is_empty());
         principal["uid"] = json!(uid);
         principal["id"] = json!(uid);
+        principal["tenant_id"] = json!(claims.tenant);
+        principal["session_id"] = json!(claims.session);
+        principal["actor_uid"] = json!(claims.actor);
+        principal["impersonating"] = json!(!claims.actor.is_empty());
+        principal["superadmin"] = json!(claims.superadmin);
+        principal["operator_mode"] = json!(claims.operator_mode);
         principal
     }
 
@@ -531,17 +561,127 @@ impl Host {
         })
     }
 
+    pub(crate) async fn authenticate_http_policy(
+        &self,
+        call: &mut Call,
+        headers: &HeaderMap,
+        authority: &str,
+        policy: &Policy,
+        private: bool,
+    ) -> Result<(), Fault> {
+        if policy.authorization_strategy == "operator" {
+            self.require_same_origin(headers, authority)?;
+            return self.authenticate_bearer(call, headers, private).await;
+        }
+        self.authenticate(call, headers, private).await
+    }
+
+    pub(crate) fn require_same_origin(
+        &self,
+        headers: &HeaderMap,
+        authority: &str,
+    ) -> Result<(), Fault> {
+        let Some(origin) = headers
+            .get("origin")
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return Ok(());
+        };
+        let configured_api = crate::browser_auth::config_url("SCENERY_API_BASE_URL")
+            .ok()
+            .flatten();
+        let expected = crate::browser_auth::external_origin_with_api(
+            self.development,
+            headers,
+            authority,
+            configured_api.as_ref(),
+        );
+        if !expected.is_empty() && origin.eq_ignore_ascii_case(&expected) {
+            return Ok(());
+        }
+        if let Ok(Some(app)) = crate::browser_auth::config_url("SCENERY_PUBLIC_APP_URL") {
+            let app_origin = app.origin().ascii_serialization();
+            if origin.eq_ignore_ascii_case(&app_origin) {
+                return Ok(());
+            }
+        }
+        Err(Fault::new(
+            403,
+            "permission_denied",
+            "cross-origin request is not allowed",
+        ))
+    }
+
+    /// Re-validates the principal's database session and refreshes live
+    /// superadmin / operator_mode flags before dispatching an asynchronous or
+    /// cached-principal invocation (such as MCP tool calls during an assistant run).
+    pub(crate) async fn refresh_principal_session(&self, call: &mut Call) -> Result<(), Fault> {
+        let invalid = || Fault::new(401, "unauthenticated", "invalid or missing authentication");
+        let Some(claims) = call.principal.as_mut() else {
+            return Ok(());
+        };
+        claims.superadmin = false;
+        claims.operator_mode = false;
+        if claims.session.is_empty() {
+            return Ok(());
+        }
+        let uuid = crate::connections::valid_uuid;
+        if !uuid(&claims.session)
+            || !uuid(&claims.user)
+            || !uuid(&claims.tenant)
+            || !claims.actor.is_empty() && !uuid(&claims.actor)
+            || !claims.impersonation_id.is_empty() && !uuid(&claims.impersonation_id)
+        {
+            return Err(invalid());
+        }
+        self.ensure_auth_schema().await.map_err(Fault::internal)?;
+        let connection = self.engine.connection().await.map_err(Fault::internal)?;
+        let Some(state) = claims
+            .check_session(&connection)
+            .await
+            .map_err(Fault::internal)?
+        else {
+            return Err(invalid());
+        };
+        claims.superadmin = state.superadmin;
+        claims.operator_mode = state.operator_mode;
+        Ok(())
+    }
+
     pub(crate) async fn authenticate(
         &self,
         call: &mut Call,
         headers: &HeaderMap,
         private: bool,
     ) -> Result<(), Fault> {
+        self.authenticate_with(call, headers, private, true).await
+    }
+
+    pub(crate) async fn authenticate_bearer(
+        &self,
+        call: &mut Call,
+        headers: &HeaderMap,
+        private: bool,
+    ) -> Result<(), Fault> {
+        self.authenticate_with(call, headers, private, false).await
+    }
+
+    async fn authenticate_with(
+        &self,
+        call: &mut Call,
+        headers: &HeaderMap,
+        private: bool,
+        allow_cookie: bool,
+    ) -> Result<(), Fault> {
         let invalid = || Fault::new(401, "unauthenticated", "invalid or missing authentication");
-        let claims = self
-            .auth
-            .credentials(headers, private)
-            .map_err(|_| invalid())?;
+        let mut claims = if allow_cookie {
+            self.auth.credentials(headers, private)
+        } else {
+            self.auth.bearer_credentials(headers, private)
+        }
+        .map_err(|_| invalid())?;
         if !claims.session.is_empty() {
             let uuid = crate::connections::valid_uuid;
             if !uuid(&claims.session)
@@ -554,13 +694,15 @@ impl Host {
             }
             self.ensure_auth_schema().await.map_err(Fault::internal)?;
             let connection = self.engine.connection().await.map_err(Fault::internal)?;
-            if !claims
+            let Some(state) = claims
                 .check_session(&connection)
                 .await
                 .map_err(Fault::internal)?
-            {
+            else {
                 return Err(invalid());
-            }
+            };
+            claims.superadmin = state.superadmin;
+            claims.operator_mode = state.operator_mode;
         }
         call.principal = Some(claims);
         Ok(())
@@ -602,6 +744,18 @@ impl Host {
     pub(crate) fn authorize(call: &Call, policy: &Policy, input: &Value) -> Result<(), Fault> {
         if policy.authorization_strategy == "public" {
             return Ok(());
+        }
+        if policy.authorization_strategy == "operator" {
+            let allowed = call.workload.is_none()
+                && call
+                    .principal
+                    .as_ref()
+                    .is_some_and(|p| p.superadmin && p.operator_mode);
+            return if allowed {
+                Ok(())
+            } else {
+                Err(Fault::forbidden())
+            };
         }
         let principal = call.principal_value();
         let mut context = json!({"caller_binding": policy.binding_address, "method": call.method, "path": call.path});

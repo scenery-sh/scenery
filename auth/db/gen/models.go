@@ -168,7 +168,7 @@ type ScenerySceneryAuthUser struct {
 	NormalizedPrimaryEmail string       `json:"normalized_primary_email"`
 	EmailVerifiedAt        sql.NullTime `json:"email_verified_at"`
 	DisabledAt             sql.NullTime `json:"disabled_at"`
-	CanImpersonateUsers    bool         `json:"can_impersonate_users"`
+	IsSuperadmin           bool         `json:"is_superadmin"`
 	CreatedAt              time.Time    `json:"created_at"`
 	UpdatedAt              time.Time    `json:"updated_at"`
 }

@@ -62,8 +62,10 @@ func TestWorkerPlanNamesDurableTasksAndKeepsHTTPAuthorization(t *testing.T) {
 	}{
 		{"scenery.binding", "http", "application", "application"},
 		{"scenery.binding", "http", "scheduled", "scheduled"},
+		{"scenery.binding", "http", "operator", "operator"},
 		{"scenery.binding", "internal", "application", "public"},
 		{"scenery.binding", "mcp", "application", "public"},
+		{"scenery.binding", "mcp", "operator", "operator"},
 		{"scenery.schedule", "", "scheduled", "public"},
 	} {
 		source := graph.Resource{Address: "jobs/binding/run", Module: "jobs", Kind: test.kind, Spec: map[string]any{

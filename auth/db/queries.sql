@@ -8,7 +8,7 @@ INSERT INTO scenery.scenery_auth_users (
   email_verified_at
 )
 VALUES ($1, $2, $3, $4, $5, $6)
-RETURNING id, display_name, avatar_url, primary_email, normalized_primary_email, email_verified_at, disabled_at, can_impersonate_users, created_at, updated_at;
+RETURNING id, display_name, avatar_url, primary_email, normalized_primary_email, email_verified_at, disabled_at, is_superadmin, created_at, updated_at;
 
 -- name: EnsureDevBootstrapUser :one
 INSERT INTO scenery.scenery_auth_users (
@@ -21,15 +21,15 @@ INSERT INTO scenery.scenery_auth_users (
 VALUES ($1, $2, $3, $4, now())
 ON CONFLICT (normalized_primary_email) WHERE normalized_primary_email <> ''
 DO UPDATE SET normalized_primary_email = scenery.scenery_auth_users.normalized_primary_email
-RETURNING id, display_name, avatar_url, primary_email, normalized_primary_email, email_verified_at, disabled_at, can_impersonate_users, created_at, updated_at;
+RETURNING id, display_name, avatar_url, primary_email, normalized_primary_email, email_verified_at, disabled_at, is_superadmin, created_at, updated_at;
 
 -- name: GetUserByID :one
-SELECT id, display_name, avatar_url, primary_email, normalized_primary_email, email_verified_at, disabled_at, can_impersonate_users, created_at, updated_at
+SELECT id, display_name, avatar_url, primary_email, normalized_primary_email, email_verified_at, disabled_at, is_superadmin, created_at, updated_at
 FROM scenery.scenery_auth_users
 WHERE id = sqlc.arg(id);
 
 -- name: GetUserByNormalizedEmail :one
-SELECT id, display_name, avatar_url, primary_email, normalized_primary_email, email_verified_at, disabled_at, can_impersonate_users, created_at, updated_at
+SELECT id, display_name, avatar_url, primary_email, normalized_primary_email, email_verified_at, disabled_at, is_superadmin, created_at, updated_at
 FROM scenery.scenery_auth_users
 WHERE normalized_primary_email = $1;
 
@@ -38,7 +38,7 @@ UPDATE scenery.scenery_auth_users
 SET email_verified_at = COALESCE(email_verified_at, now()),
     updated_at = now()
 WHERE id = $1
-RETURNING id, display_name, avatar_url, primary_email, normalized_primary_email, email_verified_at, disabled_at, can_impersonate_users, created_at, updated_at;
+RETURNING id, display_name, avatar_url, primary_email, normalized_primary_email, email_verified_at, disabled_at, is_superadmin, created_at, updated_at;
 
 -- name: UpdateUserProfileFromProvider :one
 UPDATE scenery.scenery_auth_users
@@ -46,21 +46,21 @@ SET display_name = CASE WHEN sqlc.arg(display_name) <> '' THEN sqlc.arg(display_
     avatar_url = CASE WHEN sqlc.arg(avatar_url) <> '' THEN sqlc.arg(avatar_url) ELSE avatar_url END,
     updated_at = now()
 WHERE id = $1
-RETURNING id, display_name, avatar_url, primary_email, normalized_primary_email, email_verified_at, disabled_at, can_impersonate_users, created_at, updated_at;
+RETURNING id, display_name, avatar_url, primary_email, normalized_primary_email, email_verified_at, disabled_at, is_superadmin, created_at, updated_at;
 
 -- name: DisableUserByID :one
 UPDATE scenery.scenery_auth_users
 SET disabled_at = COALESCE(disabled_at, now()),
     updated_at = now()
 WHERE id = sqlc.arg(id)
-RETURNING id, display_name, avatar_url, primary_email, normalized_primary_email, email_verified_at, disabled_at, can_impersonate_users, created_at, updated_at;
+RETURNING id, display_name, avatar_url, primary_email, normalized_primary_email, email_verified_at, disabled_at, is_superadmin, created_at, updated_at;
 
 -- name: EnableUserByID :one
 UPDATE scenery.scenery_auth_users
 SET disabled_at = NULL,
     updated_at = now()
 WHERE id = sqlc.arg(id)
-RETURNING id, display_name, avatar_url, primary_email, normalized_primary_email, email_verified_at, disabled_at, can_impersonate_users, created_at, updated_at;
+RETURNING id, display_name, avatar_url, primary_email, normalized_primary_email, email_verified_at, disabled_at, is_superadmin, created_at, updated_at;
 
 -- name: CreateAuthIdentity :one
 INSERT INTO scenery.scenery_auth_auth_identities (

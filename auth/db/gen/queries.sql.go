@@ -575,7 +575,7 @@ INSERT INTO scenery.scenery_auth_users (
   email_verified_at
 )
 VALUES ($1, $2, $3, $4, $5, $6)
-RETURNING id, display_name, avatar_url, primary_email, normalized_primary_email, email_verified_at, disabled_at, can_impersonate_users, created_at, updated_at
+RETURNING id, display_name, avatar_url, primary_email, normalized_primary_email, email_verified_at, disabled_at, is_superadmin, created_at, updated_at
 `
 
 type CreateUserParams struct {
@@ -605,7 +605,7 @@ func (q *Queries) CreateUser(ctx context.Context, arg CreateUserParams) (Scenery
 		&i.NormalizedPrimaryEmail,
 		&i.EmailVerifiedAt,
 		&i.DisabledAt,
-		&i.CanImpersonateUsers,
+		&i.IsSuperadmin,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
@@ -667,7 +667,7 @@ UPDATE scenery.scenery_auth_users
 SET disabled_at = COALESCE(disabled_at, now()),
     updated_at = now()
 WHERE id = $1
-RETURNING id, display_name, avatar_url, primary_email, normalized_primary_email, email_verified_at, disabled_at, can_impersonate_users, created_at, updated_at
+RETURNING id, display_name, avatar_url, primary_email, normalized_primary_email, email_verified_at, disabled_at, is_superadmin, created_at, updated_at
 `
 
 func (q *Queries) DisableUserByID(ctx context.Context, id UUID) (ScenerySceneryAuthUser, error) {
@@ -681,7 +681,7 @@ func (q *Queries) DisableUserByID(ctx context.Context, id UUID) (ScenerySceneryA
 		&i.NormalizedPrimaryEmail,
 		&i.EmailVerifiedAt,
 		&i.DisabledAt,
-		&i.CanImpersonateUsers,
+		&i.IsSuperadmin,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
@@ -693,7 +693,7 @@ UPDATE scenery.scenery_auth_users
 SET disabled_at = NULL,
     updated_at = now()
 WHERE id = $1
-RETURNING id, display_name, avatar_url, primary_email, normalized_primary_email, email_verified_at, disabled_at, can_impersonate_users, created_at, updated_at
+RETURNING id, display_name, avatar_url, primary_email, normalized_primary_email, email_verified_at, disabled_at, is_superadmin, created_at, updated_at
 `
 
 func (q *Queries) EnableUserByID(ctx context.Context, id UUID) (ScenerySceneryAuthUser, error) {
@@ -707,7 +707,7 @@ func (q *Queries) EnableUserByID(ctx context.Context, id UUID) (ScenerySceneryAu
 		&i.NormalizedPrimaryEmail,
 		&i.EmailVerifiedAt,
 		&i.DisabledAt,
-		&i.CanImpersonateUsers,
+		&i.IsSuperadmin,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
@@ -750,7 +750,7 @@ INSERT INTO scenery.scenery_auth_users (
 VALUES ($1, $2, $3, $4, now())
 ON CONFLICT (normalized_primary_email) WHERE normalized_primary_email <> ''
 DO UPDATE SET normalized_primary_email = scenery.scenery_auth_users.normalized_primary_email
-RETURNING id, display_name, avatar_url, primary_email, normalized_primary_email, email_verified_at, disabled_at, can_impersonate_users, created_at, updated_at
+RETURNING id, display_name, avatar_url, primary_email, normalized_primary_email, email_verified_at, disabled_at, is_superadmin, created_at, updated_at
 `
 
 type EnsureDevBootstrapUserParams struct {
@@ -776,7 +776,7 @@ func (q *Queries) EnsureDevBootstrapUser(ctx context.Context, arg EnsureDevBoots
 		&i.NormalizedPrimaryEmail,
 		&i.EmailVerifiedAt,
 		&i.DisabledAt,
-		&i.CanImpersonateUsers,
+		&i.IsSuperadmin,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
@@ -1054,7 +1054,7 @@ func (q *Queries) GetTenantByID(ctx context.Context, id UUID) (ScenerySceneryAut
 }
 
 const getUserByID = `-- name: GetUserByID :one
-SELECT id, display_name, avatar_url, primary_email, normalized_primary_email, email_verified_at, disabled_at, can_impersonate_users, created_at, updated_at
+SELECT id, display_name, avatar_url, primary_email, normalized_primary_email, email_verified_at, disabled_at, is_superadmin, created_at, updated_at
 FROM scenery.scenery_auth_users
 WHERE id = $1
 `
@@ -1070,7 +1070,7 @@ func (q *Queries) GetUserByID(ctx context.Context, id UUID) (ScenerySceneryAuthU
 		&i.NormalizedPrimaryEmail,
 		&i.EmailVerifiedAt,
 		&i.DisabledAt,
-		&i.CanImpersonateUsers,
+		&i.IsSuperadmin,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
@@ -1078,7 +1078,7 @@ func (q *Queries) GetUserByID(ctx context.Context, id UUID) (ScenerySceneryAuthU
 }
 
 const getUserByNormalizedEmail = `-- name: GetUserByNormalizedEmail :one
-SELECT id, display_name, avatar_url, primary_email, normalized_primary_email, email_verified_at, disabled_at, can_impersonate_users, created_at, updated_at
+SELECT id, display_name, avatar_url, primary_email, normalized_primary_email, email_verified_at, disabled_at, is_superadmin, created_at, updated_at
 FROM scenery.scenery_auth_users
 WHERE normalized_primary_email = $1
 `
@@ -1094,7 +1094,7 @@ func (q *Queries) GetUserByNormalizedEmail(ctx context.Context, normalizedPrimar
 		&i.NormalizedPrimaryEmail,
 		&i.EmailVerifiedAt,
 		&i.DisabledAt,
-		&i.CanImpersonateUsers,
+		&i.IsSuperadmin,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
@@ -1250,7 +1250,7 @@ UPDATE scenery.scenery_auth_users
 SET email_verified_at = COALESCE(email_verified_at, now()),
     updated_at = now()
 WHERE id = $1
-RETURNING id, display_name, avatar_url, primary_email, normalized_primary_email, email_verified_at, disabled_at, can_impersonate_users, created_at, updated_at
+RETURNING id, display_name, avatar_url, primary_email, normalized_primary_email, email_verified_at, disabled_at, is_superadmin, created_at, updated_at
 `
 
 func (q *Queries) MarkUserEmailVerified(ctx context.Context, id UUID) (ScenerySceneryAuthUser, error) {
@@ -1264,7 +1264,7 @@ func (q *Queries) MarkUserEmailVerified(ctx context.Context, id UUID) (ScenerySc
 		&i.NormalizedPrimaryEmail,
 		&i.EmailVerifiedAt,
 		&i.DisabledAt,
-		&i.CanImpersonateUsers,
+		&i.IsSuperadmin,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
@@ -1557,7 +1557,7 @@ SET display_name = CASE WHEN $2 <> '' THEN $2 ELSE display_name END,
     avatar_url = CASE WHEN $3 <> '' THEN $3 ELSE avatar_url END,
     updated_at = now()
 WHERE id = $1
-RETURNING id, display_name, avatar_url, primary_email, normalized_primary_email, email_verified_at, disabled_at, can_impersonate_users, created_at, updated_at
+RETURNING id, display_name, avatar_url, primary_email, normalized_primary_email, email_verified_at, disabled_at, is_superadmin, created_at, updated_at
 `
 
 type UpdateUserProfileFromProviderParams struct {
@@ -1577,7 +1577,7 @@ func (q *Queries) UpdateUserProfileFromProvider(ctx context.Context, arg UpdateU
 		&i.NormalizedPrimaryEmail,
 		&i.EmailVerifiedAt,
 		&i.DisabledAt,
-		&i.CanImpersonateUsers,
+		&i.IsSuperadmin,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)

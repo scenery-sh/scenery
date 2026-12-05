@@ -76,3 +76,40 @@ func TestAuthorizationRulesAreTypeCheckedAgainstBindingInput(t *testing.T) {
 		t.Fatalf("diagnostics = %#v", diagnostics)
 	}
 }
+
+func TestAuthorizationValidatesOperatorProfileAndPrincipalFields(t *testing.T) {
+	resources := []Resource{
+		{Address: "app/authentication/standard", Module: "app", Kind: "scenery.authentication", Name: "standard", Spec: map[string]any{
+			"provider": map[string]any{"$ref": "std.provider.standard_auth"}, "scheme": "session",
+		}},
+		{Address: "house/record/input", Module: "house", Kind: "scenery.record", Name: "input", Spec: map[string]any{}},
+		{Address: "house/operation/inspect", Module: "house", Kind: "scenery.operation", Name: "inspect", Spec: map[string]any{"input": map[string]any{"$ref": "record.input"}}},
+		{Address: "app/authorization/custom_operator", Module: "app", Kind: "scenery.authorization", Name: "custom_operator", Spec: map[string]any{
+			"principal": map[string]any{"$ref": "std.type.authenticated_principal"}, "strategy": "deny_unless_allowed",
+			"rule": []any{
+				map[string]any{"name": "op", "allow": map[string]any{"$expression": `principal.superadmin && principal.operator_mode && !principal.impersonating && principal.tenant_id != ""`}},
+			},
+		}},
+		{Address: "house/binding/custom", Module: "house", Kind: "scenery.binding", Name: "custom", Spec: map[string]any{
+			"operation": map[string]any{"$ref": "operation.inspect"}, "protocol": "http",
+			"authentication": map[string]any{"$ref": "app/authentication/standard"}, "authorization": map[string]any{"$ref": "app/authorization/custom_operator"},
+		}},
+		{Address: "house/binding/builtin_operator", Module: "house", Kind: "scenery.binding", Name: "builtin_operator", Spec: map[string]any{
+			"operation": map[string]any{"$ref": "operation.inspect"}, "protocol": "http",
+			"authentication": map[string]any{"$ref": "app/authentication/standard"}, "authorization": map[string]any{"$ref": "std.authorization.operator"},
+		}},
+	}
+	if diagnostics := validateSecurityResources(resources); hasErrors(diagnostics) {
+		t.Fatalf("valid operator bindings diagnostics = %#v", diagnostics)
+	}
+
+	// Non-existent principal.roles must be rejected at compile time.
+	bad := append([]Resource(nil), resources...)
+	bad[3] = Resource{Address: "app/authorization/custom_operator", Module: "app", Kind: "scenery.authorization", Name: "custom_operator", Spec: map[string]any{
+		"principal": map[string]any{"$ref": "std.type.authenticated_principal"}, "strategy": "deny_unless_allowed",
+		"rule": []any{map[string]any{"name": "legacy_roles", "allow": map[string]any{"$expression": `contains(principal.roles, "admin")`}}},
+	}}
+	if diagnostics := validateSecurityResources(bad); !diagnosticsContain(diagnostics, "SCN4107") {
+		t.Fatalf("expected SCN4107 for nonexistent principal.roles, got %#v", diagnostics)
+	}
+}

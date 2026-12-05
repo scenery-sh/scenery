@@ -27,6 +27,18 @@ pub(crate) struct Claims {
     pub impersonation_id: String,
     pub(crate) exp: i64,
     pub(crate) nbf: Option<i64>,
+    // Authoritative session privilege flags populated live from PostgreSQL
+    // (`check_session`), never serialized into or trusted from JWT claims.
+    #[serde(skip)]
+    pub superadmin: bool,
+    #[serde(skip)]
+    pub operator_mode: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SessionState {
+    pub superadmin: bool,
+    pub operator_mode: bool,
 }
 
 pub(crate) struct Authentication {
@@ -142,6 +154,21 @@ impl Authentication {
     }
 
     pub(crate) fn credentials(&self, headers: &HeaderMap, private: bool) -> Result<Claims> {
+        self.credentials_with_cookie(headers, private, true)
+    }
+
+    /// Reads credentials strictly from the Authorization header (never cookies),
+    /// preventing ambient cookie CSRF on privileged operator and impersonation routes.
+    pub(crate) fn bearer_credentials(&self, headers: &HeaderMap, private: bool) -> Result<Claims> {
+        self.credentials_with_cookie(headers, private, false)
+    }
+
+    fn credentials_with_cookie(
+        &self,
+        headers: &HeaderMap,
+        private: bool,
+        allow_cookie: bool,
+    ) -> Result<Claims> {
         let token = headers
             .get("authorization")
             .and_then(|value| value.to_str().ok())
@@ -151,7 +178,7 @@ impl Authentication {
                     .or_else(|| value.strip_prefix("Token "))
             })
             .map(str::trim)
-            .or_else(|| cookie(headers, "app_access").map(str::trim))
+            .or_else(|| allow_cookie.then(|| cookie(headers, "app_access").map(str::trim))?)
             .context("authentication required")?;
         // Explicit development identities stay private; the default one also
         // signs in a developing app's browser.
@@ -170,23 +197,69 @@ impl Claims {
         json!({
             "UserID": self.user, "TenantID": self.tenant, "SessionID": self.session,
             "ActorUserID": self.actor, "ImpersonationID": self.impersonation_id,
+            "Superadmin": self.superadmin, "OperatorMode": self.operator_mode,
         })
     }
 
-    pub(crate) async fn check_session(&self, client: &tokio_postgres::Client) -> Result<bool> {
-        let exists: bool = client
-            .query_one(
-                "SELECT EXISTS (
-                SELECT 1 FROM scenery.scenery_auth_refresh_sessions AS s
+    /// Validates that the session, subject, and (when impersonating) the actor's
+    /// source operator session are live, and returns live privilege flags from DB.
+    pub(crate) async fn check_session(
+        &self,
+        client: &tokio_postgres::Client,
+    ) -> Result<Option<SessionState>> {
+        let row = client
+            .query_opt(
+                "SELECT
+                    CASE
+                        WHEN s.actor_user_id IS NULL THEN (u.is_superadmin AND u.email_verified_at IS NOT NULL)
+                        ELSE (COALESCE(a.is_superadmin, false) AND a.email_verified_at IS NOT NULL)
+                    END AS superadmin,
+                    CASE
+                        WHEN s.actor_user_id IS NULL THEN
+                            (u.is_superadmin AND u.email_verified_at IS NOT NULL
+                             AND s.operator_mode_until IS NOT NULL AND s.operator_mode_until > now())
+                        ELSE
+                            (COALESCE(a.is_superadmin, false) AND a.email_verified_at IS NOT NULL
+                             AND s.operator_mode_until IS NOT NULL AND s.operator_mode_until > now()
+                             AND src.id IS NOT NULL AND src.revoked_at IS NULL AND src.expires_at > now()
+                             AND src.operator_mode_until IS NOT NULL AND src.operator_mode_until > now())
+                    END AS operator_mode
+                FROM scenery.scenery_auth_refresh_sessions AS s
                 JOIN scenery.scenery_auth_users AS u ON s.user_id = u.id
                 LEFT JOIN scenery.scenery_auth_users AS a ON s.actor_user_id = a.id
+                LEFT JOIN scenery.scenery_auth_refresh_sessions AS src
+                    ON s.source_session_id = src.id
+                   AND src.user_id = s.actor_user_id
+                   AND src.actor_user_id IS NULL
                 WHERE s.id = CAST(NULLIF($1::text, '') AS uuid)
                   AND s.user_id::text = $2 AND s.active_tenant_id::text = $3
                   AND COALESCE(s.actor_user_id::text, '') = $4
                   AND COALESCE(s.impersonation_id::text, '') = $5
                   AND s.revoked_at IS NULL AND s.expires_at > now() AND u.disabled_at IS NULL
-                  AND (s.actor_user_id IS NULL OR (a.id IS NOT NULL AND a.disabled_at IS NULL))
-            )",
+                  AND (
+                    s.actor_user_id IS NULL
+                    OR (
+                        a.id IS NOT NULL
+                        AND a.disabled_at IS NULL
+                        AND a.is_superadmin
+                        AND a.email_verified_at IS NOT NULL
+                        AND NOT u.is_superadmin
+                        AND EXISTS (
+                            SELECT 1 FROM scenery.scenery_auth_organization_memberships AS m
+                            WHERE m.user_id = s.user_id
+                              AND m.tenant_id = s.active_tenant_id
+                              AND m.disabled_at IS NULL
+                        )
+                        AND s.source_session_id IS NOT NULL
+                        AND src.id IS NOT NULL
+                        AND src.revoked_at IS NULL
+                        AND src.expires_at > now()
+                        AND src.operator_mode_until IS NOT NULL
+                        AND src.operator_mode_until > now()
+                        AND s.operator_mode_until IS NOT NULL
+                        AND s.operator_mode_until > now()
+                    )
+                  )",
                 &[
                     &self.session,
                     &self.user,
@@ -195,9 +268,11 @@ impl Claims {
                     &self.impersonation_id,
                 ],
             )
-            .await?
-            .get(0);
-        Ok(exists)
+            .await?;
+        Ok(row.map(|row| SessionState {
+            superadmin: row.get(0),
+            operator_mode: row.get(1),
+        }))
     }
 }
 
@@ -339,5 +414,58 @@ mod tests {
         headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
         let claims = verifier.credentials(&headers, false).unwrap();
         assert_eq!(claims.user, "user-1");
+    }
+
+    #[test]
+    fn jwt_never_serializes_or_trusts_operator_flags_and_bearer_rejects_cookie() {
+        let secret = b"prod-secret";
+        let token = sign(
+            &Claims {
+                user: "user-1".into(),
+                tenant: "tenant-1".into(),
+                exp: OffsetDateTime::now_utc().unix_timestamp() + 900,
+                superadmin: true,
+                operator_mode: true,
+                ..Claims::default()
+            },
+            secret,
+        )
+        .unwrap();
+        let payload_b64 = token.split('.').nth(1).unwrap();
+        let payload: Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload_b64).unwrap()).unwrap();
+        assert!(payload.get("superadmin").is_none());
+        assert!(payload.get("operator_mode").is_none());
+
+        // Even a crafted JWT containing superadmin/operator_mode fields must decode both false.
+        let header = base64url(br#"{"alg":"HS256","typ":"JWT"}"#);
+        let forged_payload = base64url(
+            &serde_json::to_vec(&json!({
+                "sub": "user-1",
+                "tenant_id": "tenant-1",
+                "exp": OffsetDateTime::now_utc().unix_timestamp() + 900,
+                "superadmin": true,
+                "operator_mode": true,
+            }))
+            .unwrap(),
+        );
+        let content = format!("{header}.{forged_payload}");
+        let mut mac = Signature::new_from_slice(secret).unwrap();
+        mac.update(content.as_bytes());
+        let forged = format!("{content}.{}", base64url(&mac.finalize().into_bytes()));
+        let verified = verify(&forged, secret).unwrap();
+        assert!(!verified.superadmin);
+        assert!(!verified.operator_mode);
+
+        let auth = Authentication {
+            secret: secret.to_vec(),
+            dev_secret: "dev".into(),
+            dev_tenant: None,
+            dev_email: String::new(),
+        };
+        let mut cookie_headers = HeaderMap::new();
+        cookie_headers.insert("cookie", format!("app_access={token}").parse().unwrap());
+        assert!(auth.credentials(&cookie_headers, false).is_ok());
+        assert!(auth.bearer_credentials(&cookie_headers, false).is_err());
     }
 }

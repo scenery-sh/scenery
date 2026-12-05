@@ -244,6 +244,9 @@ pub(crate) async fn ingress(
             Some(&plan.policy),
             cors_origin.as_ref(),
         );
+        if plan.policy.authorization_strategy == "operator" {
+            header(response.headers_mut(), "cache-control", "no-store");
+        }
         return attest(response, &generation, None);
     }
     let Some(selected) = select_route(match_method) else {
@@ -318,6 +321,9 @@ pub(crate) async fn ingress(
         cors_origin.as_ref(),
     );
     header(response.headers_mut(), "x-trace-id", &call.trace_id);
+    if policy.authorization_strategy == "operator" {
+        header(response.headers_mut(), "cache-control", "no-store");
+    }
     host.telemetry.http_span(
         &call,
         selected.service,
@@ -416,7 +422,20 @@ async fn serve_route(
         ));
     }
     if selected.route.access == "auth" {
-        host.authenticate(call, headers, private).await?;
+        let authority = request
+            .uri()
+            .authority()
+            .map(|value| value.as_str().to_owned())
+            .unwrap_or_else(|| {
+                headers
+                    .get("host")
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned()
+            });
+        host.authenticate_http_policy(call, headers, &authority, policy, private)
+            .await?;
     }
     let reply_headers = headers.clone();
     let input = decode_request(request, &selected.path, &selected.route.request, call).await?;

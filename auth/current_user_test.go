@@ -58,7 +58,7 @@ func (c *currentUserTestConn) QueryContext(_ context.Context, query string, args
 }
 
 func (r *currentUserTestRows) Columns() []string {
-	return []string{"id", "display_name", "avatar_url", "primary_email", "normalized_primary_email", "email_verified_at", "disabled_at", "can_impersonate_users", "created_at", "updated_at"}
+	return []string{"id", "display_name", "avatar_url", "primary_email", "normalized_primary_email", "email_verified_at", "disabled_at", "is_superadmin", "created_at", "updated_at"}
 }
 
 func (r *currentUserTestRows) Close() error { return nil }
@@ -133,7 +133,7 @@ func TestCurrentUserReturnsLiveVerifiedAndUnverifiedProfiles(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if profile.ID != string(data.UserID) || profile.Email != "Owner@Example.test" || profile.DisplayName != "Fleet Owner" || profile.AvatarURL != "https://example.test/avatar.png" || profile.EmailVerified != test.verified || !profile.CanImpersonateUsers {
+			if profile.ID != string(data.UserID) || profile.Email != "Owner@Example.test" || profile.DisplayName != "Fleet Owner" || profile.AvatarURL != "https://example.test/avatar.png" || profile.EmailVerified != test.verified || profile.IsSuperadmin != test.verified {
 				t.Fatalf("CurrentUser profile = %#v", profile)
 			}
 		})

@@ -28,7 +28,7 @@ const RUN_SWEEP_TTL: Duration = Duration::from_secs(900);
 
 #[derive(Deserialize)]
 pub(crate) struct Plan {
-    address: String,
+    pub(crate) address: String,
     pub path: String,
     pub mcp_server: String,
     authentication: String,
@@ -410,12 +410,28 @@ impl Gateway {
             Ok(call) => call,
             Err(_) => return Error::Internal.reply(),
         };
-        if host
-            .authenticate(&mut call, request.headers(), false)
+        let authority = request
+            .uri()
+            .authority()
+            .map(|value| value.as_str().to_owned())
+            .unwrap_or_else(|| {
+                request
+                    .headers()
+                    .get("host")
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned()
+            });
+        if let Err(fault) = host
+            .authenticate_http_policy(&mut call, request.headers(), &authority, &plan.policy, false)
             .await
-            .is_err()
         {
-            return Error::Unauthorized.reply();
+            return if fault.status == 403 {
+                Error::Forbidden.reply()
+            } else {
+                Error::Unauthorized.reply()
+            };
         }
         if Host::authorize(&call, &plan.policy, &Value::Null).is_err() {
             return Error::Forbidden.reply();
@@ -621,11 +637,18 @@ impl Gateway {
                 }
             }
             let now = Instant::now();
+            let stored_principal = call.principal.clone().map(|mut p| {
+                // Never cache privilege flags across the lifetime of a run;
+                // MCP tool dispatch re-evaluates them live from the DB session.
+                p.superadmin = false;
+                p.operator_mode = false;
+                p
+            });
             state.runs.insert(
                 run_key.clone(),
                 Run {
                     generation: call.generation.clone(),
-                    principal: call.principal.clone(),
+                    principal: stored_principal,
                     traceparent: Some(format!("00-{}-{}-01", call.trace_id, call.span_id)),
                     started: now,
                     last_active: now,
