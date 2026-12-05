@@ -16,9 +16,11 @@ type tsClientMethod struct {
 }
 
 func tsClientMethods(bindings, resources []Resource) []tsClientMethod {
+	opsByAddr := map[string]Resource{}
 	ops := map[string]Resource{}
 	for _, resource := range resources {
 		if resource.Kind == "scenery.operation" {
+			opsByAddr[resource.Address] = resource
 			ops[resource.Name] = resource
 		}
 	}
@@ -28,8 +30,12 @@ func tsClientMethods(bindings, resources []Resource) []tsClientMethod {
 	}
 	methods := make([]tsClientMethod, 0, len(bindings))
 	for _, binding := range bindings {
-		opName := lastRef(refString(binding.Spec["operation"]))
-		operation := ops[opName]
+		opRef := refString(binding.Spec["operation"])
+		opName := lastRef(opRef)
+		operation, ok := opsByAddr[resolveResourceRef(binding, opRef, "operation")]
+		if !ok {
+			operation = ops[opName]
+		}
 		methodName := tsName(opName)
 		if operationCounts[opName] > 1 {
 			methodName += "Via" + goName(binding.Name)

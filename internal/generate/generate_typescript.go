@@ -269,7 +269,7 @@ func renderTypeScriptTargetWithCatalog(result *Result, target Resource, root str
 	if runtimeCapabilities.retry {
 		indexRuntimeTypes += ", RetryRuntime"
 	}
-	indexSource := "// Code generated for the application. DO NOT EDIT.\nexport * from \"./client.js\";\nexport * from \"./types.js\";\nexport * from \"./auth.js\";\nexport { date, dateTime, decimal, duration, jsonNumber, isJsonNumber, relativePath, ClientError, ProblemError, isProblemError, unwrap, url, uuid } from \"./runtime.js\";\nexport type { " + indexRuntimeTypes + " } from \"./runtime.js\";\nexport * from \"./metadata.js\";\n"
+	indexSource := "// Code generated for the application. DO NOT EDIT.\nexport * from \"./client.js\";\nexport * from \"./types.js\";\nexport { createBrowserAuth, createReauthorizingFetch, extractJwtLifetimeMs } from \"./auth.js\";\nexport type { BrowserAuthChangeEvent, BrowserAuthChannel, BrowserAuthLock, BrowserAuthOptions, BrowserAuthPauseReason, BrowserAuthPayload, BrowserAuthPrincipal, BrowserAuthSession, BrowserFetch, ReauthorizingFetchOptions } from \"./auth.js\";\nexport { date, dateTime, decimal, duration, jsonNumber, isJsonNumber, relativePath, ClientError, ProblemError, isProblemError, unwrap, url, uuid } from \"./runtime.js\";\nexport type { " + indexRuntimeTypes + " } from \"./runtime.js\";\nexport * from \"./metadata.js\";\n"
 	if len(assistants) > 0 {
 		indexSource += "export * from \"./assistant.js\";\n"
 	}
@@ -281,6 +281,7 @@ func renderTypeScriptTargetWithCatalog(result *Result, target Resource, root str
 		indexSource += "export * from \"./public-config.js\";\n"
 	}
 	files := []generatedFile{{Path: filepath.Join(root, "types.ts"), Bytes: []byte(renderTSTypes(reachable, bindings))}, {Path: filepath.Join(root, "runtime.ts"), Bytes: []byte(renderTSRuntime(runtimeCapabilities))}, {Path: filepath.Join(root, "auth.ts"), Bytes: []byte(renderTSBrowserAuth())}, {Path: filepath.Join(root, "client.ts"), Bytes: []byte(renderTSClient(target, bindings, resources, assistants))}, {Path: filepath.Join(root, "metadata.ts"), Bytes: []byte(renderTSMetadata(target, result.Manifest, bindings, reachable, revision))}, {Path: filepath.Join(root, "index.ts"), Bytes: []byte(indexSource)}}
+	files = append(files, renderTSServiceClients(target, bindings, resources, root)...)
 	if len(assistants) > 0 {
 		files = append(files, generatedFile{Path: assistantGeneratedPath(root), Bytes: []byte(renderTypeScriptAssistantFile(target, assistants))})
 	}

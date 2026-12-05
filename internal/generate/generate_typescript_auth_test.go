@@ -16,8 +16,11 @@ func TestTypeScriptBrowserAuthIsBrandNeutralAndExported(t *testing.T) {
 	}
 	for _, required := range []string{
 		"export function createBrowserAuth(",
+		"export function createStandardAuthClient(",
+		"export class StandardAuthError",
 		"export function createReauthorizingFetch(",
 		"export function extractJwtLifetimeMs(",
+		"operatorRefreshToken",
 		"navigator",
 		"BroadcastChannel",
 		"onPrincipalChange",
@@ -115,10 +118,35 @@ export "echo" {
 			t.Fatalf("types.ts missing %q:\n%s", want, typesTS)
 		}
 	}
-	if !strings.Contains(byName["index.ts"], `export * from "./auth.js";`) {
-		t.Fatalf("index.ts does not re-export auth.ts:\n%s", byName["index.ts"])
+	if !strings.Contains(byName["index.ts"], `export { createBrowserAuth, createReauthorizingFetch, extractJwtLifetimeMs } from "./auth.js";`) {
+		t.Fatalf("index.ts does not re-export browser auth helpers from auth.js:\n%s", byName["index.ts"])
 	}
 	if strings.Contains(strings.ToLower(byName["auth.ts"]), "scenery") {
 		t.Fatal("rendered auth.ts contains framework branding")
+	}
+	serviceFile := ""
+	for _, file := range tsFiles {
+		if strings.HasSuffix(filepath.ToSlash(file.Path), "/services/house.ts") {
+			serviceFile = string(file.Bytes)
+			break
+		}
+	}
+	if serviceFile == "" {
+		t.Fatal("missing per-service client file services/house.ts")
+	}
+	if strings.Contains(strings.ToLower(serviceFile), "scenery") {
+		t.Fatal("rendered services/house.ts contains framework branding")
+	}
+	if strings.Contains(serviceFile, "./client.js") || strings.Contains(serviceFile, "../client.js") {
+		t.Fatal("per-service client must not import monolithic client.js")
+	}
+	for _, want := range []string{
+		"export class HouseClient",
+		"export function createHouseClient(",
+		"async echo(",
+	} {
+		if !strings.Contains(serviceFile, want) {
+			t.Fatalf("services/house.ts missing %q:\n%s", want, serviceFile)
+		}
 	}
 }

@@ -1,0 +1,42 @@
+// Code generated for the application. DO NOT EDIT.
+import * as Runtime from "../runtime.js";
+import type * as Types from "../types.js";
+
+export interface HouseClientOptions { readonly baseUrl: Types.URLString; readonly fetch?: typeof globalThis.fetch; readonly defaultHeaders?: Readonly<Record<string, string>>; readonly authentication?: Runtime.AuthenticationOptions; readonly onTrace?: Runtime.ClientTraceObserver }
+
+const typeRegistry: Runtime.TypeRegistry = /* @__PURE__ */ Runtime.freezeMetadata({"house/record/process_scene_input":{"fields":[{"optional":false,"property":"sceneId","value":{"kind":"primitive","name":"string"},"wire":"scene_id"}],"kind":"record","preserveUnknown":false},"house/record/process_scene_result":{"fields":[{"optional":false,"property":"status","value":{"kind":"primitive","name":"string"},"wire":"status"}],"kind":"record","preserveUnknown":false},"house/record/scene_event":{"fields":[{"optional":false,"property":"id","value":{"kind":"primitive","name":"string"},"wire":"id"},{"optional":false,"property":"message","value":{"kind":"primitive","name":"string"},"wire":"message"}],"kind":"record","preserveUnknown":false},"house/record/scene_events_input":{"fields":[{"optional":true,"property":"cursor","value":{"kind":"optional","value":{"kind":"primitive","name":"string"}},"wire":"cursor"},{"optional":true,"property":"requestId","value":{"kind":"optional","value":{"kind":"primitive","name":"string"}},"wire":"request_id"},{"optional":false,"property":"sceneId","value":{"kind":"primitive","name":"string"},"wire":"scene_id"},{"optional":true,"property":"tenant","value":{"kind":"optional","value":{"kind":"primitive","name":"string"}},"wire":"tenant"}],"kind":"record","preserveUnknown":false},"house/record/scene_events_result":{"fields":[{"optional":false,"property":"items","value":{"kind":"list","value":{"kind":"named","name":"house/record/scene_event"}},"wire":"items"},{"optional":true,"property":"requestId","value":{"kind":"optional","value":{"kind":"primitive","name":"string"}},"wire":"request_id"},{"optional":true,"property":"tenant","value":{"kind":"optional","value":{"kind":"primitive","name":"string"}},"wire":"tenant"}],"kind":"record","preserveUnknown":false}} as const);
+const sharedResponses = {failure_400_invalidRequest:{"body":{"codec":"problem_json","path":[],"producedMediaTypes":["application/problem+json"],"value":{"kind":"primitive","name":"problem"}},"kind":"failure","name":"invalid_request","problemCode":"transport.invalid_request","role":"failure","status":400},failure_406_notAcceptable:{"body":{"codec":"problem_json","path":[],"producedMediaTypes":["application/problem+json"],"value":{"kind":"primitive","name":"problem"}},"kind":"failure","name":"not_acceptable","problemCode":"transport.not_acceptable","role":"failure","status":406},failure_429_rateLimited:{"body":{"codec":"problem_json","path":[],"producedMediaTypes":["application/problem+json"],"value":{"kind":"primitive","name":"problem"}},"kind":"failure","name":"rate_limited","problemCode":"admission.rate_limited","role":"failure","status":429},failure_500_internal:{"body":{"codec":"problem_json","path":[],"producedMediaTypes":["application/problem+json"],"value":{"kind":"primitive","name":"problem"}},"kind":"failure","name":"internal","problemCode":"system.internal","role":"failure","status":500,"throwOnMatch":true}} as const satisfies Record<string, Runtime.BindingResponseCase>;
+const bindings = {"listSceneEvents":{"address":"house/binding/list_scene_events_http","cookies":[{"name":"tenant","property":"tenant","value":{"kind":"optional","value":{"kind":"primitive","name":"string"}}}],"headers":[{"encoding":"repeated","name":"x-request-id","property":"requestId","value":{"kind":"optional","value":{"kind":"primitive","name":"string"}}}],"method":"GET","path":"/house/scenes/{scene_id}/events","pathParameters":[{"name":"scene_id","property":"sceneId","value":{"kind":"primitive","name":"string"}}],"query":[{"encoding":"repeated","name":"cursor","property":"cursor","value":{"kind":"optional","value":{"kind":"primitive","name":"string"}}}],"responseLimitBytes":16777216,"responses":[{"body":{"codec":"json","path":["items"],"producedMediaTypes":["application/json"],"value":{"kind":"list","value":{"kind":"named","name":"house/record/scene_event"}}},"cookies":[{"name":"tenant","path":["tenant"],"value":{"kind":"optional","value":{"kind":"primitive","name":"string"}}}],"headers":[{"encoding":"repeated","name":"x-request-id","path":["requestId"],"value":{"kind":"optional","value":{"kind":"primitive","name":"string"}}}],"kind":"result","name":"success","role":"completion","status":200},sharedResponses.failure_400_invalidRequest,sharedResponses.failure_406_notAcceptable,sharedResponses.failure_429_rateLimited,sharedResponses.failure_500_internal]},"processScene":{"address":"house/binding/process_scene_http","body":{"codec":"multipart","multipart":{"maxBytes":16777216,"maxParts":128,"parts":[{"kind":"text","maxBytes":1048576,"mediaTypes":[],"multiple":false,"name":"scene_id","optional":false,"property":"sceneId","retainFilename":false,"value":{"kind":"primitive","name":"string"}}],"value":{"kind":"named","name":"house/record/process_scene_input"}},"value":{"kind":"named","name":"house/record/process_scene_input"}},"method":"POST","path":"/house/process","responseLimitBytes":16777216,"responses":[{"body":{"codec":"json","path":[],"producedMediaTypes":["application/json"],"value":{"kind":"named","name":"house/record/process_scene_result"}},"kind":"result","name":"processed","role":"completion","status":200},sharedResponses.failure_400_invalidRequest,sharedResponses.failure_406_notAcceptable,{"body":{"codec":"problem_json","path":[],"producedMediaTypes":["application/problem+json"],"value":{"kind":"primitive","name":"problem"}},"kind":"failure","name":"payload_too_large","problemCode":"transport.payload_too_large","role":"failure","status":413},{"body":{"codec":"problem_json","path":[],"producedMediaTypes":["application/problem+json"],"value":{"kind":"primitive","name":"problem"}},"kind":"failure","name":"unsupported_media_type","problemCode":"transport.unsupported_media_type","role":"failure","status":415},sharedResponses.failure_429_rateLimited,sharedResponses.failure_500_internal]}} as const satisfies Record<string, Runtime.BindingCall>;
+
+export interface HouseClientThrowing {
+  readonly listSceneEvents: (input: Types.ListSceneEventsInput, options?: Runtime.CallOptions) => Promise<Runtime.OutcomeValue<Types.ListSceneEventsOutcome>>;
+  readonly processScene: (input: Types.ProcessSceneInput, options?: Runtime.CallOptions) => Promise<Runtime.OutcomeValue<Types.ProcessSceneOutcome>>;
+}
+
+export class HouseClient {
+  readonly #baseUrl: string;
+  readonly #fetch: typeof globalThis.fetch;
+  readonly #headers: Readonly<Record<string, string>>;
+  readonly #authentication?: Runtime.AuthenticationOptions;
+  readonly orThrow: HouseClientThrowing;
+  readonly #transport: Runtime.InvokeTransport;
+  constructor(options: HouseClientOptions) {
+    if (!/^https?:\/\/[^/?#]+(?:\/[^?#]*)?$/.test(options.baseUrl)) throw new Runtime.ClientError("invalid_options", "", "baseUrl must be an absolute hierarchical HTTP URL without query or fragment");
+    this.#baseUrl = options.baseUrl.replace(/\/$/, "");
+    this.#fetch = options.fetch ?? globalThis.fetch.bind(globalThis);
+    this.#headers = Object.freeze({ ...(options.defaultHeaders ?? {}) });
+    this.#authentication = options.authentication === undefined ? undefined : Object.freeze({ ...options.authentication });
+    this.#transport = { baseUrl: this.#baseUrl, fetch: this.#fetch, headers: this.#headers, authentication: this.#authentication, onTrace: options.onTrace };
+    this.orThrow = Runtime.createThrowingClient<HouseClient, HouseClientThrowing>(this, Object.keys(bindings));
+  }
+  async listSceneEvents(input: Types.ListSceneEventsInput, options: Runtime.CallOptions = {}): Promise<Types.ListSceneEventsOutcome> {
+    return Runtime.invoke(this.#transport, bindings.listSceneEvents, input, options, typeRegistry) as Promise<Types.ListSceneEventsOutcome>;
+  }
+  async processScene(input: Types.ProcessSceneInput, options: Runtime.CallOptions = {}): Promise<Types.ProcessSceneOutcome> {
+    return Runtime.invoke(this.#transport, bindings.processScene, input, options, typeRegistry) as Promise<Types.ProcessSceneOutcome>;
+  }
+}
+
+export function createHouseClient(options: HouseClientOptions): HouseClient {
+  return new HouseClient(options);
+}

@@ -3,10 +3,16 @@ import { describe, expect, test } from "bun:test";
 import {
 	createBrowserAuth,
 	createReauthorizingFetch,
+	createStandardAuthClient,
 	extractJwtLifetimeMs,
+	StandardAuthError,
 	type BrowserAuthChangeEvent,
 	type BrowserAuthChannel,
 } from "../../compiler/testdata/house/clients/generated/public_api/auth.ts";
+import {
+	createHouseClient,
+	HouseClient,
+} from "../../compiler/testdata/house/clients/generated/public_api/services/house.ts";
 import {
 	ClientError,
 	decodeResponseBody,
@@ -15,6 +21,7 @@ import {
 	invoke,
 	isJsonNumber,
 	jsonNumber,
+	url,
 	type BindingCall,
 	type TypeDescriptor,
 	type TypeRegistry,
@@ -315,5 +322,162 @@ describe("JSON ergonomics, exact_json, int32, and browser auth SDK", () => {
 			tabA.close();
 			tabB.close();
 		}
+	});
+
+	test("preserves explicit Content-Type on bytes uploads, propagates custom fetch errors, and supports per-service & StandardAuth clients", async () => {
+		// 1. Bytes body binding with mapped Content-Type header preserves caller Content-Type (no application/octet-stream overwrite).
+		const bytesRegistry: TypeRegistry = freezeMetadata({
+			"test/record/upload": {
+				kind: "record",
+				fields: [
+					{ property: "contentType", wire: "content_type", value: { kind: "primitive", name: "string" }, optional: false },
+					{ property: "payload", wire: "payload", value: { kind: "primitive", name: "bytes" }, optional: false },
+				],
+				preserveUnknown: false,
+			},
+		}) as TypeRegistry;
+		const bytesBinding: BindingCall = {
+			address: "test/binding/upload_http",
+			method: "POST",
+			path: "/upload",
+			headers: [{ name: "content-type", property: "contentType", encoding: "repeated", value: { kind: "primitive", name: "string" } }],
+			body: { codec: "bytes", contentType: "application/octet-stream", property: "payload", value: { kind: "primitive", name: "bytes" } },
+			responseLimitBytes: 1024,
+			responses: [{ kind: "result", name: "ok", role: "completion", status: 204 }],
+		};
+		let seenBytesContentType = "";
+		await invoke(
+			{
+				baseUrl: "https://api.example.test",
+				headers: {},
+				fetch: async (_input, init) => {
+					seenBytesContentType = new Headers(init?.headers).get("content-type") ?? "";
+					return new Response(null, { status: 204 });
+				},
+			},
+			bytesBinding,
+			{ contentType: "multipart/form-data; boundary=test123", payload: new Uint8Array([1, 2, 3]) },
+			{},
+			bytesRegistry,
+		);
+		expect(seenBytesContentType).toBe("multipart/form-data; boundary=test123");
+
+		// 2. Per-service client works with .orThrow.
+		const svcClient = createHouseClient({
+			baseUrl: url("https://api.example.test"),
+			fetch: async () => new Response(JSON.stringify([{ id: "e1", message: "hello" }]), {
+				status: 200,
+				headers: { "content-type": "application/json" },
+			}),
+		});
+		expect(svcClient).toBeInstanceOf(HouseClient);
+		const events = await svcClient.orThrow.listSceneEvents({ sceneId: "s1" });
+		expect(events.items).toEqual([{ id: "e1", message: "hello" }]);
+
+		// 3. Custom Error subclass thrown from fetch propagates unwrapped; TypeError wraps as ClientError("network").
+		class SessionChangedError extends Error {
+			constructor(readonly reason: string) {
+				super(`session ${reason}`);
+				this.name = "SessionChangedError";
+			}
+		}
+		const fencedClient = createHouseClient({
+			baseUrl: url("https://api.example.test"),
+			fetch: async () => {
+				throw new SessionChangedError("changed");
+			},
+		});
+		let caughtFence: unknown;
+		try {
+			await fencedClient.listSceneEvents({ sceneId: "s1" });
+		} catch (err) {
+			caughtFence = err;
+		}
+		expect(caughtFence).toBeInstanceOf(SessionChangedError);
+
+		const offlineClient = createHouseClient({
+			baseUrl: url("https://api.example.test"),
+			fetch: async () => {
+				throw new TypeError("Failed to fetch");
+			},
+		});
+		let caughtOffline: unknown;
+		try {
+			await offlineClient.listSceneEvents({ sceneId: "s1" });
+		} catch (err) {
+			caughtOffline = err;
+		}
+		expect(caughtOffline).toBeInstanceOf(ClientError);
+		expect((caughtOffline as { code: string }).code).toBe("network");
+
+		// 4. createStandardAuthClient covers me, members, invites, switchOrganization, and operator mode.
+		const fakeJwt = (iatSec: number, expSec: number): string => {
+			const header = btoa(JSON.stringify({ alg: "HS256", typ: "JWT" })).replace(/=/g, "");
+			const payload = btoa(JSON.stringify({ iat: iatSec, exp: expSec })).replace(/=/g, "");
+			return `${header}.${payload}.sig`;
+		};
+		const stdToken = fakeJwt(1000, 1900);
+		const opToken = fakeJwt(1050, 1950);
+		const calls: Array<{ method: string; url: string; body: unknown }> = [];
+		const authMockFetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+			const reqUrl = String(input);
+			const method = (init?.method ?? "GET").toUpperCase();
+			const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+			calls.push({ method, url: reqUrl, body });
+			if (reqUrl.endsWith("/auth/refresh")) {
+				return new Response(JSON.stringify({ token: stdToken, current_tenant_id: "t1", user: { id: "u1", email: "a@test" } }), { status: 200, headers: { "content-type": "application/json" } });
+			}
+			if (reqUrl.endsWith("/auth/me")) {
+				return new Response(JSON.stringify({ token: stdToken, user: { id: "u1", email: "a@test", display_name: "Alice", avatar_url: "", email_verified: true, is_superadmin: true }, current_tenant_id: "t1", organizations: [{ tenant_id: "t1", tenant_name: "Acme", role: "owner" }, { tenant_id: "t2", tenant_name: "Beta", role: "owner" }], operator_mode: { eligible: true, active: false, step_up_required: false }, impersonation: {} }), { status: 200, headers: { "content-type": "application/json" } });
+			}
+			if (reqUrl.endsWith("/auth/organizations/switch")) {
+				return new Response(JSON.stringify({ token: opToken, current_tenant_id: "t2", user: { id: "u1", email: "a@test", display_name: "Alice", avatar_url: "", email_verified: true, is_superadmin: true } }), { status: 200, headers: { "content-type": "application/json" } });
+			}
+			if (reqUrl.endsWith("/auth/organizations/t1/members")) {
+				return new Response(JSON.stringify({ members: [{ user_id: "u1", email: "a@test", display_name: "Alice", avatar_url: "", role: "owner", disabled: false }] }), { status: 200, headers: { "content-type": "application/json" } });
+			}
+			if (reqUrl.endsWith("/auth/operator/start")) {
+				return new Response(JSON.stringify({ token: opToken, operator_refresh_token: "op-ref-1", current_tenant_id: "t1", operator_mode: { active: true }, user: { id: "u1", email: "a@test", is_superadmin: true } }), { status: 200, headers: { "content-type": "application/json" } });
+			}
+			if (reqUrl.endsWith("/auth/operator/stop")) {
+				return new Response(null, { status: 204 });
+			}
+			if (reqUrl.endsWith("/auth/organizations/t1/invites")) {
+				return new Response(JSON.stringify({ code: "forbidden", message: "owner required" }), { status: 403, headers: { "content-type": "application/json" } });
+			}
+			return new Response(JSON.stringify({}), { status: 200, headers: { "content-type": "application/json" } });
+		};
+		const session = createBrowserAuth({ baseUrl: "/api", fetch: authMockFetch, channel: null, now: () => 1_000_000 });
+		const stdAuth = createStandardAuthClient({ baseUrl: "/api", session, fetch: authMockFetch });
+		const me = await stdAuth.me();
+		expect(me.current_tenant_id).toBe("t1");
+		expect(me.organizations[0]?.tenant_id).toBe("t1");
+		expect(me.organizations[0]?.tenant_name).toBe("Acme");
+		expect(me.user.is_superadmin).toBe(true);
+		const members = await stdAuth.listMembers("t1");
+		expect(members).toHaveLength(1);
+		expect(members[0]?.disabled).toBe(false);
+		const started = await stdAuth.startOperatorMode({ reason: "support" });
+		expect(started.mode).toBe("active");
+		expect(session.operatorRefreshToken).toBe("op-ref-1");
+		// Switching organizations while in operator mode must keep operator refresh token
+		// and MUST NOT overwrite the standard session cache with the elevated token.
+		await stdAuth.switchOrganization("t2");
+		expect(session.operatorRefreshToken).toBe("op-ref-1");
+		await stdAuth.stopOperatorMode();
+		expect(session.operatorRefreshToken).toBe("");
+		expect(await session.getAccessToken()).toBe(stdToken);
+		const stopCall = calls.find((c) => c.url.endsWith("/auth/operator/stop"));
+		expect(stopCall?.body).toEqual({ operator_refresh_token: "op-ref-1" });
+		let inviteErr: unknown;
+		try {
+			await stdAuth.createInvite("t1", { email: "b@test", role: "member" });
+		} catch (err) {
+			inviteErr = err;
+		}
+		expect(inviteErr).toBeInstanceOf(StandardAuthError);
+		expect((inviteErr as { status: number; code: string }).status).toBe(403);
+		expect((inviteErr as { status: number; code: string }).code).toBe("forbidden");
+		session.close();
 	});
 });
