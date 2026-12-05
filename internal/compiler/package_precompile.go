@@ -32,6 +32,18 @@ func (packages precompiledPackages) compile(root, directory, module, logicalBase
 	return compilePackageLogical(root, directory, module, logicalBase)
 }
 
+func (packages precompiledPackages) peekSources(root, directory, module, logicalBase string) []*Source {
+	key := precompiledPackageKey{directory, module, logicalBase}
+	if loaded, ok := packages[key]; ok {
+		return loaded.sources
+	}
+	resources, sources, diagnostics := compilePackageLogical(root, directory, module, logicalBase)
+	if packages != nil {
+		packages[key] = precompiledPackage{resources: resources, sources: sources, diagnostics: diagnostics}
+	}
+	return sources
+}
+
 // precompileRootPackages loads the package of every root module whose source
 // resolves. A module whose source does not resolve is left to the module
 // loop, which reports it.

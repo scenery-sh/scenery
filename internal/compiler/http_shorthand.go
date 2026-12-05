@@ -121,6 +121,10 @@ func expandHTTPDefaultsAndShorthands(resources []Resource) ([]Resource, []Diagno
 				httpSpec["codec_profile"] = cloneSemanticValue(defaults["codec_profile"])
 				setFieldProvenance(&binding.Origin, "/spec/http/codec_profile", httpSpec["codec_profile"], inheritedServiceHTTPField(ownerService, "/spec/http_defaults/codec_profile"))
 			}
+			if httpSpec["auto_bind"] == nil && defaults["auto_bind"] != nil {
+				httpSpec["auto_bind"] = cloneSemanticValue(defaults["auto_bind"])
+				setFieldProvenance(&binding.Origin, "/spec/http/auto_bind", httpSpec["auto_bind"], inheritedServiceHTTPField(ownerService, "/spec/http_defaults/auto_bind"))
+			}
 		}
 		if httpSpec["codec_profile"] == nil {
 			httpSpec["codec_profile"] = map[string]any{"$ref": "std.codec.http_json_v1"}
@@ -299,7 +303,7 @@ func expandOperationHTTP(operation *Resource, rawHTTP map[string]any, servicesBy
 
 	httpSpec := map[string]any{}
 	for _, field := range []string{
-		"method", "path", "codec_profile", "guarantee", "request_limit", "response_limit", "timeouts",
+		"method", "path", "codec_profile", "guarantee", "request_limit", "response_limit", "timeouts", "auto_bind",
 		"path_parameter", "path_tail", "query_parameter", "header", "cookie", "context", "body", "response",
 	} {
 		if value := rawHTTP[field]; value != nil {

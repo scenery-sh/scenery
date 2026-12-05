@@ -210,7 +210,7 @@ func TestDeclarativeTableResourceMetadataIsComplete(t *testing.T) {
 
 func TestCurrentCatalogUsesUnversionedKindsAndContentRevisions(t *testing.T) {
 	catalog := Current()
-	if len(catalog.ResourceSchemas) == 0 || len(catalog.StructuralSchemas) != 6 || len(catalog.DiagnosticRules) == 0 {
+	if len(catalog.ResourceSchemas) == 0 || len(catalog.StructuralSchemas) != 7 || len(catalog.DiagnosticRules) == 0 {
 		t.Fatalf("incomplete current catalog: resources=%d structural=%d diagnostics=%d", len(catalog.ResourceSchemas), len(catalog.StructuralSchemas), len(catalog.DiagnosticRules))
 	}
 	for kind, schema := range catalog.ResourceSchemas {

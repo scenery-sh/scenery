@@ -157,7 +157,8 @@ func (p Planner) Plan(ctx context.Context, req PlanRequest) (ResolvedPlan, error
 		}
 		plan, err := p.multiPlan(profile, profiles, selection)
 		if err == nil {
-			plan.Selection.Coverage = p.changedCoverage(files, plan)
+			autoSteps := p.attachAutoGoSteps(&plan, files)
+			plan.Selection.Coverage = p.changedCoverage(files, plan, autoSteps)
 			plan.Selection.CoverageComplete = coverageComplete(plan.Selection.Coverage)
 		}
 		return plan, err

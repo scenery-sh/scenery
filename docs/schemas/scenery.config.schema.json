@@ -361,6 +361,9 @@
         },
         "config": {
           "type": "string"
+        },
+        "project_migration_schemas": {
+          "type": "boolean"
         }
       },
       "additionalProperties": false

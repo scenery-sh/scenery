@@ -42,6 +42,13 @@ func NoneOf[T any]() Optional[T]      { return contract.NoneOf[T]() }
 type Nullable[T any] = contract.Nullable[T]
 
 func ValueOf[T any](value T) Nullable[T] { return contract.ValueOf(value) }
+func NullOf[T any]() Nullable[T]         { return contract.NullOf[T]() }
+
+// EncodeJSON marshals value into a Scenery JSON payload.
+func EncodeJSON(value any) (JSON, error) { return contract.EncodeJSON(value) }
+
+// DecodeJSON unmarshals a Scenery JSON payload into T.
+func DecodeJSON[T any](data JSON) (T, error) { return contract.DecodeJSON[T](data) }
 
 // Set is represented canonically by generator/runtime adapters.
 type Set[T any] = contract.Set[T]

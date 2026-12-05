@@ -16,7 +16,7 @@ type PathCoverage struct {
 	Reason         string   `json:"reason,omitempty"`
 }
 
-func (p Planner) changedCoverage(files []string, plan ResolvedPlan) []PathCoverage {
+func (p Planner) changedCoverage(files []string, plan ResolvedPlan, autoSteps map[string]string) []PathCoverage {
 	coverage := make([]PathCoverage, 0, len(files))
 	for _, file := range files {
 		item := PathCoverage{Path: file, Status: "unverified", Reason: "No configured profile covers this changed path; select its owner lane or declare a reasoned exemption."}
@@ -42,6 +42,12 @@ func (p Planner) changedCoverage(files []string, plan ResolvedPlan) []PathCovera
 		case len(item.StepIDs) > 0:
 			item.Status, item.Reason = "planned", "Selected checks have not executed."
 		case len(item.Profiles) == 0:
+			if stepID, ok := autoSteps[file]; ok && stepID != "" {
+				item.Profiles = []string{autoGoProfileName}
+				item.StepIDs = []string{stepID}
+				item.Status, item.Reason = "planned", "Selected checks have not executed."
+				break
+			}
 			for _, exemption := range p.Config.Validation.Exemptions {
 				for _, pattern := range exemption.Paths {
 					if globMatches(pattern, file) && strings.TrimSpace(exemption.Reason) != "" {

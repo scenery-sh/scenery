@@ -89,20 +89,14 @@ func renderRustContractFiles(result *compiler.Result, modules []rustSourceModule
 }
 
 func managedContractDirectory(result *compiler.Result, dir string) bool {
-	for _, source := range result.Sources {
-		if source.Relative != "app.scn" {
-			continue
-		}
-		for _, block := range source.Blocks {
-			if block.Type != "workspace" {
-				continue
-			}
-			for _, path := range literalStringList(block, "managed_generated_roots") {
-				root := filepath.Join(result.Root, filepath.FromSlash(path))
-				if relative, err := filepath.Rel(root, dir); err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
-					return true
-				}
-			}
+	managed, err := compiler.ManagedGeneratedRoots(result)
+	if err != nil {
+		return false
+	}
+	for _, path := range managed {
+		root := filepath.Join(result.Root, filepath.FromSlash(path))
+		if relative, err := filepath.Rel(root, dir); err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+			return true
 		}
 	}
 	return false

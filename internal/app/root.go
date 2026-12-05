@@ -280,8 +280,9 @@ type GeneratorsConfig struct {
 }
 
 type SQLCGeneratorConfig struct {
-	Provider string `json:"provider"`
-	Config   string `json:"config"`
+	Provider                string `json:"provider"`
+	Config                  string `json:"config"`
+	ProjectMigrationSchemas bool   `json:"project_migration_schemas,omitempty"`
 }
 
 type DatabaseConfig struct {

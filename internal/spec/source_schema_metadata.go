@@ -258,7 +258,7 @@ func authoredDefaultRevisionDomain(revision string) string {
 	if revision == "scenery.source.secret" {
 		return "deployment"
 	}
-	if revision == "scenery.source.module" {
+	if revision == "scenery.source.module" || revision == "scenery.source.module_defaults" {
 		return "workspace_only"
 	}
 	if strings.HasPrefix(revision, "scenery.source.go-") ||

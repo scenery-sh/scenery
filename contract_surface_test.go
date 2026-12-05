@@ -2,10 +2,13 @@ package scenery_test
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"reflect"
 	"testing"
 
 	scenery "scenery.sh"
+	"scenery.sh/errs"
 	"scenery.sh/internal/contract"
 )
 
@@ -113,5 +116,103 @@ func TestContractFacadeValuesCrossTheBoundary(t *testing.T) {
 	inv, ok := scenery.InvocationFromContext(ctx)
 	if !ok || inv.ID() != "rpt_test" || inv.Principal() != "usr_1" || inv.TenantID() != "tnt_1" || !inv.Standalone() {
 		t.Fatalf("WithStandaloneInvocation round trip failed: ok=%v inv=%+v", ok, inv)
+	}
+}
+
+func TestOptionalNullableJSONAndErrsBridge(t *testing.T) {
+	if got := scenery.Some("ok").Or("fallback"); got != "ok" {
+		t.Fatalf("Some.Or = %q", got)
+	}
+	if got := scenery.NoneOf[string]().Or("fallback"); got != "fallback" {
+		t.Fatalf("NoneOf.Or = %q", got)
+	}
+	if got := scenery.Some(7).ValueOrZero(); got != 7 {
+		t.Fatalf("Some.ValueOrZero = %d", got)
+	}
+	if got := scenery.NoneOf[int]().ValueOrZero(); got != 0 {
+		t.Fatalf("NoneOf.ValueOrZero = %d", got)
+	}
+	if ptr := scenery.Some(9).Ptr(); ptr == nil || *ptr != 9 {
+		t.Fatalf("Some.Ptr = %v", ptr)
+	}
+	if ptr := scenery.NoneOf[int]().Ptr(); ptr != nil {
+		t.Fatalf("NoneOf.Ptr = %v, want nil", ptr)
+	}
+
+	if got := scenery.ValueOf("ok").Or("fallback"); got != "ok" {
+		t.Fatalf("ValueOf.Or = %q", got)
+	}
+	if got := scenery.NullOf[string]().Or("fallback"); got != "fallback" {
+		t.Fatalf("NullOf.Or = %q", got)
+	}
+	if got := scenery.NullOf[int]().ValueOrZero(); got != 0 {
+		t.Fatalf("NullOf.ValueOrZero = %d", got)
+	}
+	if ptr := scenery.ValueOf(5).Ptr(); ptr == nil || *ptr != 5 {
+		t.Fatalf("ValueOf.Ptr = %v", ptr)
+	}
+	if ptr := scenery.NullOf[int]().Ptr(); ptr != nil {
+		t.Fatalf("NullOf.Ptr = %v, want nil", ptr)
+	}
+
+	type payload struct {
+		Name  string `json:"name"`
+		Count int    `json:"count"`
+	}
+	raw, err := scenery.EncodeJSON(payload{Name: "solar", Count: 3})
+	if err != nil {
+		t.Fatalf("EncodeJSON: %v", err)
+	}
+	decoded, err := scenery.DecodeJSON[payload](raw)
+	if err != nil || decoded != (payload{Name: "solar", Count: 3}) {
+		t.Fatalf("DecodeJSON = %+v, err=%v", decoded, err)
+	}
+	if _, err := scenery.DecodeJSON[payload](nil); err == nil {
+		t.Fatal("DecodeJSON(nil) should fail")
+	}
+
+	wrapped := fmt.Errorf("lookup: %w", errs.B().Code(errs.NotFound).Msg("item not found").Err())
+	problemErr, ok := scenery.AsProblemError(wrapped)
+	if !ok || problemErr.Variant != "not_found" || problemErr.Problem.Message != "item not found" {
+		t.Fatalf("AsProblemError(errs.NotFound) = (%+v, %v)", problemErr, ok)
+	}
+
+	// Internal cause must never leak into Problem.Message when no explicit Msg was provided,
+	// even after a JSON round-trip drops the unserialized Cause field.
+	causeOnly := errs.B().Code(errs.Unavailable).Cause(fmt.Errorf("pg: password=secret")).Err()
+	problemErr, ok = scenery.AsProblemError(causeOnly)
+	if !ok || problemErr.Variant != "unavailable" || problemErr.Problem.Message != "unavailable" {
+		t.Fatalf("AsProblemError(cause-only Unavailable) = (%+v, %v), want safe default message", problemErr, ok)
+	}
+	encodedErr, err := scenery.EncodeJSON(causeOnly)
+	if err != nil {
+		t.Fatalf("EncodeJSON(causeOnly): %v", err)
+	}
+	roundTripped, err := scenery.DecodeJSON[errs.Error](encodedErr)
+	if err != nil {
+		t.Fatalf("DecodeJSON(causeOnly): %v", err)
+	}
+	problemErr, ok = scenery.AsProblemError(&roundTripped)
+	if !ok || problemErr.Variant != "unavailable" || problemErr.Problem.Message != "unavailable" {
+		t.Fatalf("AsProblemError(round-tripped Unavailable) = (%+v, %v), want safe default message", problemErr, ok)
+	}
+	// Unmarshaling into a reused errs.Error must clear explicitMessage.
+	reused, ok := errs.As(errs.B().Code(errs.NotFound).Msg("public").Err())
+	if !ok {
+		t.Fatal("errs.As failed on builder error")
+	}
+	if err := json.Unmarshal(encodedErr, reused); err != nil {
+		t.Fatalf("json.Unmarshal into reused errs.Error: %v", err)
+	}
+	problemErr, ok = scenery.AsProblemError(reused)
+	if !ok || problemErr.Variant != "unavailable" || problemErr.Problem.Message != "unavailable" {
+		t.Fatalf("AsProblemError(reused Unmarshal) = (%+v, %v), want safe default message", problemErr, ok)
+	}
+
+	if _, ok := scenery.AsProblemError(errs.B().Code(errs.Internal).Msg("db down").Err()); ok {
+		t.Fatal("AsProblemError must not expose errs.Internal")
+	}
+	if _, ok := scenery.AsProblemError(errs.B().Code(errs.Unknown).Msg("mystery").Err()); ok {
+		t.Fatal("AsProblemError must not expose errs.Unknown")
 	}
 }

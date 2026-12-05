@@ -162,6 +162,10 @@ func authoredAttributeType(revision, name string) (map[string]any, string) {
 		default:
 			return map[string]any{"canonical_only": true}, "exact"
 		}
+	case "scenery.source.module_defaults":
+		if name == "inputs" {
+			return object("typed_module_inputs")
+		}
 	case "scenery.source.record":
 		if name == "unknown_fields" {
 			return primitive("string")
@@ -221,6 +225,8 @@ func authoredAttributeType(revision, name string) (map[string]any, string) {
 			return map[string]any{"resource_ref": "std.codec"}, "exact"
 		case "timeout":
 			return primitive("duration")
+		case "auto_bind":
+			return primitive("bool")
 		case "request_limit", "response_limit", "timeouts":
 			return object("scenery.http-effective-policy")
 		default:
@@ -281,6 +287,8 @@ func authoredAttributeType(revision, name string) (map[string]any, string) {
 			return map[string]any{"resource_ref": "std.codec"}, "exact"
 		case "timeout":
 			return primitive("duration")
+		case "auto_bind":
+			return primitive("bool")
 		default:
 			return primitive("string")
 		}
@@ -357,6 +365,8 @@ func authoredAttributeType(revision, name string) (map[string]any, string) {
 			return map[string]any{"resource_ref": "std.codec"}, "exact"
 		case "request_limit", "response_limit", "timeouts":
 			return object("scenery.http-effective-policy")
+		case "auto_bind":
+			return primitive("bool")
 		default:
 			return primitive("string")
 		}

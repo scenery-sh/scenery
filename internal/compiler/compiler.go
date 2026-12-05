@@ -15,7 +15,7 @@ import (
 	"scenery.sh/internal/workspacetx"
 )
 
-var rootSingletons = map[string]bool{"application": true, "workspace": true}
+var rootSingletons = map[string]bool{"application": true, "workspace": true, "module_defaults": true}
 
 var rootResourceKinds = map[string]bool{
 	"go_module": true, "go_toolchain": true, "go_target": true,
@@ -294,6 +294,7 @@ func compileSources(root string, sources []*Source, lockfile *Lockfile) (*Manife
 	allBlocks := blocksFromSources(sources)
 	counts := map[string]int{}
 	var application *Block
+	var moduleDefaults *Block
 	var modules []*Block
 	resources := []Resource{}
 	sourceResources := []Resource{}
@@ -309,6 +310,8 @@ func compileSources(root string, sources []*Source, lockfile *Lockfile) (*Manife
 			switch block.Type {
 			case "application":
 				application = block
+			case "module_defaults":
+				moduleDefaults = block
 			}
 		case block.Type == "module":
 			modules = append(modules, block)
@@ -326,6 +329,12 @@ func compileSources(root string, sources []*Source, lockfile *Lockfile) (*Manife
 	}
 	for singleton := range rootSingletons {
 		if singleton == "workspace" {
+			continue
+		}
+		if singleton == "module_defaults" {
+			if counts[singleton] > 1 {
+				diagnostics = append(diagnostics, Diagnostic{Code: "SCN1101", Severity: "error", Message: fmt.Sprintf("application allows at most one %s block; found %d", singleton, counts[singleton])})
+			}
 			continue
 		}
 		if counts[singleton] != 1 {
@@ -364,11 +373,15 @@ func compileSources(root string, sources []*Source, lockfile *Lockfile) (*Manife
 	rootModuleExports := map[string]map[string]any{}
 	pendingModules := append([]*Block(nil), validModules...)
 	precompiled := precompileRootPackages(root, validModules, lockfile)
+	if moduleDefaults != nil && precompiled == nil {
+		precompiled = precompiledPackages{}
+	}
 	for len(pendingModules) > 0 {
 		progress := false
 		remaining := make([]*Block, 0, len(pendingModules))
 		for _, module := range pendingModules {
-			prepared, unresolved := prepareNestedModuleBlock(module, nil, rootModuleExports)
+			effectiveModule := applyRootModuleDefaults(root, module, moduleDefaults, lockfile, precompiled)
+			prepared, unresolved := prepareNestedModuleBlock(effectiveModule, nil, rootModuleExports)
 			if len(unresolved) > 0 {
 				remaining = append(remaining, module)
 				continue
@@ -422,6 +435,7 @@ func compileSources(root string, sources []*Source, lockfile *Lockfile) (*Manife
 	diagnostics = append(diagnostics, resourceDiagnostics...)
 	applyHTTPEffectiveDefaults(resources)
 	applyAuthoredEffectiveDefaults(resources)
+	applyGoTargetContractPackageDefaults(resources)
 	diagnostics = append(diagnostics, applyHTTPDirectoryGroups(resources)...)
 	resources, resourceDiagnostics = enrichUIImplementationDigests(root, resources)
 	diagnostics = append(diagnostics, resourceDiagnostics...)

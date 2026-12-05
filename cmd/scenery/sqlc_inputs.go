@@ -57,6 +57,11 @@ func readSQLCInputSnapshot(root string, spec *sqlcGeneratorPlan) (*sqlcInputSnap
 			snapshot.selections = append(snapshot.selections, compiler.InputSelection{Path: query, Suffix: ".sql", Required: required})
 		}
 		for _, schema := range block.Schema.Values {
+			if migDir, projected := spec.MigrationSchemas[schema]; projected {
+				snapshot.excluded[schema] = true
+				snapshot.selections = append(snapshot.selections, compiler.InputSelection{Path: migDir, Suffix: ".sql", Required: required})
+				continue
+			}
 			snapshot.selections = append(snapshot.selections, compiler.InputSelection{Path: schema, Suffix: ".sql", Required: required})
 		}
 	}

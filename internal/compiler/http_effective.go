@@ -28,6 +28,7 @@ func applyHTTPEffectiveDefaults(resources []Resource) {
 		if httpSpec == nil {
 			continue
 		}
+		applyHTTPInputAutoBindings(binding, httpSpec, byAddress)
 		applyHTTPPathTailEffective(binding, httpSpec, byAddress)
 		if httpSpec["guarantee"] == nil {
 			httpSpec["guarantee"] = "framework_enforced"

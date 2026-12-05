@@ -113,7 +113,9 @@ func resolveModuleInputValuesWithSourceProvenance(rootResources, packageResource
 			rng := module.AttributeRanges["inputs"]
 			rangeModule := module
 			if sourceModule != nil {
-				rangeModule = sourceModule
+				if _, explicit := sourceProvided[name]; explicit {
+					rangeModule = sourceModule
+				}
 			}
 			if expression, exists := rangeModule.Attributes["inputs"]; exists {
 				if valueRange, rangeExists := expression.ValueRanges["/"+escapeJSONPointer(name)]; rangeExists {
@@ -122,6 +124,10 @@ func resolveModuleInputValuesWithSourceProvenance(rootResources, packageResource
 			}
 			providedBy := moduleInputProviderAddress(callerModule, sourceModule, "")
 			transformations := []string{"module_input_substitution"}
+			if _, explicit := sourceProvided[name]; !explicit && sourceModule != nil {
+				providedBy = "app/module_defaults/input/" + name
+				transformations = append([]string{"module_defaults_inheritance"}, transformations...)
+			}
 			if reference := refString(sourceProvided[name]); reference != "" {
 				providedBy = referenceProviderAddress(reference, callerModule)
 				if strings.HasPrefix(reference, "module.") {
@@ -359,6 +365,88 @@ func cloneStringAnyMap(value map[string]any) map[string]any {
 		result[key] = cloneSemanticValue(item)
 	}
 	return result
+}
+
+// applyRootModuleDefaults overlays matching entries from the optional root
+// `module_defaults { inputs = { ... } }` block onto a root module block.
+// Defaults are applied only for input names declared by the target package and
+// never override an input explicitly authored on the module block.
+func applyRootModuleDefaults(root string, module, moduleDefaults *Block, lockfile *Lockfile, precompiled precompiledPackages) *Block {
+	if module == nil || moduleDefaults == nil || len(module.Labels) != 1 {
+		return module
+	}
+	defaultsExpr, ok := moduleDefaults.Attributes["inputs"]
+	if !ok {
+		return module
+	}
+	defaultsMap, ok := expressionValue(defaultsExpr).(map[string]any)
+	if !ok || len(defaultsMap) == 0 {
+		return module
+	}
+	sourcePath, err := requireLiteralString(module, "source")
+	if err != nil {
+		return module
+	}
+	location, err := resolveModuleLocation(root, root, sourcePath, lockfile)
+	if err != nil {
+		return module
+	}
+	packageSources := precompiled.peekSources(root, location.Directory, module.Labels[0], location.LogicalBase)
+	declarations := packageInputDeclarations(packageSources)
+	if len(declarations) == 0 {
+		return module
+	}
+
+	explicit := map[string]any{}
+	explicitRanges := map[string]Range{}
+	inputsRange := defaultsExpr.Range
+	if expr, exists := module.Attributes["inputs"]; exists {
+		inputsRange = expr.Range
+		if values, ok := expressionValue(expr).(map[string]any); ok {
+			explicit = cloneStringAnyMap(values)
+		}
+		maps.Copy(explicitRanges, expr.ValueRanges)
+	}
+
+	added := false
+	for name, value := range defaultsMap {
+		if _, declared := declarations[name]; !declared {
+			continue
+		}
+		if _, alreadySet := explicit[name]; alreadySet {
+			continue
+		}
+		explicit[name] = cloneSemanticValue(value)
+		if rng, ok := defaultsExpr.ValueRanges["/"+escapeJSONPointer(name)]; ok {
+			explicitRanges["/"+escapeJSONPointer(name)] = rng
+		}
+		added = true
+	}
+	if !added {
+		return module
+	}
+
+	merged := &Block{
+		Type:            module.Type,
+		Labels:          append([]string(nil), module.Labels...),
+		Attributes:      make(map[string]Expression, len(module.Attributes)+1),
+		AttributeRanges: make(map[string]Range, len(module.AttributeRanges)+1),
+		Blocks:          module.Blocks,
+		Range:           module.Range,
+	}
+	maps.Copy(merged.Attributes, module.Attributes)
+	maps.Copy(merged.AttributeRanges, module.AttributeRanges)
+	merged.Attributes["inputs"] = Expression{
+		Kind:        "literal",
+		Value:       explicit,
+		Range:       inputsRange,
+		ValueRanges: explicitRanges,
+		Static:      true,
+	}
+	if _, hasRange := merged.AttributeRanges["inputs"]; !hasRange {
+		merged.AttributeRanges["inputs"] = defaultsExpr.Range
+	}
+	return merged
 }
 
 func stringListSet(value any) map[string]bool {

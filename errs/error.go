@@ -42,10 +42,11 @@ const (
 type Metadata map[string]any
 
 type Error struct {
-	Code    ErrCode  `json:"code"`
-	Message string   `json:"message"`
-	Meta    Metadata `json:"meta,omitempty"`
-	Cause   error    `json:"-"`
+	Code            ErrCode  `json:"code"`
+	Message         string   `json:"message"`
+	Meta            Metadata `json:"meta,omitempty"`
+	Cause           error    `json:"-"`
+	explicitMessage bool
 }
 
 func (e *Error) Error() string {
@@ -86,6 +87,55 @@ func (e *Error) MarshalJSON() ([]byte, error) {
 	return json.Marshal((*alias)(e))
 }
 
+func (e *Error) UnmarshalJSON(data []byte) error {
+	type alias Error
+	var decoded alias
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*e = Error(decoded)
+	e.explicitMessage = false
+	return nil
+}
+
+// SceneryProblem maps standard client/domain ErrCode values onto canonical
+// Scenery problem variants so handlers can return *errs.Error directly and let
+// generated worker adapters match declared `problems = [...]` variants.
+// Internal and unknown codes return ok=false so they remain sanitized internal
+// errors.
+func (e *Error) SceneryProblem() (variant, code, message string, ok bool) {
+	if e == nil {
+		return "", "", "", false
+	}
+	switch e.Code {
+	case InvalidArgument, OutOfRange:
+		variant = "invalid_input"
+	case Unauthenticated:
+		variant = "unauthorized"
+	case PermissionDenied:
+		variant = "forbidden"
+	case NotFound:
+		variant = "not_found"
+	case AlreadyExists, Conflict, Aborted:
+		variant = "conflict"
+	case FailedPrecondition:
+		variant = "failed_precondition"
+	case ResourceExhausted:
+		variant = "rate_limited"
+	case Unavailable:
+		variant = "unavailable"
+	case DeadlineExceeded:
+		variant = "timeout"
+	default:
+		return "", "", "", false
+	}
+	msg := variant
+	if e.explicitMessage && e.Message != "" {
+		msg = e.Message
+	}
+	return variant, variant, msg, true
+}
+
 type Builder struct {
 	err Error
 }
@@ -101,11 +151,13 @@ func (b *Builder) Code(code ErrCode) *Builder {
 
 func (b *Builder) Msg(msg string) *Builder {
 	b.err.Message = msg
+	b.err.explicitMessage = msg != ""
 	return b
 }
 
 func (b *Builder) Msgf(format string, args ...any) *Builder {
 	b.err.Message = fmt.Sprintf(format, args...)
+	b.err.explicitMessage = b.err.Message != ""
 	return b
 }
 
@@ -136,6 +188,7 @@ func Wrap(err error, msg string, metaPairs ...any) error {
 		clone := *pe
 		if msg != "" {
 			clone.Message = msg
+			clone.explicitMessage = true
 		}
 		if len(metaPairs) > 0 {
 			clone.Meta = mergeMeta(clone.Meta, metaPairs...)
@@ -143,9 +196,10 @@ func Wrap(err error, msg string, metaPairs ...any) error {
 		return &clone
 	}
 	wrapped := &Error{
-		Code:    Internal,
-		Message: msg,
-		Cause:   err,
+		Code:            Internal,
+		Message:         msg,
+		Cause:           err,
+		explicitMessage: msg != "",
 	}
 	if wrapped.Message == "" {
 		wrapped.Message = err.Error()

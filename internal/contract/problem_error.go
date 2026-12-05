@@ -120,15 +120,40 @@ func (e *ProblemError) NormalizedProblem() Problem {
 	return problem
 }
 
+type problemErrorSource interface {
+	error
+	SceneryProblem() (variant, code, message string, ok bool)
+}
+
 // AsProblemError extracts a non-nil ProblemError with a non-empty variant from
-// err's error chain.
+// err's error chain. Explicit *ProblemError values take precedence; errors
+// implementing SceneryProblem() (such as *errs.Error with a client/domain code)
+// are converted into a ProblemError whose Variant is still gated against the
+// operation's declared problem variants.
 func AsProblemError(err error) (*ProblemError, bool) {
 	if err == nil {
 		return nil, false
 	}
-	problemErr, ok := errors.AsType[*ProblemError](err)
-	if !ok || problemErr == nil || problemErr.Variant == "" {
-		return nil, false
+	if problemErr, ok := errors.AsType[*ProblemError](err); ok && problemErr != nil && problemErr.Variant != "" {
+		return problemErr, true
 	}
-	return problemErr, true
+	if source, ok := errors.AsType[problemErrorSource](err); ok && source != nil {
+		if variant, code, message, matched := source.SceneryProblem(); matched && variant != "" {
+			if code == "" {
+				code = variant
+			}
+			if message == "" {
+				message = code
+			}
+			return &ProblemError{
+				Variant: variant,
+				Problem: Problem{
+					Code:    code,
+					Message: message,
+				},
+				Cause: err,
+			}, true
+		}
+	}
+	return nil, false
 }

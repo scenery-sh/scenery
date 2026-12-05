@@ -11,7 +11,7 @@ func validateAuthoredBlockSchemas(sources []*Source, packageScope bool) []Diagno
 	for _, source := range sources {
 		for _, block := range source.Blocks {
 			schema, ok := authoredStructuralSchemas[block.Type]
-			allowedStructural := block.Type == "module" || !packageScope && (block.Type == "workspace" || block.Type == "application") || packageScope && (block.Type == "package" || block.Type == "input" || block.Type == "export")
+			allowedStructural := block.Type == "module" || !packageScope && (block.Type == "workspace" || block.Type == "application" || block.Type == "module_defaults") || packageScope && (block.Type == "package" || block.Type == "input" || block.Type == "export")
 			if !ok || !allowedStructural {
 				schema, ok = authoredResourceSourceSchema(block.Type)
 			}

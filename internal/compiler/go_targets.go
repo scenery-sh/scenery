@@ -154,3 +154,126 @@ func semanticVersionExact(value string) bool {
 func goTargetDiagnostic(code, message string, resource Resource) Diagnostic {
 	return Diagnostic{Code: code, Severity: "error", Message: message, Address: resource.Address}
 }
+
+// applyGoTargetContractPackageDefaults populates omitted `packages` on
+// `go_target` resources with `role = "contract"` from every local module owned
+// by the target's `go_module` (by nearest/longest root match) that declares a
+// `go_contract`. Inheritance is evaluated over an immutable snapshot so results
+// are independent of resource declaration order.
+func applyGoTargetContractPackageDefaults(resources []Resource) {
+	byAddress := map[string]Resource{}
+	targets := map[string]Resource{}
+	type goModuleEntry struct {
+		address string
+		root    string
+	}
+	var goModules []goModuleEntry
+	for _, resource := range resources {
+		byAddress[resource.Address] = resource
+		switch resource.Kind {
+		case "scenery.go-target":
+			targets[resource.Name] = resource
+		case "scenery.go-module":
+			goModules = append(goModules, goModuleEntry{
+				address: resource.Address,
+				root:    filepath.ToSlash(filepath.Clean(stringValue(resource.Spec["root"]))),
+			})
+		}
+	}
+	if len(targets) == 0 || len(goModules) == 0 {
+		return
+	}
+	owningGoModule := func(contractRel string) string {
+		bestAddr := ""
+		bestLen := -1
+		for _, mod := range goModules {
+			if mod.root == "" || mod.root == "." {
+				if bestLen < 0 {
+					bestAddr, bestLen = mod.address, 0
+				}
+				continue
+			}
+			if strings.HasPrefix(contractRel, mod.root+"/") && len(mod.root) > bestLen {
+				bestAddr, bestLen = mod.address, len(mod.root)
+			}
+		}
+		return bestAddr
+	}
+
+	derived := map[int][]any{}
+	for index := range resources {
+		resource := resources[index]
+		if resource.Kind != "scenery.go-target" {
+			continue
+		}
+		effective, err := effectiveGoTarget(resource, targets, nil)
+		if err != nil {
+			continue
+		}
+		if stringValue(effective["role"]) != "contract" || effective["packages"] != nil {
+			continue
+		}
+		goModule := byAddress[resolveResourceRef(resource, refString(effective["module"]), "go_module")]
+		if goModule.Kind != "scenery.go-module" {
+			continue
+		}
+		moduleRoot := filepath.ToSlash(filepath.Clean(stringValue(goModule.Spec["root"])))
+		seen := map[string]bool{}
+		var packages []string
+		for _, candidate := range resources {
+			if candidate.Kind != "scenery.module" {
+				continue
+			}
+			metadata, _ := candidate.Spec["package"].(map[string]any)
+			if _, hasGoContract := metadata["go_contract"].(map[string]any); !hasGoContract {
+				continue
+			}
+			sourceRoot := strings.TrimSpace(stringValue(candidate.Spec["workspace_package_root"]))
+			if sourceRoot == "" {
+				rawSource := strings.TrimSpace(stringValue(candidate.Spec["source"]))
+				if !strings.HasPrefix(rawSource, "./") {
+					continue
+				}
+				sourceRoot = filepath.ToSlash(filepath.Clean(rawSource))
+			}
+			sourceRoot = filepath.ToSlash(filepath.Clean(sourceRoot))
+			if sourceRoot == "" || sourceRoot == "." || sourceRoot == ".." || strings.HasPrefix(sourceRoot, "../") {
+				continue
+			}
+			contractRel := sourceRoot + "/scenerycontract"
+			if owningGoModule(contractRel) != goModule.Address {
+				continue
+			}
+			var pattern string
+			if moduleRoot == "" || moduleRoot == "." {
+				pattern = "./" + contractRel
+			} else if trimmed, ok := strings.CutPrefix(contractRel, moduleRoot+"/"); ok {
+				pattern = "./" + trimmed
+			} else {
+				continue
+			}
+			if !seen[pattern] {
+				seen[pattern] = true
+				packages = append(packages, pattern)
+			}
+		}
+		sort.Strings(packages)
+		if len(packages) == 0 {
+			continue
+		}
+		anyPackages := make([]any, len(packages))
+		for i, pkg := range packages {
+			anyPackages[i] = pkg
+		}
+		derived[index] = anyPackages
+	}
+	for index, anyPackages := range derived {
+		resource := &resources[index]
+		resource.Spec["packages"] = anyPackages
+		setFieldProvenance(&resource.Origin, "/spec/packages", anyPackages, FieldProvenance{
+			Kind:            "derived",
+			ProvidedBy:      "scenery.go-target",
+			Transformations: []string{"auto_contract_packages"},
+		})
+	}
+}

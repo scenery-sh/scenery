@@ -408,3 +408,114 @@ func assertSQLCStageClean(t *testing.T, root string) {
 		t.Fatalf("SQLC left staging files: %v", entries)
 	}
 }
+
+func TestSQLCProjectsSchemaFromConfiguredMigrations(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	writeTestAppFile(t, root, "app.scn", "application \"demo\" {}\nworkspace { managed_generated_roots = [\"maps/db/gen\"] }\n")
+	writeTestAppFile(t, root, ".scenery.json", `{"name":"demo","database":{"migrations":[{"service":"maps","directory":"maps/db/migrations"}]}}`)
+	writeTestAppFile(t, root, "sqlc.yaml", `version: "2"
+sql:
+  - engine: postgresql
+    schema: maps/db/schema.sql
+    queries: maps/db/queries.sql
+    gen:
+      go:
+        package: mapsdb
+        out: maps/db/gen
+`)
+	writeTestAppFile(t, root, "maps/db/migrations/0001_init.sql", "CREATE TABLE items (id TEXT PRIMARY KEY DEFAULT E'it\\'s;--') -- comment;")
+	writeTestAppFile(t, root, "maps/db/migrations/0002_index.sql", "CREATE INDEX items_id_idx ON items (id);")
+	writeTestAppFile(t, root, "maps/db/queries.sql", "-- name: ListItems :many\nSELECT id FROM items;\n")
+
+	var stagedSchema string
+	hooks := lifecycleHooks{
+		toolIdentity: func(string) (string, error) { return sqlcDigest([]byte("fake-sqlc")), nil },
+		runExec: func(_ context.Context, req lifecycleExecRequest) error {
+			data, err := os.ReadFile(filepath.Join(req.Dir, "maps", "db", "schema.sql"))
+			if err != nil {
+				return err
+			}
+			stagedSchema = string(data)
+			outDir := filepath.Join(req.Dir, "maps", "db", "gen")
+			if err := os.MkdirAll(outDir, 0o755); err != nil {
+				return err
+			}
+			return os.WriteFile(filepath.Join(outDir, "db.go"), []byte("package mapsdb\n"), 0o644)
+		},
+	}
+
+	if err := runGenerateWithHooks(context.Background(), io.Discard, []string{"sqlc", "--app-root", root}, hooks); err != nil {
+		t.Fatalf("runGenerateWithHooks: %v", err)
+	}
+	if !strings.Contains(stagedSchema, "-- maps/db/migrations/0001_init.sql") ||
+		!strings.Contains(stagedSchema, "CREATE TABLE items (id TEXT PRIMARY KEY DEFAULT E'it\\'s;--') -- comment;\n;") ||
+		!strings.Contains(stagedSchema, "-- maps/db/migrations/0002_index.sql") ||
+		!strings.Contains(stagedSchema, "CREATE INDEX items_id_idx") {
+		t.Fatalf("unexpected projected schema:\n%s", stagedSchema)
+	}
+	if _, err := os.Stat(filepath.Join(root, "maps", "db", "gen", "db.go")); err != nil {
+		t.Fatalf("expected published sqlc output: %v", err)
+	}
+	assertSQLCStageClean(t, root)
+
+	// Re-running when projected schema lives inside the SQLC output root must stay idempotent.
+	genRoot := t.TempDir()
+	writeTestAppFile(t, genRoot, "app.scn", "application \"demo\" {}\nworkspace { managed_generated_roots = [\"maps/db/gen\"] }\n")
+	writeTestAppFile(t, genRoot, ".scenery.json", `{"name":"demo","database":{"migrations":[{"service":"maps","directory":"maps/db/gen/migrations"}]}}`)
+	writeTestAppFile(t, genRoot, "sqlc.yaml", `version: "2"
+sql:
+  - engine: postgresql
+    schema: maps/db/gen/schema.sql
+    queries: maps/db/queries.sql
+    gen:
+      go:
+        package: mapsdb
+        out: maps/db/gen
+`)
+	writeTestAppFile(t, genRoot, "maps/db/gen/migrations/0001_init.sql", "CREATE TABLE items (id TEXT PRIMARY KEY);")
+	writeTestAppFile(t, genRoot, "maps/db/queries.sql", "-- name: ListItems :many\nSELECT id FROM items;\n")
+	genHooks := lifecycleHooks{
+		toolIdentity: func(string) (string, error) { return sqlcDigest([]byte("fake-sqlc")), nil },
+		runExec: func(_ context.Context, req lifecycleExecRequest) error {
+			return os.WriteFile(filepath.Join(req.Dir, "maps", "db", "gen", "db.go"), []byte("package mapsdb\n"), 0o644)
+		},
+	}
+	for run := range 2 {
+		if err := runGenerateWithHooks(context.Background(), io.Discard, []string{"sqlc", "--app-root", genRoot}, genHooks); err != nil {
+			t.Fatalf("output-root projected schema run %d failed: %v", run+1, err)
+		}
+	}
+
+	// Existing authored schema.sql is preserved unless project_migration_schemas is enabled.
+	writeTestAppFile(t, root, "maps/db/schema.sql", "CREATE TABLE authored_only (id TEXT PRIMARY KEY);\n")
+	if err := runGenerateWithHooks(context.Background(), io.Discard, []string{"sqlc", "--app-root", root}, hooks); err != nil {
+		t.Fatalf("authored schema run failed: %v", err)
+	}
+	if !strings.Contains(stagedSchema, "authored_only") {
+		t.Fatalf("expected existing authored schema.sql to be preserved, got:\n%s", stagedSchema)
+	}
+
+	// Enabling project_migration_schemas explicitly projects from migrations even when schema.sql exists.
+	writeTestAppFile(t, root, ".scenery.json", `{"name":"demo","generators":{"sqlc":{"provider":"sqlc","project_migration_schemas":true}},"database":{"migrations":[{"service":"maps","directory":"maps/db/migrations"}]}}`)
+	if err := runGenerateWithHooks(context.Background(), io.Discard, []string{"sqlc", "--app-root", root}, hooks); err != nil {
+		t.Fatalf("explicit project_migration_schemas run failed: %v", err)
+	}
+	if !strings.Contains(stagedSchema, "-- maps/db/migrations/0001_init.sql") || strings.Contains(stagedSchema, "authored_only") {
+		t.Fatalf("expected explicit migration projection, got:\n%s", stagedSchema)
+	}
+
+	// Ambiguous migration directories sharing a parent schema.sql must fail.
+	writeTestAppFile(t, root, "maps/db/other_migrations/0001_other.sql", "CREATE TABLE other (id TEXT);")
+	writeTestAppFile(t, root, ".scenery.json", `{"name":"demo","generators":{"sqlc":{"provider":"sqlc","project_migration_schemas":true}},"database":{"migrations":[{"service":"maps","directory":"maps/db/migrations"},{"service":"other","directory":"maps/db/other_migrations"}]}}`)
+	if err := runGenerateWithHooks(context.Background(), io.Discard, []string{"sqlc", "--app-root", root}, hooks); err == nil || !strings.Contains(err.Error(), "multiple database.migrations directories") {
+		t.Fatalf("expected ambiguous migration projection error, got %v", err)
+	}
+
+	// Non-contiguous migrations must fail cleanly.
+	writeTestAppFile(t, root, ".scenery.json", `{"name":"demo","generators":{"sqlc":{"provider":"sqlc","project_migration_schemas":true}},"database":{"migrations":[{"service":"maps","directory":"maps/db/migrations"}]}}`)
+	writeTestAppFile(t, root, "maps/db/migrations/0004_gap.sql", "ALTER TABLE items ADD COLUMN name TEXT;")
+	if err := runGenerateWithHooks(context.Background(), io.Discard, []string{"sqlc", "--app-root", root}, hooks); err == nil || !strings.Contains(err.Error(), "non-contiguous migration sequence") {
+		t.Fatalf("expected non-contiguous migration error, got %v", err)
+	}
+}

@@ -8,22 +8,15 @@ import (
 	"strings"
 
 	"golang.org/x/mod/modfile"
-	"scenery.sh/internal/scn"
+	"scenery.sh/internal/compiler"
 )
 
 // Validate both the declared mapping and the module the Go tool will actually
 // find. A managed output root does not authorize crossing a nested go.mod.
 func validateGoPackageLocations(result *Result, files []generatedFile) error {
-	var managed []string
-	for _, source := range result.Sources {
-		if source.Relative != scn.AppFilename {
-			continue
-		}
-		for _, block := range source.Blocks {
-			if block.Type == "workspace" {
-				managed = literalStringList(block, "managed_generated_roots")
-			}
-		}
+	managed, err := compiler.ManagedGeneratedRoots(result)
+	if err != nil {
+		return err
 	}
 	for _, file := range files {
 		name := filepath.Base(file.Path)

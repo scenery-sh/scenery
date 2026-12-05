@@ -49,15 +49,16 @@ type generatorRecord struct {
 }
 
 type sqlcGeneratorPlan struct {
-	Record        generatorRecord
-	ConfigPath    string
-	Schemas       []sqlcSchemaPlan
-	Queries       []string
-	ConfigBytes   []byte
-	Config        sqlcConfigFile
-	Contract      *compiler.Result
-	InputRevision string
-	InputSnapshot *sqlcInputSnapshot
+	Record           generatorRecord
+	ConfigPath       string
+	Schemas          []sqlcSchemaPlan
+	MigrationSchemas map[string]string
+	Queries          []string
+	ConfigBytes      []byte
+	Config           sqlcConfigFile
+	Contract         *compiler.Result
+	InputRevision    string
+	InputSnapshot    *sqlcInputSnapshot
 }
 
 type sqlcSchemaPlan struct {
@@ -281,19 +282,33 @@ func buildSQLCGeneratorPlanWithRequirements(appRoot string, cfg appcfg.Config, r
 	if err := validateSQLCCodegenRoots(sqlcCfg); err != nil {
 		return nil, false, err
 	}
+	migrationByProjectedSchema := map[string]string{}
+	ambiguousProjectedSchemas := map[string][]string{}
+	for _, entry := range cfg.Database.Migrations {
+		dir := filepath.ToSlash(filepath.Clean(strings.TrimSpace(entry.Directory)))
+		if !safeSQLCRelative(dir) {
+			continue
+		}
+		projected := filepath.ToSlash(filepath.Clean(filepath.Join(filepath.Dir(dir), "schema.sql")))
+		if !safeSQLCRelative(projected) {
+			continue
+		}
+		if existing, exists := migrationByProjectedSchema[projected]; exists && existing != dir {
+			ambiguousProjectedSchemas[projected] = uniqueSorted(append(ambiguousProjectedSchemas[projected], existing, dir))
+			continue
+		}
+		migrationByProjectedSchema[projected] = dir
+	}
+	migrationSchemas := map[string]string{}
 	var schemaPlans []sqlcSchemaPlan
 	knownSchemas := map[string]bool{}
 	schemaPlanIndex := map[string]int{}
-	for _, schema := range schemaPlans {
-		key := filepath.ToSlash(schema.SQLCSchema)
-		knownSchemas[key] = true
-		schemaPlanIndex[key] = len(schemaPlanIndex)
-	}
 	var inputs []string
 	outputs := sqlcOutputRoots(sqlcCfg)
 	var queries []string
 	inputs = append(inputs, filepath.ToSlash(configRel))
 	inputs = append(inputs, sqlcLocalPluginInputs(sqlcCfg)...)
+	receipt, _ := compiler.ReadSQLCArtifactReceipt(appRoot)
 	for _, block := range sqlcCfg.SQL {
 		engine := normalizeSQLCEngine(block.Engine)
 		for _, query := range block.Queries.Values {
@@ -303,6 +318,16 @@ func buildSQLCGeneratorPlanWithRequirements(appRoot string, cfg appcfg.Config, r
 		}
 		for _, schema := range block.Schema.Values {
 			schema = filepath.ToSlash(schema)
+			if migDir, ok := migrationByProjectedSchema[schema]; ok {
+				schemaOnDisk := pathExists(filepath.Join(appRoot, filepath.FromSlash(schema)))
+				_, ownedBySQLC := receipt.Files[schema]
+				if conf.ProjectMigrationSchemas || !schemaOnDisk || ownedBySQLC {
+					if dirs := ambiguousProjectedSchemas[schema]; len(dirs) > 0 {
+						return nil, false, fmt.Errorf("failed_precondition: multiple database.migrations directories (%s) map to projected schema %s", strings.Join(dirs, ", "), schema)
+					}
+					migrationSchemas[schema] = migDir
+				}
+			}
 			if !knownSchemas[schema] {
 				schemaPlans = append(schemaPlans, sqlcSchemaPlan{SQLCSchema: schema, Engine: engine})
 				knownSchemas[schema] = true
@@ -317,7 +342,11 @@ func buildSQLCGeneratorPlanWithRequirements(appRoot string, cfg appcfg.Config, r
 	}
 	for _, schema := range schemaPlans {
 		if schema.SQLCSchema != "" {
-			inputs = append(inputs, filepath.ToSlash(schema.SQLCSchema))
+			if migDir, ok := migrationSchemas[schema.SQLCSchema]; ok {
+				inputs = append(inputs, migDir)
+			} else {
+				inputs = append(inputs, filepath.ToSlash(schema.SQLCSchema))
+			}
 		}
 	}
 	record := generatorRecord{
@@ -328,12 +357,13 @@ func buildSQLCGeneratorPlanWithRequirements(appRoot string, cfg appcfg.Config, r
 		Tool:    "sqlc",
 	}
 	return &sqlcGeneratorPlan{
-		Record:      record,
-		ConfigPath:  filepath.ToSlash(configRel),
-		Schemas:     schemaPlans,
-		Queries:     uniqueSorted(queries),
-		ConfigBytes: configBytes,
-		Config:      sqlcCfg,
+		Record:           record,
+		ConfigPath:       filepath.ToSlash(configRel),
+		Schemas:          schemaPlans,
+		MigrationSchemas: migrationSchemas,
+		Queries:          uniqueSorted(queries),
+		ConfigBytes:      configBytes,
+		Config:           sqlcCfg,
 	}, true, nil
 }
 

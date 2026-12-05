@@ -94,7 +94,7 @@ var (
 	serviceClientSourceSchema       = sourceSchema("scenery.service.client", 1, []string{"binding"}, []string{"binding"}, nil)
 	serviceLifecycleSourceSchema    = sourceSchema("scenery.service.lifecycle", 0, []string{"start", "stop"}, nil, nil)
 	serviceHTTPDefaultsSourceSchema = sourceSchema("scenery.service.http-defaults", 0,
-		[]string{"gateway", "authentication", "authorization", "pipeline", "codec_profile", "exposure", "timeout"}, nil, nil)
+		[]string{"gateway", "authentication", "authorization", "pipeline", "codec_profile", "exposure", "timeout", "auto_bind"}, nil, nil)
 
 	recordFieldSourceSchema = sourceSchema("scenery.record.field", 1,
 		[]string{"type", "wire_name", "default", "minimum", "maximum", "min_length", "max_length", "pattern", "format", "min_items", "max_items", "unique_items", "sensitive", "immutable", "deprecated", "replacement", "description", "examples"}, []string{"type"}, nil)
@@ -147,14 +147,14 @@ var (
 	httpResponseSourceSchema = sourceSchema("scenery.binding.http.response", 1,
 		[]string{"when", "status"}, []string{"when", "status"}, map[string]authoredChildSchema{"header": repeated(httpResponseHeaderSourceSchema), "cookie": repeated(httpResponseCookieSourceSchema), "body": singleton(httpResponseBodySourceSchema)})
 	httpSourceSchema = sourceSchema("scenery.binding.http", 0,
-		[]string{"method", "path", "codec_profile", "guarantee", "request_limit", "response_limit", "timeouts"}, []string{"method", "path"},
+		[]string{"method", "path", "codec_profile", "guarantee", "request_limit", "response_limit", "timeouts", "auto_bind"}, []string{"method", "path"},
 		map[string]authoredChildSchema{
 			"path_parameter": repeated(httpPathParameterSourceSchema), "path_tail": repeated(httpPathTailSourceSchema), "query_parameter": repeated(httpQueryParameterSourceSchema),
 			"header": repeated(httpHeaderSourceSchema), "cookie": repeated(httpCookieSourceSchema),
 			"context": repeated(httpContextSourceSchema), "body": singleton(httpBodySourceSchema), "response": repeated(httpResponseSourceSchema),
 		})
 	operationHTTPSourceSchema = sourceSchema("scenery.operation.http", 0,
-		[]string{"name", "method", "path", "gateway", "authentication", "authorization", "pipeline", "exposure", "delivery", "execution", "timeout", "codec_profile", "guarantee", "request_limit", "response_limit", "timeouts"},
+		[]string{"name", "method", "path", "gateway", "authentication", "authorization", "pipeline", "exposure", "delivery", "execution", "timeout", "codec_profile", "guarantee", "request_limit", "response_limit", "timeouts", "auto_bind"},
 		[]string{"method", "path"},
 		map[string]authoredChildSchema{
 			"path_parameter": repeated(httpPathParameterSourceSchema), "path_tail": repeated(httpPathTailSourceSchema), "query_parameter": repeated(httpQueryParameterSourceSchema),
@@ -271,8 +271,9 @@ var authoredResourceChildren = map[string]map[string]authoredChildSchema{
 var authoredStructuralSchemas = map[string]*authoredBlockSchema{
 	"workspace": sourceSchema("scenery.source.workspace", 0, []string{"managed_generated_roots"}, nil,
 		map[string]authoredChildSchema{"implementation_root": repeated(implementationRootSourceSchema), "revision_input": repeated(revisionInputSourceSchema)}),
-	"application": sourceSchema("scenery.source.application", 1, nil, nil, map[string]authoredChildSchema{"go_contract": singleton(goContractSourceSchema)}),
-	"module":      sourceSchema("scenery.source.module", 1, []string{"source", "inputs"}, []string{"source"}, nil),
+	"module_defaults": sourceSchema("scenery.source.module_defaults", 0, []string{"inputs"}, nil, nil),
+	"application":     sourceSchema("scenery.source.application", 1, nil, nil, map[string]authoredChildSchema{"go_contract": singleton(goContractSourceSchema)}),
+	"module":          sourceSchema("scenery.source.module", 1, []string{"source", "inputs"}, []string{"source"}, nil),
 	"package": sourceSchema("scenery.source.package", 1, nil, nil, map[string]authoredChildSchema{
 		"go_contract":     singleton(goContractSourceSchema),
 		"js_contract":     singleton(sourceSchema("scenery.source.package.js_contract", 0, []string{"entry"}, []string{"entry"}, nil)),
@@ -295,6 +296,9 @@ func buildAuthoredResourceSchemas() map[string]*authoredBlockSchema {
 		// canonical resource validation still requires the full effective shape.
 		if kind == "scenery.binding" {
 			required = []string{"operation"}
+		}
+		if kind == "scenery.go-target" {
+			required = []string{"role", "toolchain", "module"}
 		}
 		schemas[blockType] = sourceSchema(
 			"scenery.source."+blockType,
