@@ -34,6 +34,9 @@ jobs:
       - name: Install Go linter for repository verification
         run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.13.2
 
+      - name: Install repository Rust toolchain before readiness probes
+        run: rustup toolchain install --profile minimal --no-self-update
+
       - name: Record CI identity
         env:
           CI_CONTEXT: |
