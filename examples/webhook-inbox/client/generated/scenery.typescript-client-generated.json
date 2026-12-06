@@ -1,7 +1,7 @@
 {
   "compatibility_catalog": "scenery.compatibility-core",
-  "content_digest": "sha256:84f777a54d68078b2e68951316f50a492acc87fbb5feda68c6d1fbc4d7c6d87b",
-  "contract_revision": "sha256:96780f7bbe137ec8bcb5d7081d0cf021e7887f253d29e49e01f73f0c9276a8e8",
+  "content_digest": "sha256:686ab38a13ffce4a4f5d09683ba37123a428b68cd7cc2aa396c26fbaf9551c03",
+  "contract_revision": "sha256:be498eb02907f168021a3fb559b1813494f9019ee11f37b9e5f03418ec3f16d7",
   "covered_bindings": [
     "inbox/binding/receive_http",
     "inbox/binding/status_http"
@@ -24,28 +24,27 @@
     "index.ts",
     "metadata.ts",
     "runtime.ts",
+    "services/inbox.ts",
     "types.ts"
   ],
   "generator": "scenery.generate.typescript",
   "http_surface_revisions": {
-    "app/http_gateway/public_api": "sha256:169fdce82f68b56459cb7a966ad7c4bbeab83200313ae9a4d79de4e17e9c3850"
+    "app/http_gateway/public_api": "sha256:83d58a9db4d6bb2f330fbc02905ba7cdb12984d0fe643fa8ca0c5f77830110ba"
   },
   "javascript_target": null,
   "kind": "scenery.typescript-client-generated",
   "openapi_revisions": {
-    "app/http_gateway/public_api": "sha256:2ee86f2102c644bbc01642f079caf61e1a1c01583fbcb54ab141f487da14ec0b"
+    "app/http_gateway/public_api": "sha256:4efb9ead680f2d11f706eb5bed02d9d63d22de4598eb4c9975b18483ed3950f8"
   },
   "package": "@example/webhook-client",
   "producer": {
-    "version": "v0.3.7-0.20261205022801-fd2175f04048+dirty",
-    "commit": "fd2175f04048ae700a9f1867e104f13ad8e93f21",
-    "built_at": "2026-12-05T02:28:01Z",
+    "version": "dev",
     "toolchain": {
       "go_version": "go1.27.0"
     }
   },
   "schema_revision": "sha256:02994dd4a50ed41bdbeab0ba09020de6d9b8366353b2d44bd7022981ca17e801",
-  "spec_revision": "sha256:5726929b26c06a5aa408e68820da6e881416aed21eed2284c8247c599587282c",
+  "spec_revision": "sha256:85ca24bfa3283c15c628c43c9f1f32645d74b4640f7dfb73ca387aeb7893592c",
   "target": "app/typescript_client/public_api",
   "typescript_client_revision": "sha256:0ebc4a64a1bedbaeecc7c30854a593b7f34d1e0ad6a00b3bf62e5a22f132b90d",
   "typescript_version": null,

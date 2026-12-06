@@ -192,6 +192,7 @@ func buildHarnessDriftSourceReport(ctx context.Context, repoRoot string,
 	report.Diagnostics = appendDotenvReintroductionDiagnostics(repoRoot, report.Diagnostics)
 	report.Artifacts, report.Diagnostics = artifacts(ctx, repoRoot, report.Diagnostics)
 	report.Embeds, report.Diagnostics = buildHarnessEmbedReport(repoRoot, report.Diagnostics)
+	report.Diagnostics = appendCommittedTypeScriptClientDiagnostics(repoRoot, report.Diagnostics)
 	return report
 }
 
@@ -449,6 +450,9 @@ func forbiddenTrackedArtifact(path string) bool {
 		return true
 	}
 	if strings.Contains(path, "/oracle/") || strings.HasPrefix(path, "oracle/") {
+		return true
+	}
+	if strings.Contains(path, "/node_modules/") || strings.HasPrefix(path, "node_modules/") {
 		return true
 	}
 	base := filepath.Base(path)

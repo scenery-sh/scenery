@@ -111,7 +111,7 @@ func classifyHarnessChangedFile(path string) string {
 		return "ui"
 	case strings.HasPrefix(path, "docs/schemas/"):
 		return "schema"
-	case strings.HasPrefix(path, "docs/") || path == "SKILL.md" || path == "README.md" || path == "ARCHITECTURE.md" || path == "CONTRIBUTING.md" || path == "SECURITY.md":
+	case strings.HasPrefix(path, "docs/") || path == "README.md" || path == "SECURITY.md":
 		return "docs"
 	case strings.HasPrefix(path, "testdata/"):
 		return "fixture"
@@ -142,59 +142,46 @@ func harnessPublicRuntimePath(path string) bool {
 
 func addHarnessChangedAreaKnowledge(path, category string, docs, risks, commands map[string]bool) {
 	if harnessConnectionPath(path) {
-		docs["ARCHITECTURE.md"] = true
 		risks["connection-lifecycle"] = true
 		commands["go run ./scripts/verify --probe auth --summary --write"] = true
 	}
 	if harnessDevEventReadPath(path) {
-		docs["ARCHITECTURE.md"] = true
 		risks["victoria-dev-event-read-path"] = true
 		commands["scenery logs --limit 500 -o jsonl"] = true
 	}
 	switch category {
 	case "cli":
-		docs["ARCHITECTURE.md"] = true
 		risks["cli-contract"] = true
 		if strings.Contains(path, "harness") {
 			risks["harness-contract"] = true
 		}
 	case "schema":
-		docs["ARCHITECTURE.md"] = true
 		risks["json-schema-contract"] = true
 	case "ui":
 		risks["generated-ui-catalog"] = true
-		docs["ARCHITECTURE.md"] = true
 		commands[ValidationCatalogTypecheckCommand] = true
 		commands["go test ./internal/generate"] = true
 	case "fixture":
-		docs["docs/spec/SPEC.md"] = true
 		risks["fixture-contract"] = true
 	case "dependency":
 		docs["AGENTS.md"] = true
 		risks["dependency-graph"] = true
 	case "runtime":
-		docs["ARCHITECTURE.md"] = true
 		risks["runtime-contract"] = true
 	case "rust-kernel":
-		docs["ARCHITECTURE.md"] = true
-		docs["docs/spec/WORKER-ABI.md"] = true
 		risks["rust-kernel-contract"] = true
 		commands["cargo test --locked --manifest-path sdk/rust/scenery-kernel/Cargo.toml"] = true
 	case "rust-sdk":
-		docs["docs/spec/WORKER-ABI.md"] = true
 		risks["rust-sdk-contract"] = true
 		commands["cargo test --locked --manifest-path sdk/rust/scenery-sdk/Cargo.toml"] = true
 	case "js-sdk":
-		docs["docs/spec/WORKER-ABI.md"] = true
 		risks["js-sdk-contract"] = true
 		commands["go run ./scripts/verify --probe polyglot-tests --summary --write"] = true
 	case "python-sdk":
-		docs["docs/spec/WORKER-ABI.md"] = true
 		risks["python-sdk-contract"] = true
 		commands["python3 -B sdk/python/tests/test_worker_wire.py"] = true
 	case "internal":
 		if harnessOptionalUIPath(path) {
-			docs["ARCHITECTURE.md"] = true
 			risks["optional-ui-projection"] = true
 			commands["go test ./internal/generate ./internal/uigen"] = true
 		}

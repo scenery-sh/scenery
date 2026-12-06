@@ -38,10 +38,12 @@ func TestRunHarnessArchitectureStepValidAndInvalidFixtures(t *testing.T) {
 		writeTestAppFile(t, root, "go.mod", "module scenery.sh\n\ngo 1.26.3\n\nrequire github.com/example/newdep v1.0.0\n")
 		writeTestAppFile(t, root, "internal/bad/bad.go", "package bad\n\nimport _ \"github.com/spf13/cobra\"\n")
 		writeTestAppFile(t, root, "internal/app/bad.go", "package app\n\nimport _ \"scenery.sh/internal/postgresdb\"\n")
+		writeTestAppFile(t, root, "internal/appconfig/bad.go", "package appconfig\n\nimport _ \"github.com/jackc/pgx/v5\"\n")
 		writeTestAppFile(t, root, "internal/model/bad.go", "package model\n\nimport _ \"golang.org/x/tools/go/packages\"\n")
 		writeTestAppFile(t, root, "internal/scn/bad.go", "package scn\n\nimport _ \"scenery.sh/internal/compiler\"\n")
 		writeTestAppFile(t, root, "internal/graph/bad.go", "package graph\n\nimport _ \"scenery.sh/internal/compiler\"\n")
-		writeTestAppFile(t, root, "internal/compiler/bad.go", "package compiler\n\nimport _ \"scenery.sh/internal/evolution\"\n")
+		writeTestAppFile(t, root, "internal/compiler/bad.go", "package compiler\n\nimport (\n\t_ \"scenery.sh/internal/evolution\"\n\t_ \"github.com/jackc/pgx/v5\"\n)\n")
+		writeTestAppFile(t, root, "auth/bad.go", "package auth\n\nimport _ \"scenery.sh/internal/compiler\"\n")
 		writeTestAppFile(t, root, "runtime/bad.go", "package runtime\n\nimport _ \"scenery.sh/internal/devdash\"\n")
 		writeTestAppFile(t, root, "ui/components/BadControl.tsx", "export function BadControl() { return <button>Bad</button>; }\n")
 		writeTestAppFile(t, root, "testdata/apps/stale/go.mod", "module example.com/stale\n\ngo 1.26.3\n\nrequire scenery.sh v0.0.0\n\nrequire github.com/example/newdep v0.9.0 // indirect\n\nreplace scenery.sh => ../../..\n")
@@ -55,10 +57,12 @@ func TestRunHarnessArchitectureStepValidAndInvalidFixtures(t *testing.T) {
 			"direct Go dependency is not in the architecture allowlist",
 			"forbidden import github.com/spf13/cobra",
 			"internal/app imports the PostgreSQL driver layer",
+			"internal/app and internal/appconfig stay free of PostgreSQL drivers",
 			"internal/model imports the parser package loader",
 			"internal/scn stays foundational",
 			"internal/graph stays below compiler and workflows",
-			"internal/compiler stays below workflows",
+			"internal/compiler stays pure and below workflows",
+			"application SDK packages stay free of the runtime, compiler, and CLI",
 			"UI catalog component contains raw interactive HTML",
 			"fixture module is older than the root go.mod",
 		} {

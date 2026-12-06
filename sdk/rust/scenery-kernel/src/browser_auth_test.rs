@@ -401,6 +401,156 @@ async fn development_email_session_and_oauth_connection_routes() -> Result<()> {
     ).await?.get(0);
     assert!(cleared);
 
+    // Email signup -> verification confirm -> authority-scoped refresh cookie
+    // lifecycle -> logout (replaces the former manual verify skill recipe).
+    let expected_cookie_name = {
+        let authority = base.strip_prefix("http://").unwrap();
+        let suffix: String = authority
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() {
+                    ch.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        format!("app_refresh_{suffix}")
+    };
+    let signup_resp = http
+        .post(format!("{base}/auth/signup/email"))
+        .json(&json!({
+            "email": "cookie-lifecycle@example.test",
+            "password": "valid-password-1234",
+            "display_name": "Cookie Tester"
+        }))
+        .send()
+        .await?
+        .error_for_status()?;
+    let signup_body: Value = signup_resp.json().await?;
+    let verify_token = signup_body["dev_verification_token"]
+        .as_str()
+        .expect("development signup returns dev_verification_token");
+
+    let confirm_resp = http
+        .post(format!("{base}/auth/email-verification/confirm"))
+        .json(&json!({"token": verify_token}))
+        .send()
+        .await?
+        .error_for_status()?;
+    let confirm_set_cookies: Vec<&str> = confirm_resp
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .collect();
+    assert_eq!(confirm_set_cookies.len(), 1, "confirm must issue one refresh cookie");
+    let confirm_cookie_pair = confirm_set_cookies[0].split(';').next().unwrap().to_owned();
+    assert!(
+        confirm_cookie_pair.starts_with(&format!("{expected_cookie_name}=")),
+        "expected {expected_cookie_name}=..., got {confirm_cookie_pair}"
+    );
+    assert!(!confirm_set_cookies[0].to_ascii_lowercase().contains("scenery"));
+    let confirm_raw_token = confirm_cookie_pair
+        .strip_prefix(&format!("{expected_cookie_name}="))
+        .unwrap()
+        .to_owned();
+
+    // Missing, empty, and canonical app_refresh (ignored locally) -> "refresh session is missing".
+    for cookie_header in [
+        None,
+        Some(format!("{expected_cookie_name}=")),
+        Some(format!("app_refresh={confirm_raw_token}")),
+    ] {
+        let mut req = http.post(format!("{base}/auth/refresh")).header("origin", &base);
+        if let Some(header) = cookie_header.as_deref() {
+            req = req.header("cookie", header);
+        }
+        let resp = req.send().await?;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "cookie={cookie_header:?}");
+        let body = resp.text().await?;
+        assert!(
+            body.contains("refresh session is missing"),
+            "cookie={cookie_header:?} body={body}"
+        );
+        assert!(!body.to_ascii_lowercase().contains("scenery"));
+    }
+
+    // Malformed and unknown session tokens -> "refresh session is invalid".
+    for bad_token in [
+        "not-a-valid-token",
+        "00000000-0000-0000-0000-000000000099.wrongsecret",
+    ] {
+        let resp = http
+            .post(format!("{base}/auth/refresh"))
+            .header("origin", &base)
+            .header("cookie", format!("{expected_cookie_name}={bad_token}"))
+            .send()
+            .await?;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "bad_token={bad_token}");
+        let body = resp.text().await?;
+        assert!(
+            body.contains("refresh session is invalid"),
+            "bad_token={bad_token} body={body}"
+        );
+        assert!(!body.to_ascii_lowercase().contains("scenery"));
+    }
+
+    // Valid refresh rotates and emits only the authority-scoped cookie.
+    let refresh_resp = http
+        .post(format!("{base}/auth/refresh"))
+        .header("origin", &base)
+        .header("cookie", &confirm_cookie_pair)
+        .send()
+        .await?
+        .error_for_status()?;
+    let refresh_set_cookies: Vec<&str> = refresh_resp
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .collect();
+    assert_eq!(refresh_set_cookies.len(), 1);
+    let rotated_cookie_pair = refresh_set_cookies[0].split(';').next().unwrap().to_owned();
+    assert!(
+        rotated_cookie_pair.starts_with(&format!("{expected_cookie_name}=")),
+        "expected {expected_cookie_name}=..., got {rotated_cookie_pair}"
+    );
+    assert_ne!(rotated_cookie_pair, confirm_cookie_pair, "refresh must rotate token");
+
+    // Logout returns {"ok":true} and clears both the authority-scoped refresh
+    // cookie and the media-access cookie with brand-neutral Set-Cookie headers.
+    let logout_resp = http
+        .post(format!("{base}/auth/logout"))
+        .header("origin", &base)
+        .header("cookie", &rotated_cookie_pair)
+        .send()
+        .await?
+        .error_for_status()?;
+    let logout_set_cookies: Vec<String> = logout_resp
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .map(|v| v.to_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(logout_set_cookies.len(), 2, "logout clears refresh + media_access cookies");
+    let refresh_clears: Vec<&String> = logout_set_cookies
+        .iter()
+        .filter(|v| v.starts_with(&format!("{expected_cookie_name}=;")) && v.contains("Max-Age=0"))
+        .collect();
+    assert_eq!(refresh_clears.len(), 1, "logout must clear {expected_cookie_name} once: {logout_set_cookies:?}");
+    assert!(
+        logout_set_cookies
+            .iter()
+            .any(|v| v.starts_with("app_media_access=;") && v.contains("Max-Age=0")),
+        "logout must clear app_media_access: {logout_set_cookies:?}"
+    );
+    for header in &logout_set_cookies {
+        assert!(!header.to_ascii_lowercase().contains("scenery"));
+    }
+    let logout_body: Value = logout_resp.json().await?;
+    assert_eq!(logout_body, json!({"ok": true}));
+
     app_server.abort();
     mock.abort();
     Ok(())
@@ -516,6 +666,54 @@ async fn public_dev_bootstrap_returns_not_found_when_disabled() -> Result<()> {
         .send()
         .await?;
     assert_eq!(private.status(), StatusCode::FORBIDDEN);
+    Ok(())
+}
+
+/// Local development hosts scope refresh cookies to their listen authority
+/// (`app_refresh_<authority>`) and ignore canonical `app_refresh`, whereas
+/// production hosts use `app_refresh`, with brand-neutral Set-Cookie headers.
+#[test]
+fn refresh_cookie_scoping_separates_local_authority_from_production() -> Result<()> {
+    let base = "http://127.0.0.1:4624";
+    let (dev_host, _) = auth_host(base, "http://127.0.0.1:1")?;
+    let uri: hyper::Uri = "/auth/refresh".parse()?;
+
+    let mut canonical_only = hyper::HeaderMap::new();
+    canonical_only.insert("host", "127.0.0.1:4624".parse()?);
+    canonical_only.insert("cookie", "app_refresh=canonical-token".parse()?);
+    let dev_browser = crate::browser_auth::Browser::new(&dev_host, &canonical_only, &uri, "");
+    assert_eq!(
+        dev_browser.refresh_token(),
+        "",
+        "local development host must ignore canonical app_refresh"
+    );
+
+    let mut scoped_headers = hyper::HeaderMap::new();
+    scoped_headers.insert("host", "127.0.0.1:4624".parse()?);
+    scoped_headers.insert(
+        "cookie",
+        "app_refresh=ignored; app_refresh_127_0_0_1_4624=local-token".parse()?,
+    );
+    let dev_browser = crate::browser_auth::Browser::new(&dev_host, &scoped_headers, &uri, "");
+    assert_eq!(dev_browser.refresh_token(), "local-token");
+
+    let mut reply = empty(StatusCode::OK);
+    dev_browser.set_cookie(&mut reply, "local-token", 3600);
+    let set_cookie = reply.headers()["set-cookie"].to_str()?;
+    assert!(set_cookie.starts_with("app_refresh_127_0_0_1_4624=local-token;"));
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(!set_cookie.to_ascii_lowercase().contains("scenery"));
+
+    let mut prod_host = Arc::try_unwrap(dev_host).ok().expect("unshared host");
+    prod_host.development = false;
+    let prod_browser = crate::browser_auth::Browser::new(&prod_host, &canonical_only, &uri, "");
+    assert_eq!(prod_browser.refresh_token(), "canonical-token");
+    let mut prod_reply = empty(StatusCode::OK);
+    prod_browser.set_cookie(&mut prod_reply, "", 0);
+    let cleared = prod_reply.headers()["set-cookie"].to_str()?;
+    assert!(cleared.starts_with("app_refresh=;"));
+    assert!(cleared.contains("Max-Age=0"));
+    assert!(!cleared.to_ascii_lowercase().contains("scenery"));
     Ok(())
 }
 

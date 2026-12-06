@@ -669,10 +669,6 @@ func buildHarnessSelfKnowledge(repoRoot string) harnessKnowledge {
 	entrypoints := []string{
 		"README.md",
 		"AGENTS.md",
-		"ARCHITECTURE.md",
-		"SKILL.md",
-		"CONTRIBUTING.md",
-		"docs/spec/SPEC.md",
 		"docs/environment.registry.json",
 	}
 	schemas := []string{

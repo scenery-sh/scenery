@@ -14,8 +14,6 @@
   <a href="#built-for-ai-agents"><b>AI agents</b></a>
   &nbsp;·&nbsp;
   <a href="#built-for-software-factories"><b>Software factories</b></a>
-  &nbsp;·&nbsp;
-  <a href="docs/spec/SPEC.md"><b>Spec</b></a>
 </p>
 
 <p align="center">
@@ -65,8 +63,8 @@ runtime. It is an **application host** with a strict capability boundary:
   boundary. Workers authenticate over private Unix domain sockets with
   per-instance bearer tokens and opaque `X-Worker-Scope` headers; they cannot
   forge principals, tenants, or generations and reach other services, storage,
-  events, and OAuth tokens only through scoped `/host/v1/*` capabilities (see
-  [Worker ABI v1](docs/spec/WORKER-ABI.md)).
+  events, and OAuth tokens only through scoped `/host/v1/*` capabilities
+  (`internal/workerabi`, `sdk/rust/scenery-wire`).
 - **Long-lived native workers, not cold-start functions** — Each service runs
   as a warm OS process—Go, JS/TS, and Python workers open native PostgreSQL
   pools (`pgx`, etc.; Rust SQL supply is planned)—supports
@@ -221,7 +219,7 @@ docker run -p 4000:4000 \
 Configuration snapshots reference injected secrets as `{"$env": "STRIPE_KEY"}`;
 object stores support local disks or S3, R2, MinIO, and GCS buckets (SigV4);
 and replicas sharing `DATABASE_URL` claim schedule slots in PostgreSQL so each
-slot runs once. See [the production host contract](docs/spec/SPEC.md#8-production-host).
+slot runs once.
 
 ## Built for AI agents
 
@@ -243,11 +241,7 @@ scenery validate changed --base main -o json
 scenery harness -o json --write
 ```
 
-Install the agent skill ([SKILL.md](SKILL.md)):
-
-```sh
-npx skills add https://github.com/scenery-sh/scenery
-```
+Discover exact command grammar with `scenery help <command> -o json`.
 
 ## Built for software factories
 
@@ -282,10 +276,7 @@ scenery doctor
 
 Explore [examples/shortlink/README.md](examples/shortlink/README.md),
 [examples/webhook-inbox/README.md](examples/webhook-inbox/README.md), and
-[testdata/apps/polyglot](testdata/apps/polyglot), or read
-[docs/spec/SPEC.md](docs/spec/SPEC.md),
-[docs/spec/WORKER-ABI.md](docs/spec/WORKER-ABI.md),
-[ARCHITECTURE.md](ARCHITECTURE.md), and [CONTRIBUTING.md](CONTRIBUTING.md).
+[testdata/apps/polyglot](testdata/apps/polyglot).
 
 Report vulnerabilities privately via [SECURITY.md](SECURITY.md).
 Licensed under [Apache 2.0](LICENSE).

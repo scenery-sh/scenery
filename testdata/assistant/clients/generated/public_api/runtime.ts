@@ -1550,7 +1550,14 @@ export async function invoke(
       emit("response", { status: response.status });
       return response;
     } catch (cause) {
-      emit("attempt_error", { errorCode: options.signal?.aborted ? "cancelled" : "network" });
+      const errorCode = options.signal?.aborted
+        ? "cancelled"
+        : isTransportFetchError(cause)
+          ? "network"
+          : cause instanceof ClientError
+            ? cause.code
+            : "unknown";
+      emit("attempt_error", { errorCode });
       throw cause;
     }
   };
@@ -1611,7 +1618,9 @@ async function invokeRequest(
     response = await sendRequest(authorization);
   } catch (cause) {
 
-    throw new ClientError(options.signal?.aborted ? "cancelled" : "network", binding.address, "request failed", cause);
+    if (options.signal?.aborted) throw new ClientError("cancelled", binding.address, "request failed", cause);
+    if (!isTransportFetchError(cause)) throw cause;
+    throw new ClientError("network", binding.address, "request failed", cause);
   }
   const canReplay401 = response.status === 401
     && typeof transport.authentication?.authorization === "function"
@@ -1631,7 +1640,9 @@ async function invokeRequest(
         response = await sendRequest(refreshed);
       } catch (cause) {
 
-        throw new ClientError(options.signal?.aborted ? "cancelled" : "network", binding.address, "request failed", cause);
+        if (options.signal?.aborted) throw new ClientError("cancelled", binding.address, "request failed", cause);
+        if (!isTransportFetchError(cause)) throw cause;
+        throw new ClientError("network", binding.address, "request failed", cause);
       }
     }
   }
@@ -1699,8 +1710,17 @@ function encodeBindingBody(binding: BindingCall, input: unknown, headers: Header
   if (body === undefined) return undefined;
   const value = bindingRequestValue(body, input);
 
-  if (body.contentType !== undefined) headers.set("content-type", body.contentType);
+  if (body.contentType !== undefined && !headers.has("content-type")) headers.set("content-type", body.contentType);
   return encodeRequestBody(value, body.codec, body.value, registry);
+}
+
+// Fetch network/connection failures reject with TypeError (or plain Error in
+// test stubs). Custom Error subclasses thrown by app-provided fetch wrappers
+// (such as session-change fences or AbortError) propagate unwrapped.
+function isTransportFetchError(cause: unknown): boolean {
+  if (cause instanceof TypeError) return true;
+  if (cause instanceof Error && cause.constructor === Error) return true;
+  return !(cause instanceof Error);
 }
 
 function bindingRequestValue(body: BindingRequestBody, input: unknown): unknown {

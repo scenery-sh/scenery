@@ -25,6 +25,9 @@ const (
 var FixtureRegenerationCommands = []string{
 	"go run ./cmd/scenery generate --target typescript_client.public_api --app-root internal/compiler/testdata/native -o json",
 	"go run ./cmd/scenery generate --target typescript_client.public_api --app-root internal/compiler/testdata/house -o json",
+	"go run ./cmd/scenery generate --target typescript_client.public_api --app-root examples/webhook-inbox -o json",
+	"go run ./cmd/scenery generate --target typescript_client.public_api --app-root testdata/apps/worktree-postgres -o json",
+	"go run ./cmd/scenery generate --target typescript_client.public_api --app-root testdata/assistant -o json",
 }
 
 // addHarnessChangedAreaValidation turns path and contract matches into the
@@ -79,7 +82,6 @@ func addHarnessChangedAreaValidation(report *harnessreport.ChangedAreaReport, co
 	if classes[ValidationCLIJSONContract] {
 		commands["go test ./cmd/scenery"] = true
 		commands[ValidationQuickCommand] = true
-		docs["ARCHITECTURE.md"] = true
 	}
 	if classes[ValidationCompilerGenerator] {
 		for _, command := range FixtureRegenerationCommands {

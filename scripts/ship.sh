@@ -20,6 +20,10 @@ for p in "$@"; do
       echo "Refusing blanket path '$p'; pass explicit paths." >&2
       exit 2
       ;;
+    .scenery|.scenery/*|*/.scenery/*|node_modules|node_modules/*|*/node_modules/*|coverage|coverage/*|*/coverage/*|.DS_Store|*/.DS_Store|.env|.env.*|*/.env|*/.env.*)
+      echo "Refusing forbidden artifact path '$p'." >&2
+      exit 2
+      ;;
   esac
 done
 

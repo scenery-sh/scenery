@@ -135,9 +135,7 @@
       "preferred_surface": "scenery config set sql.database_url --env <env>",
       "replacement": "",
       "sunset": "",
-      "docs": [
-        "docs/spec/SPEC.md"
-      ]
+      "docs": []
     },
     {
       "name": "HOME",
@@ -215,9 +213,7 @@
       "preferred_surface": ".scenery.json, explicit CLI flags, or scenery.toolchain.json for stable non-secret configuration",
       "replacement": "",
       "sunset": "",
-      "docs": [
-        "docs/spec/SPEC.md"
-      ]
+      "docs": []
     },
     {
       "name": "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
@@ -237,9 +233,7 @@
       "preferred_surface": ".scenery.json, explicit CLI flags, or scenery.toolchain.json for stable non-secret configuration",
       "replacement": "",
       "sunset": "",
-      "docs": [
-        "docs/spec/SPEC.md"
-      ]
+      "docs": []
     },
     {
       "name": "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
@@ -259,9 +253,7 @@
       "preferred_surface": ".scenery.json, explicit CLI flags, or scenery.toolchain.json for stable non-secret configuration",
       "replacement": "",
       "sunset": "",
-      "docs": [
-        "docs/spec/SPEC.md"
-      ]
+      "docs": []
     },
     {
       "name": "PATH",
@@ -420,9 +412,7 @@
       "preferred_surface": "scenery supervisor or production launcher handoff; do not set manually",
       "replacement": "",
       "sunset": "",
-      "docs": [
-        "docs/spec/WORKER-ABI.md"
-      ]
+      "docs": []
     },
     {
       "name": "SCENERY_ASSISTANT_TOKEN_KEY",
@@ -442,9 +432,7 @@
       "preferred_surface": "process environment or runtime secret injection (never commit secret files)",
       "replacement": "",
       "sunset": "",
-      "docs": [
-        "docs/spec/WORKER-ABI.md"
-      ]
+      "docs": []
     },
     {
       "name": "SCENERY_ASSISTANT_TOKEN_KEY_FILE",
@@ -464,9 +452,7 @@
       "preferred_surface": "process environment or runtime secret injection pointing to a private mode-0600 file",
       "replacement": "",
       "sunset": "",
-      "docs": [
-        "docs/spec/WORKER-ABI.md"
-      ]
+      "docs": []
     },
     {
       "name": "SCENERY_CAPABILITY_REVISION",
@@ -706,9 +692,7 @@
       "preferred_surface": ".scenery.json, explicit CLI flags, or scenery.toolchain.json for stable non-secret configuration",
       "replacement": "",
       "sunset": "",
-      "docs": [
-        "docs/spec/SPEC.md"
-      ]
+      "docs": []
     },
     {
       "name": "SCENERY_DEV_CACHE_DIR",
@@ -1007,9 +991,7 @@
       "preferred_surface": ".scenery.json, explicit CLI flags, or scenery.toolchain.json for stable non-secret configuration",
       "replacement": "",
       "sunset": "",
-      "docs": [
-        "docs/spec/SPEC.md"
-      ]
+      "docs": []
     },
     {
       "name": "SCENERY_LISTEN_NETWORK",
@@ -1029,9 +1011,7 @@
       "preferred_surface": ".scenery.json, explicit CLI flags, or scenery.toolchain.json for stable non-secret configuration",
       "replacement": "",
       "sunset": "",
-      "docs": [
-        "docs/spec/SPEC.md"
-      ]
+      "docs": []
     },
     {
       "name": "SCENERY_LOG_FORMAT",
@@ -1331,9 +1311,7 @@
       "preferred_surface": ".scenery.json storage declarations plus scenery.sh/storage",
       "replacement": "",
       "sunset": "",
-      "docs": [
-        "docs/spec/SPEC.md"
-      ]
+      "docs": []
     },
     {
       "name": "SCENERY_TEST_",
@@ -1810,9 +1788,7 @@
       "preferred_surface": "scenery config set --env for configuration values; the supervisor allocates this descriptor",
       "replacement": "",
       "sunset": "",
-      "docs": [
-        "docs/spec/SPEC.md"
-      ]
+      "docs": []
     },
     {
       "name": "SCENERY_CONFIG_FILE",
@@ -1832,9 +1808,7 @@
       "preferred_surface": "scenery-kernel --config <path>",
       "replacement": "",
       "sunset": "",
-      "docs": [
-        "docs/spec/SPEC.md"
-      ]
+      "docs": []
     },
     {
       "name": "OTEL_EXPORTER_OTLP_ENDPOINT",
@@ -1854,9 +1828,7 @@
       "preferred_surface": "Standard OpenTelemetry exporter environment",
       "replacement": "",
       "sunset": "",
-      "docs": [
-        "docs/spec/SPEC.md"
-      ]
+      "docs": []
     },
     {
       "name": "OTEL_EXPORTER_OTLP_HEADERS",
@@ -1876,9 +1848,7 @@
       "preferred_surface": "Standard OpenTelemetry exporter environment",
       "replacement": "",
       "sunset": "",
-      "docs": [
-        "docs/spec/SPEC.md"
-      ]
+      "docs": []
     },
     {
       "name": "AWS_ACCESS_KEY_ID",
@@ -1898,9 +1868,7 @@
       "preferred_surface": "access_key_id in SCENERY_STORAGE_CONFIG, usually an {\"$env\": \"NAME\"} reference",
       "replacement": "",
       "sunset": "",
-      "docs": [
-        "docs/spec/SPEC.md"
-      ]
+      "docs": []
     },
     {
       "name": "AWS_SECRET_ACCESS_KEY",
@@ -1920,9 +1888,7 @@
       "preferred_surface": "secret_access_key in SCENERY_STORAGE_CONFIG, usually an {\"$env\": \"NAME\"} reference",
       "replacement": "",
       "sunset": "",
-      "docs": [
-        "docs/spec/SPEC.md"
-      ]
+      "docs": []
     },
     {
       "name": "AWS_SESSION_TOKEN",
@@ -1942,9 +1908,7 @@
       "preferred_surface": "session_token in SCENERY_STORAGE_CONFIG",
       "replacement": "",
       "sunset": "",
-      "docs": [
-        "docs/spec/SPEC.md"
-      ]
+      "docs": []
     }
   ]
 }

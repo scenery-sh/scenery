@@ -63,9 +63,6 @@ func TestPopulateChangedAreaPolyglotSDKs(t *testing.T) {
 			if !slices.Contains(report.RecommendedCommands, ValidationFullCommand) {
 				t.Fatalf("recommended commands %v missing %q", report.RecommendedCommands, ValidationFullCommand)
 			}
-			if !slices.Contains(report.RelevantDocs, "docs/spec/WORKER-ABI.md") {
-				t.Fatalf("relevant docs %v missing docs/spec/WORKER-ABI.md", report.RelevantDocs)
-			}
 		})
 	}
 }

@@ -307,7 +307,12 @@ pub(crate) struct Browser<'a> {
 }
 
 impl<'a> Browser<'a> {
-    fn new(host: &'a Host, headers: &'a HeaderMap, uri: &hyper::Uri, mount: &'a str) -> Self {
+    pub(crate) fn new(
+        host: &'a Host,
+        headers: &'a HeaderMap,
+        uri: &hyper::Uri,
+        mount: &'a str,
+    ) -> Self {
         let authority = uri.authority().map_or_else(
             || header_value(headers, "host"),
             |authority| authority.as_str(),

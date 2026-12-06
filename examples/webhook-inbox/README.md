@@ -69,8 +69,7 @@ local development needs no configured values (`scenery config show` lists them).
 The declared `inbox` service and `database.apply.command` provide the managed
 database/schema path. To run the built bundle directly against an external
 database, supply `DATABASE_URL`, create the `inbox` schema, run `go run ./cmd/schema`,
-and start `./dist/webhook/scenery-kernel --listen 127.0.0.1:4000` (see
-[the production host contract](../../docs/spec/SPEC.md#8-production-host)).
+and start `./dist/webhook/scenery-kernel --listen 127.0.0.1:4000`.
 
 Regenerate the fetch client after contract changes:
 
