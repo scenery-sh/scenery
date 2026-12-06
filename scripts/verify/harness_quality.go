@@ -193,6 +193,7 @@ func harnessDocSCNPaths(repoRoot string) []string {
 	docs := []string{
 		"README.md",
 		"docs/spec/SPEC.md",
+		"SKILL.md",
 	}
 	matches, _ := filepath.Glob(filepath.Join(repoRoot, ".claude", "skills", "*", "SKILL.md"))
 	sort.Strings(matches)

@@ -55,7 +55,7 @@ func writeHarnessSelfRepo(t *testing.T, schema string, requestedSchemas ...strin
 	writeTestAppFile(t, root, "README.md", "# Scenery\n")
 	writeTestAppFile(t, root, "AGENTS.md", "See [architecture](ARCHITECTURE.md).\n")
 	writeTestAppFile(t, root, "ARCHITECTURE.md", "# Architecture\n")
-	writeTestAppFile(t, root, "docs/spec/WORKER-ABI.md", "# Worker ABI\n")
+	writeTestAppFile(t, root, "SKILL.md", "# Scenery Skill\n")
 	writeTestAppFile(t, root, "CONTRIBUTING.md", "# Contributing\n")
 	writeTestAppFile(t, root, "docs/spec/SPEC.md", "# Spec\n")
 	writeTestAppFile(t, root, "docs/environment.registry.json", `{"kind":"`+envpolicy.Kind+`","schema_revision":"`+envpolicy.SchemaRevision+`","variables":[{"name":"SCENERY_TEST_","match":"prefix","scope":"test_only","direction":"test_input","category":"tests","stability":"test_only","secret":false,"allowed_in":["docs","tests"],"owner":"scenery runtime","rationale":"Test-only controls.","preferred_surface":"tests"}]}`)

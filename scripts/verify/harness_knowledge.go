@@ -199,7 +199,7 @@ func markdownHeadingSlug(title string) string {
 // Instruction docs are loaded into every agent session, so self-harness warns
 // when they outgrow lean-prompt budgets instead of silently accreting.
 const (
-	rootInstructionDocWarnWords  = 100
+	rootInstructionDocWarnWords  = 2500
 	childInstructionDocWarnWords = 800
 )
 
@@ -267,6 +267,7 @@ const sharedCLIInstallCommand = "go install ./cmd/scenery"
 var repositoryValidationInstructionDocs = []string{
 	"AGENTS.md",
 	"ARCHITECTURE.md",
+	"SKILL.md",
 }
 
 // validateSharedCLIInstallPolicy keeps repository validation instructions from

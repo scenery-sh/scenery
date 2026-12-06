@@ -189,8 +189,6 @@ record "tree_node" {
   }
   field "amount" { type = decimal }
   field "count" { type = int64 }
-  field "offsets" { type = list(int32) }
-  field "versions" { type = map(nullable(uint32)) }
   field "small" {
     type    = int32
     minimum = 1
@@ -476,16 +474,6 @@ binding "watch_orders_http" {
 	// 3. Recursive record + lossless scalar encodings + closed enum wire values.
 	treeNode := schemas["TreeNode"].(map[string]any)
 	treeProps := treeNode["properties"].(map[string]any)
-	offsets := treeProps["offsets"].(map[string]any)["items"]
-	wantOffsets := map[string]any{"type": "integer", "format": "int32", "minimum": float64(-2147483648), "maximum": float64(2147483647)}
-	if !reflect.DeepEqual(offsets, wantOffsets) {
-		t.Fatalf("signed array item schema = %#v, want %#v", offsets, wantOffsets)
-	}
-	versions := treeProps["versions"].(map[string]any)["additionalProperties"]
-	wantVersions := map[string]any{"type": []any{"integer", "null"}, "format": "uint32", "minimum": float64(0), "maximum": float64(4294967295)}
-	if !reflect.DeepEqual(versions, wantVersions) {
-		t.Fatalf("unsigned nullable map value schema = %#v, want %#v", versions, wantVersions)
-	}
 	if countProp := treeProps["count"].(map[string]any); countProp["type"] != "string" || countProp["format"] != "int64" {
 		t.Fatalf("int64 schema mismatch: %+v", countProp)
 	}

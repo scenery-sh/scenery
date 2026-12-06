@@ -117,7 +117,7 @@ func TestChangedAreaSelectsDeterministicValidationByPath(t *testing.T) {
 	}{
 		{
 			name:           "documentation only",
-			paths:          []string{"README.md", "ARCHITECTURE.md", "AGENTS.md", "docs/spec/WORKER-ABI.md", "docs/spec/SPEC.md"},
+			paths:          []string{"README.md", "ARCHITECTURE.md", "AGENTS.md", "SKILL.md", "docs/spec/SPEC.md"},
 			wantClasses:    []string{harnessValidationDocumentation},
 			wantCommands:   []string{harnessValidationQuickCommand},
 			forbidCommands: []string{"go test ./...", harnessValidationFullCommand},

@@ -225,12 +225,28 @@ slot runs once. See [the production host contract](docs/spec/SPEC.md#8-productio
 
 ## Built for AI agents
 
-Discover command flags and machine-readable contracts through the CLI. Use the app's context report to find declarations and relevant validation commands.
+Every command supports `-o json` (or `-o jsonl` for streams) with exact schema
+revisions, producer identity, and stable `SCNxxxx` diagnostics. Agents can read
+module context, call live endpoints or durable jobs with inline traces, query
+module schemas, and verify changes without scraping unstructured logs:
 
 ```sh
-scenery help <command> -o json
 scenery context --for <module> -o json
+scenery inspect routes -o json
+scenery check -o json
+scenery call <target> -o json
+scenery replay <report-token> --emit-test -o json
+scenery durable run <target> -o json
+scenery test -o json
+scenery traces list --status error -o json
 scenery validate changed --base main -o json
+scenery harness -o json --write
+```
+
+Install the agent skill ([SKILL.md](SKILL.md)):
+
+```sh
+npx skills add https://github.com/scenery-sh/scenery
 ```
 
 ## Built for software factories
