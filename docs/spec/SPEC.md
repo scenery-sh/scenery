@@ -15,8 +15,21 @@ language and runtime contract.
   `rust_target`, `js_workspace`, `js_toolchain`, `js_target`,
   `python_workspace`, `python_toolchain`, `python_target`, `http_gateway`,
   `authentication`, `authorization`, `pipeline`, `provider`, `data_source`,
-  `execution_engine`, `secret_store`, `secret`, `module`, `typescript_client`,
-  `mcp_server`, `assistant`).
+  `execution_engine`, `secret_store`, `secret`, `module`, `module_defaults`,
+  `typescript_client`, `mcp_server`, `assistant`).
+- The optional singleton `module_defaults { inputs = { ... } }` supplies
+  inputs to every root `module` whose package declares an input of that name.
+  Inputs written on the `module` block override it.
+- Every local root module (`source = "./..."`) implicitly adds
+  `<source>/scenerycontract` to `workspace.managed_generated_roots`. A
+  `go_target` with `role = "contract"` that omits `packages` checks the
+  `scenerycontract` package of every `go_contract` module its `go_module`
+  owns.
+- `generators.sqlc`: a sqlc schema path `<dir>/schema.sql` next to a
+  `database.migrations` directory `<dir>/<migrations>` is generated from
+  those migrations, in order, during `scenery generate sqlc`. This happens
+  when the file is missing or was written by an earlier projection. Set
+  `project_migration_schemas = true` to also replace an authored file.
 - `<module>/package.scn`: package-local declarations (`package`, `input`,
   `export`, nested `module`, `service`, `record`, `enum`, `union`,
   `operation`, `execution`, `binding`, `schedule`, `event`, `subscription`,
@@ -58,7 +71,9 @@ operation + binding + execution + policy
   (exact-length byte body), and HTTP `stream_out` (typed Server-Sent Events via
   `codec = "sse"` on a single `result.*` response, with pre-stream `error.*`
   and admission/transport failures using standard HTTP codecs). Durable
-  execution supports `enqueue` and `wait`.
+  execution supports `enqueue` and `wait`. HTTP bindings also accept
+  `auto_bind` and `rate_limit` (section 5); `service.http_defaults` can set
+  both for its bindings.
 - **execution**: `mode = "direct"` (timeout) or `mode = "durable"` (`engine`,
   `external_name`, `revision`, `timeout`, `lease`, `attempts`, `retry` with
   optional `on_timeout` defaulting to `false` so attempt timeouts are terminal
@@ -71,7 +86,7 @@ operation + binding + execution + policy
 - **policy**: explicit `authentication`, `authorization` (rules evaluated by
   `internal/contractpolicy` against snake_case `principal.*`: `uid`, `id`,
   `authenticated`, `tenant_id`, `session_id`, `actor_uid`, `impersonating`,
-  `superadmin`, `operator_mode`; built-in `std.authorization.operator` requires
+  `superadmin`, `operator_mode`, `auth_method`, `api_key_id`, `scopes`; built-in `std.authorization.operator` requires
   a live, bearer-authenticated `principal.superadmin && principal.operator_mode`
   session and adds `Cache-Control: no-store`), and `pipeline` middleware
   ordering. Superadmin grants are managed via `scenery auth superadmin`
@@ -81,6 +96,29 @@ operation + binding + execution + policy
   the shared `app_refresh` browser cookie and require interactive Google OAuth
   step-up confirmation with per-tab PKCE binding in production
   (`prompt=select_account consent`, freshly issued nonce-bound ID token).
+- **standard_auth schemes**: an `authentication` with
+  `provider = std.provider.standard_auth` selects `scheme`:
+  - `session`: bearer session.
+  - `api_key` or `session_or_api_key`: tenant-scoped API keys, enabled by
+    `.scenery.json` `auth.api_keys { enabled, key_prefix, allowed_scopes }`.
+    `key_prefix` defaults to `ak_`. `allowed_scopes` maps each scope to the
+    organization roles (`member`, `owner`) that may grant it. Keys arrive in
+    `X-Api-Key` or as a prefixed `Authorization: Bearer|ApiKey` token. The
+    Host stores only SHA-256 digests in `scenery.scenery_auth_api_keys`. On
+    every request it checks expiry, revocation, the creator's active
+    membership, the tenant's status, and that the creator's role still
+    allows each scope. An API-key principal carries
+    `auth_method = "api_key"`, `api_key_id`, and `scopes`. Members manage
+    the active organization's keys through `GET`/`POST /auth/api-keys` and
+    `DELETE /auth/api-keys/<id>`. Only the creator or an owner may revoke a
+    key.
+  - `media_cookie` or `session_or_media_cookie`: for read-only `GET` and
+    `HEAD` bindings. These serve browser `<img>`, model, and download
+    requests that cannot send a bearer token. `POST /auth/media-access`
+    issues a 1-hour HttpOnly `app_media_access` cookie signed with
+    domain-separated HMAC-SHA256. Only a standard root session that is not
+    in operator mode or impersonation receives it. Each request rechecks
+    that session and its membership.
 
 ### Domain events
 
@@ -147,7 +185,22 @@ Composites: `list(T)`, `set(T)`, `map(T)` (string keys), `tuple(T1, T2, ...)`,
   `scenery.InvalidInput(...)`, `scenery.Conflict(...)`) via `error`; the
   generated worker adapter dispatches matching declared `std.type.problem`
   error variants onto their typed wire outcome while undeclared variants remain
-  internal failures.
+  internal failures. A `*errs.Error` with a client-facing code maps the same
+  way:
+  - `InvalidArgument`/`OutOfRange` → `invalid_input`
+  - `Unauthenticated` → `unauthorized`
+  - `PermissionDenied` → `forbidden`
+  - `NotFound` → `not_found`
+  - `AlreadyExists`/`Conflict`/`Aborted` → `conflict`
+  - `FailedPrecondition` → `failed_precondition`
+  - `ResourceExhausted` → `rate_limited`
+  - `Unavailable` → `unavailable`
+  - `DeadlineExceeded` → `timeout`
+
+  Only an explicitly set message reaches the client; wrapped causes never do.
+- `scenery.Optional[T]` and `scenery.Nullable[T]` provide `Or(fallback)`,
+  `ValueOrZero()`, and `Ptr()`. `scenery.EncodeJSON` and the generic
+  `scenery.DecodeJSON[T]` convert values to and from `scenery.JSON`.
 - `internal/parse` verifies constructor and handler signatures against the
   compiled graph. Operation-to-operation calls across services go through
   generated `service.client` bindings so auth, policy, tracing, and generation
@@ -210,6 +263,24 @@ Composites: `list(T)`, `set(T)`, `map(T)` (string keys), `tuple(T1, T2, ...)`,
   parameters, headers, cookies, and JSON bodies into typed `operation.input`,
   and map declared `result` / `error` variants to HTTP status codes, headers,
   cookies, and response bodies.
+- `auto_bind = true` fills in the input mappings a binding leaves out:
+  - Each unmapped `{param}` or path tail binds to the input field of the
+    same name.
+  - With no explicit `body`, the remaining input fields bind to a JSON body
+    for `POST`, `PUT`, and `PATCH`. For `GET`, `DELETE`, and `HEAD` they
+    bind to query parameters named by their wire names, when the field types
+    allow it.
+  - Authored mappings always win. Bindings without `auto_bind` are left
+    unchanged.
+- `rate_limit { per_minute = N; burst = M; key = "user" | "tenant" |
+  "api_key" | "ip" }` adds an in-memory token bucket, one per binding and
+  key, in each Host process. `per_minute` and `burst` range from 1 to
+  1000000. `burst` defaults to `per_minute`. `key` defaults to `user`, or
+  to `ip` under public authorization. Anonymous bindings accept only
+  `key = "ip"`, and an IP limit runs before authentication. The
+  client IP comes from `X-Forwarded-For` only when the request arrives
+  through a trusted proxy. A rejected request gets `429` with
+  `Retry-After` and the `admission.rate_limited` problem.
 - End-user HTTP surfaces (URLs, headers, cookies, bodies, errors, emitted
   OpenAPI 3.1.1 specifications, and generated browser clients/assets) MUST NOT
   contain `"scenery"` (case-insensitive).
@@ -236,6 +307,25 @@ Composites: `list(T)`, `set(T)`, `map(T)` (string keys), `tuple(T1, T2, ...)`,
   `ProblemError`/`unwrap`/`client.orThrow` ergonomics, and optional
   `dev-runtime.ts` (development RPC) and React page adapters (`@scenery/ui`
   Astryx + StyleX catalog).
+- Each module with HTTP bindings also gets its own client in
+  `services/<module>.ts` (for example `createProjectsClient`). It contains
+  only that module's operations and types and does not import the full
+  `client.ts`, so bundlers can drop unused services.
+- `auth.ts` exports `createStandardAuthClient`, a typed client for the
+  standard `/auth/*` routes:
+  - `me`, `logout`, `switchOrganization`;
+  - members and invites: `listMembers`, `createInvite`, `acceptInvite`,
+    `updateMemberRole`, `disableMember`;
+  - API keys: `listApiKeys`, `createApiKey`, `revokeApiKey`;
+  - `issueMediaAccess`;
+  - operator step-up with per-tab PKCE S256: `startOperatorMode`,
+    `completeOperatorStepUpFromHash`, `stopOperatorMode`.
+
+  Switching organization, accepting an invite, or `setSession` cannot
+  replace an operator session.
+- The generated runtime keeps a caller-supplied `Content-Type` on bytes and
+  multipart bodies. It passes non-network errors thrown by a custom `fetch`
+  (for example, an application `Error` subclass) through unchanged.
 - Generated outputs live only beneath `workspace.managed_generated_roots` and
   are published atomically via `internal/workspacetx`.
 - A frontend can declare `adapter = "vite"` and `mode = "static"` in

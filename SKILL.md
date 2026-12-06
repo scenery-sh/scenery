@@ -60,6 +60,17 @@ Host/worker protocol.
   `validate`. Run `scenery framework unlink -o json` to return to the pinned
   module. Do not push WIP Scenery commits to `main` or repin `go.mod` just to
   iterate locally.
+- **Let conventions write the boilerplate.** Share common module inputs
+  (gateway, authentication, authorization, pipeline) through `module_defaults`
+  in `app.scn`. Set `auto_bind = true` on `http` or `service.http_defaults`
+  instead of listing `path_parameter`, `query_parameter`, and `body` entries
+  for fields with matching names. Declare `rate_limit` on the binding instead
+  of writing handler code. Use the `api_key` and `media_cookie` standard_auth
+  schemes instead of custom token tables. On the frontend, import
+  `services/<module>.ts` clients and `createStandardAuthClient`. In Go apps,
+  `scenery validate changed` runs `go test` for changed packages that no
+  validation profile covers, under the `auto:go` profile. See
+  [docs/spec/SPEC.md](docs/spec/SPEC.md) sections 1, 2, 5, and 6.
 - **Prefer JSON output (`-o json` / `-o jsonl`).** Branch on stable `SCNxxxx`
   diagnostic codes. `SCN9xxx` internal failures withhold cause details; inspect
   them via `scenery inspect report <report-token> -o json` and reproduce or turn
