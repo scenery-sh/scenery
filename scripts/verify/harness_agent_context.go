@@ -126,15 +126,15 @@ func firstFileForHarnessStep(repoRoot string, step harnessStep) string {
 	}
 	switch step.Name {
 	case "toolchain preflight":
-		return "AGENTS.md"
+		return ".scenery/harness/toolchain-latest.json"
 	case "knowledge contract":
 		return "AGENTS.md"
 	case "changed area oracle":
 		return ".scenery/harness/changed-area-latest.json"
 	case "architecture checks":
-		return "ARCHITECTURE.md"
+		return "scripts/verify/harness_arch.go"
 	case "contract drift checks":
-		return "ARCHITECTURE.md"
+		return ".scenery/harness/drift-latest.json"
 	case "go tests":
 		return ".scenery/harness/test-timing-latest.json"
 	case "fixture matrix":
@@ -329,12 +329,11 @@ func classifyHarnessAgentRisk(changedArea *harnessChangedAreaReport) []string {
 	return sortedStringSet(classes)
 }
 
-// Commands come from the shared classifier; guidance must not invent a preflight.
 func harnessAgentFastLoop(commands []string) string {
 	if len(commands) == 0 {
-		return "No changed paths require validation. After editing, classify the final changed paths using the root validation matrix. Use doctor only for unknown environment readiness or a failed prerequisite."
+		return "No changed paths require validation."
 	}
-	return "After editing, fulfill this changed-area command union. Run full directly when selected; do not precede it with quick. Reuse successful checks for unchanged inputs and scope; a full verifier covers its successful repository Go suite.\n" + strings.Join(commands, "\n") + "\nRead the agent context from that run's archive. Reclassify after further edits. Use doctor only for unknown environment readiness or a failed prerequisite."
+	return strings.Join(commands, "\n")
 }
 
 // Static checks are available in quick mode. A failed documentation/schema

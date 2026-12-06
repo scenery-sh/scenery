@@ -400,7 +400,7 @@ func directOSEnvUsages(repoRoot string) []string {
 
 func buildHarnessArtifactHygieneReport(ctx context.Context, repoRoot string, diagnostics []checkDiagnostic) (harnessArtifactHygieneReport, []checkDiagnostic) {
 	var report harnessArtifactHygieneReport
-	output, err := runHarnessGit(ctx, repoRoot, "ls-files")
+	output, err := runHarnessGit(ctx, repoRoot, "ls-files", "-z")
 	if err != nil {
 		diagnostics = append(diagnostics, checkDiagnostic{
 			Stage:           "contract drift checks",
@@ -409,7 +409,7 @@ func buildHarnessArtifactHygieneReport(ctx context.Context, repoRoot string, dia
 			SuggestedAction: "Run `git ls-files` from the repo root and inspect repository state.",
 		})
 	} else {
-		for _, path := range splitCommandLines(output) {
+		for path := range strings.SplitSeq(output, "\x00") {
 			if forbiddenTrackedArtifact(path) {
 				report.ForbiddenTracked = append(report.ForbiddenTracked, path)
 				diagnostics = append(diagnostics, checkDiagnostic{
@@ -442,17 +442,14 @@ func buildHarnessArtifactHygieneReport(ctx context.Context, repoRoot string, dia
 
 func forbiddenTrackedArtifact(path string) bool {
 	path = filepath.ToSlash(path)
-	if strings.Contains(path, "/.scenery/") || strings.HasPrefix(path, ".scenery/") {
-		return true
+	dir, base := filepath.Split(path)
+	for part := range strings.SplitSeq(dir, "/") {
+		switch part {
+		case ".scenery", "coverage", "node_modules", "victoria-metrics-data", "victoria-logs-data", "victoria-traces-data", "oracle":
+			return true
+		}
 	}
-	if strings.Contains(path, "/coverage/") || strings.HasPrefix(path, "coverage/") {
-		return true
-	}
-	if strings.Contains(path, "/oracle/") || strings.HasPrefix(path, "oracle/") {
-		return true
-	}
-	base := filepath.Base(path)
-	if base == ".env" || strings.HasPrefix(base, ".env.") {
+	if strings.HasPrefix(base, ".env") {
 		// Configuration lives in the environment store; a tracked dotenv file,
 		// including an example, reintroduces a second source.
 		return true

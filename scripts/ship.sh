@@ -21,6 +21,10 @@ for p in "$@"; do
       exit 2
       ;;
   esac
+  if [[ ! -L "$p" ]] && { [[ -d "$p" ]] || [[ ! -e "$p" && "$(git cat-file -t "HEAD:$p" 2>/dev/null)" == tree ]]; }; then
+    echo "Expected a file, got directory '$p'." >&2
+    exit 2
+  fi
 done
 
 branch="$(git rev-parse --abbrev-ref HEAD)"
@@ -29,13 +33,13 @@ if [[ "$branch" != "main" ]]; then
   exit 2
 fi
 
-git add -- "$@"
+git --literal-pathspecs add -- "$@"
 
-if git diff --cached --quiet; then
+if git --literal-pathspecs diff --cached --quiet -- "$@"; then
   echo "Nothing staged to commit for the specified paths." >&2
   exit 1
 fi
 
-git commit -m "$msg"
-git pull --rebase --autostash origin main
+git --literal-pathspecs commit --only -m "$msg" -- "$@"
+git -c stash.index=true pull --rebase --autostash origin main
 git push origin main

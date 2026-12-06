@@ -69,6 +69,20 @@ func TestRunHarnessArchitectureStepValidAndInvalidFixtures(t *testing.T) {
 	})
 }
 
+func TestForbiddenTrackedArtifact(t *testing.T) {
+	t.Parallel()
+	for _, path := range []string{"node_modules/a.js", "app/node_modules/a.js", "app/.envrc", ".env", "app/victoria-metrics-data/data", "app/.scenery/state", "app/coverage/report", ".DS_Store"} {
+		if !forbiddenTrackedArtifact(path) {
+			t.Errorf("accepted local artifact %q", path)
+		}
+	}
+	for _, path := range []string{"internal/victoria/victoria.go", "internal/validation/coverage.go", "docs/environment.registry.json", "node_modules_backup/pkg.go"} {
+		if forbiddenTrackedArtifact(path) {
+			t.Errorf("rejected source %q", path)
+		}
+	}
+}
+
 func TestArchitectureSourceSizeUsesGeneratedHeaders(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()

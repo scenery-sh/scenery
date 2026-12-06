@@ -400,9 +400,102 @@ async fn development_email_session_and_oauth_connection_routes() -> Result<()> {
         &[&user],
     ).await?.get(0);
     assert!(cleared);
+    check_refresh_cookie_lifecycle(&http, &base).await?;
 
     app_server.abort();
     mock.abort();
+    Ok(())
+}
+
+async fn check_refresh_cookie_lifecycle(http: &reqwest::Client, base: &str) -> Result<()> {
+    let post = |route: &str| http.post(format!("{base}/auth/{route}"));
+    let signup: Value = post("signup/email")
+        .json(&json!({"email":"cookie@example.test","password":"cookie-password-123"}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let confirmed = post("email-verification/confirm")
+        .json(&json!({"token":signup["dev_verification_token"]}))
+        .send()
+        .await?
+        .error_for_status()?;
+    let name = format!(
+        "app_refresh_{}",
+        base.trim_start_matches("http://").replace(['.', ':'], "_")
+    );
+    let refresh_pair = |response: &reqwest::Response| -> Result<String> {
+        let cookies = response.headers().get_all("set-cookie");
+        ensure!(cookies.iter().count() == 1, "expected one refresh cookie");
+        let pair = cookies
+            .iter()
+            .next()
+            .unwrap()
+            .to_str()?
+            .split(';')
+            .next()
+            .unwrap();
+        let (actual, value) = pair.split_once('=').unwrap();
+        ensure!(
+            actual == name && !value.is_empty(),
+            "unexpected refresh cookie"
+        );
+        Ok(pair.to_owned())
+    };
+    let initial = refresh_pair(&confirmed)?;
+    for (cookie, message) in [
+        (None, "refresh session is missing"),
+        (Some(format!("{name}=")), "refresh session is missing"),
+        (
+            Some(initial.replacen(&name, "app_refresh", 1)),
+            "refresh session is missing",
+        ),
+        (
+            Some(format!("{name}=malformed")),
+            "refresh session is invalid",
+        ),
+        (
+            Some(format!(
+                "{name}=00000000-0000-0000-0000-000000000001.missing"
+            )),
+            "refresh session is invalid",
+        ),
+    ] {
+        let mut request = post("refresh").json(&json!({}));
+        if let Some(cookie) = cookie {
+            request = request.header("cookie", cookie);
+        }
+        let response = request.send().await?;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response.json::<Value>().await?["message"], message);
+    }
+    let refreshed = post("refresh")
+        .header("cookie", &initial)
+        .json(&json!({}))
+        .send()
+        .await?
+        .error_for_status()?;
+    let rotated = refresh_pair(&refreshed)?;
+    assert_ne!(initial, rotated);
+    let logout = post("logout")
+        .header("cookie", rotated)
+        .json(&json!({}))
+        .send()
+        .await?
+        .error_for_status()?;
+    let mut cleared = Vec::new();
+    for value in logout.headers().get_all("set-cookie") {
+        let header = value.to_str()?;
+        assert!(header.split("; ").any(|part| part == "Max-Age=0"));
+        cleared.push(header.split(';').next().unwrap().to_owned());
+    }
+    cleared.sort();
+    assert_eq!(
+        cleared,
+        ["app_media_access=".to_owned(), format!("{name}=")]
+    );
+    assert_eq!(logout.json::<Value>().await?, json!({"ok":true}));
     Ok(())
 }
 
