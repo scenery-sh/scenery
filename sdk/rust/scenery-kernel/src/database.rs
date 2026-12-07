@@ -72,10 +72,16 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    /// Marks session-level state, such as an advisory lock. A request that
-    /// is dropped while holding it closes the session to release it.
+    /// Marks session-level state, such as an advisory lock or open transaction.
+    /// A request that is dropped while holding it closes the session to release it.
     pub(crate) fn hold_session_state(&mut self) {
         self.reusable = false;
+    }
+
+    /// Marks the session reusable again after an explicit transaction commit
+    /// or rollback has cleaned up all session-local state.
+    pub(crate) fn mark_reusable(&mut self) {
+        self.reusable = true;
     }
 
     /// Releases every session-level lock so the session can be reused. A

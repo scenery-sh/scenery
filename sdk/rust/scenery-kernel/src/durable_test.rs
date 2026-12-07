@@ -814,3 +814,42 @@ async fn postgres_staged_jobs_and_events_commit_and_rollback_atomically() -> Res
     assert_eq!(sub_state, "queued");
     Ok(())
 }
+
+#[tokio::test]
+async fn queue_depth_snapshot_uses_active_filter_index_and_ttl_cache() {
+    assert!(
+        QUEUE_DEPTH_SQL.contains("WHERE state <> 'succeeded'"),
+        "queue depth query must exclude completed succeeded history"
+    );
+    assert!(
+        SCHEMA.contains("durable_jobs_active_state_idx")
+            && SCHEMA.contains("WHERE state <> 'succeeded'"),
+        "durable schema must define partial index for active states"
+    );
+
+    let engine = Engine::new();
+    let now = Instant::now();
+    let cached = crate::telemetry_summary::DurableQueueSummary {
+        available: true,
+        staged: 1,
+        queued: 4,
+        running: 2,
+        failed: 1,
+        dead_letter: 1,
+        canceled: 0,
+    };
+    engine.store_queue_depth_cache(now, cached.clone());
+
+    // Within TTL, queue_depth_snapshot returns the cached snapshot directly
+    // without touching the durable heartbeat connection or opening a DB session.
+    let sessions = crate::database::Pool::new();
+    let hit = engine.queue_depth_snapshot(&sessions).await;
+    assert!(hit.available);
+    assert_eq!(hit.queued, 4);
+    assert_eq!(hit.running, 2);
+    assert_eq!(hit.dead_letter, 1);
+
+    // After TTL expires, cached_queue_depth returns None so a fresh isolated query runs.
+    let after_ttl = now + QUEUE_DEPTH_CACHE_TTL + Duration::from_millis(1);
+    assert!(engine.cached_queue_depth(after_ttl).is_none());
+}

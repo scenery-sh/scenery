@@ -317,40 +317,6 @@ BEGIN
 END;
 $$;
 
-CREATE TABLE IF NOT EXISTS scenery.audit_events (
-  id TEXT PRIMARY KEY,
-  seq BIGSERIAL UNIQUE,
-  tenant_id TEXT NOT NULL DEFAULT '',
-  actor_id TEXT NOT NULL DEFAULT '',
-  actor_type TEXT NOT NULL DEFAULT 'user',
-  impersonator_id TEXT NOT NULL DEFAULT '',
-  session_id TEXT NOT NULL DEFAULT '',
-  category TEXT NOT NULL CHECK (category IN ('auth', 'app')),
-  action TEXT NOT NULL,
-  resource_type TEXT NOT NULL DEFAULT '',
-  resource_id TEXT NOT NULL DEFAULT '',
-  outcome TEXT NOT NULL DEFAULT 'success',
-  service TEXT NOT NULL DEFAULT '',
-  operation TEXT NOT NULL DEFAULT '',
-  request_id TEXT NOT NULL DEFAULT '',
-  trace_id TEXT NOT NULL DEFAULT '',
-  client_ip TEXT NOT NULL DEFAULT '',
-  user_agent TEXT NOT NULL DEFAULT '',
-  metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE INDEX IF NOT EXISTS audit_events_tenant_created_idx
-  ON scenery.audit_events (tenant_id, created_at DESC, seq DESC);
-
-CREATE INDEX IF NOT EXISTS audit_events_tenant_category_idx
-  ON scenery.audit_events (tenant_id, category, created_at DESC, seq DESC);
-
-CREATE INDEX IF NOT EXISTS audit_events_tenant_action_idx
-  ON scenery.audit_events (tenant_id, action, created_at DESC, seq DESC);
-
-CREATE INDEX IF NOT EXISTS audit_events_tenant_actor_idx
-  ON scenery.audit_events (tenant_id, actor_id, created_at DESC, seq DESC);
-
-CREATE INDEX IF NOT EXISTS audit_events_tenant_resource_idx
-  ON scenery.audit_events (tenant_id, resource_type, resource_id, created_at DESC, seq DESC);
+CREATE INDEX IF NOT EXISTS durable_jobs_active_state_idx
+ON scenery.durable_jobs(state)
+WHERE state <> 'succeeded';

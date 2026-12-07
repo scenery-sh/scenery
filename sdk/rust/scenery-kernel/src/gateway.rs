@@ -181,6 +181,7 @@ pub(crate) async fn ingress(
             Ok(call) => call,
             Err(error) => return Fault::internal(error).reply(host, None),
         };
+        live_call.origin = crate::host::CallOrigin::PublicHttp;
         if let Err(fault) = host.authenticate(&mut live_call, &headers, private).await {
             return attest(fault.reply(host, None), &generation, None);
         }
@@ -389,6 +390,7 @@ pub(crate) async fn ingress(
         Ok(call) => call,
         Err(error) => return Fault::internal(error).reply(host, Some(policy)),
     };
+    call.origin = crate::host::CallOrigin::PublicHttp;
     call.raw_uri = raw_uri;
     call.request = Some(Arc::new(worker_request(
         method.as_str(),
@@ -397,6 +399,12 @@ pub(crate) async fn ingress(
         &selected.path,
         request.headers(),
     )));
+    let audit_enabled = selected
+        .service
+        .operations
+        .get(&selected.binding.operation)
+        .is_some_and(|op| op.audit);
+    let pending_audit = std::sync::Mutex::new(None::<crate::audit::PendingAudit>);
     let started = Instant::now();
     host.telemetry
         .started(&call, selected.service, &selected.binding.address);
@@ -404,9 +412,68 @@ pub(crate) async fn ingress(
         call.cancel.clone(),
         call.deadline,
         &selected.binding.delivery,
-        serve_route(host, request, &selected, &mut call, private),
+        serve_route(
+            host,
+            request,
+            &selected,
+            &mut call,
+            private,
+            audit_enabled.then_some(&pending_audit),
+        ),
     )
     .await;
+    if audit_enabled {
+        let pending = pending_audit.lock().expect("pending audit mutex").take();
+        if let Some(pending) = pending {
+            crate::audit::record_operation_audit_bounded(
+                host,
+                &call,
+                selected.service,
+                &selected.binding.operation,
+                &selected.binding.address,
+                &selected.binding.delivery,
+                &pending.input,
+                pending.outcome,
+                pending.detail.as_deref(),
+            )
+            .await;
+        } else if let Err(fault) = &result {
+            let audit_outcome = if matches!(
+                fault.status,
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ) {
+                Some("denied")
+            } else if fault.code == "deadline_exceeded"
+                || fault.code == "dispatch.wait_timeout"
+            {
+                Some(
+                    if call.cancel.is_cancelled()
+                        && call.resolved_cancel_cause() == scenery_wire::CancelCause::Cancel
+                    {
+                        "canceled"
+                    } else {
+                        "timeout"
+                    },
+                )
+            } else {
+                None
+            };
+            if let Some(outcome) = audit_outcome {
+                crate::audit::record_operation_audit_bounded(
+                    host,
+                    &call,
+                    selected.service,
+                    &selected.binding.operation,
+                    &selected.binding.address,
+                    &selected.binding.delivery,
+                    &Value::Null,
+                    outcome,
+                    Some(fault.code),
+                )
+                .await;
+            }
+        }
+    }
     let (mut response, worker, error) = match result {
         Ok((response, worker, error)) => (response, worker, error),
         Err(fault) => {
@@ -546,6 +613,7 @@ async fn serve_route(
     selected: &Match<'_>,
     call: &mut Call,
     private: bool,
+    deferred_audit: Option<&std::sync::Mutex<Option<crate::audit::PendingAudit>>>,
 ) -> Result<(Reply, Option<(u32, String)>, String), Fault> {
     let policy = &selected.binding.policy;
     let peer_ip = request.extensions().get::<std::net::IpAddr>().copied();
@@ -626,12 +694,13 @@ async fn serve_route(
     )
     .await?;
     let outcome = host
-        .dispatch_with_binary(
+        .dispatch_with_binary_and_audit_slot(
             call,
             selected.service,
             selected.binding,
             decoded.input,
             decoded.binary_stream,
+            deferred_audit,
         )
         .await?;
     drop(decoded._budget);
@@ -741,6 +810,9 @@ pub(crate) async fn dev_binding(
         Ok(call) => call,
         Err(err) => return Fault::internal(err).reply(host, Some(policy)),
     };
+    if binding.http.is_some() {
+        call.origin = crate::host::CallOrigin::PublicHttp;
+    }
     let started = Instant::now();
     host.telemetry.started(&call, service, &binding.address);
     let result = call_binding(host, &mut call, service, binding, request).await;
@@ -781,8 +853,32 @@ async fn call_binding(
     binding: &Binding,
     request: Request<Incoming>,
 ) -> Result<Outcome, Fault> {
-    if request.headers().contains_key("authorization") {
-        host.authenticate(call, request.headers(), true).await?;
+    if request.headers().contains_key("authorization")
+        && let Err(fault) = host.authenticate(call, request.headers(), true).await
+    {
+        if service
+            .operations
+            .get(&binding.operation)
+            .is_some_and(|op| op.audit)
+            && matches!(
+                fault.status,
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            )
+        {
+            crate::audit::record_operation_audit_bounded(
+                host,
+                call,
+                service,
+                &binding.operation,
+                &binding.address,
+                &binding.delivery,
+                &Value::Null,
+                "denied",
+                Some(fault.code),
+            )
+            .await;
+        }
+        return Err(fault);
     }
     let input = read(request.into_body(), scenery_wire::MAX_METADATA)
         .await

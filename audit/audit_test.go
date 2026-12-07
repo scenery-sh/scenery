@@ -124,6 +124,9 @@ func TestValidationRejectsInvalidInputs(t *testing.T) {
 	if _, err := Record(context.Background(), RecordInput{}); err == nil {
 		t.Fatal("expected error for missing action")
 	}
+	if _, err := Record(context.Background(), RecordInput{Action: "login_email", Category: CategoryAuth}); err == nil {
+		t.Fatal("expected error for reserved auth category on Record")
+	}
 	if _, err := List(context.Background(), Query{Cursor: "abc", Offset: 10}); err == nil {
 		t.Fatal("expected error for cursor + offset combination")
 	}

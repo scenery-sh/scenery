@@ -411,8 +411,8 @@ impl WorkerRestartCounters {
 
 /// Checks whether the active capability scope is permitted to read operator
 /// telemetry. Requires either an active operator principal (`superadmin` +
-/// `operator_mode`) or a non-public internal/scheduled/durable service call
-/// without an end-user principal.
+/// `operator_mode`) or a trusted non-public internal service or scheduler
+/// invocation without an end-user principal.
 pub(crate) fn authorize_summary(scope: &Scope) -> Result<(), Fault> {
     if scope.call.principal.is_some() {
         return if crate::audit::is_operator(&scope.call) {
@@ -425,13 +425,7 @@ pub(crate) fn authorize_summary(scope: &Scope) -> Result<(), Fault> {
             ))
         };
     }
-    let public_http = scope
-        .call
-        .request
-        .as_deref()
-        .and_then(|req| req["api"]["exposed"].as_bool())
-        .unwrap_or(false);
-    if public_http {
+    if !scope.call.effective_origin().is_trusted_internal() {
         return Err(Fault::new(
             403,
             "permission_denied",
@@ -488,7 +482,7 @@ pub(crate) async fn serve_summary(
         }
     }
 
-    let durable = host.engine.queue_depth_snapshot().await;
+    let durable = host.engine.queue_depth_snapshot(&host.sessions).await;
     let summary = TelemetrySummary {
         window: window.as_str().to_owned(),
         window_seconds: window.seconds(),
@@ -838,9 +832,84 @@ mod tests {
             StatusCode::FORBIDDEN
         );
 
+        // Durable job enqueued from an anonymous public HTTP route preserves
+        // PublicHttp origin across dispatch_memo -> restore_call_from_memo and
+        // stays denied.
+        let mut public_call = public_http.call.clone();
+        public_call.origin = crate::host::CallOrigin::PublicHttp;
+        let public_memo = crate::durable::dispatch_memo(&public_call);
+        let mut restored_public = ScopeGuard::test().scope.call.clone();
+        crate::durable::restore_call_from_memo(&mut restored_public, &public_memo);
+        let restored_public_scope = Scope {
+            call: restored_public,
+            service: "ops/service/ops".into(),
+            operation: "ops/operation/summary".into(),
+            endpoint: "ops/binding/summary".into(),
+            token: "tok".into(),
+            cancel: CancellationToken::new(),
+        };
+        assert_eq!(
+            authorize_summary(&restored_public_scope)
+                .err()
+                .unwrap()
+                .status,
+            StatusCode::FORBIDDEN
+        );
+
+        // Scheduled durable job preserves Scheduler origin without creating
+        // synthetic Claims, so operator telemetry succeeds.
+        let mut sched_call = ScopeGuard::test().scope.call.clone();
+        sched_call.origin = crate::host::CallOrigin::Scheduler;
+        sched_call.workload = Some(json!({
+            "workload": "scheduler",
+            "workload_identity": "std.workload_identity.scheduler"
+        }));
+        let sched_memo = crate::durable::dispatch_memo(&sched_call);
+        let mut restored_sched = ScopeGuard::test().scope.call.clone();
+        crate::durable::restore_call_from_memo(&mut restored_sched, &sched_memo);
+        assert!(restored_sched.principal.is_none());
+        assert!(restored_sched.workload.is_some());
+        let restored_sched_scope = Scope {
+            call: restored_sched,
+            service: "ops/service/ops".into(),
+            operation: "ops/operation/summary".into(),
+            endpoint: "ops/binding/summary".into(),
+            token: "tok".into(),
+            cancel: CancellationToken::new(),
+        };
+        assert!(authorize_summary(&restored_sched_scope).is_ok());
+
+        // Legacy durable job memo without persisted origin fails closed.
+        let mut legacy_call = ScopeGuard::test().scope.call.clone();
+        crate::durable::restore_call_from_memo(&mut legacy_call, &json!({}));
+        let legacy_scope = Scope {
+            call: legacy_call,
+            service: "ops/service/ops".into(),
+            operation: "ops/operation/summary".into(),
+            endpoint: "ops/binding/summary".into(),
+            token: "tok".into(),
+            cancel: CancellationToken::new(),
+        };
+        assert_eq!(
+            authorize_summary(&legacy_scope).err().unwrap().status,
+            StatusCode::FORBIDDEN
+        );
+
         // Internal/scheduled service call without exposed HTTP request allowed.
         let internal_svc = mk_scope(None, false);
         assert!(authorize_summary(&internal_svc).is_ok());
+        let internal_memo = crate::durable::dispatch_memo(&internal_svc.call);
+        let mut restored_internal = ScopeGuard::test().scope.call.clone();
+        crate::durable::restore_call_from_memo(&mut restored_internal, &internal_memo);
+        let restored_internal_scope = Scope {
+            call: restored_internal,
+            service: "ops/service/ops".into(),
+            operation: "ops/operation/summary".into(),
+            endpoint: "ops/binding/summary".into(),
+            token: "tok".into(),
+            cancel: CancellationToken::new(),
+        };
+        assert!(authorize_summary(&restored_internal_scope).is_ok());
     }
 
     #[test]

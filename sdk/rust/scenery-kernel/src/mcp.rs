@@ -497,17 +497,42 @@ async fn invoke(
     if !input.is_object() {
         return Err(Fault::invalid());
     }
+    let (service, binding) = host
+        .binding(&cap.origin.address)
+        .ok_or_else(|| Fault::internal("missing tool binding"))?;
+    let audit_enabled = service
+        .operations
+        .get(&binding.operation)
+        .is_some_and(|op| op.audit);
+    let timeout = crate::gateway::timeout(&binding.policy);
     let run_key = RunKey::new(
         &assertion.assistant_address,
         &assertion.principal,
         &assertion.conversation_digest,
         &assertion.run_id,
     );
-    let run = host.assistants.run(&run_key).ok_or_else(Fault::forbidden)?;
-    let (service, binding) = host
-        .binding(&cap.origin.address)
-        .ok_or_else(|| Fault::internal("missing tool binding"))?;
-    let timeout = crate::gateway::timeout(&binding.policy);
+    let Some(run) = host.assistants.run(&run_key) else {
+        if audit_enabled
+            && let Some(generation) = host.generation()
+            && let Ok(mut denied_call) =
+                Call::new(generation, &HeaderMap::new(), "MCP", "/", timeout)
+        {
+            denied_call.origin = crate::host::CallOrigin::Mcp;
+            crate::audit::record_operation_audit_bounded(
+                host,
+                &denied_call,
+                service,
+                &binding.operation,
+                &binding.address,
+                "mcp",
+                &input,
+                "denied",
+                Some("permission_denied"),
+            )
+            .await;
+        }
+        return Err(Fault::forbidden());
+    };
     let mut headers = HeaderMap::new();
     if let Some(trace) = assertion
         .trace_context
@@ -518,19 +543,90 @@ async fn invoke(
     }
     let mut call = Call::new(run.generation.clone(), &headers, "MCP", "/", timeout)
         .map_err(Fault::internal)?;
+    call.origin = crate::host::CallOrigin::Mcp;
     call.principal = run.principal;
-    host.refresh_principal_session(&mut call).await?;
-    let assistant_plan = host
+    if let Err(fault) = host.refresh_principal_session(&mut call).await {
+        if audit_enabled
+            && matches!(
+                fault.status,
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            )
+        {
+            crate::audit::record_operation_audit_bounded(
+                host,
+                &call,
+                service,
+                &binding.operation,
+                &binding.address,
+                "mcp",
+                &input,
+                "denied",
+                Some(fault.code),
+            )
+            .await;
+        }
+        return Err(fault);
+    }
+    let assistant_plan = match host
         .bundle
         .host
         .assistants
         .iter()
         .find(|plan| plan.address == assertion.assistant_address)
-        .ok_or_else(Fault::forbidden)?;
+    {
+        Some(plan) => plan,
+        None => {
+            if audit_enabled {
+                crate::audit::record_operation_audit_bounded(
+                    host,
+                    &call,
+                    service,
+                    &binding.operation,
+                    &binding.address,
+                    "mcp",
+                    &input,
+                    "denied",
+                    Some("permission_denied"),
+                )
+                .await;
+            }
+            return Err(Fault::forbidden());
+        }
+    };
     if assistant_plan.policy.authz_check.is_some() {
+        if audit_enabled {
+            crate::audit::record_operation_audit_bounded(
+                host,
+                &call,
+                service,
+                &binding.operation,
+                &binding.address,
+                "mcp",
+                &input,
+                "denied",
+                Some("permission_denied"),
+            )
+            .await;
+        }
         return Err(Fault::forbidden());
     }
-    Host::authorize(&call, &assistant_plan.policy, &Value::Null)?;
+    if let Err(fault) = Host::authorize(&call, &assistant_plan.policy, &Value::Null) {
+        if audit_enabled {
+            crate::audit::record_operation_audit_bounded(
+                host,
+                &call,
+                service,
+                &binding.operation,
+                &binding.address,
+                "mcp",
+                &input,
+                "denied",
+                Some(fault.code),
+            )
+            .await;
+        }
+        return Err(fault);
+    }
     if let Some(rate_limit) = binding.policy.rate_limit.as_ref() {
         match host
             .rate_limiter
@@ -555,6 +651,20 @@ async fn invoke(
             .assistants
             .consume_approval(&run_key, &cap.name, &input)
     {
+        if audit_enabled {
+            crate::audit::record_operation_audit_bounded(
+                host,
+                &call,
+                service,
+                &binding.operation,
+                &binding.address,
+                "mcp",
+                &input,
+                "denied",
+                Some("approval_required"),
+            )
+            .await;
+        }
         return Err(Fault::forbidden());
     }
     host.telemetry.started(&call, service, &binding.address);

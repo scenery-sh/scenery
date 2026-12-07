@@ -95,8 +95,11 @@ func Record(ctx context.Context, input RecordInput) (Event, error) {
 	if input.Action == "" {
 		return Event{}, errs.B().Code(errs.InvalidArgument).Msg("audit action is required").Err()
 	}
-	if input.Category != "" && input.Category != CategoryApp && input.Category != CategoryAuth {
-		return Event{}, errs.B().Code(errs.InvalidArgument).Msg("audit category must be 'app' or 'auth'").Err()
+	if input.Category == CategoryAuth {
+		return Event{}, errs.B().Code(errs.PermissionDenied).Msg("audit category 'auth' is reserved for internal auth writers").Err()
+	}
+	if input.Category != "" && input.Category != CategoryApp {
+		return Event{}, errs.B().Code(errs.InvalidArgument).Msg("audit category must be 'app'").Err()
 	}
 	if store, ok := testStoreFromContext(ctx); ok {
 		return store.record(input), nil

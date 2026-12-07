@@ -81,11 +81,15 @@ pub(crate) async fn enqueue_on_failure(
         "input": original_input,
     });
     let memo = json!({
+        "origin": original_memo.get("origin").cloned().unwrap_or(Value::Null),
         "trace_id": original_memo.get("trace_id").cloned().unwrap_or(Value::Null),
         "traceparent": original_memo.get("traceparent").cloned().unwrap_or(Value::Null),
         "caller_binding": format!("{}:on_failure", plan.registration.address),
         "principal": original_memo.get("principal").cloned().unwrap_or(Value::Null),
+        "workload": original_memo.get("workload").cloned().unwrap_or(Value::Null),
         "tenant_id": original_memo.get("tenant_id").cloned().unwrap_or(Value::Null),
+        "session_id": original_memo.get("session_id").cloned().unwrap_or(Value::Null),
+        "actor_id": original_memo.get("actor_id").cloned().unwrap_or(Value::Null),
         "auth_method": original_memo.get("auth_method").cloned().unwrap_or(Value::Null),
         "api_key_id": original_memo.get("api_key_id").cloned().unwrap_or(Value::Null),
         "scopes": original_memo.get("scopes").cloned().unwrap_or(Value::Null),
@@ -106,10 +110,14 @@ pub(crate) async fn expire_stale_jobs(
     step_timeout: Duration,
 ) -> Result<()> {
     let reg = &plan.registration;
+    let audit_enabled = service
+        .operations
+        .get(&plan.operation)
+        .is_some_and(|op| op.audit);
     if plan.on_failure_address().is_none() {
         let expire_result = timeout(
             step_timeout,
-            client.execute(
+            client.query(
                 "WITH targets AS (
                     SELECT id, (timeout_at IS NOT NULL AND timeout_at <= now()) AS timed_out
                     FROM scenery.durable_jobs
@@ -140,17 +148,33 @@ pub(crate) async fn expire_stale_jobs(
                         updated_at=now()
                     FROM targets t
                     WHERE j.service=$1 AND j.id=t.id
-                    RETURNING j.service, j.id, j.attempt, t.timed_out
-                 ) INSERT INTO scenery.durable_job_events (service, job_id, attempt, event_type)
-                   SELECT service, id, attempt,
-                          CASE WHEN timed_out THEN 'job.timed_out' ELSE 'job.lease_expired' END
-                   FROM expired",
+                    RETURNING j.service, j.id, j.attempt, j.state, t.timed_out, j.input_blob, j.memo_json
+                 ), recorded AS (
+                    INSERT INTO scenery.durable_job_events (service, job_id, attempt, event_type)
+                    SELECT service, id, attempt,
+                           CASE WHEN timed_out THEN 'job.timed_out' ELSE 'job.lease_expired' END
+                    FROM expired
+                 ) SELECT id, state, timed_out, input_blob, memo_json FROM expired",
                 &[&reg.service, &reg.external_name, &reg.retry_on_timeout],
             ),
         )
         .await;
         return match expire_result {
-            Ok(Ok(_)) => Ok(()),
+            Ok(Ok(rows)) => {
+                if audit_enabled {
+                    for row in rows {
+                        let state: String = row.get(1);
+                        if state == "failed" {
+                            let id: String = row.get(0);
+                            let timed_out: bool = row.get(2);
+                            let input_blob: Vec<u8> = row.get(3);
+                            let memo: Value = row.get(4);
+                            audit_expired_job(host, service, plan, &id, timed_out, &input_blob, &memo).await;
+                        }
+                    }
+                }
+                Ok(())
+            }
             Ok(Err(error)) => {
                 host.engine.reset_connection(client);
                 Err(error.into())
@@ -244,6 +268,7 @@ pub(crate) async fn expire_stale_jobs(
     .map_err(|_| anyhow::anyhow!("durable expire tx query timed out"))??;
 
     let mut woke = false;
+    let mut failed_for_audit: Vec<(String, bool, Vec<u8>, Value)> = Vec::new();
     for row in rows {
         let state: String = row.get(2);
         if state != "failed" {
@@ -274,6 +299,9 @@ pub(crate) async fn expire_stale_jobs(
         {
             woke = true;
         }
+        if audit_enabled {
+            failed_for_audit.push((id, timed_out, input_blob, memo));
+        }
     }
     timeout(step_timeout, tx.commit())
         .await
@@ -282,7 +310,56 @@ pub(crate) async fn expire_stale_jobs(
     if woke {
         host.engine.wake_consumers();
     }
+    for (id, timed_out, input_blob, memo) in failed_for_audit {
+        audit_expired_job(host, service, plan, &id, timed_out, &input_blob, &memo).await;
+    }
     Ok(())
+}
+
+async fn audit_expired_job(
+    host: &Host,
+    service: &Service,
+    plan: &Durable,
+    job_id: &str,
+    timed_out: bool,
+    input_blob: &[u8],
+    memo: &Value,
+) {
+    let Some(generation) = host.generation() else {
+        return;
+    };
+    let mut headers = hyper::HeaderMap::new();
+    if let Some(parent) = memo["traceparent"].as_str() {
+        crate::host::header(&mut headers, "traceparent", parent);
+    }
+    let Ok(mut call) = crate::host::Call::new(
+        generation,
+        &headers,
+        "DURABLE",
+        &plan.registration.external_name,
+        Duration::from_secs(5),
+    ) else {
+        return;
+    };
+    call.invocation_id = job_id.to_owned();
+    call.execution_id = Some(job_id.to_owned());
+    crate::durable::restore_call_from_memo(&mut call, memo);
+    let input = values::parse(input_blob).unwrap_or(Value::Null);
+    let (outcome, detail) = if timed_out {
+        ("timeout", "deadline_exceeded")
+    } else {
+        ("failure", "lease_expired")
+    };
+    crate::durable::record_durable_terminal_audit(
+        host,
+        &call,
+        service,
+        plan,
+        &input,
+        outcome,
+        Some(detail),
+    )
+    .await;
 }
 
 pub(crate) async fn record_attempt_completion(

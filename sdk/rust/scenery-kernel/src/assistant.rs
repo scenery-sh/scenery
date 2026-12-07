@@ -343,6 +343,26 @@ impl Gateway {
         state.approvals.retain(|(run, _), _| run != key);
     }
 
+    #[cfg(test)]
+    pub(crate) fn insert_test_run(
+        &self,
+        key: RunKey,
+        generation: Arc<Generation>,
+        principal: Option<auth::Claims>,
+    ) {
+        let now = Instant::now();
+        self.state.lock().expect("assistant state").runs.insert(
+            key,
+            Run {
+                generation,
+                principal,
+                traceparent: None,
+                started: now,
+                last_active: now,
+            },
+        );
+    }
+
     pub(crate) fn clear_runs(&self) {
         let mut state = self.state.lock().expect("assistant state");
         state.runs.clear();
@@ -410,6 +430,7 @@ impl Gateway {
             Ok(call) => call,
             Err(_) => return Error::Internal.reply(),
         };
+        call.origin = crate::host::CallOrigin::PublicHttp;
         let authority = request
             .uri()
             .authority()

@@ -338,11 +338,6 @@ impl<'a> Browser<'a> {
             .await
             .map_err(Fault::internal)?;
         self.host
-            .audit
-            .ensure_schema()
-            .await
-            .map_err(Fault::internal)?;
-        self.host
             .sessions
             .acquire()
             .await
@@ -638,11 +633,13 @@ pub(crate) async fn audit(
 ) -> AuthResult<()> {
     let ip_hash = browser.ip_hash();
     let user_agent = browser.user_agent();
-    db.execute("INSERT INTO scenery.scenery_auth_auth_events (id,event_type,user_id,actor_user_id,tenant_id,session_id,ip_hash,user_agent,metadata)
-        VALUES (gen_random_uuid(),$1,NULLIF($2,'')::uuid,NULLIF($3,'')::uuid,NULLIF($4,'')::uuid,NULLIF($5,'')::uuid,$6,$7,$8)",
+    let row = db.query_one("INSERT INTO scenery.scenery_auth_auth_events (id,event_type,user_id,actor_user_id,tenant_id,session_id,ip_hash,user_agent,metadata)
+        VALUES (gen_random_uuid(),$1,NULLIF($2,'')::uuid,NULLIF($3,'')::uuid,NULLIF($4,'')::uuid,NULLIF($5,'')::uuid,$6,$7,$8)
+        RETURNING id::text",
         &[&event,&claims.user,&claims.actor,&claims.tenant,&claims.session,&ip_hash,&user_agent,&metadata.to_string().as_bytes()])
         .await.map_err(Fault::internal)?;
-    crate::audit::insert_auth_event(db, event, claims, &ip_hash, user_agent, metadata)
+    let source_id: String = row.get(0);
+    crate::audit::insert_auth_event(db, Some(&source_id), event, claims, &ip_hash, user_agent, metadata)
         .await
         .map_err(Fault::internal)?;
     Ok(())

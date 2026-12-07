@@ -29,10 +29,17 @@ use crate::{transport, values};
 
 const SCHEMA: &str = include_str!("durable_schema.sql");
 const SCHEMA_VERSION: i32 = 7;
-const SCHEMA_NAME: &str = "unified_tenant_audit";
-const SCHEMA_CHECKSUM: &str = "durable-postgres-v7";
+const SCHEMA_NAME: &str = "durable_active_state_index";
+const SCHEMA_CHECKSUM: &str = "durable-postgres-v7-active-idx";
 const DEFAULT_STAGE_TTL_SECS: u32 = 60;
 const MAX_STAGE_TTL_SECS: u32 = 300;
+const QUEUE_DEPTH_CACHE_TTL: Duration = Duration::from_secs(3);
+const QUEUE_DEPTH_QUERY_TIMEOUT: Duration = Duration::from_secs(1);
+pub(crate) const QUEUE_DEPTH_SQL: &str = "SELECT state, count(*)::bigint,
+        count(*) FILTER (WHERE state = 'failed' AND attempt >= max_attempts)::bigint
+ FROM scenery.durable_jobs
+ WHERE state <> 'succeeded'
+ GROUP BY state";
 
 type ActiveCancelMap = std::sync::Mutex<std::collections::HashMap<(String, String), Call>>;
 
@@ -41,6 +48,9 @@ pub(crate) struct Engine {
     pub(crate) tx_pool: crate::events::TxPool,
     wake: Notify,
     active_cancels: Arc<ActiveCancelMap>,
+    queue_depth_cache:
+        std::sync::Mutex<Option<(Instant, crate::telemetry_summary::DurableQueueSummary)>>,
+    queue_depth_refresh: tokio::sync::Mutex<()>,
 }
 
 impl Engine {
@@ -50,6 +60,8 @@ impl Engine {
             tx_pool: crate::events::TxPool::new(),
             wake: Notify::new(),
             active_cancels: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            queue_depth_cache: std::sync::Mutex::new(None),
+            queue_depth_refresh: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -108,62 +120,50 @@ impl Engine {
         // pipelined connection cannot provide.
         let (mut client, _driver) = connect().await?;
         reconcile(&mut client, &registrations).await?;
-        host.audit.mark_schema_ready();
+        host.audit.ensure_schema().await?;
         Ok(())
     }
 
-    /// Returns a best-effort snapshot of durable queue depth counts by state.
-    /// Returns `available: false` when PostgreSQL or the durable table is not
-    /// configured.
-    pub(crate) async fn queue_depth_snapshot(&self) -> crate::telemetry_summary::DurableQueueSummary {
-        let mut summary = crate::telemetry_summary::DurableQueueSummary::default();
+    /// Returns a best-effort cached snapshot of active durable queue depth
+    /// counts by state using a dedicated pooled session (never the durable
+    /// lease heartbeat connection), a bounded server-side `statement_timeout`,
+    /// and a short in-memory TTL cache.
+    pub(crate) async fn queue_depth_snapshot(
+        &self,
+        sessions: &crate::database::Pool,
+    ) -> crate::telemetry_summary::DurableQueueSummary {
+        if let Some(cached) = self.cached_queue_depth(Instant::now()) {
+            return cached;
+        }
         if crate::plan::resolve_app_database_url().is_err() {
-            return summary;
+            return crate::telemetry_summary::DurableQueueSummary::default();
         }
-        let Ok(client) = self.connection().await else {
-            return summary;
-        };
-        let exists = client
-            .query_one(
-                "SELECT to_regclass('scenery.durable_jobs') IS NOT NULL",
-                &[],
-            )
-            .await
-            .ok()
-            .is_some_and(|row| row.get::<_, bool>(0));
-        if !exists {
-            return summary;
+        let _refresh_guard = self.queue_depth_refresh.lock().await;
+        if let Some(cached) = self.cached_queue_depth(Instant::now()) {
+            return cached;
         }
-        let Ok(rows) = client
-            .query(
-                "SELECT state, count(*)::bigint,
-                        count(*) FILTER (WHERE state = 'failed' AND attempt >= max_attempts)::bigint
-                 FROM scenery.durable_jobs
-                 GROUP BY state",
-                &[],
-            )
-            .await
-        else {
-            return summary;
-        };
-        summary.available = true;
-        for row in rows {
-            let state: String = row.get(0);
-            let count = row.get::<_, i64>(1).max(0) as u64;
-            let dead = row.get::<_, i64>(2).max(0) as u64;
-            match state.as_str() {
-                "staged" => summary.staged = count,
-                "queued" => summary.queued = count,
-                "running" => summary.running = count,
-                "failed" => {
-                    summary.failed = count;
-                    summary.dead_letter = dead;
-                }
-                "canceled" => summary.canceled = count,
-                _ => {}
-            }
-        }
-        summary
+        let fresh = fetch_queue_depth_isolated(sessions).await;
+        self.store_queue_depth_cache(Instant::now(), fresh.clone());
+        fresh
+    }
+
+    fn cached_queue_depth(
+        &self,
+        now: Instant,
+    ) -> Option<crate::telemetry_summary::DurableQueueSummary> {
+        let guard = self.queue_depth_cache.lock().expect("queue depth cache");
+        guard
+            .as_ref()
+            .filter(|(at, _)| now.saturating_duration_since(*at) < QUEUE_DEPTH_CACHE_TTL)
+            .map(|(_, summary)| summary.clone())
+    }
+
+    fn store_queue_depth_cache(
+        &self,
+        now: Instant,
+        summary: crate::telemetry_summary::DurableQueueSummary,
+    ) {
+        *self.queue_depth_cache.lock().expect("queue depth cache") = Some((now, summary));
     }
 
     pub(crate) async fn run(host: Arc<Host>, stopping: CancellationToken) {
@@ -487,8 +487,10 @@ impl Engine {
         .map_err(|_| Fault::invalid())?;
         if let Some(schedule) = schedule {
             set_workload(&mut call, schedule);
+            call.origin = crate::host::CallOrigin::Scheduler;
             Host::authorize(&call, &schedule.policy, &input)?;
         }
+        let audit_enabled = service.operations[operation].audit;
         let Some(plan) = plan else {
             let execution_id = format!("run_{}", random_hex::<16>().map_err(Fault::internal)?);
             call.method = "SCHEDULE".into();
@@ -502,6 +504,7 @@ impl Engine {
                 let host = host.clone();
                 let service_address = service.address.clone();
                 let operation = operation.clone();
+                let target_address = address.to_owned();
                 tokio::spawn(async move {
                     let Some(service) = host
                         .bundle
@@ -515,6 +518,27 @@ impl Engine {
                     tokio::select! {
                         () = host.stop.cancelled() => {}
                         output = host.invoke(&call, service, &operation, None, "direct", &input) => {
+                            if audit_enabled {
+                                let (audit_outcome, detail) = match &output {
+                                    Ok(out) if out.is_streamed() => ("failure", Some("system.internal")),
+                                    Ok(out) if out.kind == "result" => ("success", Some(out.name.as_str())),
+                                    Ok(out) => ("error", Some(out.name.as_str())),
+                                    Err(fault) if fault.code == "deadline_exceeded" => ("timeout", Some(fault.code)),
+                                    Err(fault) => ("failure", Some(fault.code)),
+                                };
+                                crate::audit::record_operation_audit_bounded(
+                                    &host,
+                                    &call,
+                                    service,
+                                    &operation,
+                                    &target_address,
+                                    "schedule",
+                                    &input,
+                                    audit_outcome,
+                                    detail,
+                                )
+                                .await;
+                            }
                             match output {
                                 Ok(output) if !output.is_streamed() => {}
                                 Err(fault) => { host.telemetry.fault_failure(&fault, "scheduled execution failed"); }
@@ -528,6 +552,27 @@ impl Engine {
             let output = host
                 .invoke(&call, service, operation, None, "direct", &input)
                 .await;
+            if audit_enabled {
+                let (audit_outcome, detail) = match &output {
+                    Ok(out) if out.is_streamed() => ("failure", Some("system.internal")),
+                    Ok(out) if out.kind == "result" => ("success", Some(out.name.as_str())),
+                    Ok(out) => ("error", Some(out.name.as_str())),
+                    Err(fault) if fault.code == "deadline_exceeded" => ("timeout", Some(fault.code)),
+                    Err(fault) => ("failure", Some(fault.code)),
+                };
+                crate::audit::record_operation_audit_bounded(
+                    host,
+                    &call,
+                    service,
+                    operation,
+                    address,
+                    "schedule",
+                    &input,
+                    audit_outcome,
+                    detail,
+                )
+                .await;
+            }
             match output {
                 Ok(output) if !output.is_streamed() => {
                     reply["state"] = json!("succeeded");
@@ -592,12 +637,64 @@ impl Engine {
 }
 
 pub(crate) fn set_workload(call: &mut Call, schedule: &Schedule) {
+    call.origin = crate::host::CallOrigin::Scheduler;
     call.schedule_target = Some(schedule.address.clone());
     call.workload = Some(json!({
         "workload": "scheduler", "issuer": "std.identity_issuer.runtime",
         "principal_type": "std.type.workload_principal", "workload_identity": "std.workload_identity.scheduler",
         "authorization": schedule.authorization, "pipeline": schedule.pipeline,
     }));
+}
+
+async fn fetch_queue_depth_isolated(
+    sessions: &crate::database::Pool,
+) -> crate::telemetry_summary::DurableQueueSummary {
+    let mut summary = crate::telemetry_summary::DurableQueueSummary::default();
+    let result = timeout(QUEUE_DEPTH_QUERY_TIMEOUT, async {
+        let mut conn = sessions.acquire().await?;
+        conn.hold_session_state();
+        let tx = conn.transaction().await?;
+        tx.execute("SET LOCAL statement_timeout = '750ms'", &[])
+            .await?;
+        let exists: bool = tx
+            .query_one(
+                "SELECT to_regclass('scenery.durable_jobs') IS NOT NULL",
+                &[],
+            )
+            .await?
+            .get(0);
+        if !exists {
+            tx.commit().await?;
+            conn.mark_reusable();
+            return Ok::<_, anyhow::Error>(summary);
+        }
+        let rows = tx.query(QUEUE_DEPTH_SQL, &[]).await?;
+        tx.commit().await?;
+        conn.mark_reusable();
+        summary.available = true;
+        for row in rows {
+            let state: String = row.get(0);
+            let count = row.get::<_, i64>(1).max(0) as u64;
+            let dead = row.get::<_, i64>(2).max(0) as u64;
+            match state.as_str() {
+                "staged" => summary.staged = count,
+                "queued" => summary.queued = count,
+                "running" => summary.running = count,
+                "failed" => {
+                    summary.failed = count;
+                    summary.dead_letter = dead;
+                }
+                "canceled" => summary.canceled = count,
+                _ => {}
+            }
+        }
+        Ok(summary)
+    })
+    .await;
+    match result {
+        Ok(Ok(snapshot)) => snapshot,
+        _ => crate::telemetry_summary::DurableQueueSummary::default(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -736,6 +833,7 @@ pub(crate) fn dispatch_key(input: &Value, fields: &[Key]) -> Result<String> {
 
 pub(crate) fn dispatch_memo(call: &Call) -> Value {
     json!({
+        "origin": call.effective_origin().as_str(),
         "trace_id": call.trace_id,
         "traceparent": format!("00-{}-{}-01", call.trace_id, call.span_id),
         "caller_binding": call.caller,
@@ -743,12 +841,79 @@ pub(crate) fn dispatch_memo(call: &Call) -> Value {
         "workload": call.workload,
         "schedule_target": call.schedule_target,
         "tenant_id": call.principal.as_ref().map(|claims| &claims.tenant),
+        "session_id": call.principal.as_ref().map(|claims| &claims.session),
+        "actor_id": call.principal.as_ref().map(|claims| &claims.actor),
         "auth_method": call.principal.as_ref().map(|claims| &claims.auth_method),
         "api_key_id": call.principal.as_ref().map(|claims| &claims.api_key_id),
         "scopes": call.principal.as_ref().map(|claims| &claims.scopes),
         "cron_idempotency_key": call.cron_idempotency_key,
         "event_depth": call.event_depth,
     })
+}
+
+/// Reconstructs a `Call`'s trusted origin, workload, and principal context
+/// from a persisted durable job `memo_json`.
+pub(crate) fn restore_call_from_memo(call: &mut Call, memo: &Value) {
+    call.event_depth = memo["event_depth"]
+        .as_u64()
+        .map_or(0, |depth| u32::try_from(depth).unwrap_or(u32::MAX));
+    call.caller = memo["caller_binding"]
+        .as_str()
+        .unwrap_or_default()
+        .into();
+    call.cron_idempotency_key = memo["cron_idempotency_key"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
+    call.schedule_target = memo["schedule_target"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
+    let is_scheduler_workload = memo["workload"].is_object()
+        && memo["principal"] == "workload:std.workload_identity.scheduler";
+    call.origin = memo["origin"]
+        .as_str()
+        .and_then(crate::host::CallOrigin::parse)
+        .unwrap_or(if is_scheduler_workload {
+            crate::host::CallOrigin::Scheduler
+        } else {
+            // Fail closed for legacy durable jobs without a persisted origin.
+            crate::host::CallOrigin::PublicHttp
+        });
+    if is_scheduler_workload {
+        call.workload = Some(memo["workload"].clone());
+        call.origin = crate::host::CallOrigin::Scheduler;
+        call.principal = None;
+    } else if let Some(user) = memo["principal"].as_str().filter(|v| !v.is_empty()) {
+        let auth_method = memo["auth_method"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .unwrap_or("unknown")
+            .to_owned();
+        let api_key_id = memo["api_key_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let scopes = memo["scopes"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        call.principal = Some(Claims {
+            user: user.into(),
+            tenant: memo["tenant_id"].as_str().unwrap_or_default().into(),
+            session: memo["session_id"].as_str().unwrap_or_default().into(),
+            actor: memo["actor_id"].as_str().unwrap_or_default().into(),
+            auth_method,
+            api_key_id,
+            scopes,
+            ..Claims::default()
+        });
+    }
 }
 
 #[derive(Debug)]
@@ -979,7 +1144,9 @@ pub(crate) async fn install_schema(client: &mut Client) -> Result<()> {
         .context("initialize durable schema")?;
     tx.execute(
         "INSERT INTO scenery.durable_schema_migrations(version,name,checksum)
-         VALUES($1,$2,$3) ON CONFLICT(version) DO NOTHING",
+         VALUES($1,$2,$3)
+         ON CONFLICT(version) DO UPDATE
+           SET name = excluded.name, checksum = excluded.checksum, applied_at = now()",
         &[&SCHEMA_VERSION, &SCHEMA_NAME, &SCHEMA_CHECKSUM],
     )
     .await
@@ -1244,54 +1411,12 @@ async fn execute_next(
     )?;
     call.invocation_id.clone_from(&job.id);
     call.execution_id = Some(job.id.clone());
-    call.event_depth = job.memo["event_depth"]
-        .as_u64()
-        .map_or(0, |depth| u32::try_from(depth).unwrap_or(u32::MAX));
-    call.caller = job.memo["caller_binding"]
-        .as_str()
-        .unwrap_or_default()
-        .into();
-    call.cron_idempotency_key = job.memo["cron_idempotency_key"]
-        .as_str()
-        .filter(|v| !v.is_empty())
-        .map(str::to_owned);
-    call.schedule_target = job.memo["schedule_target"]
-        .as_str()
-        .filter(|v| !v.is_empty())
-        .map(str::to_owned);
-    if job.memo["workload"].is_object()
-        && job.memo["principal"] == "workload:std.workload_identity.scheduler"
-    {
-        call.workload = Some(job.memo["workload"].clone());
-    }
-    if let Some(user) = job.memo["principal"].as_str().filter(|v| !v.is_empty()) {
-        let auth_method = job.memo["auth_method"]
-            .as_str()
-            .filter(|v| !v.is_empty())
-            .unwrap_or("unknown")
-            .to_owned();
-        let api_key_id = job.memo["api_key_id"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
-        let scopes = job.memo["scopes"]
-            .as_array()
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| item.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
-        call.principal = Some(Claims {
-            user: user.into(),
-            tenant: job.memo["tenant_id"].as_str().unwrap_or_default().into(),
-            auth_method,
-            api_key_id,
-            scopes,
-            ..Claims::default()
-        });
-    }
+    restore_call_from_memo(&mut call, &job.memo);
+    let audit_enabled = service
+        .operations
+        .get(&plan.operation)
+        .is_some_and(|op| op.audit);
+    let audit_input = values::parse(&job.input).unwrap_or(Value::Null);
     let execute = async {
         let input = values::parse(&job.input).map_err(Fault::internal)?;
         let operation = &service.operations[&plan.operation];
@@ -1463,11 +1588,20 @@ async fn execute_next(
     {
         host.engine.reset_connection(&wedged);
     }
-    let (completion, lease_deadline) = match run_outcome {
-        LeaseRunOutcome::Finished(Ok(value), deadline) => (
-            AttemptCompletion::Succeeded(values::encode(&value.json()).into_bytes()),
-            deadline,
-        ),
+    let (completion, lease_deadline, terminal_audit) = match run_outcome {
+        LeaseRunOutcome::Finished(Ok(value), deadline) => {
+            let audit_label = if value.kind == "result" {
+                "success"
+            } else {
+                "error"
+            };
+            let audit_detail = value.name.clone();
+            (
+                AttemptCompletion::Succeeded(values::encode(&value.json()).into_bytes()),
+                deadline,
+                (audit_label, Some(audit_detail)),
+            )
+        }
         LeaseRunOutcome::Finished(Err(fault), deadline) if fault.code == "deadline_exceeded" => (
             AttemptCompletion::Failed {
                 error_blob: TIMEOUT_ERROR_JSON.to_vec(),
@@ -1477,6 +1611,7 @@ async fn execute_next(
                 reason: "timeout",
             },
             deadline,
+            ("timeout", Some(fault.code.to_owned())),
         ),
         LeaseRunOutcome::Finished(Err(fault), deadline) => {
             let report = host.telemetry.fault_failure(&fault, fault.code);
@@ -1498,6 +1633,7 @@ async fn execute_next(
                     reason: "exhausted",
                 },
                 deadline,
+                ("failure", Some(fault.code.to_owned())),
             )
         }
         LeaseRunOutcome::TimedOut(deadline) => (
@@ -1509,6 +1645,7 @@ async fn execute_next(
                 reason: "timeout",
             },
             deadline,
+            ("timeout", Some("deadline_exceeded".to_owned())),
         ),
         LeaseRunOutcome::Drained(deadline) => {
             call.cancel_with(CancelCause::Shutdown);
@@ -1574,6 +1711,18 @@ async fn execute_next(
     )
     .await?;
     if let Some(state) = recorded_state.filter(|s| matches!(s.as_str(), "succeeded" | "failed")) {
+        if audit_enabled {
+            record_durable_terminal_audit(
+                host,
+                &call,
+                service,
+                plan,
+                &audit_input,
+                terminal_audit.0,
+                terminal_audit.1.as_deref(),
+            )
+            .await;
+        }
         host.live_hub.publish_job(crate::live_hub::JobProgressEvent {
             execution_id: job.id.clone(),
             service: reg.service.clone(),
@@ -1589,6 +1738,43 @@ async fn execute_next(
         });
     }
     Ok(true)
+}
+
+/// Emits the terminal declarative audit event for a durable operation once it
+/// reaches a final state (`succeeded`, `failed`, `timeout`, or `canceled`).
+pub(crate) async fn record_durable_terminal_audit(
+    host: &Host,
+    call: &Call,
+    service: &Service,
+    plan: &Durable,
+    input: &Value,
+    outcome: &str,
+    detail: Option<&str>,
+) {
+    if !service
+        .operations
+        .get(&plan.operation)
+        .is_some_and(|op| op.audit)
+    {
+        return;
+    }
+    let binding_ref = if call.caller.is_empty() {
+        plan.registration.address.as_str()
+    } else {
+        call.caller.as_str()
+    };
+    crate::audit::record_operation_audit_bounded(
+        host,
+        call,
+        service,
+        &plan.operation,
+        binding_ref,
+        "durable",
+        input,
+        outcome,
+        detail,
+    )
+    .await;
 }
 
 #[derive(Deserialize)]
@@ -1631,18 +1817,21 @@ pub(crate) async fn serve_cancel(
                 WHERE j.service=$1 AND j.id=$2 AND j.state IN ('queued','running')
                   AND t.service=j.service AND t.name=j.task_name AND t.version=j.task_version
                   AND COALESCE(NULLIF(j.memo_json->>'execution_address', ''), t.handler_ref) = ANY($3)
-                RETURNING j.id, j.attempt, j.memo_json
+                RETURNING j.id, j.attempt, j.memo_json, j.input_blob,
+                          COALESCE(NULLIF(j.memo_json->>'execution_address', ''), t.handler_ref) AS execution_address
             ), ev AS (
                 INSERT INTO scenery.durable_job_events(service, job_id, attempt, event_type, payload_blob)
                 SELECT $1, id, attempt, 'job.canceled', '{\"reason\":\"cancel\"}'::bytea FROM canceled
             )
-            SELECT id, memo_json FROM canceled",
+            SELECT id, memo_json, input_blob, execution_address FROM canceled",
             &[&service.name, &execution_id, &owned_addresses],
         )
         .await
         .map_err(Fault::internal)?;
     let canceled = if let Some(row) = row {
         let memo: Value = row.get(1);
+        let input_blob: Vec<u8> = row.get(2);
+        let execution_address: String = row.get(3);
         let tenant = memo["tenant_id"]
             .as_str()
             .or_else(|| scope.call.principal.as_ref().map(|p| p.tenant.as_str()))
@@ -1650,6 +1839,25 @@ pub(crate) async fn serve_cancel(
             .to_owned();
         host.engine
             .cancel_active_attempt(&service.address, execution_id);
+        if let Some(plan) = service.durable.get(&execution_address) {
+            let mut cancel_call = scope.call.clone();
+            cancel_call.invocation_id = execution_id.to_owned();
+            cancel_call.execution_id = Some(execution_id.to_owned());
+            if memo.is_object() {
+                restore_call_from_memo(&mut cancel_call, &memo);
+            }
+            let cancel_input = values::parse(&input_blob).unwrap_or(Value::Null);
+            record_durable_terminal_audit(
+                host,
+                &cancel_call,
+                service,
+                plan,
+                &cancel_input,
+                "canceled",
+                Some("job.canceled"),
+            )
+            .await;
+        }
         host.live_hub.publish_job(crate::live_hub::JobProgressEvent {
             execution_id: execution_id.to_owned(),
             service: service.name.clone(),

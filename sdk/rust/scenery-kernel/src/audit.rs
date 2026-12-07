@@ -8,6 +8,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -36,9 +37,22 @@ const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 200;
 const MAX_OFFSET: usize = 100_000;
 const MAX_MEMORY_EVENTS: usize = 10_000;
+const DECLARATIVE_AUDIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub(crate) const AUDIT_SCHEMA_LOCK_KEY: &str = "scenery.audit.schema";
+pub(crate) const AUDIT_SCHEMA_VERSION: i32 = 1;
+pub(crate) const AUDIT_SCHEMA_NAME: &str = "unified_audit_and_auth_backfill";
+pub(crate) const AUDIT_SCHEMA_CHECKSUM: &str = "audit-postgres-v1";
 
 pub(crate) const AUDIT_SCHEMA_SQL: &str = r#"
 CREATE SCHEMA IF NOT EXISTS scenery;
+
+CREATE TABLE IF NOT EXISTS scenery.audit_schema_migrations (
+  version INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  checksum TEXT NOT NULL,
+  applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 
 CREATE TABLE IF NOT EXISTS scenery.audit_events (
   id TEXT PRIMARY KEY,
@@ -77,6 +91,89 @@ CREATE INDEX IF NOT EXISTS audit_events_tenant_actor_idx
 
 CREATE INDEX IF NOT EXISTS audit_events_tenant_resource_idx
   ON scenery.audit_events (tenant_id, resource_type, resource_id, created_at DESC, seq DESC);
+"#;
+
+pub(crate) const AUDIT_AUTH_BACKFILL_SQL: &str = r#"
+DO $$
+BEGIN
+  IF to_regclass('scenery.scenery_auth_auth_events') IS NOT NULL THEN
+    WITH src AS (
+      SELECT
+        e.id,
+        e.event_type,
+        e.user_id,
+        e.actor_user_id,
+        e.tenant_id,
+        e.session_id,
+        e.ip_hash,
+        e.user_agent,
+        e.created_at,
+        CASE
+          WHEN e.metadata IS NOT NULL
+            AND length(e.metadata) > 0
+            AND left(btrim(convert_from(e.metadata, 'UTF8')), 1) = '{'
+          THEN convert_from(e.metadata, 'UTF8')::jsonb
+          ELSE '{}'::jsonb
+        END AS meta_json
+      FROM scenery.scenery_auth_auth_events e
+    )
+    INSERT INTO scenery.audit_events (
+      id,
+      tenant_id,
+      actor_id,
+      actor_type,
+      impersonator_id,
+      session_id,
+      category,
+      action,
+      resource_type,
+      resource_id,
+      outcome,
+      service,
+      operation,
+      request_id,
+      trace_id,
+      client_ip,
+      user_agent,
+      metadata,
+      created_at
+    )
+    SELECT
+      'auth_' || src.id::text,
+      COALESCE(src.tenant_id::text, ''),
+      CASE
+        WHEN src.event_type IN ('superadmin_granted', 'superadmin_revoked')
+        THEN COALESCE(NULLIF(src.meta_json->>'operator', ''), COALESCE(src.actor_user_id::text, COALESCE(src.user_id::text, '')))
+        ELSE COALESCE(NULLIF(src.user_id::text, ''), COALESCE(src.actor_user_id::text, ''))
+      END,
+      CASE
+        WHEN src.event_type IN ('superadmin_granted', 'superadmin_revoked') THEN 'operator'
+        ELSE 'user'
+      END,
+      COALESCE(src.actor_user_id::text, ''),
+      COALESCE(src.session_id::text, ''),
+      'auth',
+      src.event_type,
+      'auth',
+      COALESCE(NULLIF(src.user_id::text, ''), COALESCE(src.session_id::text, '')),
+      CASE
+        WHEN src.event_type LIKE '%\_failed' ESCAPE '\'
+          OR src.event_type LIKE '%\_denied' ESCAPE '\'
+        THEN 'failure'
+        ELSE 'success'
+      END,
+      'scenery/auth',
+      src.event_type,
+      '',
+      '',
+      COALESCE(src.ip_hash, ''),
+      LEFT(COALESCE(src.user_agent, ''), 512),
+      src.meta_json,
+      src.created_at
+    FROM src
+    ON CONFLICT (id) DO NOTHING;
+  END IF;
+END $$;
 "#;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -130,6 +227,68 @@ pub(crate) struct AuditStore {
     memory: Mutex<MemoryAudit>,
 }
 
+/// Installs `scenery.audit_events` and idempotently backfills historical
+/// `scenery.scenery_auth_auth_events` rows under a single shared advisory lock
+/// and versioned migration ledger.
+pub(crate) async fn install_schema(client: &mut tokio_postgres::Client) -> Result<()> {
+    let tx = client
+        .transaction()
+        .await
+        .context("initialize audit schema")?;
+    tx.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        &[&AUDIT_SCHEMA_LOCK_KEY],
+    )
+    .await
+    .context("lock audit schema")?;
+    let ledger_exists: bool = tx
+        .query_one(
+            "SELECT to_regclass('scenery.audit_schema_migrations') IS NOT NULL",
+            &[],
+        )
+        .await
+        .context("check audit migration ledger")?
+        .get(0);
+    if ledger_exists {
+        let installed: bool = tx
+            .query_one(
+                "SELECT EXISTS (
+                    SELECT 1 FROM scenery.audit_schema_migrations
+                    WHERE version = $1 AND checksum = $2
+                )",
+                &[&AUDIT_SCHEMA_VERSION, &AUDIT_SCHEMA_CHECKSUM],
+            )
+            .await
+            .context("check audit migration version")?
+            .get(0);
+        if installed {
+            tx.commit().await.context("commit audit schema check")?;
+            return Ok(());
+        }
+    }
+    tx.batch_execute(AUDIT_SCHEMA_SQL)
+        .await
+        .context("create audit_events table")?;
+    tx.batch_execute(AUDIT_AUTH_BACKFILL_SQL)
+        .await
+        .context("backfill legacy auth audit events")?;
+    tx.execute(
+        "INSERT INTO scenery.audit_schema_migrations (version, name, checksum)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (version) DO UPDATE
+           SET name = excluded.name, checksum = excluded.checksum, applied_at = now()",
+        &[
+            &AUDIT_SCHEMA_VERSION,
+            &AUDIT_SCHEMA_NAME,
+            &AUDIT_SCHEMA_CHECKSUM,
+        ],
+    )
+    .await
+    .context("record audit schema migration")?;
+    tx.commit().await.context("commit audit schema")?;
+    Ok(())
+}
+
 impl AuditStore {
     pub(crate) fn new() -> Self {
         Self {
@@ -145,28 +304,10 @@ impl AuditStore {
         self.schema_ready
             .get_or_try_init(|| async {
                 let (mut client, _driver) = crate::durable::connect().await?;
-                let tx = client
-                    .transaction()
-                    .await
-                    .context("initialize audit schema")?;
-                tx.execute(
-                    "SELECT pg_advisory_xact_lock(hashtextextended('scenery.audit.store', 0))",
-                    &[],
-                )
-                .await
-                .context("lock audit schema")?;
-                tx.batch_execute(AUDIT_SCHEMA_SQL)
-                    .await
-                    .context("create audit_events table")?;
-                tx.commit().await.context("commit audit schema")?;
-                Ok::<_, anyhow::Error>(())
+                install_schema(&mut client).await
             })
             .await?;
         Ok(())
-    }
-
-    pub(crate) fn mark_schema_ready(&self) {
-        let _ = self.schema_ready.set(());
     }
 
     /// Inserts an audit event into PostgreSQL when configured, or into the
@@ -259,13 +400,17 @@ impl AuditStore {
 /// or connection (called by `browser_auth::audit`).
 pub(crate) async fn insert_auth_event(
     db: &impl GenericClient,
+    source_event_id: Option<&str>,
     event_name: &str,
     claims: &Claims,
     ip_hash: &str,
     user_agent: &str,
     metadata: &Value,
 ) -> Result<()> {
-    let id = format!("aud_{}", random_hex::<16>()?);
+    let id = match source_event_id.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(source) => format!("auth_{source}"),
+        None => format!("aud_{}", random_hex::<16>()?),
+    };
     let actor_type = if claims.superadmin && claims.operator_mode {
         "operator"
     } else if claims.auth_method == "api_key" {
@@ -320,7 +465,7 @@ pub(crate) async fn insert_auth_event(
 
 async fn insert_row(db: &impl GenericClient, event: &AuditEvent) -> Result<(i64, String)> {
     let row = db
-        .query_one(
+        .query_opt(
             "INSERT INTO scenery.audit_events (
                 id, tenant_id, actor_id, actor_type, impersonator_id, session_id,
                 category, action, resource_type, resource_id, outcome,
@@ -330,6 +475,7 @@ async fn insert_row(db: &impl GenericClient, event: &AuditEvent) -> Result<(i64,
                 $7, $8, $9, $10, $11,
                 $12, $13, $14, $15, $16, $17, $18
              )
+             ON CONFLICT (id) DO NOTHING
              RETURNING seq, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')",
             &[
                 &event.id,
@@ -354,7 +500,10 @@ async fn insert_row(db: &impl GenericClient, event: &AuditEvent) -> Result<(i64,
         )
         .await
         .context("insert audit event")?;
-    Ok((row.get(0), row.get(1)))
+    if let Some(row) = row {
+        return Ok((row.get(0), row.get(1)));
+    }
+    Ok((0, event.created_at.clone()))
 }
 
 #[derive(Deserialize)]
@@ -421,12 +570,18 @@ pub(crate) async fn serve_record(
     let action = validate_required_token(&req.action, "action", MAX_FIELD_LEN)?;
     let category = match req.category.trim() {
         "" | "app" => "app",
-        "auth" => "auth",
+        "auth" => {
+            return Err(Fault::new(
+                403,
+                "permission_denied",
+                "audit category 'auth' is reserved for internal auth writers",
+            ));
+        }
         _ => {
             return Err(Fault::new(
                 400,
                 "invalid_argument",
-                "audit category must be 'app' or 'auth'",
+                "audit category must be 'app'",
             ));
         }
     };
@@ -645,6 +800,51 @@ pub(crate) async fn serve_query(
     Ok(reply)
 }
 
+/// Captures a declarative audit payload synchronously before a request
+/// deadline can cancel the surrounding HTTP future.
+pub(crate) struct PendingAudit {
+    pub input: Value,
+    pub outcome: &'static str,
+    pub detail: Option<String>,
+}
+
+/// Records an automatic audit event for an operation declared with `audit = true`
+/// under its own bounded timeout so it can run safely outside an expired
+/// request deadline without blocking indefinitely.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn record_operation_audit_bounded(
+    host: &Host,
+    call: &Call,
+    service: &Service,
+    operation_address: &str,
+    binding_address: &str,
+    delivery: &str,
+    input: &Value,
+    outcome: &str,
+    outcome_detail: Option<&str>,
+) {
+    let result = tokio::time::timeout(
+        DECLARATIVE_AUDIT_TIMEOUT,
+        record_operation_audit(
+            host,
+            call,
+            service,
+            operation_address,
+            binding_address,
+            delivery,
+            input,
+            outcome,
+            outcome_detail,
+        ),
+    )
+    .await;
+    if result.is_err() {
+        eprintln!("declarative operation audit timed out for {operation_address}");
+        host.record_runtime_fault("audit", operation_address, "timeout")
+            .await;
+    }
+}
+
 /// Records an automatic audit event for an operation declared with `audit = true`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn record_operation_audit(
@@ -695,6 +895,9 @@ pub(crate) async fn record_operation_audit(
         "path": call.path,
         "declarative": true,
     });
+    if let Some(execution_id) = call.execution_id.as_deref().filter(|id| !id.is_empty()) {
+        metadata["execution_id"] = json!(execution_id);
+    }
     if let Some(detail) = outcome_detail.filter(|d| !d.is_empty()) {
         metadata["detail"] = json!(detail);
     }
@@ -739,6 +942,10 @@ pub(crate) fn is_operator(call: &Call) -> bool {
             .is_some_and(|p| p.superadmin && p.operator_mode)
 }
 
+fn is_trusted_background(call: &Call) -> bool {
+    call.principal.is_none() && call.effective_origin().is_trusted_internal()
+}
+
 fn call_tenant_id(call: &Call) -> Option<&str> {
     if let Some(principal) = call.principal.as_ref() {
         let tenant = principal.tenant.trim();
@@ -776,16 +983,23 @@ fn resolve_write_tenant(
             bound_tenant.to_owned()
         });
     }
-    if !requested.is_empty() {
+    if operator {
         return Ok(requested.to_owned());
     }
-    if operator {
-        return Ok(String::new());
+    if is_trusted_background(call) {
+        if !requested.is_empty() {
+            return Ok(requested.to_owned());
+        }
+        return Err(Fault::new(
+            403,
+            "permission_denied",
+            "tenant_id is required to record an audit event",
+        ));
     }
     Err(Fault::new(
         403,
         "permission_denied",
-        "tenant_id is required to record an audit event",
+        "tenant scope is required to record an audit event",
     ))
 }
 
@@ -795,31 +1009,49 @@ fn resolve_write_actor(
     requested: &str,
     operator: bool,
 ) -> Result<String, Fault> {
+    if operator {
+        if !requested.is_empty() {
+            return Ok(requested.to_owned());
+        }
+        return Ok(call
+            .principal_id()
+            .filter(|id| !id.is_empty())
+            .unwrap_or(service.address.as_str())
+            .to_owned());
+    }
     if let Some(principal) = call.principal.as_ref() {
         let bound_actor = principal.user.trim();
-        if !bound_actor.is_empty() {
-            if !requested.is_empty() && requested != bound_actor && !operator {
-                return Err(Fault::new(
-                    403,
-                    "permission_denied",
-                    "cannot override authenticated actor for audit event",
-                ));
-            }
-            return Ok(if !requested.is_empty() && operator {
-                requested.to_owned()
-            } else {
-                bound_actor.to_owned()
-            });
+        if bound_actor.is_empty() {
+            return Err(Fault::new(
+                403,
+                "permission_denied",
+                "authenticated actor is required to record an audit event",
+            ));
         }
+        if !requested.is_empty() && requested != bound_actor {
+            return Err(Fault::new(
+                403,
+                "permission_denied",
+                "cannot override authenticated actor for audit event",
+            ));
+        }
+        return Ok(bound_actor.to_owned());
     }
-    if !requested.is_empty() {
-        return Ok(requested.to_owned());
+    if is_trusted_background(call) {
+        if !requested.is_empty() {
+            return Ok(requested.to_owned());
+        }
+        return Ok(call
+            .principal_id()
+            .filter(|id| !id.is_empty())
+            .unwrap_or(service.address.as_str())
+            .to_owned());
     }
-    Ok(call
-        .principal_id()
-        .filter(|id| !id.is_empty())
-        .unwrap_or(service.address.as_str())
-        .to_owned())
+    Err(Fault::new(
+        403,
+        "permission_denied",
+        "authenticated actor is required to record an audit event",
+    ))
 }
 
 fn resolve_query_tenant(
@@ -842,56 +1074,50 @@ fn resolve_query_tenant(
         }
         return Ok(Some(bound_tenant.to_owned()));
     }
-    // Authenticated principal without a tenant cannot query cross-tenant logs.
-    if call.principal.is_some() {
-        return Err(Fault::new(
-            403,
-            "permission_denied",
-            "tenant scope is required to query audit events",
-        ));
+    if is_trusted_background(call) {
+        return match requested {
+            Some(req) => Ok(Some(req.to_owned())),
+            None => Err(Fault::new(
+                403,
+                "permission_denied",
+                "tenant_id is required to query audit events",
+            )),
+        };
     }
-    // Background / internal service invocations without a user session must
-    // supply an explicit tenant_id so unscoped cross-tenant reads remain
-    // operator-only.
-    match requested {
-        Some(req) => Ok(Some(req.to_owned())),
-        None => Err(Fault::new(
-            403,
-            "permission_denied",
-            "tenant_id is required to query audit events",
-        )),
-    }
+    Err(Fault::new(
+        403,
+        "permission_denied",
+        "tenant scope is required to query audit events",
+    ))
 }
 
 fn default_actor_type(call: &Call) -> &'static str {
     if let Some(principal) = call.principal.as_ref() {
-        if principal.superadmin && principal.operator_mode {
+        if principal.superadmin && principal.operator_mode && call.workload.is_none() {
             "operator"
         } else if principal.auth_method == "api_key" {
             "api_key"
         } else {
             "user"
         }
-    } else if call.workload.is_some() {
-        "workload"
+    } else if call.effective_origin().is_trusted_internal() {
+        "system"
     } else {
-        "service"
+        "anonymous"
     }
 }
 
-fn resolve_actor_type<'a>(call: &Call, requested: &'a str) -> Result<&'a str, Fault> {
+fn resolve_actor_type(call: &Call, requested: &str) -> Result<&'static str, Fault> {
+    let derived = default_actor_type(call);
     let trimmed = requested.trim();
-    if trimmed.is_empty() {
-        return Ok(default_actor_type(call));
+    if trimmed.is_empty() || trimmed == derived {
+        return Ok(derived);
     }
-    match trimmed {
-        "user" | "api_key" | "service" | "workload" | "system" | "operator" => Ok(trimmed),
-        _ => Err(Fault::new(
-            400,
-            "invalid_argument",
-            "audit actor_type must be one of user, api_key, service, workload, system, operator",
-        )),
-    }
+    Err(Fault::new(
+        403,
+        "permission_denied",
+        "cannot override host-derived actor_type for audit event",
+    ))
 }
 
 fn validate_required_token<'a>(
@@ -1098,59 +1324,87 @@ fn query_memory(mem: &MemoryAudit, filter: &AuditQuery) -> AuditPage {
     }
 }
 
-async fn query_postgres(db: &impl GenericClient, filter: &AuditQuery) -> Result<AuditPage> {
+#[derive(Debug)]
+enum QueryParam {
+    Text(String),
+    Timestamp(SystemTime),
+    Int8(i64),
+}
+
+impl QueryParam {
+    fn as_sql(&self) -> &(dyn ToSql + Sync) {
+        match self {
+            Self::Text(v) => v,
+            Self::Timestamp(v) => v,
+            Self::Int8(v) => v,
+        }
+    }
+}
+
+fn micros_to_system_time(us: i64) -> Result<SystemTime> {
+    if us >= 0 {
+        UNIX_EPOCH
+            .checked_add(Duration::from_micros(us as u64))
+            .context("timestamp out of range")
+    } else {
+        UNIX_EPOCH
+            .checked_sub(Duration::from_micros(us.unsigned_abs()))
+            .context("timestamp out of range")
+    }
+}
+
+fn build_postgres_query(filter: &AuditQuery) -> Result<(String, Vec<QueryParam>)> {
     let mut conditions: Vec<String> = Vec::new();
-    let mut params: Vec<Box<dyn ToSql + Sync + Send>> = Vec::new();
-    let mut next_param = |val: Box<dyn ToSql + Sync + Send>| -> String {
+    let mut params: Vec<QueryParam> = Vec::new();
+    let mut next_param = |val: QueryParam| -> String {
         params.push(val);
         format!("${}", params.len())
     };
 
     if let Some(tenant) = &filter.tenant_id {
-        let p = next_param(Box::new(tenant.clone()));
+        let p = next_param(QueryParam::Text(tenant.clone()));
         conditions.push(format!("tenant_id = {p}"));
     }
     if let Some(category) = &filter.category {
-        let p = next_param(Box::new(category.clone()));
+        let p = next_param(QueryParam::Text(category.clone()));
         conditions.push(format!("category = {p}"));
     }
     if let Some(action) = &filter.action {
-        let p = next_param(Box::new(action.clone()));
+        let p = next_param(QueryParam::Text(action.clone()));
         conditions.push(format!("action = {p}"));
     }
     if let Some(actor_id) = &filter.actor_id {
-        let p = next_param(Box::new(actor_id.clone()));
+        let p = next_param(QueryParam::Text(actor_id.clone()));
         conditions.push(format!("actor_id = {p}"));
     }
     if let Some(resource_type) = &filter.resource_type {
-        let p = next_param(Box::new(resource_type.clone()));
+        let p = next_param(QueryParam::Text(resource_type.clone()));
         conditions.push(format!("resource_type = {p}"));
     }
     if let Some(resource_id) = &filter.resource_id {
-        let p = next_param(Box::new(resource_id.clone()));
+        let p = next_param(QueryParam::Text(resource_id.clone()));
         conditions.push(format!("resource_id = {p}"));
     }
     if let Some(outcome) = &filter.outcome {
-        let p = next_param(Box::new(outcome.clone()));
+        let p = next_param(QueryParam::Text(outcome.clone()));
         conditions.push(format!("outcome = {p}"));
     }
     if let Some(since_us) = filter.since_us {
-        let p = next_param(Box::new(since_us));
-        conditions.push(format!(
-            "created_at >= to_timestamp({p}::double precision / 1000000.0)"
-        ));
+        let ts = micros_to_system_time(since_us)?;
+        let p = next_param(QueryParam::Timestamp(ts));
+        conditions.push(format!("created_at >= {p}::timestamptz"));
     }
     if let Some(until_us) = filter.until_us {
-        let p = next_param(Box::new(until_us));
-        conditions.push(format!(
-            "created_at <= to_timestamp({p}::double precision / 1000000.0)"
-        ));
+        let ts = micros_to_system_time(until_us)?;
+        let p = next_param(QueryParam::Timestamp(ts));
+        conditions.push(format!("created_at <= {p}::timestamptz"));
     }
     if let Some((cursor_us, cursor_seq)) = filter.cursor {
-        let p_us = next_param(Box::new(cursor_us));
-        let p_seq = next_param(Box::new(cursor_seq));
+        let ts = micros_to_system_time(cursor_us)?;
+        let p_ts = next_param(QueryParam::Timestamp(ts));
+        let p_seq = next_param(QueryParam::Int8(cursor_seq));
         conditions.push(format!(
-            "(FLOOR(EXTRACT(EPOCH FROM created_at) * 1000000)::bigint, seq) < ({p_us}, {p_seq})"
+            "(created_at, seq) < ({p_ts}::timestamptz, {p_seq}::bigint)"
         ));
     }
 
@@ -1159,10 +1413,10 @@ async fn query_postgres(db: &impl GenericClient, filter: &AuditQuery) -> Result<
     } else {
         format!("WHERE {}", conditions.join(" AND "))
     };
-    let limit_param = next_param(Box::new((filter.limit + 1) as i64));
+    let limit_param = next_param(QueryParam::Int8((filter.limit + 1) as i64));
     let offset_clause = if filter.cursor.is_none() && filter.offset > 0 {
-        let offset_param = next_param(Box::new(filter.offset as i64));
-        format!(" OFFSET {offset_param}")
+        let offset_param = next_param(QueryParam::Int8(filter.offset as i64));
+        format!(" OFFSET {offset_param}::bigint")
     } else {
         String::new()
     };
@@ -1177,12 +1431,14 @@ async fn query_postgres(db: &impl GenericClient, filter: &AuditQuery) -> Result<
          FROM scenery.audit_events
          {where_clause}
          ORDER BY created_at DESC, seq DESC
-         LIMIT {limit_param}{offset_clause}"
+         LIMIT {limit_param}::bigint{offset_clause}"
     );
-    let refs: Vec<&(dyn ToSql + Sync)> = params
-        .iter()
-        .map(|p| &**p as &(dyn ToSql + Sync))
-        .collect();
+    Ok((sql, params))
+}
+
+async fn query_postgres(db: &impl GenericClient, filter: &AuditQuery) -> Result<AuditPage> {
+    let (sql, params) = build_postgres_query(filter)?;
+    let refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(QueryParam::as_sql).collect();
     let rows = db.query(&sql, &refs).await.context("query audit events")?;
 
     let has_more = rows.len() > filter.limit;
@@ -1349,6 +1605,238 @@ mod tests {
             resolve_query_tenant(&bg_scope.call, Some("t9"), false).ok(),
             Some(Some("t9".into()))
         );
+
+        // Anonymous public HTTP scope can NEVER read or write arbitrary tenants or actors.
+        let mut public_scope = scope_with_claims(None);
+        public_scope.call.origin = crate::host::CallOrigin::PublicHttp;
+        assert_eq!(
+            resolve_write_tenant(&public_scope.call, "t9", false)
+                .err()
+                .unwrap()
+                .status,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            resolve_query_tenant(&public_scope.call, Some("t9"), false)
+                .err()
+                .unwrap()
+                .status,
+            StatusCode::FORBIDDEN
+        );
+        let svc: Service = serde_json::from_value(json!({
+            "Address": "orders/service/orders",
+            "Module": "orders",
+            "Name": "orders",
+            "Process": "orders",
+            "Runtime": "go",
+            "Operations": {},
+            "Clients": {},
+            "Bindings": [],
+            "Durable": {},
+            "Schedules": [],
+            "Stores": {}
+        }))
+        .unwrap();
+        assert_eq!(
+            resolve_write_actor(&public_scope.call, &svc, "spoofed-actor", false)
+                .err()
+                .unwrap()
+                .status,
+            StatusCode::FORBIDDEN
+        );
+
+        // Authenticated non-operator user with missing tenant is rejected on both write and query.
+        let no_tenant_user = scope_with_claims(Some(Claims {
+            user: "u-no-tenant".into(),
+            tenant: String::new(),
+            ..Claims::default()
+        }));
+        assert_eq!(
+            resolve_write_tenant(&no_tenant_user.call, "t9", false)
+                .err()
+                .unwrap()
+                .status,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            resolve_query_tenant(&no_tenant_user.call, Some("t9"), false)
+                .err()
+                .unwrap()
+                .status,
+            StatusCode::FORBIDDEN
+        );
+
+        // Regular user cannot spoof actor_id or escalate actor_type.
+        assert_eq!(
+            resolve_write_actor(&user_scope.call, &svc, "u-other", false)
+                .err()
+                .unwrap()
+                .status,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(resolve_actor_type(&user_scope.call, "").ok(), Some("user"));
+        assert_eq!(
+            resolve_actor_type(&user_scope.call, "operator")
+                .err()
+                .unwrap()
+                .status,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            resolve_actor_type(&user_scope.call, "system")
+                .err()
+                .unwrap()
+                .status,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            resolve_actor_type(&op_scope.call, "").ok(),
+            Some("operator")
+        );
+        assert_eq!(
+            resolve_actor_type(&bg_scope.call, "").ok(),
+            Some("system")
+        );
+        let api_key_scope = scope_with_claims(Some(Claims {
+            user: "u1".into(),
+            tenant: "t1".into(),
+            auth_method: "api_key".into(),
+            ..Claims::default()
+        }));
+        assert_eq!(
+            resolve_actor_type(&api_key_scope.call, "").ok(),
+            Some("api_key")
+        );
+    }
+
+    #[test]
+    fn postgres_query_binds_timestamptz_and_bigint_matching_pg_types() {
+        use tokio_postgres::types::Type;
+
+        let since_us = parse_timestamp_us("2026-12-07T10:15:30.123456Z").unwrap();
+        let until_us = parse_timestamp_us("2026-12-07T11:15:30.654321Z").unwrap();
+        let filter = AuditQuery {
+            tenant_id: Some("tenant-a".into()),
+            category: Some("app".into()),
+            since_us: Some(since_us),
+            until_us: Some(until_us),
+            cursor: Some((since_us + 500, 42)),
+            limit: 25,
+            offset: 0,
+            ..Default::default()
+        };
+        let (sql, params) = build_postgres_query(&filter).unwrap();
+        assert!(!sql.contains("double precision"), "unexpected sql: {sql}");
+        assert!(sql.contains("created_at >= $3::timestamptz"), "sql: {sql}");
+        assert!(sql.contains("created_at <= $4::timestamptz"), "sql: {sql}");
+        assert!(
+            sql.contains("(created_at, seq) < ($5::timestamptz, $6::bigint)"),
+            "sql: {sql}"
+        );
+        assert!(sql.contains("LIMIT $7::bigint"), "sql: {sql}");
+        assert_eq!(params.len(), 7);
+        assert!(matches!(params[0], QueryParam::Text(_)));
+        assert!(matches!(params[1], QueryParam::Text(_)));
+        match params[2] {
+            QueryParam::Timestamp(ts) => {
+                assert!(<SystemTime as ToSql>::accepts(&Type::TIMESTAMPTZ));
+                let micros = ts.duration_since(UNIX_EPOCH).unwrap().as_micros() as i64;
+                assert_eq!(micros, since_us);
+            }
+            ref other => panic!("expected Timestamp for since, got {other:?}"),
+        }
+        match params[3] {
+            QueryParam::Timestamp(ts) => {
+                let micros = ts.duration_since(UNIX_EPOCH).unwrap().as_micros() as i64;
+                assert_eq!(micros, until_us);
+            }
+            ref other => panic!("expected Timestamp for until, got {other:?}"),
+        }
+        assert!(matches!(params[4], QueryParam::Timestamp(_)));
+        assert!(matches!(params[5], QueryParam::Int8(42)));
+        assert!(matches!(params[6], QueryParam::Int8(26)));
+    }
+
+    #[test]
+    fn audit_migration_and_backfill_sql_are_consolidated_and_idempotent() {
+        assert!(AUDIT_SCHEMA_SQL.contains("scenery.audit_schema_migrations"));
+        assert!(AUDIT_SCHEMA_SQL.contains("scenery.audit_events"));
+        assert!(AUDIT_AUTH_BACKFILL_SQL.contains("scenery.scenery_auth_auth_events"));
+        assert!(AUDIT_AUTH_BACKFILL_SQL.contains("'auth_' || src.id::text"));
+        assert!(AUDIT_AUTH_BACKFILL_SQL.contains("ON CONFLICT (id) DO NOTHING"));
+        assert!(AUDIT_AUTH_BACKFILL_SQL.contains("superadmin_granted"));
+        assert!(AUDIT_AUTH_BACKFILL_SQL.contains("superadmin_revoked"));
+        assert!(AUDIT_AUTH_BACKFILL_SQL.contains("src.created_at"));
+        let durable_sql = include_str!("durable_schema.sql");
+        assert!(
+            !durable_sql.contains("CREATE TABLE IF NOT EXISTS scenery.audit_events"),
+            "durable_schema.sql must not duplicate audit_events DDL"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a local PostgreSQL database in DATABASE_URL"]
+    async fn postgres_audit_migration_backfills_idempotently_and_queries_time_ranges() -> Result<()>
+    {
+        let (mut client, _driver) = crate::durable::connect().await?;
+        client
+            .batch_execute(
+                "CREATE SCHEMA IF NOT EXISTS scenery;
+                 CREATE TABLE IF NOT EXISTS scenery.scenery_auth_auth_events (
+                   id uuid PRIMARY KEY NOT NULL,
+                   event_type text NOT NULL,
+                   user_id uuid,
+                   actor_user_id uuid,
+                   tenant_id uuid,
+                   session_id uuid,
+                   ip_hash text NOT NULL DEFAULT '',
+                   user_agent text NOT NULL DEFAULT '',
+                   metadata bytea NOT NULL DEFAULT '{}'::bytea,
+                   created_at timestamptz NOT NULL DEFAULT now()
+                 );",
+            )
+            .await?;
+        let auth_id = "11111111-1111-4111-8111-111111111111";
+        let user_id = "22222222-2222-4222-8222-222222222222";
+        let tenant_id = "33333333-3333-4333-8333-333333333333";
+        client
+            .execute(
+                "INSERT INTO scenery.scenery_auth_auth_events
+                   (id, event_type, user_id, tenant_id, metadata, created_at)
+                 VALUES ($1::uuid, 'login_email', $2::uuid, $3::uuid, '{\"source\":\"legacy\"}'::bytea, '2026-01-15T12:30:45.123456Z'::timestamptz)
+                 ON CONFLICT (id) DO NOTHING",
+                &[&auth_id, &user_id, &tenant_id],
+            )
+            .await?;
+        install_schema(&mut client).await?;
+        // Re-running backfill must remain idempotent.
+        client.batch_execute(AUDIT_AUTH_BACKFILL_SQL).await?;
+        let expected_id = format!("auth_{auth_id}");
+        let count: i64 = client
+            .query_one(
+                "SELECT count(*) FROM scenery.audit_events WHERE id = $1",
+                &[&expected_id],
+            )
+            .await?
+            .get(0);
+        assert_eq!(count, 1);
+
+        let since_us = parse_timestamp_us("2026-01-15T12:30:45.000000Z").unwrap();
+        let until_us = parse_timestamp_us("2026-01-15T12:30:46.000000Z").unwrap();
+        let page = query_postgres(
+            &client,
+            &AuditQuery {
+                tenant_id: Some(tenant_id.into()),
+                category: Some("auth".into()),
+                since_us: Some(since_us),
+                until_us: Some(until_us),
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .await?;
+        assert!(page.events.iter().any(|e| e.id == expected_id && e.action == "login_email"));
+        Ok(())
     }
 
     #[tokio::test]
