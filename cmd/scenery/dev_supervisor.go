@@ -208,7 +208,7 @@ func newDevSupervisor(ctx context.Context, root string, cfg app.Config, env app.
 				return
 			}
 			if s.agent != nil {
-				s.updateAgentSession(context.Background(), "running", s.currentPID())
+				s.updateAgentSessionProcesses(context.Background(), "running", s.currentPID())
 			}
 		},
 		OnEvent: func(ctx context.Context, source devdash.DevSource, level, message string, fields map[string]any) {
@@ -763,6 +763,14 @@ func (s *devSupervisor) currentFrontendCSP() (*workerplan.FrontendCSP, bool) {
 }
 
 func (s *devSupervisor) updateAgentSession(ctx context.Context, status, appPID string) {
+	s.updateAgentSessionWithCSP(ctx, status, appPID, true)
+}
+
+func (s *devSupervisor) updateAgentSessionProcesses(ctx context.Context, status, appPID string) {
+	s.updateAgentSessionWithCSP(ctx, status, appPID, false)
+}
+
+func (s *devSupervisor) updateAgentSessionWithCSP(ctx context.Context, status, appPID string, includeCSP bool) {
 	if s == nil || s.agent == nil {
 		return
 	}
@@ -770,23 +778,26 @@ func (s *devSupervisor) updateAgentSession(ctx context.Context, status, appPID s
 	if session == nil {
 		return
 	}
-	frontendCSP, frontendCSPSet := s.currentFrontendCSP()
-	updated, err := s.agent.Register(ctx, localagent.RegisterRequest{
-		BaseAppID:        s.activeAppID(),
-		Environment:      firstNonEmpty(session.Environment, s.env.Name),
-		AppRoot:          s.root,
-		SessionID:        session.SessionID,
-		Branch:           session.Branch,
-		Status:           status,
-		OwnerPID:         os.Getpid(),
-		AppPID:           appPID,
-		Processes:        s.sessionProcessesFor(session, appPID),
-		Backends:         session.Backends,
-		RouteManifest:    session.RouteManifest,
-		FrontendCSP:      frontendCSP,
-		ClearFrontendCSP: frontendCSPSet && frontendCSP == nil,
-		ReportToken:      s.reportToken,
-	})
+	req := localagent.RegisterRequest{
+		BaseAppID:     s.activeAppID(),
+		Environment:   firstNonEmpty(session.Environment, s.env.Name),
+		AppRoot:       s.root,
+		SessionID:     session.SessionID,
+		Branch:        session.Branch,
+		Status:        status,
+		OwnerPID:      os.Getpid(),
+		AppPID:        appPID,
+		Processes:     s.sessionProcessesFor(session, appPID),
+		Backends:      session.Backends,
+		RouteManifest: session.RouteManifest,
+		ReportToken:   s.reportToken,
+	}
+	if includeCSP {
+		frontendCSP, frontendCSPSet := s.currentFrontendCSP()
+		req.FrontendCSP = frontendCSP
+		req.ClearFrontendCSP = frontendCSPSet && frontendCSP == nil
+	}
+	updated, err := s.agent.Register(ctx, req)
 	if err != nil {
 		slog.Warn("failed to update scenery agent session", "err", err)
 		return

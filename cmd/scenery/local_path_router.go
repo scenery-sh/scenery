@@ -274,7 +274,7 @@ func startLocalPathRouter(ctx context.Context, opts localPathRouterOptions) (fun
 		handler = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			requestPath := cleanLocalPath(req.URL.Path)
 			refreshCtx, cancel := context.WithTimeout(req.Context(), 200*time.Millisecond)
-			currentSession := localPathRouterCurrentSession(refreshCtx, agentClient, session)
+			currentSession, sessionFresh := localPathRouterCurrentSession(refreshCtx, agentClient, session)
 			dashboardBackend := dashboardBackends.refresh(refreshCtx)
 			cancel()
 			// The development runtime RPC and its storage transfers go straight
@@ -292,7 +292,7 @@ func startLocalPathRouter(ctx context.Context, opts localPathRouterOptions) (fun
 				dashboardHandler.ServeHTTP(w, req)
 				return
 			}
-			if localPathRouterProxySessionBackend(w, req, currentSession, requestPath, lease.Port, baseURL, opts.DialRetry, errorWriter, opts.OnProxyFault) {
+			if localPathRouterProxySessionBackendWithFreshness(w, req, currentSession, sessionFresh, requestPath, lease.Port, baseURL, opts.DialRetry, errorWriter, opts.OnProxyFault) {
 				return
 			}
 			upstreamHandler.ServeHTTP(w, req)
@@ -595,20 +595,20 @@ func newLocalDialRetryHandler(build func(localagent.Backend) *httputil.ReversePr
 	})
 }
 
-func localPathRouterCurrentSession(ctx context.Context, client *localagent.Client, fallback localagent.Session) localagent.Session {
+func localPathRouterCurrentSession(ctx context.Context, client *localagent.Client, fallback localagent.Session) (localagent.Session, bool) {
 	if client == nil || strings.TrimSpace(fallback.SessionID) == "" {
-		return fallback
+		return fallback, true
 	}
 	sessions, err := client.List(ctx, fallback.AppRoot)
 	if err != nil {
-		return fallback
+		return fallback, false
 	}
 	for _, candidate := range sessions {
 		if candidate.SessionID == fallback.SessionID {
-			return candidate
+			return candidate, true
 		}
 	}
-	return fallback
+	return fallback, false
 }
 
 func isUpgradeRequest(req *http.Request) bool {
@@ -661,8 +661,18 @@ func tunnelLocalBackendUpgrade(w http.ResponseWriter, req *http.Request, backend
 }
 
 func localPathRouterProxySessionBackend(w http.ResponseWriter, req *http.Request, session localagent.Session, requestPath string, port int, baseURL string, dialRetry localDialRetryPolicy, errOut io.Writer, onFault func(backend string, status int, errClass, phase string)) bool {
+	return localPathRouterProxySessionBackendWithFreshness(w, req, session, true, requestPath, port, baseURL, dialRetry, errOut, onFault)
+}
+
+func localPathRouterProxySessionBackendWithFreshness(w http.ResponseWriter, req *http.Request, session localagent.Session, sessionFresh bool, requestPath string, port int, baseURL string, dialRetry localDialRetryPolicy, errOut io.Writer, onFault func(backend string, status int, errClass, phase string)) bool {
 	record, ok := localPathRouterRouteForSession(session.RouteManifest, requestPath)
 	if !ok || record.Name == "root" || record.Backend == "" || record.Backend == localagent.RouteDashboard {
+		return false
+	}
+	// Never serve a named frontend directly from Vite with a stale fallback
+	// session when the live session refresh failed: fall through to the machine
+	// agent upstream which holds authoritative FrontendCSP state.
+	if strings.TrimSpace(record.Kind) == "frontend" && !sessionFresh {
 		return false
 	}
 	backend, ok := session.Backends[record.Backend]

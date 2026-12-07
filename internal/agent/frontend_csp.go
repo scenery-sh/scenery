@@ -386,7 +386,9 @@ func injectHTMLNonce(htmlText, nonce string, injectStyles, isXHTML bool) string 
 	lastCopied := 0
 	i := 0
 	foreignDepth := 0
+	var xmlNSStack [][]xmlNSBinding
 	var nonceSpans []byteSpan
+	var tagNSBindings []xmlNSBinding
 
 	for i < n {
 		rel := strings.IndexByte(htmlText[i:], '<')
@@ -457,7 +459,11 @@ func injectHTMLNonce(htmlText, nonce string, injectStyles, isXHTML bool) string 
 			for nameEnd < n && !isHTMLTagNameDelimiter(htmlText[nameEnd]) {
 				nameEnd++
 			}
-			if !isXHTML {
+			if isXHTML {
+				if len(xmlNSStack) > 0 {
+					xmlNSStack = xmlNSStack[:len(xmlNSStack)-1]
+				}
+			} else {
 				closeName := htmlText[nameStart:nameEnd]
 				if (strings.EqualFold(closeName, "svg") || strings.EqualFold(closeName, "math")) && foreignDepth > 0 {
 					foreignDepth--
@@ -482,23 +488,46 @@ func injectHTMLNonce(htmlText, nonce string, injectStyles, isXHTML bool) string 
 			nameEnd++
 		}
 		tagName := htmlText[afterLT:nameEnd]
-		isScript := strings.EqualFold(tagName, "script")
-		isStyle := strings.EqualFold(tagName, "style")
-		shouldInject := isScript || (isStyle && injectStyles)
-		isHTMLRawText := !isXHTML && (isScript || isStyle || isHTMLRawTextElement(tagName))
+		var isScriptCandidate, isStyleCandidate bool
+		if isXHTML {
+			local := xmlLocalName(tagName)
+			isScriptCandidate = local == "script"
+			isStyleCandidate = local == "style"
+		} else {
+			isScriptCandidate = strings.EqualFold(tagName, "script")
+			isStyleCandidate = strings.EqualFold(tagName, "style")
+		}
+		collectNonces := isScriptCandidate || (isStyleCandidate && injectStyles)
+		isHTMLRawText := !isXHTML && (isScriptCandidate || isStyleCandidate || isHTMLRawTextElement(tagName))
 
 		nonceSpans = nonceSpans[:0]
+		tagNSBindings = tagNSBindings[:0]
 		var targetSpans *[]byteSpan
-		if shouldInject {
+		if collectNonces {
 			targetSpans = &nonceSpans
 		}
-		tagEnd, selfClosing, ok := scanHTMLOpenTag(htmlText, nameEnd, targetSpans)
+		var targetNS *[]xmlNSBinding
+		if isXHTML {
+			targetNS = &tagNSBindings
+		}
+		tagEnd, selfClosing, ok := scanHTMLOpenTag(htmlText, nameEnd, targetSpans, targetNS)
 		if !ok {
 			break
 		}
 
-		if !isXHTML && (strings.EqualFold(tagName, "svg") || strings.EqualFold(tagName, "math")) && !selfClosing {
-			foreignDepth++
+		var shouldInject bool
+		if isXHTML {
+			shouldInject = collectNonces && isXHTMLOrSVGNamespace(tagName, tagNSBindings, xmlNSStack)
+			if !selfClosing {
+				frame := make([]xmlNSBinding, len(tagNSBindings))
+				copy(frame, tagNSBindings)
+				xmlNSStack = append(xmlNSStack, frame)
+			}
+		} else {
+			if (strings.EqualFold(tagName, "svg") || strings.EqualFold(tagName, "math")) && !selfClosing {
+				foreignDepth++
+			}
+			shouldInject = collectNonces
 		}
 
 		if shouldInject {
@@ -553,7 +582,51 @@ func builderEndsWithSep(b *strings.Builder) bool {
 	return isHTMLSpace(last) || last == '/'
 }
 
-func scanHTMLOpenTag(s string, i int, nonceSpans *[]byteSpan) (int, bool, bool) {
+const (
+	xhtmlNamespace = "http://www.w3.org/1999/xhtml"
+	svgNamespace   = "http://www.w3.org/2000/svg"
+)
+
+type xmlNSBinding struct {
+	hasPrefix bool
+	prefix    string
+	uri       string
+}
+
+func xmlSplitQName(tagName string) (bool, string, string) {
+	if prefix, local, ok := strings.Cut(tagName, ":"); ok {
+		return true, prefix, local
+	}
+	return false, "", tagName
+}
+
+func xmlLocalName(tagName string) string {
+	_, _, local := xmlSplitQName(tagName)
+	return local
+}
+
+func isXHTMLOrSVGNamespace(tagName string, current []xmlNSBinding, stack [][]xmlNSBinding) bool {
+	hasPrefix, prefix, _ := xmlSplitQName(tagName)
+	findIn := func(bindings []xmlNSBinding) (string, bool) {
+		for idx := len(bindings) - 1; idx >= 0; idx-- {
+			if bindings[idx].hasPrefix == hasPrefix && bindings[idx].prefix == prefix {
+				return bindings[idx].uri, true
+			}
+		}
+		return "", false
+	}
+	if uri, ok := findIn(current); ok {
+		return uri == xhtmlNamespace || uri == svgNamespace
+	}
+	for idx := len(stack) - 1; idx >= 0; idx-- {
+		if uri, ok := findIn(stack[idx]); ok {
+			return uri == xhtmlNamespace || uri == svgNamespace
+		}
+	}
+	return !hasPrefix
+}
+
+func scanHTMLOpenTag(s string, i int, nonceSpans *[]byteSpan, nsBindings *[]xmlNSBinding) (int, bool, bool) {
 	n := len(s)
 	selfClosing := false
 	for i < n {
@@ -578,8 +651,11 @@ func scanHTMLOpenTag(s string, i int, nonceSpans *[]byteSpan) (int, bool, bool) 
 		for i < n && !isHTMLSpace(s[i]) && s[i] != '=' && s[i] != '>' && s[i] != '/' {
 			i++
 		}
-		isNonce := strings.EqualFold(s[attrStart:i], "nonce")
+		attrName := s[attrStart:i]
+		isNonce := strings.EqualFold(attrName, "nonce")
 		attrEnd := i
+		hasValue := false
+		valStart, valEnd := 0, 0
 
 		afterName := i
 		for i < n && isHTMLSpace(s[i]) {
@@ -596,17 +672,23 @@ func scanHTMLOpenTag(s string, i int, nonceSpans *[]byteSpan) (int, bool, bool) 
 			if s[i] == '"' || s[i] == '\'' {
 				quote := s[i]
 				i++
+				valStart = i
 				for i < n && s[i] != quote {
 					i++
 				}
 				if i >= n {
 					return 0, false, false
 				}
+				valEnd = i
+				hasValue = true
 				i++
 			} else {
+				valStart = i
 				for i < n && !isHTMLSpace(s[i]) && s[i] != '>' {
 					i++
 				}
+				valEnd = i
+				hasValue = true
 			}
 			attrEnd = i
 		} else {
@@ -615,6 +697,13 @@ func scanHTMLOpenTag(s string, i int, nonceSpans *[]byteSpan) (int, bool, bool) 
 
 		if isNonce && nonceSpans != nil {
 			*nonceSpans = append(*nonceSpans, byteSpan{start: wsStart, end: attrEnd})
+		}
+		if nsBindings != nil && hasValue {
+			if attrName == "xmlns" {
+				*nsBindings = append(*nsBindings, xmlNSBinding{uri: s[valStart:valEnd]})
+			} else if prefix, ok := strings.CutPrefix(attrName, "xmlns:"); ok && prefix != "" {
+				*nsBindings = append(*nsBindings, xmlNSBinding{hasPrefix: true, prefix: prefix, uri: s[valStart:valEnd]})
+			}
 		}
 	}
 	return 0, false, false

@@ -517,3 +517,19 @@ func TestLocalAgentFrontendRouterAppliesDevCSPAndPerRequestNonce(t *testing.T) {
 		t.Fatalf("host-mode HTML missing nonce: %s", string(hostBodyBytes))
 	}
 }
+
+func TestInjectHTMLNonceXHTMLPrefixedElements(t *testing.T) {
+	doc := `<h:html xmlns:h="http://www.w3.org/1999/xhtml" xmlns:x="https://example.com/custom">` +
+		`<h:head><h:style>body{}</h:style><h:script src="/a.js" /><h:script>boot()</h:script><x:script>skip()</x:script></h:head></h:html>`
+	got := injectHTMLNonce(doc, "XHTML123", true, true)
+	for _, want := range []string{
+		`<h:style nonce="XHTML123">body{}</h:style>`,
+		`<h:script nonce="XHTML123" src="/a.js" />`,
+		`<h:script nonce="XHTML123">boot()</h:script>`,
+		`<x:script>skip()</x:script>`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected %q in %q", want, got)
+		}
+	}
+}

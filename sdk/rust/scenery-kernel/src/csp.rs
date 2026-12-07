@@ -303,7 +303,9 @@ pub(crate) fn inject_html_nonce(
     let mut last_copied = 0usize;
     let mut i = 0usize;
     let mut foreign_depth = 0usize;
+    let mut xml_ns_stack: Vec<Vec<(Option<String>, String)>> = Vec::new();
     let mut nonce_spans: Vec<(usize, usize)> = Vec::new();
+    let mut tag_ns_bindings: Vec<(Option<String>, String)> = Vec::new();
 
     while i < bytes.len() {
         let Some(rel) = bytes[i..].iter().position(|&b| b == b'<') else {
@@ -367,7 +369,9 @@ pub(crate) fn inject_html_nonce(
             while name_end < bytes.len() && !is_tag_name_delimiter(bytes[name_end]) {
                 name_end += 1;
             }
-            if !is_xhtml {
+            if is_xhtml {
+                xml_ns_stack.pop();
+            } else {
                 let close_name = &bytes[name_start..name_end];
                 if (close_name.eq_ignore_ascii_case(b"svg")
                     || close_name.eq_ignore_ascii_case(b"math"))
@@ -394,25 +398,45 @@ pub(crate) fn inject_html_nonce(
             name_end += 1;
         }
         let tag_name = &bytes[after_lt..name_end];
-        let is_script = tag_name.eq_ignore_ascii_case(b"script");
-        let is_style = tag_name.eq_ignore_ascii_case(b"style");
-        let should_inject = is_script || (is_style && inject_styles);
-        let is_html_raw_text =
-            !is_xhtml && (is_script || is_style || is_html_raw_text_element(tag_name));
+        let (is_script_candidate, is_style_candidate) = if is_xhtml {
+            let local = xml_local_name(tag_name);
+            (local == b"script", local == b"style")
+        } else {
+            (
+                tag_name.eq_ignore_ascii_case(b"script"),
+                tag_name.eq_ignore_ascii_case(b"style"),
+            )
+        };
+        let is_html_raw_text = !is_xhtml
+            && (is_script_candidate || is_style_candidate || is_html_raw_text_element(tag_name));
 
         nonce_spans.clear();
-        let Some((tag_end, self_closing)) =
-            scan_open_tag(bytes, name_end, should_inject.then_some(&mut nonce_spans))
-        else {
+        tag_ns_bindings.clear();
+        let collect_nonces = is_script_candidate || (is_style_candidate && inject_styles);
+        let Some((tag_end, self_closing)) = scan_open_tag(
+            bytes,
+            name_end,
+            collect_nonces.then_some(&mut nonce_spans),
+            is_xhtml.then_some(&mut tag_ns_bindings),
+        ) else {
             break;
         };
 
-        if !is_xhtml
-            && (tag_name.eq_ignore_ascii_case(b"svg") || tag_name.eq_ignore_ascii_case(b"math"))
-            && !self_closing
-        {
-            foreign_depth += 1;
-        }
+        let should_inject = if is_xhtml {
+            let ns_ok = collect_nonces
+                && is_xhtml_or_svg_namespace(tag_name, &tag_ns_bindings, &xml_ns_stack);
+            if !self_closing {
+                xml_ns_stack.push(std::mem::take(&mut tag_ns_bindings));
+            }
+            ns_ok
+        } else {
+            if (tag_name.eq_ignore_ascii_case(b"svg") || tag_name.eq_ignore_ascii_case(b"math"))
+                && !self_closing
+            {
+                foreign_depth += 1;
+            }
+            collect_nonces
+        };
 
         if should_inject {
             out.push_str(&html[last_copied..name_end]);
@@ -467,10 +491,56 @@ fn is_tag_name_delimiter(b: u8) -> bool {
 /// name. Returns `(gt_index, self_closing)` or `None` if unclosed.
 /// When `nonce_spans` is `Some`, appends `(ws_start, attr_end)` byte ranges
 /// for every `nonce` attribute so callers can replace stale values cleanly.
+const XHTML_NAMESPACE: &str = "http://www.w3.org/1999/xhtml";
+const SVG_NAMESPACE: &str = "http://www.w3.org/2000/svg";
+
+fn xml_split_qname(tag_name: &[u8]) -> (Option<&[u8]>, &[u8]) {
+    if let Some(colon) = tag_name.iter().position(|&b| b == b':') {
+        (Some(&tag_name[..colon]), &tag_name[colon + 1..])
+    } else {
+        (None, tag_name)
+    }
+}
+
+fn xml_local_name(tag_name: &[u8]) -> &[u8] {
+    xml_split_qname(tag_name).1
+}
+
+fn is_xhtml_or_svg_namespace(
+    tag_name: &[u8],
+    current_bindings: &[(Option<String>, String)],
+    stack: &[Vec<(Option<String>, String)>],
+) -> bool {
+    let (prefix_opt, _) = xml_split_qname(tag_name);
+    let prefix_str = prefix_opt.and_then(|p| std::str::from_utf8(p).ok());
+    if prefix_opt.is_some() && prefix_str.is_none() {
+        return false;
+    }
+    fn find_in<'a>(
+        bindings: &'a [(Option<String>, String)],
+        prefix_str: Option<&str>,
+    ) -> Option<&'a str> {
+        bindings
+            .iter()
+            .rev()
+            .find(|(k, _)| k.as_deref() == prefix_str)
+            .map(|(_, v)| v.as_str())
+    }
+    let resolved = find_in(current_bindings, prefix_str)
+        .or_else(|| stack.iter().rev().find_map(|frame| find_in(frame, prefix_str)));
+    match resolved {
+        Some(ns) => ns == XHTML_NAMESPACE || ns == SVG_NAMESPACE,
+        // Plain unprefixed XHTML fragments without an explicit xmlns attribute
+        // default to XHTML, whereas an unbound prefix is never XHTML/SVG.
+        None => prefix_opt.is_none(),
+    }
+}
+
 fn scan_open_tag(
     bytes: &[u8],
     mut i: usize,
     mut nonce_spans: Option<&mut Vec<(usize, usize)>>,
+    mut ns_bindings: Option<&mut Vec<(Option<String>, String)>>,
 ) -> Option<(usize, bool)> {
     let mut self_closing = false;
 
@@ -501,6 +571,7 @@ fn scan_open_tag(
         let attr_name = &bytes[attr_start..i];
         let is_nonce = attr_name.eq_ignore_ascii_case(b"nonce");
         let mut attr_end = i;
+        let mut value_span: Option<(usize, usize)> = None;
 
         // Skip whitespace before optional `=`.
         let after_name = i;
@@ -519,18 +590,22 @@ fn scan_open_tag(
                 b'"' | b'\'' => {
                     let quote = bytes[i];
                     i += 1;
+                    let val_start = i;
                     while i < bytes.len() && bytes[i] != quote {
                         i += 1;
                     }
                     if i >= bytes.len() {
                         return None;
                     }
+                    value_span = Some((val_start, i));
                     i += 1;
                 }
                 _ => {
+                    let val_start = i;
                     while i < bytes.len() && !is_html_space(bytes[i]) && bytes[i] != b'>' {
                         i += 1;
                     }
+                    value_span = Some((val_start, i));
                 }
             }
             attr_end = i;
@@ -540,6 +615,19 @@ fn scan_open_tag(
 
         if is_nonce && let Some(spans) = nonce_spans.as_deref_mut() {
             spans.push((ws_start, attr_end));
+        }
+        if let Some(bindings) = ns_bindings.as_deref_mut()
+            && let Some((val_start, val_end)) = value_span
+            && let Ok(val) = std::str::from_utf8(&bytes[val_start..val_end])
+        {
+            if attr_name == b"xmlns" {
+                bindings.push((None, val.to_owned()));
+            } else if let Some(prefix) = attr_name.strip_prefix(b"xmlns:")
+                && !prefix.is_empty()
+                && let Ok(prefix_str) = std::str::from_utf8(prefix)
+            {
+                bindings.push((Some(prefix_str.to_owned()), val.to_owned()));
+            }
         }
     }
     None
@@ -957,5 +1045,26 @@ mod tests {
             nonce: false,
         };
         assert!(bad.verify().is_err());
+    }
+
+    #[test]
+    fn xhtml_namespace_prefixed_script_and_style_receive_nonce() {
+        let doc = concat!(
+            "<h:html xmlns:h=\"http://www.w3.org/1999/xhtml\" xmlns:x=\"https://example.com/custom\">",
+            "<h:head>",
+            "<h:style>body{margin:0}</h:style>",
+            "<h:script src=\"/a.js\" />",
+            "<h:script>boot()</h:script>",
+            "<x:script>notXhtml()</x:script>",
+            "</h:head></h:html>"
+        );
+        let injected = inject_html_nonce(doc, "XHTML123", true, true);
+        assert!(injected.contains("<h:style nonce=\"XHTML123\">body{margin:0}</h:style>"));
+        assert!(injected.contains("<h:script nonce=\"XHTML123\" src=\"/a.js\" />"));
+        assert!(injected.contains("<h:script nonce=\"XHTML123\">boot()</h:script>"));
+        assert!(
+            injected.contains("<x:script>notXhtml()</x:script>"),
+            "non-XHTML custom namespace element must not receive nonce: {injected}"
+        );
     }
 }
