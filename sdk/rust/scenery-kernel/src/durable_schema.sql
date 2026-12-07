@@ -40,7 +40,10 @@ CREATE TABLE IF NOT EXISTS scenery.durable_jobs (
   id TEXT NOT NULL,
   task_name TEXT NOT NULL,
   task_version INTEGER NOT NULL DEFAULT 1,
-  state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'succeeded', 'failed', 'canceled')),
+  state TEXT NOT NULL CHECK (state IN ('staged', 'queued', 'running', 'succeeded', 'failed', 'canceled')),
+  staged_expires_at TIMESTAMPTZ,
+  stage_token_hash TEXT,
+  staged_event_id TEXT,
   dedupe_key TEXT,
   dedupe_expires_at TIMESTAMPTZ,
   concurrency_key TEXT,
@@ -129,7 +132,44 @@ ALTER TABLE scenery.durable_jobs
   ADD COLUMN IF NOT EXISTS success_retention_ms BIGINT NOT NULL DEFAULT 604800000,
   ADD COLUMN IF NOT EXISTS failure_retention_ms BIGINT NOT NULL DEFAULT 2592000000,
   ADD COLUMN IF NOT EXISTS dedupe_expires_at TIMESTAMPTZ,
-  ADD COLUMN IF NOT EXISTS concurrency_key TEXT;
+  ADD COLUMN IF NOT EXISTS concurrency_key TEXT,
+  ADD COLUMN IF NOT EXISTS staged_expires_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS stage_token_hash TEXT,
+  ADD COLUMN IF NOT EXISTS staged_event_id TEXT;
+
+DO $$
+DECLARE
+  c RECORD;
+BEGIN
+  FOR c IN
+    SELECT conname
+    FROM pg_constraint
+    WHERE conrelid = 'scenery.durable_jobs'::regclass
+      AND contype = 'c'
+      AND pg_get_constraintdef(oid) LIKE '%queued%'
+      AND pg_get_constraintdef(oid) NOT LIKE '%staged%'
+  LOOP
+    EXECUTE format('ALTER TABLE scenery.durable_jobs DROP CONSTRAINT %I', c.conname);
+  END LOOP;
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_constraint
+    WHERE conrelid = 'scenery.durable_jobs'::regclass
+      AND conname = 'durable_jobs_state_check'
+  ) THEN
+    ALTER TABLE scenery.durable_jobs
+      ADD CONSTRAINT durable_jobs_state_check
+      CHECK (state IN ('staged', 'queued', 'running', 'succeeded', 'failed', 'canceled'));
+  END IF;
+END $$;
+
+CREATE INDEX IF NOT EXISTS durable_jobs_staged_expires_idx
+ON scenery.durable_jobs(staged_expires_at)
+WHERE state = 'staged';
+
+CREATE INDEX IF NOT EXISTS durable_jobs_staged_event_idx
+ON scenery.durable_jobs(staged_event_id)
+WHERE state = 'staged' AND staged_event_id IS NOT NULL;
 
 -- One row per claimed schedule slot. A slot is the UTC instant its period
 -- divides; whoever inserts it first runs it, so replicas never double-fire.
@@ -164,6 +204,9 @@ CREATE TABLE IF NOT EXISTS scenery.domain_events (
   event_name TEXT NOT NULL,
   event_address TEXT NOT NULL,
   publisher_service TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'published' CHECK (state IN ('staged', 'published')),
+  staged_expires_at TIMESTAMPTZ,
+  stage_token_hash TEXT,
   dedupe_key TEXT,
   payload_blob BYTEA NOT NULL,
   metadata_json JSONB NOT NULL DEFAULT '{}'::jsonb,
@@ -172,9 +215,104 @@ CREATE TABLE IF NOT EXISTS scenery.domain_events (
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+ALTER TABLE scenery.domain_events
+  ADD COLUMN IF NOT EXISTS state TEXT NOT NULL DEFAULT 'published',
+  ADD COLUMN IF NOT EXISTS staged_expires_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS stage_token_hash TEXT;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_constraint
+    WHERE conrelid = 'scenery.domain_events'::regclass
+      AND conname = 'domain_events_state_check'
+  ) THEN
+    ALTER TABLE scenery.domain_events
+      ADD CONSTRAINT domain_events_state_check
+      CHECK (state IN ('staged', 'published'));
+  END IF;
+END $$;
+
 CREATE UNIQUE INDEX IF NOT EXISTS domain_events_dedupe_idx
 ON scenery.domain_events(event_name, dedupe_key)
 WHERE dedupe_key IS NOT NULL;
 
 CREATE INDEX IF NOT EXISTS domain_events_history_idx
 ON scenery.domain_events(event_name, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS domain_events_staged_expires_idx
+ON scenery.domain_events(staged_expires_at)
+WHERE state = 'staged';
+
+CREATE OR REPLACE FUNCTION scenery.commit_staged_job(
+  p_service TEXT,
+  p_job_id TEXT,
+  p_token_hash TEXT
+) RETURNS BOOLEAN
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  v_updated INTEGER;
+BEGIN
+  UPDATE scenery.durable_jobs
+  SET state = 'queued',
+      staged_expires_at = NULL,
+      stage_token_hash = NULL,
+      updated_at = now()
+  WHERE service = p_service
+    AND id = p_job_id
+    AND state = 'staged'
+    AND stage_token_hash = p_token_hash
+    AND staged_expires_at > now();
+  GET DIAGNOSTICS v_updated = ROW_COUNT;
+  IF v_updated > 0 THEN
+    INSERT INTO scenery.durable_job_events (service, job_id, event_type, payload_blob)
+    VALUES (p_service, p_job_id, 'job.created', '{}'::bytea);
+    RETURN TRUE;
+  END IF;
+  RETURN FALSE;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION scenery.commit_staged_event(
+  p_event_id TEXT,
+  p_token_hash TEXT
+) RETURNS INTEGER
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  v_events INTEGER;
+  v_jobs INTEGER := 0;
+BEGIN
+  UPDATE scenery.domain_events
+  SET state = 'published',
+      staged_expires_at = NULL,
+      stage_token_hash = NULL
+  WHERE id = p_event_id
+    AND state = 'staged'
+    AND stage_token_hash = p_token_hash
+    AND staged_expires_at > now();
+  GET DIAGNOSTICS v_events = ROW_COUNT;
+  IF v_events = 0 THEN
+    RETURN -1;
+  END IF;
+  WITH promoted AS (
+    UPDATE scenery.durable_jobs
+    SET state = 'queued',
+        staged_expires_at = NULL,
+        stage_token_hash = NULL,
+        updated_at = now()
+    WHERE staged_event_id = p_event_id
+      AND state = 'staged'
+      AND stage_token_hash = p_token_hash
+      AND staged_expires_at > now()
+    RETURNING service, id
+  ), recorded AS (
+    INSERT INTO scenery.durable_job_events (service, job_id, event_type, payload_blob)
+    SELECT service, id, 'job.created', '{}'::bytea FROM promoted
+  )
+  SELECT count(*) INTO v_jobs FROM promoted;
+  RETURN v_jobs;
+END;
+$$;

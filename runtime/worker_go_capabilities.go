@@ -10,6 +10,7 @@ import (
 	"net/http"
 
 	"scenery.sh/errs"
+	"scenery.sh/internal/contract"
 	"scenery.sh/internal/runtimeapi"
 	"scenery.sh/internal/workerabi"
 	"scenery.sh/storage"
@@ -63,6 +64,31 @@ func InvokeWorkerBinding(ctx context.Context, invocation any, client string, enq
 	return workerCapabilityOutput(data)
 }
 
+// StageWorkerBinding is the generated durable client's transactional staging
+// entry point. The Host inserts the job in state='staged' and returns a
+// single-use commit token for scenery.CommitStagedJob.
+func StageWorkerBinding(ctx context.Context, invocation any, client string, input []byte) (runtimeapi.StagedJobReceipt, error) {
+	if !currentWorkerInvocation(ctx, invocation) {
+		return runtimeapi.StagedJobReceipt{}, errs.B().Code(errs.PermissionDenied).Msg("internal binding requires the current runtime invocation").Err()
+	}
+	data, err := callWorkerCapability(ctx, http.MethodPost, "durable/stage", struct {
+		Client string          `json:"client"`
+		Input  json.RawMessage `json:"input"`
+	}{Client: client, Input: input})
+	if err != nil {
+		return runtimeapi.StagedJobReceipt{}, err
+	}
+	output, err := workerCapabilityOutput(data)
+	if err != nil {
+		return runtimeapi.StagedJobReceipt{}, err
+	}
+	var receipt runtimeapi.StagedJobReceipt
+	if err := json.Unmarshal(output, &receipt); err != nil {
+		return runtimeapi.StagedJobReceipt{}, workerUnavailable(workerabi.Unknown, fmt.Errorf("invalid staged job receipt"))
+	}
+	return receipt, nil
+}
+
 // EmitWorkerEvent is the generated publisher's invocation-scoped entry point.
 func EmitWorkerEvent(ctx context.Context, invocation any, publisher string, payload []byte) ([]byte, error) {
 	if !currentWorkerInvocation(ctx, invocation) {
@@ -76,6 +102,48 @@ func EmitWorkerEvent(ctx context.Context, invocation any, publisher string, payl
 		return nil, err
 	}
 	return workerCapabilityOutput(data)
+}
+
+// StageWorkerEvent is the generated publisher's transactional staging entry
+// point. The Host inserts the event and all subscriber jobs in state='staged'
+// and returns a single-use commit token for scenery.CommitStagedEvent.
+func StageWorkerEvent(ctx context.Context, invocation any, publisher string, payload []byte) (contract.StagedEventReceipt, error) {
+	if !currentWorkerInvocation(ctx, invocation) {
+		return contract.StagedEventReceipt{}, errs.B().Code(errs.PermissionDenied).Msg("event publisher requires the current runtime invocation").Err()
+	}
+	data, err := callWorkerCapability(ctx, http.MethodPost, "events/stage", struct {
+		Publisher string          `json:"publisher"`
+		Payload   json.RawMessage `json:"payload"`
+	}{Publisher: publisher, Payload: payload})
+	if err != nil {
+		return contract.StagedEventReceipt{}, err
+	}
+	output, err := workerCapabilityOutput(data)
+	if err != nil {
+		return contract.StagedEventReceipt{}, err
+	}
+	var receipt contract.StagedEventReceipt
+	if err := json.Unmarshal(output, &receipt); err != nil {
+		return contract.StagedEventReceipt{}, workerUnavailable(workerabi.Unknown, fmt.Errorf("invalid staged event receipt"))
+	}
+	return receipt, nil
+}
+
+// WakeDurable notifies the Host to wake durable job consumers after a worker
+// commits a transaction containing CommitStagedJob.
+func WakeDurable(ctx context.Context) error {
+	_, err := callWorkerCapability(ctx, http.MethodPost, "durable/wake", struct{}{})
+	return err
+}
+
+// WakeEvent notifies the Host after a worker commits a transaction containing
+// CommitStagedEvent, waking durable consumers and invalidating cached authz.
+func WakeEvent(ctx context.Context, eventName, eventID string) error {
+	_, err := callWorkerCapability(ctx, http.MethodPost, "events/wake", struct {
+		Event   string `json:"event,omitempty"`
+		EventID string `json:"event_id,omitempty"`
+	}{Event: eventName, EventID: eventID})
+	return err
 }
 
 // CancelDurableJob requests cancellation of a queued or running durable job

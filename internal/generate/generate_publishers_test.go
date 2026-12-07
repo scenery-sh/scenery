@@ -21,8 +21,15 @@ func TestGeneratePolyglotEventPublishers(t *testing.T) {
 		want  map[string][]string
 	}{
 		{func() ([]generatedFile, error) { return renderGoPackages(result) }, map[string][]string{
-			"consumer/scenerycontract/contract.gen.go": {"type AcceptedEventPublisher interface", "Publishers ConsumerPublishers", "type AcceptedEventPayload = NativeClientEventPayload"},
-			"consumer/scenerycontract/types.gen.go":    {"type NativeClientEventPayload struct"},
+			"consumer/scenerycontract/contract.gen.go": {
+				"type EventReceipt = scenery.EventReceipt",
+				"type StagedEventReceipt = scenery.StagedEventReceipt",
+				"type AcceptedEventPublisher interface",
+				"Stage(context.Context, AcceptedEventPayload) (StagedEventReceipt, error)",
+				"Publishers ConsumerPublishers",
+				"type AcceptedEventPayload = NativeClientEventPayload",
+			},
+			"consumer/scenerycontract/types.gen.go": {"type NativeClientEventPayload struct"},
 		}},
 		{func() ([]generatedFile, error) { return renderRustContractFiles(result, rustSourceModules(result)) }, map[string][]string{
 			"pricing/scenerycontract/src/lib.rs": {"pub struct NativeDeliveredOrder", "pub publishers: PricingPublishers", `ctx.emit_event("marker", &payload).await`},

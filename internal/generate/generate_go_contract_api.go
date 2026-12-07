@@ -114,7 +114,8 @@ func renderContractAPI(packageIdentity, importPath, abi string, resources []Reso
 	b.WriteString(")\n\n")
 	fmt.Fprintf(&b, "const PackageIdentity = %q\nconst PackageContractABIRevision = %q\nconst PackageImportPath = %q\nconst GoImplementationABIRange = %q\nconst RuntimeABIRange = %q\n\n", packageIdentity, abi, importPath, ">=1.0.0, <2.0.0", "scenery.go-runtime/v1")
 	if hasPublishers {
-		b.WriteString("type EventReceipt = scenery.EventReceipt\n\n")
+		b.WriteString("type EventReceipt = scenery.EventReceipt\n")
+		b.WriteString("type StagedEventReceipt = scenery.StagedEventReceipt\n\n")
 	}
 	for _, service := range resources {
 		if service.Kind != "scenery.service" {
@@ -128,6 +129,7 @@ func renderContractAPI(packageIdentity, importPath, abi string, resources []Reso
 			fmt.Fprintf(&b, "type %s interface {\n", client.InterfaceName)
 			if client.Delivery == "enqueue" {
 				fmt.Fprintf(&b, "\tEnqueue(context.Context, scenery.Invocation, %sInput) (scenery.ExecutionReceipt, error)\n", operationName)
+				fmt.Fprintf(&b, "\tStage(context.Context, scenery.Invocation, %sInput) (scenery.StagedJobReceipt, error)\n", operationName)
 			} else {
 				fmt.Fprintf(&b, "\tInvoke(context.Context, scenery.Invocation, %sInput) (%sOutcome, error)\n", operationName, operationName)
 			}

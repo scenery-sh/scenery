@@ -12,8 +12,11 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use tokio_postgres::Client;
 
-use crate::durable::{DuplicateExecution, connect, dispatch_key, dispatch_memo, enqueue_job};
-use crate::host::{Call, Fault, Host, Reply, Scope, json_reply};
+use crate::durable::{
+    DuplicateExecution, connect, dispatch_key, dispatch_memo, enqueue_job, normalize_stage_ttl_ms,
+    stage_job, stage_token_hash,
+};
+use crate::host::{Call, Fault, Host, Reply, Scope, header, json_reply};
 use crate::plan::{Key, Policy, Service, nullable};
 use crate::process::{hex, random_hex};
 use crate::{transport, values};
@@ -203,6 +206,127 @@ pub(crate) async fn emit(
     result
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EventStageRequest {
+    publisher: String,
+    payload: Box<serde_json::value::RawValue>,
+    #[serde(default)]
+    ttl_seconds: Option<u32>,
+}
+
+#[derive(Deserialize, Default)]
+struct EventWakeRequest {
+    #[serde(default)]
+    event: String,
+    #[serde(default)]
+    event_id: String,
+}
+
+/// Handles `POST /host/v1/events/stage`: validates the payload, checks
+/// subscription policies, and persists the domain event and all subscriber
+/// durable jobs in `state = 'staged'` so the worker can commit them atomically
+/// inside its own SQL transaction via `scenery.commit_staged_event`.
+pub(crate) async fn stage(
+    host: &Host,
+    scope: &Scope,
+    service: &Service,
+    body: Incoming,
+) -> Result<Reply, Fault> {
+    let started = Instant::now();
+    let bytes = transport::read(body, MAX_METADATA)
+        .await
+        .map_err(|_| Fault::invalid())?;
+    let request: EventStageRequest =
+        serde_json::from_slice(&bytes).map_err(|_| Fault::invalid())?;
+    let address = service
+        .publishers
+        .get(&request.publisher)
+        .ok_or_else(Fault::forbidden)?;
+    let event = host
+        .bundle
+        .host
+        .events
+        .iter()
+        .find(|event| &event.address == address)
+        .ok_or_else(|| Fault::internal("publisher event is absent from bundle"))?;
+    let call = scope.call.child_span()?;
+    let ttl_ms = normalize_stage_ttl_ms(request.ttl_seconds);
+    let result = async {
+        let payload = event.admit(&host.bundle.types, &call, request.payload.get().as_bytes())?;
+        let receipt = event
+            .persist_staged(host, service, &call, &payload, ttl_ms)
+            .await
+            .map_err(|error| {
+                if error.is::<DuplicateExecution>() {
+                    Fault::new(409, "dispatch.rejected", "could not stage event")
+                } else {
+                    Fault::internal(error)
+                }
+            })?;
+        let mut reply = json_reply(StatusCode::OK, &json!({"output": receipt}));
+        header(reply.headers_mut(), "cache-control", "no-store");
+        Ok::<_, Fault>(reply)
+    }
+    .await;
+    host.telemetry.typed_span(
+        "PUBLISH_STAGE",
+        &call,
+        service,
+        address,
+        started.elapsed(),
+        result.as_ref().err().map_or("", |fault| fault.code),
+        serde_json::Map::new(),
+    );
+    result
+}
+
+/// Handles `POST /host/v1/events/wake` after a worker commits a SQL
+/// transaction containing `scenery.commit_staged_event`, waking durable
+/// consumers and propagating authz cache invalidations / live tenant events.
+pub(crate) async fn wake(host: &Host, scope: &Scope, body: Incoming) -> Result<Reply, Fault> {
+    let bytes = transport::read(body, 4 << 10)
+        .await
+        .map_err(|_| Fault::invalid())?;
+    let req: EventWakeRequest = if bytes.is_empty() {
+        EventWakeRequest::default()
+    } else {
+        serde_json::from_slice(&bytes).map_err(|_| Fault::invalid())?
+    };
+    host.engine.wake_consumers();
+    let event_name = req.event.trim();
+    if !event_name.is_empty() {
+        let client_visible = host
+            .bundle
+            .host
+            .events
+            .iter()
+            .find(|e| e.external_name == event_name)
+            .is_some_and(|e| e.client_visible);
+        if let Some(tenant_id) = scope
+            .call
+            .principal
+            .as_ref()
+            .map(|p| p.tenant.clone())
+            .filter(|t| !t.is_empty())
+        {
+            host.authz_cache
+                .invalidate_tenant_event(&tenant_id, event_name);
+            if client_visible && !req.event_id.trim().is_empty() {
+                host.live_hub
+                    .publish_tenant_event(crate::live_hub::TenantEvent {
+                        event_id: req.event_id.trim().to_owned(),
+                        event: event_name.to_owned(),
+                        tenant_id,
+                    });
+            }
+        } else {
+            host.authz_cache.invalidate_event_all_tenants(event_name);
+        }
+    }
+    Ok(json_reply(StatusCode::OK, &json!({"ok": true})))
+}
+
 fn event_dedupe_key(payload: &Value, keys: &[Key]) -> Result<String> {
     let raw = dispatch_key(payload, keys)?;
     if raw.is_empty() {
@@ -246,9 +370,23 @@ impl Event {
         let mut memo = dispatch_memo(call);
         let mut conn = host.engine.tx_pool.checkout().await?;
         let tx = conn.client_mut().transaction().await?;
+        if !key.is_empty() {
+            tx.execute(
+                "WITH expired AS (
+                     DELETE FROM scenery.domain_events
+                     WHERE event_name = $1 AND dedupe_key = $2
+                       AND state = 'staged' AND staged_expires_at <= now()
+                     RETURNING id
+                 )
+                 DELETE FROM scenery.durable_jobs
+                 WHERE staged_event_id IN (SELECT id FROM expired) AND state = 'staged'",
+                &[&self.external_name, &key],
+            )
+            .await?;
+        }
         let inserted = tx.query_opt(
-            "INSERT INTO scenery.domain_events(id, event_name, event_address, publisher_service, dedupe_key, payload_blob, metadata_json, created_by)
-             VALUES($1, $2, $3, $4, NULLIF($5, ''), $6, $7, $8)
+            "INSERT INTO scenery.domain_events(id, event_name, event_address, publisher_service, state, dedupe_key, payload_blob, metadata_json, created_by)
+             VALUES($1, $2, $3, $4, 'published', NULLIF($5, ''), $6, $7, $8)
              ON CONFLICT (event_name, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING RETURNING id",
             &[&id, &self.external_name, &self.address, &service.address, &key, &input, &memo, &caller],
         ).await?;
@@ -256,9 +394,13 @@ impl Event {
             // This statement takes a new read-committed snapshot after the
             // conflicting insert commits, including for concurrent emitters.
             let row = tx.query_one(
-                "SELECT id, delivery_count FROM scenery.domain_events WHERE event_name = $1 AND dedupe_key = $2",
+                "SELECT id, delivery_count, state FROM scenery.domain_events WHERE event_name = $1 AND dedupe_key = $2",
                 &[&self.external_name, &key],
             ).await?;
+            let state: String = row.get(2);
+            if state == "staged" {
+                return Err(DuplicateExecution.into());
+            }
             tx.commit().await?;
             conn.release();
             return Ok(EventReceipt {
@@ -317,6 +459,130 @@ impl Event {
             deliveries: u32::try_from(deliveries)?,
             deduplicated: false,
         })
+    }
+
+    async fn persist_staged(
+        &self,
+        host: &Host,
+        service: &Service,
+        call: &Call,
+        payload: &Value,
+        ttl_ms: i64,
+    ) -> Result<Value> {
+        let key = event_dedupe_key(payload, &self.dedupe)?;
+        let id = random_hex::<16>()?;
+        let commit_token = random_hex::<32>()?;
+        let token_hash = stage_token_hash(&commit_token);
+        let input = values::encode(payload).into_bytes();
+        let caller = call.principal_id();
+        let mut memo = dispatch_memo(call);
+        let mut conn = host.engine.tx_pool.checkout().await?;
+        let tx = conn.client_mut().transaction().await?;
+        if !key.is_empty() {
+            tx.execute(
+                "WITH expired AS (
+                     DELETE FROM scenery.domain_events
+                     WHERE event_name = $1 AND dedupe_key = $2
+                       AND state = 'staged' AND staged_expires_at <= now()
+                     RETURNING id
+                 )
+                 DELETE FROM scenery.durable_jobs
+                 WHERE staged_event_id IN (SELECT id FROM expired) AND state = 'staged'",
+                &[&self.external_name, &key],
+            )
+            .await?;
+        }
+        let inserted = tx
+            .query_opt(
+                "INSERT INTO scenery.domain_events(
+                    id, event_name, event_address, publisher_service, state,
+                    staged_expires_at, stage_token_hash, dedupe_key, payload_blob,
+                    metadata_json, created_by
+                 )
+                 VALUES(
+                    $1, $2, $3, $4, 'staged',
+                    now() + ($9::bigint * interval '1 millisecond'), $10,
+                    NULLIF($5, ''), $6, $7, $8
+                 )
+                 ON CONFLICT (event_name, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING
+                 RETURNING id, to_char(staged_expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+                &[
+                    &id,
+                    &self.external_name,
+                    &self.address,
+                    &service.address,
+                    &key,
+                    &input,
+                    &memo,
+                    &caller,
+                    &ttl_ms,
+                    &token_hash,
+                ],
+            )
+            .await?;
+        let Some(inserted_row) = inserted else {
+            let row = tx
+                .query_one(
+                    "SELECT id, delivery_count, state FROM scenery.domain_events WHERE event_name = $1 AND dedupe_key = $2",
+                    &[&self.external_name, &key],
+                )
+                .await?;
+            let state: String = row.get(2);
+            if state == "staged" {
+                return Err(DuplicateExecution.into());
+            }
+            tx.commit().await?;
+            conn.release();
+            return Ok(json!({
+                "event_id": row.get::<_, String>(0),
+                "event": self.external_name,
+                "deliveries": u32::try_from(row.get::<_, i32>(1))?,
+                "deduplicated": true,
+                "commit_token": "",
+                "expires_at": "",
+            }));
+        };
+        let expires_at: String = inserted_row.get(1);
+        memo["event_id"] = json!(id);
+        memo["event_name"] = json!(self.external_name);
+        memo["event_depth"] = json!(call.event_depth + 1);
+        let mut deliveries = 0i32;
+        for subscription in &self.subscriptions {
+            let plan = host
+                .service(&subscription.service)
+                .and_then(|owner| owner.durable.get(&subscription.execution))
+                .filter(|plan| plan.operation == subscription.operation)
+                .context("subscriber execution is absent from bundle")?;
+            memo["caller_binding"] = json!(subscription.address);
+            let sub_key = format!("event:{id}:{}", subscription.address);
+            let (_, sub_inserted, _) = stage_job(
+                &tx,
+                plan,
+                payload,
+                &memo,
+                Some(sub_key),
+                &token_hash,
+                ttl_ms,
+                Some(&id),
+            )
+            .await?;
+            deliveries += i32::from(sub_inserted);
+        }
+        tx.execute(
+            "UPDATE scenery.domain_events SET delivery_count = $2 WHERE id = $1",
+            &[&id, &deliveries],
+        )
+        .await?;
+        tx.commit().await?;
+        conn.release();
+        Ok(json!({
+            "event_id": id,
+            "event": self.external_name,
+            "deliveries": u32::try_from(deliveries)?,
+            "deduplicated": false,
+            "commit_token": commit_token,
+            "expires_at": expires_at,
+        }))
     }
 }
 

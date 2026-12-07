@@ -73,6 +73,14 @@ func (sdkHost) ReportDurableProgress(ctx context.Context, stage string, progress
 	return ReportDurableProgress(ctx, stage, progress, meta)
 }
 
+func (sdkHost) WakeDurable(ctx context.Context) error {
+	return WakeDurable(ctx)
+}
+
+func (sdkHost) WakeEvent(ctx context.Context, eventName, eventID string) error {
+	return WakeEvent(ctx, eventName, eventID)
+}
+
 func (sdkHost) SealSecret(ctx context.Context, purpose, aad, tenantID string, plaintext []byte) ([]byte, error) {
 	return SealSecret(ctx, purpose, aad, tenantID, plaintext)
 }

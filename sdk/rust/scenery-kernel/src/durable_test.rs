@@ -592,3 +592,225 @@ fn verify_durable_validates_on_failure_targets() {
         .is_err()
     );
 }
+
+#[test]
+fn staged_helpers_hash_tokens_and_bound_ttl() {
+    assert_eq!(
+        stage_token_hash("abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(normalize_stage_ttl_ms(None), 60_000);
+    assert_eq!(normalize_stage_ttl_ms(Some(0)), 60_000);
+    assert_eq!(normalize_stage_ttl_ms(Some(15)), 15_000);
+    assert_eq!(normalize_stage_ttl_ms(Some(999)), 300_000);
+    assert!(SCHEMA.contains("scenery.commit_staged_job"));
+    assert!(SCHEMA.contains("scenery.commit_staged_event"));
+}
+
+#[tokio::test]
+#[ignore = "requires a local PostgreSQL database in DATABASE_URL"]
+async fn postgres_staged_jobs_and_events_commit_and_rollback_atomically() -> Result<()> {
+    let (mut client, _driver) = connect().await?;
+    let reg = registration("stage-worker", 1);
+    reconcile(&mut client, &[&reg]).await?;
+    client
+        .execute("DELETE FROM scenery.durable_jobs WHERE service = 'orders-probe'", &[])
+        .await?;
+    client
+        .execute("DELETE FROM scenery.domain_events WHERE event_name = 'stage.test.created'", &[])
+        .await?;
+
+    let plan: Durable = serde_json::from_value(json!({
+        "Operation": "orders/operation/stage",
+        "Registration": {
+            "Address": "orders/execution/stage-worker",
+            "EngineAddress": "orders/engine/main",
+            "ExternalName": "stage-worker",
+            "Service": "orders-probe",
+            "Revision": 1,
+            "DefaultTimeout": 60_000_000_000_u64,
+            "DefaultLease": 30_000_000_000_u64,
+            "MaxAttempts": 3,
+            "RetryInitial": 1_000_000_000,
+            "RetryMax": 2_000_000_000,
+            "RetryBackoff": 2.0,
+            "RetryJitter": 0.0,
+            "SuccessRetention": 0,
+            "FailureRetention": 0,
+            "MaxConcurrency": 1,
+            "DeduplicationRetention": 60_000_000_000_i64,
+            "DeduplicationConflict": "return_existing",
+        },
+        "Dedupe": [{"Name": "id", "Type": "string"}],
+        "Concurrency": [],
+    }))?;
+    let memo = json!({"principal": "u1"});
+    let token = "secret-stage-token-1";
+    let token_hash = stage_token_hash(token);
+
+    // 1. Stage durable job -> stays staged, wrong token rejected, rollback keeps staged, commit promotes.
+    let (job, inserted, _) = stage_job(
+        &client,
+        &plan,
+        &json!({"id": "k1"}),
+        &memo,
+        None,
+        &token_hash,
+        60_000,
+        None,
+    )
+    .await?;
+    assert!(inserted);
+    assert_eq!(job.state, "staged");
+
+    // Wrong token fails.
+    let wrong: bool = client
+        .query_one(
+            "SELECT scenery.commit_staged_job($1, $2, $3)",
+            &[&"orders-probe", &job.id, &stage_token_hash("wrong")],
+        )
+        .await?
+        .get(0);
+    assert!(!wrong);
+
+    // Rolled-back transaction leaves job staged.
+    {
+        let tx = client.transaction().await?;
+        let ok: bool = tx
+            .query_one(
+                "SELECT scenery.commit_staged_job($1, $2, $3)",
+                &[&"orders-probe", &job.id, &token_hash],
+            )
+            .await?
+            .get(0);
+        assert!(ok);
+        tx.rollback().await?;
+    }
+    let st: String = client
+        .query_one(
+            "SELECT state FROM scenery.durable_jobs WHERE service = 'orders-probe' AND id = $1",
+            &[&job.id],
+        )
+        .await?
+        .get(0);
+    assert_eq!(st, "staged");
+
+    // Committed transaction promotes to queued and makes token single-use.
+    {
+        let tx = client.transaction().await?;
+        let ok: bool = tx
+            .query_one(
+                "SELECT scenery.commit_staged_job($1, $2, $3)",
+                &[&"orders-probe", &job.id, &token_hash],
+            )
+            .await?
+            .get(0);
+        assert!(ok);
+        tx.commit().await?;
+    }
+    let st: String = client
+        .query_one(
+            "SELECT state FROM scenery.durable_jobs WHERE service = 'orders-probe' AND id = $1",
+            &[&job.id],
+        )
+        .await?
+        .get(0);
+    assert_eq!(st, "queued");
+    let second_commit: bool = client
+        .query_one(
+            "SELECT scenery.commit_staged_job($1, $2, $3)",
+            &[&"orders-probe", &job.id, &token_hash],
+        )
+        .await?
+        .get(0);
+    assert!(!second_commit);
+
+    // 2. Expired staged job releases dedupe key automatically on re-stage.
+    let (expired_job, ins_exp, _) = stage_job(
+        &client,
+        &plan,
+        &json!({"id": "k-exp"}),
+        &memo,
+        None,
+        &stage_token_hash("tok-exp-1"),
+        -1_000,
+        None,
+    )
+    .await?;
+    assert!(ins_exp);
+    let (fresh_job, ins_fresh, _) = stage_job(
+        &client,
+        &plan,
+        &json!({"id": "k-exp"}),
+        &memo,
+        None,
+        &stage_token_hash("tok-exp-2"),
+        60_000,
+        None,
+    )
+    .await?;
+    assert!(ins_fresh);
+    assert_ne!(expired_job.id, fresh_job.id);
+
+    // 3. Staged domain event + pre-staged subscriber job commit atomically via commit_staged_event.
+    let ev_id = "ev-staged-1";
+    let ev_token_hash = stage_token_hash("ev-tok-1");
+    client
+        .execute(
+            "INSERT INTO scenery.domain_events(
+                id, event_name, event_address, publisher_service, state,
+                staged_expires_at, stage_token_hash, payload_blob, metadata_json, delivery_count
+             ) VALUES ($1, 'stage.test.created', 'orders/event/created', 'orders/service/orders',
+                'staged', now() + interval '60 seconds', $2, '{}'::bytea, '{}'::jsonb, 1)",
+            &[&ev_id, &ev_token_hash],
+        )
+        .await?;
+    let (sub_job, sub_ins, _) = stage_job(
+        &client,
+        &plan,
+        &json!({"id": "k-ev-sub"}),
+        &memo,
+        None,
+        &ev_token_hash,
+        60_000,
+        Some(ev_id),
+    )
+    .await?;
+    assert!(sub_ins);
+    assert_eq!(sub_job.state, "staged");
+
+    // Wrong token returns -1.
+    let bad_ev: i32 = client
+        .query_one(
+            "SELECT scenery.commit_staged_event($1, $2)",
+            &[&ev_id, &stage_token_hash("wrong")],
+        )
+        .await?
+        .get(0);
+    assert_eq!(bad_ev, -1);
+
+    // Correct token atomically publishes event and promotes subscriber job.
+    let promoted: i32 = client
+        .query_one(
+            "SELECT scenery.commit_staged_event($1, $2)",
+            &[&ev_id, &ev_token_hash],
+        )
+        .await?
+        .get(0);
+    assert_eq!(promoted, 1);
+
+    let ev_state: String = client
+        .query_one("SELECT state FROM scenery.domain_events WHERE id = $1", &[&ev_id])
+        .await?
+        .get(0);
+    assert_eq!(ev_state, "published");
+    let sub_state: String = client
+        .query_one(
+            "SELECT state FROM scenery.durable_jobs WHERE service = 'orders-probe' AND id = $1",
+            &[&sub_job.id],
+        )
+        .await?
+        .get(0);
+    assert_eq!(sub_state, "queued");
+    Ok(())
+}

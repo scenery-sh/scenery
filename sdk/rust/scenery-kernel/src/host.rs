@@ -1226,6 +1226,37 @@ impl Host {
             .await
     }
 
+    pub(crate) async fn dispatch_stage(
+        &self,
+        call: &Call,
+        service: &Service,
+        binding: &Binding,
+        input: Value,
+        ttl_seconds: Option<u32>,
+    ) -> Result<Value, Fault> {
+        if binding.delivery != "enqueue" {
+            return Err(Fault::forbidden());
+        }
+        let operation = service
+            .operations
+            .get(&binding.operation)
+            .ok_or_else(|| Fault::internal("operation is not declared"))?;
+        let input = values::normalize(&self.bundle.types, &operation.input, input)
+            .map_err(|_| Fault::invalid())?;
+        Self::authorize(call, &binding.policy, &input)?;
+        if let Some(check) = &binding.policy.authz_check {
+            self.evaluate_authz_check(call, &binding.address, check, &input)
+                .await?;
+        }
+        let mut child = call.descend(&binding.address, Some(&binding.policy))?;
+        child.caller.clone_from(&binding.address);
+        let plan = service
+            .durable
+            .get(&binding.execution)
+            .ok_or_else(|| Fault::internal("execution is not declared"))?;
+        self.engine.stage(&child, plan, &input, ttl_seconds).await
+    }
+
     pub(crate) async fn dispatch_with_binary(
         &self,
         call: &Call,
@@ -1479,11 +1510,63 @@ impl Host {
             (Method::POST, "/host/v1/events/emit") => {
                 crate::events::emit(self, scope, service, request.into_body()).await
             }
+            (Method::POST, "/host/v1/events/stage") => {
+                crate::events::stage(self, scope, service, request.into_body()).await
+            }
+            (Method::POST, "/host/v1/events/wake") => {
+                crate::events::wake(self, scope, request.into_body()).await
+            }
             (Method::POST, "/host/v1/durable/cancel") => {
                 crate::durable::serve_cancel(self, scope, service, request.into_body()).await
             }
             (Method::POST, "/host/v1/durable/progress") => {
                 crate::durable::serve_progress(self, scope, service, request.into_body()).await
+            }
+            (Method::POST, "/host/v1/durable/wake") => crate::durable::serve_wake(self).await,
+            (Method::POST, "/host/v1/durable/stage") => {
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct DurableStageCall {
+                    client: String,
+                    input: Box<RawValue>,
+                    #[serde(default)]
+                    ttl_seconds: Option<u32>,
+                }
+                let raw = read(request.into_body(), MAX_METADATA)
+                    .await
+                    .map_err(|_| Fault::invalid())?;
+                let decoded: DurableStageCall =
+                    serde_json::from_slice(&raw).map_err(|_| Fault::invalid())?;
+                let client = service
+                    .clients
+                    .get(&decoded.client)
+                    .filter(|client| client.enqueue)
+                    .ok_or_else(Fault::forbidden)?;
+                let (owner, binding) =
+                    self.binding(&client.binding).ok_or_else(Fault::forbidden)?;
+                if binding.visibility == "package" && owner.module != service.module {
+                    return Err(Fault::forbidden());
+                }
+                let input =
+                    values::parse(decoded.input.get().as_bytes()).map_err(|_| Fault::invalid())?;
+                let mut call = scope.call.clone();
+                call.cancel = scope.cancel.child_token();
+                match self
+                    .dispatch_stage(&call, owner, binding, input, decoded.ttl_seconds)
+                    .await
+                {
+                    Ok(output) => {
+                        let mut reply = json_reply(StatusCode::OK, &json!({"output": output}));
+                        header(reply.headers_mut(), "cache-control", "no-store");
+                        Ok(reply)
+                    }
+                    Err(fault) => Ok(json_reply(
+                        StatusCode::OK,
+                        &json!({"error": {
+                            "kind": "error", "message": fault.message, "code": fault.code, "meta": fault.details,
+                        }}),
+                    )),
+                }
             }
             (Method::POST, "/host/v1/crypto/seal") => {
                 crate::crypto::serve_seal(self, scope, service, request.into_body()).await

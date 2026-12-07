@@ -56,7 +56,9 @@ type Set[T any] = contract.Set[T]
 type SecretRef = contract.SecretRef
 
 type ExecutionReceipt = runtimeapi.ExecutionReceipt
+type StagedJobReceipt = runtimeapi.StagedJobReceipt
 type EventReceipt = contract.EventReceipt
+type StagedEventReceipt = contract.StagedEventReceipt
 
 type Problem = contract.Problem
 

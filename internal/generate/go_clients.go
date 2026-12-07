@@ -75,7 +75,7 @@ func moduleReservedPackageSymbols(localResources []Resource) map[string]bool {
 		switch res.Kind {
 		case "scenery.service":
 			if publishers := namedChildren(res.Spec, "publisher"); len(publishers) > 0 {
-				used["EventReceipt"], used[name+"Publishers"] = true, true
+				used["EventReceipt"], used["StagedEventReceipt"], used[name+"Publishers"] = true, true, true
 				for _, publisher := range publishers {
 					prefix := goName(stringValue(publisher["name"]))
 					used[prefix+"EventPublisher"], used[prefix+"EventPayload"] = true, true
@@ -438,7 +438,11 @@ func renderWireGoClient(b *strings.Builder, client goClientBinding) {
 	if client.Delivery == "enqueue" {
 		b.WriteString("\tvar receipt scenery.ExecutionReceipt\n")
 		b.WriteString("\tif err := scenery.UnmarshalContractValue(output, &receipt, \"std.type.execution_receipt\"); err != nil { return scenery.ExecutionReceipt{}, sceneryruntime.ContractSystemError(err) }\n")
-		b.WriteString("\treturn receipt, nil\n")
+		b.WriteString("\treturn receipt, nil\n}\n\n")
+		fmt.Fprintf(b, "func (%s) Stage(ctx context.Context, invocation scenery.Invocation, input contract.%sInput) (scenery.StagedJobReceipt, error) {\n", clientType, name)
+		fmt.Fprintf(b, "\traw, err := scenery.MarshalContractValue(input, %q)\n", goWireTypeExpression(client.Operation.Spec["input"]))
+		b.WriteString("\tif err != nil { return scenery.StagedJobReceipt{}, fmt.Errorf(\"encode internal client input: %w\", err) }\n")
+		fmt.Fprintf(b, "\treturn sceneryruntime.StageWorkerBinding(ctx, invocation, %q, raw)\n", client.Name)
 	} else {
 		fmt.Fprintf(b, "\toutcome, err := contract.Unmarshal%sOutcome(output)\n", name)
 		b.WriteString("\tif err != nil { return nil, sceneryruntime.ContractSystemError(err) }\n")

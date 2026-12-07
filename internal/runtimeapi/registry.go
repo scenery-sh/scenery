@@ -14,6 +14,19 @@ type ExecutionReceipt struct {
 	StatusURL        string `json:"status_url,omitempty"`
 }
 
+// StagedJobReceipt is returned when staging a durable job before promoting it
+// atomically inside the caller's PostgreSQL transaction via
+// scenery.CommitStagedJob.
+type StagedJobReceipt struct {
+	DurableIdentity  string `json:"durable_identity"`
+	ExecutionID      string `json:"execution_id"`
+	AcceptedRevision string `json:"accepted_revision"`
+	Service          string `json:"service"`
+	CommitToken      string `json:"commit_token,omitempty"`
+	ExpiresAt        string `json:"expires_at,omitempty"`
+	Deduplicated     bool   `json:"deduplicated,omitempty"`
+}
+
 type invocationState struct {
 	id               string
 	principal        string

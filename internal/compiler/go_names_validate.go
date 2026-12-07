@@ -85,6 +85,7 @@ func validateGoGeneratedNames(resources []Resource) []Diagnostic {
 			if publishers := namedChildren(resource.Spec, "publisher"); len(publishers) > 0 {
 				if !receiptModules[resource.Module] {
 					add(resource, "EventReceipt", "event receipt")
+					add(resource, "StagedEventReceipt", "staged event receipt")
 					receiptModules[resource.Module] = true
 				}
 				add(resource, name+"Publishers", "service publishers")

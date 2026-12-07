@@ -36,7 +36,7 @@ func renderGoPublisherContracts(b *strings.Builder, service Resource, publishers
 		name := goName(publisher.Name)
 		payload := resolver.Type(publisher.goPayload(service.Module))
 		fmt.Fprintf(b, "type %sEventPayload = %s\n", name, payload)
-		fmt.Fprintf(b, "type %sEventPublisher interface { Emit(context.Context, %sEventPayload) (EventReceipt, error) }\n\n", name, name)
+		fmt.Fprintf(b, "type %sEventPublisher interface {\n\tEmit(context.Context, %sEventPayload) (EventReceipt, error)\n\tStage(context.Context, %sEventPayload) (StagedEventReceipt, error)\n}\n\n", name, name, name)
 	}
 	fmt.Fprintf(b, "type %sPublishers struct {\n", goName(service.Name))
 	for _, publisher := range publishers {
@@ -57,7 +57,13 @@ func renderWireGoPublisher(b *strings.Builder, publisher eventPublisher) {
 	fmt.Fprintf(b, "\toutput, err := sceneryruntime.EmitWorkerEvent(ctx, invocation, %q, raw)\n", publisher.Name)
 	b.WriteString("\tif err != nil { return contract.EventReceipt{}, err }\n\tvar receipt contract.EventReceipt\n")
 	b.WriteString("\tif err := scenery.UnmarshalContractValue(output, &receipt, \"std.type.event_receipt\"); err != nil { return contract.EventReceipt{}, sceneryruntime.ContractSystemError(err) }\n")
-	b.WriteString("\treturn receipt, nil\n}\n\n")
+	b.WriteString("\treturn receipt, nil\n}\n")
+	fmt.Fprintf(b, "func (%s) Stage(ctx context.Context, payload contract.%sEventPayload) (contract.StagedEventReceipt, error) {\n", adapter, name)
+	fmt.Fprintf(b, "\traw, err := scenery.MarshalContractValue(payload, %q)\n", goWireTypeExpression(publisher.Event.Spec["payload"]))
+	b.WriteString("\tif err != nil { return contract.StagedEventReceipt{}, fmt.Errorf(\"encode event payload: %w\", err) }\n")
+	b.WriteString("\tinvocation, _ := scenery.InvocationFromContext(ctx)\n")
+	fmt.Fprintf(b, "\treturn sceneryruntime.StageWorkerEvent(ctx, invocation, %q, raw)\n", publisher.Name)
+	b.WriteString("}\n\n")
 }
 
 func (p rustContractProjection) renderRustPublishers(source *strings.Builder, service string, publishers []eventPublisher) {

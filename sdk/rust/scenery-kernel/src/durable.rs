@@ -7,6 +7,7 @@ use hyper::body::Incoming;
 use hyper::{HeaderMap, Request, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
@@ -27,9 +28,11 @@ use crate::process::{DRAIN_TIMEOUT, random_hex};
 use crate::{transport, values};
 
 const SCHEMA: &str = include_str!("durable_schema.sql");
-const SCHEMA_VERSION: i32 = 5;
-const SCHEMA_NAME: &str = "per_key_concurrency";
-const SCHEMA_CHECKSUM: &str = "durable-postgres-v5";
+const SCHEMA_VERSION: i32 = 6;
+const SCHEMA_NAME: &str = "staged_transactional_enqueue";
+const SCHEMA_CHECKSUM: &str = "durable-postgres-v6";
+const DEFAULT_STAGE_TTL_SECS: u32 = 60;
+const MAX_STAGE_TTL_SECS: u32 = 300;
 
 type ActiveCancelMap = std::sync::Mutex<std::collections::HashMap<(String, String), Call>>;
 
@@ -115,7 +118,7 @@ impl Engine {
                 retention_services.insert(plan.registration.service.clone());
             }
         }
-        if !retention_services.is_empty() {
+        if !retention_services.is_empty() || !host.bundle.host.events.is_empty() {
             let host = host.clone();
             let stop = stopping.clone();
             tasks.spawn(async move {
@@ -152,18 +155,34 @@ impl Engine {
     }
 
     async fn purge(&self, services: &BTreeSet<String>) -> Result<()> {
-        let services: Vec<_> = services.iter().collect();
-        self.connection()
-            .await?
+        let client = self.connection().await?;
+        if !services.is_empty() {
+            let services: Vec<_> = services.iter().collect();
+            client
+                .execute(
+                    "DELETE FROM scenery.durable_jobs
+                 WHERE service = ANY($1::text[]) AND completed_at IS NOT NULL AND (
+                    (state = 'succeeded' AND success_retention_ms > 0 AND
+                     completed_at <= now() - (success_retention_ms * interval '1 millisecond'))
+                    OR (state IN ('failed','canceled') AND failure_retention_ms > 0 AND
+                        completed_at <= now() - (failure_retention_ms * interval '1 millisecond'))
+                 )",
+                    &[&services],
+                )
+                .await?;
+        }
+        client
             .execute(
                 "DELETE FROM scenery.durable_jobs
-             WHERE service = ANY($1::text[]) AND completed_at IS NOT NULL AND (
-                (state = 'succeeded' AND success_retention_ms > 0 AND
-                 completed_at <= now() - (success_retention_ms * interval '1 millisecond'))
-                OR (state IN ('failed','canceled') AND failure_retention_ms > 0 AND
-                    completed_at <= now() - (failure_retention_ms * interval '1 millisecond'))
-             )",
-                &[&services],
+                 WHERE state = 'staged' AND staged_expires_at <= now()",
+                &[],
+            )
+            .await?;
+        client
+            .execute(
+                "DELETE FROM scenery.domain_events
+                 WHERE state = 'staged' AND staged_expires_at <= now()",
+                &[],
             )
             .await?;
         Ok(())
@@ -286,6 +305,49 @@ impl Engine {
                 "execution_id": job.id, "accepted_revision": reg.revision.to_string(),
             }),
         })
+    }
+
+    pub(crate) async fn stage(
+        &self,
+        call: &Call,
+        plan: &Durable,
+        input: &Value,
+        ttl_seconds: Option<u32>,
+    ) -> Result<Value, Fault> {
+        const MAX_ENVELOPE_INPUT: usize = scenery_wire::MAX_METADATA - (256 << 10);
+        let wire_len = serde_json::to_vec(input).map_err(Fault::internal)?.len();
+        if values::encode(input).len() > MAX_ENVELOPE_INPUT || wire_len > MAX_ENVELOPE_INPUT {
+            return Err(Fault::new(
+                413,
+                "transport.payload_too_large",
+                "request exceeds the worker invocation limit",
+            ));
+        }
+        let client = self.connection().await.map_err(Fault::internal)?;
+        let memo = dispatch_memo(call);
+        let commit_token = random_hex::<32>().map_err(Fault::internal)?;
+        let token_hash = stage_token_hash(&commit_token);
+        let ttl_ms = normalize_stage_ttl_ms(ttl_seconds);
+        let (job, inserted, expires_at) =
+            stage_job(&*client, plan, input, &memo, None, &token_hash, ttl_ms, None)
+                .await
+                .map_err(|error| {
+                    if error.is::<DuplicateExecution>() {
+                        Fault::new(409, "dispatch.rejected", "could not stage execution")
+                    } else {
+                        Fault::internal(error)
+                    }
+                })?;
+        let reg = &plan.registration;
+        Ok(json!({
+            "durable_identity": format!("{}::{}", reg.engine_address, reg.address),
+            "execution_id": job.id,
+            "accepted_revision": reg.revision.to_string(),
+            "service": reg.service,
+            "commit_token": if inserted { commit_token } else { String::new() },
+            "expires_at": if inserted { expires_at } else { String::new() },
+            "deduplicated": !inserted,
+        }))
     }
 
     pub(crate) async fn dev_run(&self, host: &Arc<Host>, request: Request<Incoming>) -> Reply {
@@ -664,9 +726,17 @@ pub(crate) async fn enqueue_job(
     let input = values::encode(input).into_bytes();
     let caller = memo["principal"].as_str();
     if !dedupe.is_empty() {
+        client
+            .execute(
+                "DELETE FROM scenery.durable_jobs
+                 WHERE service = $1 AND task_name = $2 AND dedupe_key = $3
+                   AND state = 'staged' AND staged_expires_at <= now()",
+                &[&reg.service, &reg.external_name, &dedupe],
+            )
+            .await?;
         client.execute(
             "UPDATE scenery.durable_jobs SET dedupe_key = NULL, dedupe_expires_at = NULL, updated_at = now()
-             WHERE service = $1 AND task_name = $2 AND dedupe_key = $3 AND dedupe_expires_at <= now()",
+             WHERE service = $1 AND task_name = $2 AND dedupe_key = $3 AND state <> 'staged' AND dedupe_expires_at <= now()",
             &[&reg.service, &reg.external_name, &dedupe],
         ).await?;
     }
@@ -696,11 +766,117 @@ pub(crate) async fn enqueue_job(
             &ms(reg.success_retention), &ms(reg.failure_retention), &caller],
     ).await?;
     let job = Job::from_row(&row);
-    if job.id != id && reg.deduplication_conflict == "reject" {
+    if job.id != id && (reg.deduplication_conflict == "reject" || job.state == "staged") {
         return Err(DuplicateExecution.into());
     }
     let inserted = job.id == id;
     Ok((job, inserted))
+}
+
+pub(crate) fn stage_token_hash(token: &str) -> String {
+    crate::process::hex(&Sha256::digest(token.as_bytes()))
+}
+
+pub(crate) fn normalize_stage_ttl_ms(ttl_seconds: Option<u32>) -> i64 {
+    let secs = match ttl_seconds {
+        Some(0) | None => DEFAULT_STAGE_TTL_SECS,
+        Some(v) => v.min(MAX_STAGE_TTL_SECS),
+    };
+    i64::from(secs) * 1000
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn stage_job(
+    client: &impl GenericClient,
+    plan: &Durable,
+    input: &Value,
+    memo: &Value,
+    fallback_key: Option<String>,
+    token_hash: &str,
+    ttl_ms: i64,
+    staged_event_id: Option<&str>,
+) -> Result<(Job, bool, String)> {
+    let reg = &plan.registration;
+    let dedupe = if memo["replay"].as_bool() == Some(true) {
+        String::new()
+    } else if plan.dedupe.is_empty() {
+        fallback_key.unwrap_or_default()
+    } else {
+        dispatch_key(input, &plan.dedupe)?
+    };
+    let concurrency = dispatch_key(input, &plan.concurrency)?;
+    let id = random_hex::<16>()?;
+    let input = values::encode(input).into_bytes();
+    let caller = memo["principal"].as_str();
+    if !dedupe.is_empty() {
+        client
+            .execute(
+                "DELETE FROM scenery.durable_jobs
+                 WHERE service = $1 AND task_name = $2 AND dedupe_key = $3
+                   AND state = 'staged' AND staged_expires_at <= now()",
+                &[&reg.service, &reg.external_name, &dedupe],
+            )
+            .await?;
+        client
+            .execute(
+                "UPDATE scenery.durable_jobs SET dedupe_key = NULL, dedupe_expires_at = NULL, updated_at = now()
+                 WHERE service = $1 AND task_name = $2 AND dedupe_key = $3
+                   AND state <> 'staged' AND dedupe_expires_at <= now()",
+                &[&reg.service, &reg.external_name, &dedupe],
+            )
+            .await?;
+    }
+    let mut memo = memo.clone();
+    if let Some(obj) = memo.as_object_mut() {
+        obj.entry("execution_address".to_owned())
+            .or_insert_with(|| json!(reg.address));
+    }
+    let row = client
+        .query_one(
+            "INSERT INTO scenery.durable_jobs (
+                service, id, task_name, task_version, state, staged_expires_at, stage_token_hash,
+                staged_event_id, dedupe_key, dedupe_expires_at, concurrency_key, input_blob,
+                memo_json, max_attempts, success_retention_ms, failure_retention_ms, created_by
+            ) VALUES (
+                $1, $2, $3, $4, 'staged',
+                now() + ($15::bigint * interval '1 millisecond'), $14, $16,
+                NULLIF($5, ''),
+                CASE WHEN $5 = '' THEN NULL ELSE now() + ($6::bigint * interval '1 millisecond') END,
+                NULLIF($7, ''), $8, $9, $10, $11, $12, $13
+            )
+            ON CONFLICT (service, task_name, dedupe_key) WHERE dedupe_key IS NOT NULL
+            DO UPDATE SET dedupe_key = excluded.dedupe_key
+            RETURNING id, state, attempt, result_blob, error_blob, input_blob, memo_json,
+                      to_char(COALESCE(staged_expires_at, now()) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+            &[
+                &reg.service,
+                &id,
+                &reg.external_name,
+                &(reg.revision as i32),
+                &dedupe,
+                &ms(reg.deduplication_retention),
+                &concurrency,
+                &input,
+                &memo,
+                &reg.max_attempts,
+                &ms(reg.success_retention),
+                &ms(reg.failure_retention),
+                &caller,
+                &token_hash,
+                &ttl_ms,
+                &staged_event_id,
+            ],
+        )
+        .await?;
+    let job = Job::from_row(&row);
+    let expires_at: String = row.get(7);
+    if job.id != id {
+        if job.state == "staged" || reg.deduplication_conflict == "reject" {
+            return Err(DuplicateExecution.into());
+        }
+        return Ok((job, false, String::new()));
+    }
+    Ok((job, true, expires_at))
 }
 
 /// Installs the durable and schedule tables. Once the current schema version is
@@ -1503,6 +1679,13 @@ pub(crate) async fn serve_progress(
         progress: req.progress,
         meta: req.meta,
     });
+    Ok(json_reply(StatusCode::OK, &json!({"ok": true})))
+}
+
+/// Handles `POST /host/v1/durable/wake` after a worker commits a SQL
+/// transaction containing `scenery.commit_staged_job`.
+pub(crate) async fn serve_wake(host: &Host) -> Result<Reply, Fault> {
+    host.engine.wake_consumers();
     Ok(json_reply(StatusCode::OK, &json!({"ok": true})))
 }
 
