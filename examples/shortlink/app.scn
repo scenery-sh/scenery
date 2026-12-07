@@ -166,6 +166,7 @@ module "preview" {
   inputs = {
     gateway      = http_gateway.public_api
     database     = data_source.shortlink
+    session      = authentication.session
     jobs         = execution_engine.jobs
     link_created = module.links.link_created
   }

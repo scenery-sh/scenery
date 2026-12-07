@@ -6,6 +6,7 @@ package "preview" {
 
 input "gateway" { type = resource_ref("http_gateway") }
 input "database" { type = resource_ref("data_source") }
+input "session" { type = resource_ref("authentication") }
 input "jobs" {
   type     = resource_ref("execution_engine")
   phase    = "deployment"
@@ -79,6 +80,46 @@ subscription "on_link_created" {
   }
 }
 
+binding "enrich_link_http" {
+  gateway        = var.gateway
+  operation      = operation.enrich_link
+  execution      = execution.enrich_durable
+  protocol       = "http"
+  delivery       = "enqueue"
+  authentication = var.session
+  authorization  = std.authorization.public
+  pipeline       = std.pipeline.empty
+
+  http {
+    method        = "POST"
+    path          = "/links/enrich"
+    codec_profile = std.codec.http_json_v1
+
+    body {
+      codec = "json"
+      to    = operation.enrich_link.input
+    }
+
+    response "accepted" {
+      when   = dispatch.enqueued
+      status = 202
+      body {
+        codec = "json"
+        from  = dispatch.receipt
+      }
+    }
+
+    response "rejected" {
+      when   = dispatch.rejected
+      status = 503
+      body {
+        codec = "problem_json"
+        from  = dispatch.problem
+      }
+    }
+  }
+}
+
 record "click_event" {
   field "click_id" { type = string }
   field "slug" { type = string }
@@ -126,3 +167,4 @@ binding "live_clicks_http" {
 }
 
 export "live_clicks" { value = operation.live_clicks }
+export "enrich_link" { value = operation.enrich_link }

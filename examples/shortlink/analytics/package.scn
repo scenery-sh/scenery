@@ -113,8 +113,9 @@ schedule "analytics_rollup" {
 }
 
 operation "get_stats" {
-  service = service.analytics
-  input   = std.type.unit
+  service  = service.analytics
+  input    = std.type.unit
+  entities = ["stats"]
   handler { method = "get_stats" }
   result "ok" { type = record.stats_summary }
 }

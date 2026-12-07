@@ -18,13 +18,13 @@ type tsSyncUpdateRule struct {
 }
 
 type tsSyncMetadataSpec struct {
-	OperationEntities    map[string][]string           `json:"operationEntities"`
-	EntityOperations     map[string][]string           `json:"entityOperations"`
-	MutationInvalidates  map[string][]string           `json:"mutationInvalidates"`
-	EventInvalidates     map[string][]string           `json:"eventInvalidates"`
-	MutationUpdates      map[string][]tsSyncUpdateRule `json:"mutationUpdates"`
-	EventUpdates         map[string][]tsSyncUpdateRule `json:"eventUpdates"`
-	LiveEvents           []string                      `json:"liveEvents"`
+	OperationEntities   map[string][]string           `json:"operationEntities"`
+	EntityOperations    map[string][]string           `json:"entityOperations"`
+	MutationInvalidates map[string][]string           `json:"mutationInvalidates"`
+	EventInvalidates    map[string][]string           `json:"eventInvalidates"`
+	MutationUpdates     map[string][]tsSyncUpdateRule `json:"mutationUpdates"`
+	EventUpdates        map[string][]tsSyncUpdateRule `json:"eventUpdates"`
+	LiveEvents          []string                      `json:"liveEvents"`
 }
 
 func renderTSSyncClient(target Resource, bindings, resources []Resource) string {
@@ -407,4 +407,3 @@ func renderTSSyncBody(clientClassName, syncClassName string) string {
 	)
 	return replacer.Replace(tsSyncRuntimeTemplate + "\n" + tsSyncReactHooksTemplate)
 }
-

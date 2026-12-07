@@ -1,6 +1,6 @@
 {
   "compatibility_catalog": "scenery.compatibility-core",
-  "content_digest": "sha256:869dce3cea147643939e6837c678e3e01ea83b6af2b2b47e0b9623f8674d078e",
+  "content_digest": "sha256:bdd6c3e3d5b566ddf02348ee503cb7e3b01e7a3f0ad9f04f2a8f175c6d11f057",
   "contract_revision": "sha256:229c9f8436ebc3fe9c30297d26fa2d467b03575fec231baaa602653e43efcebe",
   "covered_bindings": [
     "house/binding/process_scene_http"
@@ -38,7 +38,9 @@
   },
   "package": "@example/native-client",
   "producer": {
-    "version": "dev",
+    "version": "v0.3.7-0.20261207223823-fe4bb3bff792+dirty",
+    "commit": "fe4bb3bff7923de609cb411c0020bc04b03f28e8",
+    "built_at": "2026-12-07T22:38:23Z",
     "toolchain": {
       "go_version": "go1.27.0"
     }

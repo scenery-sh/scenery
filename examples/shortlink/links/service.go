@@ -44,6 +44,7 @@ type Service struct {
 	guard    contract.GuardInternalClient
 	created  contract.CreatedEventPublisher
 	clicked  contract.ClickedEventPublisher
+	deleted  contract.DeletedEventPublisher
 }
 
 // NewService initializes the database schema and wires generated service handles.
@@ -56,6 +57,7 @@ func NewService(ctx context.Context, input contract.LinksConstructorInput) (*Ser
 		guard:    input.Clients.Guard,
 		created:  input.Publishers.Created,
 		clicked:  input.Publishers.Clicked,
+		deleted:  input.Publishers.Deleted,
 	}, nil
 }
 
@@ -234,10 +236,11 @@ func (s *Service) ResolveLink(ctx context.Context, input contract.ResolveLinkInp
 
 // DeleteLink removes a short link and its click history.
 func (s *Service) DeleteLink(ctx context.Context, input contract.DeleteLinkInput) (contract.DeleteLinkOutcome, error) {
+	slug := strings.TrimSpace(input.Slug)
 	res, err := s.database.ExecContext(
 		ctx,
 		`DELETE FROM shortlink.links WHERE slug = $1`,
-		strings.TrimSpace(input.Slug),
+		slug,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("delete link: %w", err)
@@ -250,9 +253,14 @@ func (s *Service) DeleteLink(ctx context.Context, input contract.DeleteLinkInput
 		return contract.DeleteLinkNotFound{
 			Problem: scenery.Problem{
 				Code:    "not_found",
-				Message: fmt.Sprintf("Short link %q was not found.", input.Slug),
+				Message: fmt.Sprintf("Short link %q was not found.", slug),
 			},
 		}, nil
+	}
+	if _, err := s.deleted.Emit(ctx, contract.LinkDeletedEvent{
+		Slug: slug,
+	}); err != nil {
+		return nil, fmt.Errorf("emit link_deleted: %w", err)
 	}
 	return contract.DeleteLinkDeleted{}, nil
 }

@@ -17,8 +17,12 @@ record "link_created_event" {
 }
 
 event "link_created" {
-  payload       = record.link_created_event
-  external_name = "shortlink.link_created"
+  payload               = record.link_created_event
+  external_name         = "shortlink.link_created"
+  client_visible        = true
+  client_visible_fields = ["slug", "target_url"]
+  invalidates           = [operation.list_links]
+  invalidates_entities  = ["stats"]
   idempotency {
     mode = "keyed"
     key  = [payload.slug]
@@ -33,16 +37,39 @@ record "link_clicked_event" {
 }
 
 event "link_clicked" {
-  payload       = record.link_clicked_event
-  external_name = "shortlink.link_clicked"
+  payload               = record.link_clicked_event
+  external_name         = "shortlink.link_clicked"
+  client_visible        = true
+  client_visible_fields = ["click_id", "slug", "target_url", "clicked_at"]
+  invalidates           = [operation.list_links]
+  invalidates_entities  = ["stats"]
   idempotency {
     mode = "keyed"
     key  = [payload.click_id]
   }
 }
 
+record "link_deleted_event" {
+  field "slug" { type = string }
+}
+
+event "link_deleted" {
+  payload               = record.link_deleted_event
+  external_name         = "shortlink.link_deleted"
+  client_visible        = true
+  client_visible_fields = ["slug"]
+  invalidates_entities  = ["stats"]
+  updates "remove_from_list" {
+    operation  = operation.list_links
+    mode       = "remove_item"
+    list_field = "items"
+    key        = "slug"
+  }
+}
+
 export "link_created" { value = event.link_created }
 export "link_clicked" { value = event.link_clicked }
+export "link_deleted" { value = event.link_deleted }
 
 service "links" {
   runtime = "go"
@@ -53,6 +80,7 @@ service "links" {
   client "guard" { binding = var.guard }
   publisher "created" { event = event.link_created }
   publisher "clicked" { event = event.link_clicked }
+  publisher "deleted" { event = event.link_deleted }
 }
 
 record "link_item" {
@@ -71,12 +99,19 @@ record "create_link_input" {
 }
 
 operation "create_link" {
-  service = service.links
-  input   = record.create_link_input
+  service              = service.links
+  input                = record.create_link_input
+  invalidates_entities = ["stats"]
   handler { method = "CreateLink" }
   result "created" { type = record.link_item }
   error "invalid_url" { type = std.type.problem }
   error "slug_taken" { type = std.type.problem }
+  updates "prepend_link" {
+    operation  = operation.list_links
+    mode       = "upsert_item"
+    list_field = "items"
+    key        = "slug"
+  }
 }
 
 execution "create_link_direct" {
@@ -139,8 +174,9 @@ record "list_links_result" {
 }
 
 operation "list_links" {
-  service = service.links
-  input   = std.type.unit
+  service  = service.links
+  input    = std.type.unit
+  entities = ["links"]
   handler { method = "ListLinks" }
   result "ok" { type = record.list_links_result }
 }
@@ -251,11 +287,18 @@ binding "resolve_link_http" {
 }
 
 operation "delete_link" {
-  service = service.links
-  input   = record.slug_input
+  service              = service.links
+  input                = record.slug_input
+  invalidates_entities = ["stats"]
   handler { method = "DeleteLink" }
   result "deleted" { type = std.type.unit }
   error "not_found" { type = std.type.problem }
+  updates "remove_link" {
+    operation  = operation.list_links
+    mode       = "remove_item"
+    list_field = "items"
+    key        = "slug"
+  }
 }
 
 execution "delete_link_direct" {

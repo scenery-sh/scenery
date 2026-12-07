@@ -302,3 +302,24 @@ button.ghost.danger {
   font-size: 0.88rem;
   margin: 0.25rem 0;
 }
+
+.badge.live {
+  display: inline-flex;
+  align-items: center;
+}
+
+.badge.live-reconnecting .dot,
+.badge.live-connecting .dot {
+  background: var(--accent);
+}
+
+.badge.live-closed .dot,
+.badge.live-idle .dot {
+  background: var(--muted);
+}
+
+.job-pill {
+  margin-top: 0.45rem;
+  font-size: 0.8rem;
+  color: var(--muted);
+}

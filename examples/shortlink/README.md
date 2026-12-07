@@ -6,11 +6,11 @@ A compact, end-to-end Scenery example application demonstrating **Go**, **Rust**
 
 | Module | Runtime | Role | Demonstrated Capabilities |
 |---|---|---|---|
-| `links` | **Go** | Link CRUD and `GET /api/r/{slug}` redirects (`302` + `Location` header) | Managed PostgreSQL, session authentication, authorization policy (`allow_url`), cross-language RPC client (`guard`), transactional domain events (`link_created`, `link_clicked`) |
+| `links` | **Go** | Link CRUD and `GET /api/r/{slug}` redirects (`302` + `Location` header) | Managed PostgreSQL, session authentication, authorization policy (`allow_url`), cross-language RPC client (`guard`), `client_visible` domain events (`link_created`, `link_clicked`, `link_deleted`) with declarative cache invalidation & in-place `updates` |
 | `guard` | **Rust** | URL validation, deterministic base62 slugging, SVG QR badge generation | Internal RPC handler, binary `delivery = "stream"` (`GET /api/links/{slug}/qr`), Object Storage caching (`assets`) |
-| `preview` | **TypeScript** (Bun) | Background link metadata enrichment and real-time click feed | Durable execution (`mode = "durable"` with retry & deduplication) triggered by `subscription`, native PostgreSQL via `bun` SQL, typed Server-Sent Events (`delivery = "stream_out"`, `codec = "sse"` on `GET /api/events/live`) |
-| `analytics` | **Python** (uv) | Click tracking, live summary stats (`GET /api/stats`), and periodic rollups | Pure-stdlib Python worker, `subscription` on `link_clicked`, scheduled execution (`schedule "analytics_rollup"` every `1m`), Object Storage read/write, exact `decimal` and `int64` wire types |
-| `web` | **React + Vite** | Single-origin UI consuming the generated TypeScript fetch client | Generated `typescript_client`, same-origin Vite dev proxy, binary stream display, typed `AsyncIterable` SSE consumption |
+| `preview` | **TypeScript** (Bun) | Background link metadata enrichment and real-time click feed | Durable execution (`mode = "durable"` with retry & deduplication) triggered by `subscription` and `POST /api/links/enrich` (`delivery = "enqueue"`), native PostgreSQL via `bun` SQL, typed Server-Sent Events (`delivery = "stream_out"`, `codec = "sse"` on `GET /api/events/live`) |
+| `analytics` | **Python** (uv) | Click tracking, live summary stats (`GET /api/stats`), and periodic rollups | Pure-stdlib Python worker, `entities = ["stats"]` cross-module cache tagging, `subscription` on `link_clicked`, scheduled execution (`schedule "analytics_rollup"` every `1m`), Object Storage read/write, exact `decimal` and `int64` wire types |
+| `web` | **React + Vite** | Single-origin UI powered by the generated reactive `SyncClient` | Generated `sync.ts` (`createSyncClient` + `createReactHooks(React)`), `useQuery`, `useMutation` with optimistic updates and declarative `.scn` cache patches/invalidations, `useDurableJob` over LiveHub SSE, `useLiveConnectionState`, and typed `AsyncIterable` SSE |
 
 ## Quick Start
 

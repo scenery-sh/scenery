@@ -48,7 +48,7 @@ export class ProblemError extends Error {
     this.outcomeName = outcomeName;
     this.problem = Object.freeze({ ...problem });
     this.code = problem.code || outcomeName;
-    this.path = problem.path;
+    if (problem.path !== undefined) this.path = problem.path;
   }
 
   toJSON(): Readonly<{ name: string; outcomeKind: "error" | "failure"; outcomeName: string; code: string; message: string; path?: string }> {
