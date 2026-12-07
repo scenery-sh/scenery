@@ -111,18 +111,33 @@ impl Provider {
     }
 }
 
+/// Global user-scoped OAuth connections are shared across organizations;
+/// tenant-pinned SSO sessions must not inspect, connect, disconnect, or mint
+/// tokens for them.
+pub(crate) fn ensure_non_sso_session(claims: &crate::auth::Claims) -> Result<(), Fault> {
+    if !claims.sso_tenant_id.trim().is_empty() {
+        return Err(Fault::new(
+            403,
+            "permission_denied",
+            "SSO session cannot access global user OAuth connections",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn token(
     host: &Host,
     scope: &Scope,
     request: ConnectionTokenRequest<String>,
 ) -> Result<String, Fault> {
-    let user = scope
+    let claims = scope
         .call
         .principal
         .as_ref()
-        .map(|claims| claims.user.as_str())
-        .filter(|id| valid_uuid(id))
+        .filter(|claims| valid_uuid(&claims.user))
         .ok_or_else(Fault::forbidden)?;
+    ensure_non_sso_session(claims)?;
+    let user = claims.user.as_str();
     let provider = provider(host, &request.provider)?;
     let required = normalize_scopes(request.scopes)
         .ok_or_else(|| Fault::new(400, "invalid_argument", "invalid connection request"))?;
@@ -142,14 +157,37 @@ pub(crate) async fn token(
     // releases the lock; otherwise the session returns to the pool unlocked.
     let mut database = host.sessions.acquire().await.map_err(|_| unavailable())?;
     lock_owner_provider(&mut database, user, provider).await?;
-    let result = issue(
-        &mut database,
-        provider,
-        user,
-        &key,
-        &host.configuration,
-        &required,
-    )
+    let result = async {
+        if !claims.session.is_empty() && valid_uuid(&claims.session) {
+            let sso_pinned: bool = database
+                .query_one(
+                    "SELECT EXISTS (
+                        SELECT 1 FROM scenery.scenery_auth_refresh_sessions
+                        WHERE id = $1::text::uuid AND sso_tenant_id IS NOT NULL
+                     )",
+                    &[&claims.session],
+                )
+                .await
+                .map_err(|_| unavailable())?
+                .get(0);
+            if sso_pinned {
+                return Err(Fault::new(
+                    403,
+                    "permission_denied",
+                    "SSO session cannot access global user OAuth connections",
+                ));
+            }
+        }
+        issue(
+            &mut database,
+            provider,
+            user,
+            &key,
+            &host.configuration,
+            &required,
+        )
+        .await
+    }
     .await;
     let _ = database.release_session_state().await;
     result
@@ -1050,5 +1088,26 @@ mod tests {
         assert!(trusted_url_with_policy("http://169.254.169.254", true).is_err());
         assert!(trusted_url_with_policy("https://169.254.169.254", true).is_err());
         assert!(trusted_url_with_policy("http://idp.example.com", true).is_err());
+    }
+
+    #[test]
+    fn tenant_pinned_sso_session_is_rejected_for_global_oauth_connections() {
+        let non_sso = crate::auth::Claims {
+            user: "11111111-1111-1111-1111-111111111111".into(),
+            tenant: "22222222-2222-2222-2222-222222222222".into(),
+            session: "33333333-3333-3333-3333-333333333333".into(),
+            sso_tenant_id: String::new(),
+            ..crate::auth::Claims::default()
+        };
+        assert!(ensure_non_sso_session(&non_sso).is_ok());
+
+        let sso_pinned = crate::auth::Claims {
+            sso_tenant_id: "22222222-2222-2222-2222-222222222222".into(),
+            ..non_sso
+        };
+        let err = ensure_non_sso_session(&sso_pinned)
+            .expect_err("SSO-pinned session must not access global OAuth connections");
+        assert_eq!(err.status, 403);
+        assert_eq!(err.code, "permission_denied");
     }
 }

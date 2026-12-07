@@ -230,11 +230,14 @@ pub(crate) async fn confirm_password_reset(
         return Err(invalid("password must contain between 10 and 1024 bytes"));
     }
     let token_digest = token_hash(token);
+    let ip_hash = browser.ip_hash();
     // Cheap indexed pre-check before acquiring Argon2id slots so invalid/expired
     // tokens cannot exhaust PASSWORD_SLOTS.
     {
         let db = browser.connect().await?;
-        rate_limit(browser, &db, "password_reset_confirm", "").await?;
+        if let Some((purpose, subject, key_ip)) = password_reset_confirm_ip_bucket(&ip_hash) {
+            record_rate_limit_attempt(&db, &purpose, &subject, &key_ip).await?;
+        }
         let exists = db
             .query_opt(
                 "SELECT COALESCE(user_id::text, '')
@@ -247,12 +250,15 @@ pub(crate) async fn confirm_password_reset(
             )
             .await
             .map_err(Fault::internal)?;
-        let valid_user = exists
+        let Some(user_id) = exists
             .as_ref()
             .map(|row| row.get::<_, String>(0))
-            .is_some_and(|uid| !uid.is_empty());
-        if !valid_user {
+            .filter(|uid| !uid.is_empty())
+        else {
             return Err(invalid("token is invalid or expired"));
+        };
+        if let Some((purpose, subject, key_ip)) = password_reset_confirm_account_bucket(&user_id) {
+            record_rate_limit_attempt(&db, &purpose, &subject, &key_ip).await?;
         }
     }
     let password = password.to_owned();
@@ -1582,18 +1588,63 @@ fn duplicate_email(error: tokio_postgres::Error) -> Fault {
     }
 }
 
-async fn rate_limit(
-    browser: &Browser<'_>,
+const AUTH_ATTEMPT_LIMIT: i32 = 20;
+
+/// Computes the IP-scoped rate-limit bucket for password reset confirmation.
+/// Returns `None` when no verified client IP is available so missing client IPs
+/// never collapse into a single shared empty bucket across all users.
+pub(crate) fn password_reset_confirm_ip_bucket(
+    ip_hash: &str,
+) -> Option<(&'static str, &'static str, String)> {
+    let trimmed = ip_hash.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(("password_reset_confirm", "", trimmed.to_owned()))
+    }
+}
+
+/// Computes the per-account rate-limit bucket applied after an indexed token
+/// lookup resolves a valid unexpired password reset token to `user_id`,
+/// bounding Argon2id attempts per account even when client IP is unavailable.
+pub(crate) fn password_reset_confirm_account_bucket(
+    user_id: &str,
+) -> Option<(String, String, &'static str)> {
+    let trimmed = user_id.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some((
+            format!("password_reset_confirm_account:{trimmed}"),
+            trimmed.to_owned(),
+            "",
+        ))
+    }
+}
+
+async fn record_rate_limit_attempt(
     db: &Client,
     purpose: &str,
-    email: &str,
+    subject: &str,
+    ip_hash: &str,
 ) -> AuthResult<()> {
-    let count: i32 = db.query_one("INSERT INTO scenery.scenery_auth_auth_attempts AS attempts (id,purpose,normalized_email,ip_hash,attempt_count)
-        VALUES(gen_random_uuid(),$1,$2,$3,1) ON CONFLICT(purpose,normalized_email,ip_hash)
-        DO UPDATE SET attempt_count=CASE WHEN attempts.window_started_at<now()-interval '15 minutes' THEN 1 ELSE attempts.attempt_count+1 END,
-        window_started_at=CASE WHEN attempts.window_started_at<now()-interval '15 minutes' THEN now() ELSE attempts.window_started_at END,
-        last_attempt_at=now() RETURNING attempt_count", &[&purpose,&email,&browser.ip_hash()]).await.map_err(Fault::internal)?.get(0);
-    if count > 20 {
+    // Never collapse an empty subject + empty ip_hash into a global lockout bucket.
+    if subject.is_empty() && ip_hash.is_empty() {
+        return Ok(());
+    }
+    let count: i32 = db
+        .query_one(
+            "INSERT INTO scenery.scenery_auth_auth_attempts AS attempts (id,purpose,normalized_email,ip_hash,attempt_count)
+             VALUES(gen_random_uuid(),$1,$2,$3,1) ON CONFLICT(purpose,normalized_email,ip_hash)
+             DO UPDATE SET attempt_count=CASE WHEN attempts.window_started_at<now()-interval '15 minutes' THEN 1 ELSE attempts.attempt_count+1 END,
+             window_started_at=CASE WHEN attempts.window_started_at<now()-interval '15 minutes' THEN now() ELSE attempts.window_started_at END,
+             last_attempt_at=now() RETURNING attempt_count",
+            &[&purpose, &subject, &ip_hash],
+        )
+        .await
+        .map_err(Fault::internal)?
+        .get(0);
+    if count > AUTH_ATTEMPT_LIMIT {
         return Err(Fault::new(
             429,
             "resource_exhausted",
@@ -1601,6 +1652,15 @@ async fn rate_limit(
         ));
     }
     Ok(())
+}
+
+async fn rate_limit(
+    browser: &Browser<'_>,
+    db: &Client,
+    purpose: &str,
+    email: &str,
+) -> AuthResult<()> {
+    record_rate_limit_attempt(db, purpose, email, &browser.ip_hash()).await
 }
 
 fn hash_password(password: &str) -> AuthResult<String> {
@@ -1678,5 +1738,82 @@ mod tests {
         assert!(
             verify_refresh_secret_for_session("", session_id, &current_hash, &prev_hash).is_err()
         );
+    }
+
+    #[test]
+    fn password_reset_confirm_rate_limit_avoids_empty_ip_bucket_and_bounds_per_account() {
+        use std::collections::HashMap;
+
+        fn charge(
+            counts: &mut HashMap<(String, String, String), i32>,
+            bucket: Option<(String, String, String)>,
+        ) -> Result<(), u16> {
+            let Some(key) = bucket else {
+                return Ok(());
+            };
+            let entry = counts.entry(key).or_insert(0);
+            *entry += 1;
+            if *entry > AUTH_ATTEMPT_LIMIT {
+                Err(429)
+            } else {
+                Ok(())
+            }
+        }
+
+        let mut counts: HashMap<(String, String, String), i32> = HashMap::new();
+
+        // 1. Missing client IP (e.g. production Unix socket without trusted proxy XFF):
+        //    ip_hash is empty -> NO shared global ("", "") IP bucket is created.
+        assert_eq!(password_reset_confirm_ip_bucket(""), None);
+        assert_eq!(password_reset_confirm_ip_bucket("   "), None);
+
+        // Simulate 100 invalid-token attempts arriving with missing client IP.
+        for _ in 0..100 {
+            let ip_bucket = password_reset_confirm_ip_bucket("")
+                .map(|(p, s, ip)| (p.to_owned(), s.to_owned(), ip));
+            assert!(charge(&mut counts, ip_bucket).is_ok());
+        }
+        assert!(
+            counts.is_empty(),
+            "invalid tokens with missing client IP must not populate any shared global bucket"
+        );
+
+        // 2. Valid user A attempting to confirm their valid token with missing client IP
+        //    is NOT locked out by the 100 invalid-token attempts, and IS bounded per-account.
+        let user_a = "11111111-1111-1111-1111-111111111111";
+        let user_b = "22222222-2222-2222-2222-222222222222";
+        for _ in 0..AUTH_ATTEMPT_LIMIT {
+            let acct = password_reset_confirm_account_bucket(user_a)
+                .map(|(p, s, ip)| (p, s, ip.to_owned()));
+            assert_eq!(
+                acct.as_ref().map(|(p, _, _)| p.as_str()),
+                Some("password_reset_confirm_account:11111111-1111-1111-1111-111111111111")
+            );
+            assert!(charge(&mut counts, acct).is_ok());
+        }
+        // 21st attempt against user A's valid token is rate-limited (429).
+        let acct_a_over = password_reset_confirm_account_bucket(user_a)
+            .map(|(p, s, ip)| (p, s, ip.to_owned()));
+        assert_eq!(charge(&mut counts, acct_a_over), Err(429));
+
+        // Unrelated valid user B is completely unaffected by user A's per-account limit.
+        let acct_b = password_reset_confirm_account_bucket(user_b)
+            .map(|(p, s, ip)| (p, s, ip.to_owned()));
+        assert!(charge(&mut counts, acct_b).is_ok());
+
+        // 3. Verified non-empty client IP IS charged to its own isolated IP bucket.
+        let ip_a = token_hash("198.51.100.10");
+        let ip_b = token_hash("198.51.100.20");
+        for _ in 0..AUTH_ATTEMPT_LIMIT {
+            let bucket = password_reset_confirm_ip_bucket(&ip_a)
+                .map(|(p, s, ip)| (p.to_owned(), s.to_owned(), ip));
+            assert!(charge(&mut counts, bucket).is_ok());
+        }
+        let ip_a_over = password_reset_confirm_ip_bucket(&ip_a)
+            .map(|(p, s, ip)| (p.to_owned(), s.to_owned(), ip));
+        assert_eq!(charge(&mut counts, ip_a_over), Err(429));
+        let ip_b_ok = password_reset_confirm_ip_bucket(&ip_b)
+            .map(|(p, s, ip)| (p.to_owned(), s.to_owned(), ip));
+        assert!(charge(&mut counts, ip_b_ok).is_ok());
     }
 }

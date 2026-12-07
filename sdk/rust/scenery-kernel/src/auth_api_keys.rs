@@ -7,7 +7,9 @@ use sha2::{Digest, Sha256};
 use tokio_postgres::{Client, GenericClient};
 
 use crate::auth::Claims;
-use crate::browser_auth::{AuthResult, Browser, audit, denied, invalid, ok, text, uuid};
+use crate::browser_auth::{
+    AuthResult, Browser, audit, denied, enforce_sso_tenant_scope, invalid, ok, text, uuid,
+};
 use crate::host::{Fault, Host, Reply, json_reply};
 
 const MAX_KEY_NAME_LEN: usize = 120;
@@ -23,6 +25,7 @@ pub(crate) async fn list(
     db: &Client,
     claims: &Claims,
 ) -> AuthResult<Reply> {
+    enforce_sso_tenant_scope(claims, &claims.tenant)?;
     require_active_member(db, &claims.user, &claims.tenant).await?;
     let rows = db
         .query(
@@ -56,6 +59,7 @@ pub(crate) async fn create(
     if !claims.actor.is_empty() {
         return Err(denied("impersonation sessions cannot create API keys"));
     }
+    enforce_sso_tenant_scope(claims, &claims.tenant)?;
     let name = text(input, "name");
     if name.is_empty() || name.len() > MAX_KEY_NAME_LEN || name.contains(char::is_control) {
         return Err(invalid("name must be 1 to 120 printable characters"));
@@ -179,6 +183,7 @@ pub(crate) async fn revoke(
     if !claims.actor.is_empty() {
         return Err(denied("impersonation sessions cannot revoke API keys"));
     }
+    enforce_sso_tenant_scope(claims, &claims.tenant)?;
     let key_id = uuid(key_id, "api key id is invalid")?;
     let tx = db.transaction().await.map_err(Fault::internal)?;
     let role = require_active_member(&tx, &claims.user, &claims.tenant).await?;

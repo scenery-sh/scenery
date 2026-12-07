@@ -49,6 +49,7 @@ pub(crate) enum Route<'a> {
     GoogleCallback,
     OidcDiscover,
     OidcStart,
+    OidcLinkStart,
     OidcCallback,
     OidcProvidersList(&'a str),
     OidcProvidersCreate(&'a str),
@@ -57,7 +58,7 @@ pub(crate) enum Route<'a> {
     Connection(connection_browser::Route<'a>),
 }
 
-impl Route<'_> {
+impl<'a> Route<'a> {
     fn authenticated(self) -> bool {
         matches!(
             self,
@@ -77,6 +78,7 @@ impl Route<'_> {
                 | Self::ApiKeysCreate
                 | Self::ApiKeysRevoke(_)
                 | Self::MediaAccess
+                | Self::OidcLinkStart
                 | Self::OidcProvidersList(_)
                 | Self::OidcProvidersCreate(_)
                 | Self::OidcProvidersUpdate(_, _)
@@ -101,6 +103,7 @@ impl Route<'_> {
                 | Self::ApiKeysCreate
                 | Self::ApiKeysRevoke(_)
                 | Self::MediaAccess
+                | Self::OidcLinkStart
                 | Self::OidcProvidersList(_)
                 | Self::OidcProvidersCreate(_)
                 | Self::OidcProvidersUpdate(_, _)
@@ -122,11 +125,26 @@ impl Route<'_> {
                 | Self::ApiKeysCreate
                 | Self::ApiKeysRevoke(_)
                 | Self::MediaAccess
+                | Self::OidcLinkStart
                 | Self::OidcProvidersList(_)
                 | Self::OidcProvidersCreate(_)
                 | Self::OidcProvidersUpdate(_, _)
                 | Self::OidcProvidersDelete(_, _)
         )
+    }
+
+    pub(crate) fn target_tenant(self) -> Option<&'a str> {
+        match self {
+            Self::Members(tenant)
+            | Self::Invite(tenant)
+            | Self::Role(tenant, _)
+            | Self::Disable(tenant)
+            | Self::OidcProvidersList(tenant)
+            | Self::OidcProvidersCreate(tenant)
+            | Self::OidcProvidersUpdate(tenant, _)
+            | Self::OidcProvidersDelete(tenant, _) => Some(tenant),
+            _ => None,
+        }
     }
 }
 
@@ -196,6 +214,9 @@ pub(crate) fn route<'a>(host: &Host, method: &Method, path: &'a str) -> Option<R
             Some(Route::OidcDiscover)
         }
         (&Method::GET, ["auth", "oidc", "start"]) if config.oidc.enabled => Some(Route::OidcStart),
+        (&Method::POST, ["auth", "oidc", "link", "start"]) if config.oidc.enabled => {
+            Some(Route::OidcLinkStart)
+        }
         (&Method::GET, ["auth", "oidc", "callback"]) if config.oidc.enabled => {
             Some(Route::OidcCallback)
         }
@@ -291,6 +312,9 @@ async fn dispatch(
     if user.operator_mode || !user.actor.is_empty() {
         browser.require_same_origin()?;
     }
+    if let Some(target_tenant) = route.target_tenant() {
+        enforce_sso_tenant_scope(&user, target_tenant)?;
+    }
     let input = if !has_body {
         Value::Null
     } else {
@@ -321,6 +345,9 @@ async fn dispatch(
         }
         Route::Invite(tenant) => {
             return auth_organizations::serve_invite(&browser, &user, tenant, &input).await;
+        }
+        Route::OidcLinkStart => {
+            return auth_oidc::serve_link_start(&browser, &user, &input).await;
         }
         _ => {}
     }
@@ -736,6 +763,18 @@ pub(crate) fn unauthorized(message: &'static str) -> Fault {
 }
 pub(crate) fn denied(message: &'static str) -> Fault {
     Fault::new(403, "permission_denied", message)
+}
+
+/// Rejects access with `403 permission_denied` whenever a tenant-pinned SSO
+/// session targets a different organization than its `sso_tenant_id`.
+pub(crate) fn enforce_sso_tenant_scope(claims: &Claims, target_tenant_id: &str) -> AuthResult<()> {
+    let pinned = claims.sso_tenant_id.trim();
+    if !pinned.is_empty() && !pinned.eq_ignore_ascii_case(target_tenant_id.trim()) {
+        return Err(denied(
+            "SSO session is restricted to its authenticated organization",
+        ));
+    }
+    Ok(())
 }
 pub(crate) fn precondition(message: &'static str) -> Fault {
     Fault::new(400, "failed_precondition", message)

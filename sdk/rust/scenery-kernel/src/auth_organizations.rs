@@ -7,8 +7,8 @@ use crate::auth_sessions::{
     user, verify_refresh_secret_for_session, verify_root_cookie_session,
 };
 use crate::browser_auth::{
-    AuthResult, Browser, Route, audit, consume_once, denied, email, invalid, issue_once, ok,
-    precondition, random, text, token_hash, unauthorized, uuid,
+    AuthResult, Browser, Route, audit, consume_once, denied, email, enforce_sso_tenant_scope,
+    invalid, issue_once, ok, precondition, random, text, token_hash, unauthorized, uuid,
 };
 use crate::host::{Fault, Reply};
 
@@ -24,6 +24,7 @@ pub(crate) async fn serve(
         Route::Switch => switch(browser, &tx, claims, text(input, "tenant_id")).await?,
         Route::Members(tenant) => {
             let tenant = uuid(tenant, "tenant_id is invalid")?;
+            enforce_sso_tenant_scope(claims, tenant)?;
             require_member(&tx, &claims.user, tenant).await?;
             members(&tx, tenant).await?
         }
@@ -71,6 +72,7 @@ pub(crate) async fn serve_invite(
     input: &Value,
 ) -> AuthResult<Reply> {
     let tenant = uuid(tenant, "tenant_id is invalid")?;
+    enforce_sso_tenant_scope(claims, tenant)?;
     let address = text(input, "email");
     let normalized = email(address)?;
     let role = text(input, "role");
@@ -145,7 +147,7 @@ async fn switch(
     tenant: &str,
 ) -> AuthResult<Reply> {
     let tenant = uuid(tenant, "tenant_id is invalid")?;
-    check_sso_tenant_switch(&claims.sso_tenant_id, tenant)?;
+    enforce_sso_tenant_scope(claims, tenant)?;
     require_member(tx, &claims.user, tenant).await?;
     let mut claims = claims.clone();
     set_tenant(tx, &mut claims, tenant).await?;
@@ -206,7 +208,7 @@ async fn accept(
     if tenant.is_empty() {
         return Err(invalid("invite token is invalid"));
     }
-    check_sso_tenant_switch(&claims.sso_tenant_id, tenant)?;
+    enforce_sso_tenant_scope(claims, tenant)?;
     if !user
         .get::<_, &str>("normalized_primary_email")
         .eq_ignore_ascii_case(invite.get(2))
@@ -273,6 +275,7 @@ async fn change_member(
     role: Option<&str>,
 ) -> AuthResult<(Reply, String, String)> {
     let tenant = uuid(tenant, "tenant_id is invalid")?;
+    enforce_sso_tenant_scope(claims, tenant)?;
     let user = uuid(user, "user_id is invalid")?;
     let role = role.map(checked_role).transpose()?;
     require_owner(tx, &claims.user, tenant).await?;
@@ -530,5 +533,69 @@ mod tests {
             .expect_err("SSO session must not switch to a different tenant");
         assert_eq!(err.status, 403);
         assert_eq!(err.code, "permission_denied");
+    }
+
+    #[test]
+    fn tenant_pinned_sso_session_gets_403_on_other_tenant_path_routes_even_as_owner() {
+        let tenant_a = "11111111-1111-1111-1111-111111111111";
+        let tenant_b = "22222222-2222-2222-2222-222222222222";
+        let user_id = "33333333-3333-3333-3333-333333333333";
+        let provider_id = "44444444-4444-4444-4444-444444444444";
+
+        // User is an owner of both tenant A and tenant B, but holds an SSO session pinned to tenant A.
+        let sso_claims_a = Claims {
+            user: user_id.into(),
+            tenant: tenant_a.into(),
+            session: "55555555-5555-5555-5555-555555555555".into(),
+            org_role: "owner".into(),
+            sso_tenant_id: tenant_a.into(),
+            auth_method: "session".into(),
+            ..Claims::default()
+        };
+
+        // Non-SSO owner session can target tenant B via :tenant path routes.
+        let non_sso_claims = Claims {
+            sso_tenant_id: String::new(),
+            ..sso_claims_a.clone()
+        };
+
+        let tenant_b_routes = [
+            Route::Members(tenant_b),
+            Route::Invite(tenant_b),
+            Route::Role(tenant_b, user_id),
+            Route::Disable(tenant_b),
+            Route::OidcProvidersList(tenant_b),
+            Route::OidcProvidersCreate(tenant_b),
+            Route::OidcProvidersUpdate(tenant_b, provider_id),
+            Route::OidcProvidersDelete(tenant_b, provider_id),
+        ];
+
+        for route in tenant_b_routes {
+            let target = route
+                .target_tenant()
+                .expect("every :tenant route must expose its target tenant");
+            assert_eq!(target, tenant_b);
+            assert!(enforce_sso_tenant_scope(&non_sso_claims, target).is_ok());
+            let err = enforce_sso_tenant_scope(&sso_claims_a, target)
+                .expect_err("SSO session pinned to tenant A must be rejected on tenant B route");
+            assert_eq!(err.status, 403);
+            assert_eq!(err.code, "permission_denied");
+        }
+
+        // Same tenant A routes remain permitted for tenant A SSO session (case-insensitive UUID).
+        let tenant_a_upper = tenant_a.to_ascii_uppercase();
+        for route in [
+            Route::Members(&tenant_a_upper),
+            Route::Invite(tenant_a),
+            Route::Role(tenant_a, user_id),
+            Route::Disable(tenant_a),
+            Route::OidcProvidersList(tenant_a),
+            Route::OidcProvidersCreate(tenant_a),
+            Route::OidcProvidersUpdate(tenant_a, provider_id),
+            Route::OidcProvidersDelete(tenant_a, provider_id),
+        ] {
+            let target = route.target_tenant().unwrap();
+            assert!(enforce_sso_tenant_scope(&sso_claims_a, target).is_ok());
+        }
     }
 }

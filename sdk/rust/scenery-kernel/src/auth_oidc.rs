@@ -14,10 +14,12 @@ use url::Url;
 
 use crate::auth::Claims;
 use crate::auth_google::{redirect, resolved_urls_for};
-use crate::auth_sessions::{SESSION_TTL, create_sso_session, display_name};
+use crate::auth_sessions::{
+    SESSION_TTL, create_sso_session, display_name, verify_refresh_cookie_for_session,
+};
 use crate::browser_auth::{
-    AuthResult, Browser, audit, config_url, denied, email, invalid, ok, random, safe_redirect, text,
-    token_hash, uuid,
+    AuthResult, Browser, audit, config_url, denied, email, enforce_sso_tenant_scope, invalid, ok,
+    random, safe_redirect, text, token_hash, uuid,
 };
 use crate::connections::{
     limited, ssrf_safe_http_client, trusted_url_with_policy, valid_audience,
@@ -189,6 +191,7 @@ pub(crate) async fn list_providers(
     tenant: &str,
 ) -> AuthResult<Reply> {
     let tenant = uuid(tenant, "tenant_id is invalid")?;
+    enforce_sso_tenant_scope(claims, tenant)?;
     require_owner(db, &claims.user, tenant).await?;
     let rows = db
         .query(
@@ -221,10 +224,14 @@ pub(crate) async fn create_provider(
     }
     let allow_dev_loopback = browser.host.development;
     let tenant = uuid(tenant, "tenant_id is invalid")?;
+    enforce_sso_tenant_scope(claims, tenant)?;
     let name = validate_name(text(input, "name"))?;
     let issuer = validate_issuer_url(text(input, "issuer"), allow_dev_loopback)?;
-    let discovery_url =
-        validate_optional_url(text(input, "discovery_url"), "discovery_url", allow_dev_loopback)?;
+    let discovery_url = validate_discovery_url_for_issuer(
+        &issuer,
+        text(input, "discovery_url"),
+        allow_dev_loopback,
+    )?;
     let client_id = validate_client_id(text(input, "client_id"))?;
     let client_secret = input["client_secret"].as_str().map(str::trim).unwrap_or("");
     let client_secret_ref = validate_secret_ref(text(input, "client_secret_ref"))?;
@@ -327,6 +334,7 @@ pub(crate) async fn update_provider(
     }
     let allow_dev_loopback = browser.host.development;
     let tenant = uuid(tenant, "tenant_id is invalid")?;
+    enforce_sso_tenant_scope(claims, tenant)?;
     let provider_id = uuid(provider_id, "provider_id is invalid")?;
     let tx = db.transaction().await.map_err(Fault::internal)?;
     require_owner(&tx, &claims.user, tenant).await?;
@@ -345,20 +353,24 @@ pub(crate) async fn update_provider(
         .ok_or_else(|| Fault::new(404, "not_found", "OIDC provider not found"))?;
 
     let current_issuer: String = current.get(1);
+    let current_discovery_url: String = current.get(2);
     if input.get("issuer").is_some() {
         let requested_issuer = validate_issuer_url(text(input, "issuer"), allow_dev_loopback)?;
         check_immutable_issuer(&current_issuer, &requested_issuer)?;
+    }
+    if input.get("discovery_url").is_some() {
+        let requested_discovery_url = validate_optional_url(
+            text(input, "discovery_url"),
+            "discovery_url",
+            allow_dev_loopback,
+        )?;
+        check_immutable_discovery_url(&current_discovery_url, &requested_discovery_url)?;
     }
 
     let name = if input.get("name").is_some() {
         validate_name(text(input, "name"))?.to_owned()
     } else {
         current.get::<_, String>(0)
-    };
-    let discovery_url = if input.get("discovery_url").is_some() {
-        validate_optional_url(text(input, "discovery_url"), "discovery_url", allow_dev_loopback)?
-    } else {
-        current.get::<_, String>(2)
     };
     let client_id = if input.get("client_id").is_some() {
         validate_client_id(text(input, "client_id"))?.to_owned()
@@ -432,15 +444,14 @@ pub(crate) async fn update_provider(
         .query_one(
             "UPDATE scenery.scenery_auth_oidc_providers
              SET name = $3,
-                 discovery_url = $4,
-                 client_id = $5,
-                 client_secret_ciphertext = $6,
-                 client_secret_ref = $7,
-                 token_endpoint_auth_method = $8,
-                 email_domains = $9,
-                 scopes = $10,
-                 jit_provisioning = $11,
-                 enabled = $12,
+                 client_id = $4,
+                 client_secret_ciphertext = $5,
+                 client_secret_ref = $6,
+                 token_endpoint_auth_method = $7,
+                 email_domains = $8,
+                 scopes = $9,
+                 jit_provisioning = $10,
+                 enabled = $11,
                  config_version = config_version + 1,
                  updated_at = now()
              WHERE id = $1::text::uuid AND tenant_id = $2::text::uuid
@@ -454,7 +465,6 @@ pub(crate) async fn update_provider(
                 &provider_id,
                 &tenant,
                 &name,
-                &discovery_url,
                 &client_id,
                 &ciphertext,
                 &secret_ref,
@@ -492,6 +502,7 @@ pub(crate) async fn delete_provider(
         return Err(denied("impersonation sessions cannot manage OIDC providers"));
     }
     let tenant = uuid(tenant, "tenant_id is invalid")?;
+    enforce_sso_tenant_scope(claims, tenant)?;
     let provider_id = uuid(provider_id, "provider_id is invalid")?;
     let tx = db.transaction().await.map_err(Fault::internal)?;
     require_owner(&tx, &claims.user, tenant).await?;
@@ -687,6 +698,244 @@ pub(crate) async fn serve_start(browser: &Browser<'_>, query: Option<&str>) -> A
     Ok(reply)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OidcLinkTarget {
+    pub user_id: String,
+    pub session_id: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OidcLinkBindingAction {
+    InsertNew,
+    AlreadyLinkedToUser,
+}
+
+/// Validates that the caller holds a standard non-impersonated, non-operator
+/// interactive session before initiating explicit OIDC account linking.
+pub(crate) fn validate_link_start_claims(claims: &Claims) -> AuthResult<()> {
+    if !claims.actor.is_empty() {
+        return Err(denied("impersonation sessions cannot link OIDC providers"));
+    }
+    if claims.operator_mode {
+        return Err(denied("operator mode sessions cannot link OIDC providers"));
+    }
+    if claims.session.is_empty() || !crate::connections::valid_uuid(&claims.session) {
+        return Err(denied(
+            "an active interactive session is required to link OIDC",
+        ));
+    }
+    Ok(())
+}
+
+/// Parses and validates the OAuth state mode returned on `/auth/oidc/callback`.
+pub(crate) fn parse_oidc_state_mode(
+    purpose: &str,
+    link_user_id: &str,
+    link_session_id: &str,
+) -> Result<Option<OidcLinkTarget>, &'static str> {
+    match purpose {
+        "oidc_login" => {
+            if !link_user_id.is_empty() || !link_session_id.is_empty() {
+                return Err("oidc_state");
+            }
+            Ok(None)
+        }
+        "oidc_link" => {
+            if !crate::connections::valid_uuid(link_user_id)
+                || !crate::connections::valid_uuid(link_session_id)
+            {
+                return Err("oidc_state");
+            }
+            Ok(Some(OidcLinkTarget {
+                user_id: link_user_id.to_owned(),
+                session_id: link_session_id.to_owned(),
+            }))
+        }
+        _ => Err("oidc_state"),
+    }
+}
+
+/// Verifies that the OIDC ID token's verified email matches the authenticated
+/// user's primary email before binding an explicit OIDC identity link.
+pub(crate) fn check_link_email_matches(
+    user_normalized_email: &str,
+    oidc_normalized_email: &str,
+) -> AuthResult<()> {
+    if user_normalized_email.trim().is_empty()
+        || !user_normalized_email
+            .trim()
+            .eq_ignore_ascii_case(oidc_normalized_email.trim())
+    {
+        return Err(Fault::new(
+            403,
+            "oidc_email_mismatch",
+            "OIDC account email does not match the signed-in user",
+        ));
+    }
+    Ok(())
+}
+
+/// Decides how to bind `(provider_id, issuer, sub)` for an explicit link
+/// callback, failing cleanly with `409` if already bound to a different user.
+pub(crate) fn decide_oidc_link_binding(
+    existing_user_id: Option<&str>,
+    target_user_id: &str,
+) -> AuthResult<OidcLinkBindingAction> {
+    match existing_user_id {
+        Some(existing) if existing.eq_ignore_ascii_case(target_user_id) => {
+            Ok(OidcLinkBindingAction::AlreadyLinkedToUser)
+        }
+        Some(_) => Err(Fault::new(
+            409,
+            "oidc_identity_conflict",
+            "OIDC identity is already linked to another user",
+        )),
+        None => Ok(OidcLinkBindingAction::InsertNew),
+    }
+}
+
+/// Starts an authenticated explicit OIDC account linking flow for an existing
+/// organization member, returning `{ "authorize_url": "..." }` and setting the
+/// browser binding cookie.
+pub(crate) async fn serve_link_start(
+    browser: &Browser<'_>,
+    claims: &Claims,
+    input: &Value,
+) -> AuthResult<Reply> {
+    validate_link_start_claims(claims)?;
+    let provider_id = uuid(text(input, "provider_id"), "provider_id is invalid")?;
+    let redirect_path = safe_redirect(text(input, "redirect_path"));
+    let api = config_url("SCENERY_API_BASE_URL").map_err(Fault::internal)?;
+    let app = config_url("SCENERY_PUBLIC_APP_URL").map_err(Fault::internal)?;
+    let (api_url, _app_url, callback) = resolved_urls_for(
+        browser.host.development,
+        browser.headers,
+        &browser.authority,
+        browser.mount,
+        api.as_ref(),
+        app.as_ref(),
+        "/auth/oidc/callback",
+        browser.trusts_forwarded_headers(),
+    );
+    if api_url.is_empty() {
+        return Err(Fault::new(503, "unavailable", "OIDC SSO is unavailable"));
+    }
+    let callback_url = Url::parse(&callback).map_err(Fault::internal)?;
+
+    let (provider, user_email) = {
+        let db = browser.connect().await?;
+        let Some(provider) = lookup_provider_for_start(&db, provider_id, None, "").await? else {
+            return Err(Fault::new(404, "not_found", "OIDC provider not found"));
+        };
+        enforce_sso_tenant_scope(claims, &provider.tenant_id)?;
+        let member_row = db
+            .query_opt(
+                "SELECT u.normalized_primary_email
+                 FROM scenery.scenery_auth_refresh_sessions AS s
+                 JOIN scenery.scenery_auth_users AS u ON u.id = s.user_id
+                 JOIN scenery.scenery_auth_organization_memberships AS m
+                   ON m.user_id = s.user_id AND m.tenant_id = $3::text::uuid
+                 JOIN scenery.scenery_auth_tenants AS t ON t.id = m.tenant_id
+                 WHERE s.id = $1::text::uuid
+                   AND s.user_id = $2::text::uuid
+                   AND s.actor_user_id IS NULL
+                   AND s.operator_mode_until IS NULL
+                   AND (s.sso_tenant_id IS NULL OR s.sso_tenant_id = $3::text::uuid)
+                   AND s.revoked_at IS NULL
+                   AND s.expires_at > now()
+                   AND u.disabled_at IS NULL
+                   AND u.email_verified_at IS NOT NULL
+                   AND m.disabled_at IS NULL
+                   AND t.deleted_at IS NULL",
+                &[&claims.session, &claims.user, &provider.tenant_id],
+            )
+            .await
+            .map_err(Fault::internal)?
+            .ok_or_else(|| {
+                denied("active membership in the provider organization is required")
+            })?;
+        let normalized_email: String = member_row.get(0);
+        if !provider.email_domains.is_empty() {
+            let domain = email_domain(&normalized_email)?;
+            if !provider
+                .email_domains
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(&domain))
+            {
+                return Err(denied(
+                    "user email domain is not allowed by this OIDC provider",
+                ));
+            }
+        }
+        (provider, normalized_email)
+    };
+
+    let allow_dev_loopback = browser.host.development;
+    // Release DB connection before fetching remote OIDC discovery metadata.
+    let http = oidc_http_client(allow_dev_loopback).map_err(Fault::internal)?;
+    let doc = fetch_discovery(
+        &http,
+        &provider.effective_discovery_url(),
+        &provider.issuer,
+        allow_dev_loopback,
+    )
+    .await
+    .map_err(|_| Fault::new(503, "unavailable", "OIDC discovery failed"))?;
+
+    let state = random::<32>()?;
+    let verifier = random::<48>()?;
+    let nonce = random::<24>()?;
+    let binding = random::<32>()?;
+    {
+        let db = browser.connect().await?;
+        db.execute(
+            "DELETE FROM scenery.scenery_auth_oauth_states WHERE expires_at < now()",
+            &[],
+        )
+        .await
+        .map_err(Fault::internal)?;
+        db.execute(
+            "INSERT INTO scenery.scenery_auth_oauth_states
+                (id, state_hash, pkce_verifier, nonce_hash, browser_hash, purpose,
+                 provider_id, tenant_id, provider_issuer, provider_config_version,
+                 link_user_id, link_session_id, redirect_path, expires_at)
+             VALUES (gen_random_uuid(), $1, $2, $3, $4, 'oidc_link',
+                     $5::text::uuid, $6::text::uuid, $7, $8,
+                     $9::text::uuid, $10::text::uuid, $11, now() + interval '10 minutes')",
+            &[
+                &token_hash(&state),
+                &verifier,
+                &token_hash(&nonce),
+                &token_hash(&binding),
+                &provider.id,
+                &provider.tenant_id,
+                &provider.issuer,
+                &provider.config_version,
+                &claims.user,
+                &claims.session,
+                &redirect_path,
+            ],
+        )
+        .await
+        .map_err(Fault::internal)?;
+    }
+
+    let authorize_url = build_authorize_url(
+        &doc.authorization_endpoint,
+        &provider.client_id,
+        &callback,
+        &provider.scopes,
+        &state,
+        &nonce,
+        &verifier,
+        Some(&user_email),
+        allow_dev_loopback,
+    )?;
+    let mut reply = ok(&json!({ "authorize_url": authorize_url.as_str() }));
+    set_binding_cookie(&mut reply, &callback_url, &binding);
+    Ok(reply)
+}
+
 pub(crate) async fn serve_callback(
     browser: &Browser<'_>,
     query: Option<&str>,
@@ -739,7 +988,7 @@ pub(crate) async fn serve_callback(
 
     // Consume state and load provider configuration, then release DB before
     // outbound OIDC token exchange and JWKS HTTP calls.
-    let (verifier, nonce_hash, redirect_path, provider) = {
+    let (verifier, nonce_hash, redirect_path, expected_version, link_target, provider) = {
         let Ok(db) = browser.connect().await else {
             return fallback();
         };
@@ -750,12 +999,14 @@ pub(crate) async fn serve_callback(
                  WHERE state_hash = $1
                    AND browser_hash = $2
                    AND browser_hash <> ''
-                   AND purpose = 'oidc_login'
+                   AND purpose IN ('oidc_login', 'oidc_link')
                    AND consumed_at IS NULL
                    AND expires_at > now()
                  RETURNING pkce_verifier, nonce_hash, redirect_path,
                            COALESCE(provider_id::text, ''), COALESCE(tenant_id::text, ''),
-                           provider_issuer, provider_config_version",
+                           provider_issuer, provider_config_version,
+                           purpose, COALESCE(link_user_id::text, ''),
+                           COALESCE(link_session_id::text, '')",
                 &[&token_hash(state_param), &token_hash(binding)],
             )
             .await
@@ -771,6 +1022,9 @@ pub(crate) async fn serve_callback(
         let tenant_id: String = state_row.get(4);
         let expected_issuer: String = state_row.get(5);
         let expected_version: i64 = state_row.get(6);
+        let purpose: String = state_row.get(7);
+        let link_user_id: String = state_row.get(8);
+        let link_session_id: String = state_row.get(9);
         if provider_id.is_empty()
             || tenant_id.is_empty()
             || expected_issuer.is_empty()
@@ -778,17 +1032,40 @@ pub(crate) async fn serve_callback(
         {
             return clear_error("oidc_state");
         }
+        let link_target = match parse_oidc_state_mode(&purpose, &link_user_id, &link_session_id) {
+            Ok(target) => target,
+            Err(code) => return clear_error(code),
+        };
+        if let Some(ref target) = link_target {
+            if let Err(fault) =
+                verify_link_session_cookie(&*db, browser, target, &tenant_id).await
+            {
+                let code = if fault.code == "oidc_link_session_mismatch" {
+                    "oidc_link_session_mismatch"
+                } else {
+                    "oidc_internal"
+                };
+                return clear_error(code);
+            }
+        }
         let provider = match load_enabled_provider_by_id(&db, &provider_id, &tenant_id).await {
             Ok(Some(provider)) => provider,
             Ok(None) => return clear_error("oidc_provider_disabled"),
             Err(_) => return clear_error("oidc_internal"),
         };
         // Reject in-flight callbacks if the provider's issuer or config changed
-        // between /auth/oidc/start and /auth/oidc/callback.
+        // between start and callback.
         if provider.issuer != expected_issuer || provider.config_version != expected_version {
             return clear_error("oidc_state");
         }
-        (verifier, nonce_hash, redirect_path, provider)
+        (
+            verifier,
+            nonce_hash,
+            redirect_path,
+            expected_version,
+            link_target,
+            provider,
+        )
     };
 
     let allow_dev_loopback = browser.host.development;
@@ -850,6 +1127,9 @@ pub(crate) async fn serve_callback(
     if email_verified == Some(false) {
         return clear_error("oidc_email_unverified");
     }
+    if link_target.is_some() && email_verified != Some(true) {
+        return clear_error("oidc_email_unverified");
+    }
     if !provider.email_domains.is_empty() {
         let Ok(domain) = email_domain(&normalized_email) else {
             return clear_error("oidc_domain_mismatch");
@@ -868,10 +1148,50 @@ pub(crate) async fn serve_callback(
     let Ok(mut db) = browser.connect().await else {
         return clear_error("oidc_internal");
     };
+    if let Some(target) = link_target {
+        match finish_oidc_link(
+            browser,
+            &mut db,
+            &provider,
+            expected_version,
+            &target,
+            &claims,
+            raw_email,
+            &normalized_email,
+        )
+        .await
+        {
+            Ok(()) => {
+                let mut response = redirect(&format!("{app_url}{redirect_path}"))?;
+                set_binding_cookie(&mut response, &callback_url, "");
+                return Ok(response);
+            }
+            Err(fault) if fault.code == "oidc_provider_disabled" => {
+                return clear_error("oidc_provider_disabled");
+            }
+            Err(fault) if fault.code == "oidc_provider_changed" => {
+                return clear_error("oidc_state");
+            }
+            Err(fault) if fault.code == "oidc_link_session_mismatch" => {
+                return clear_error("oidc_link_session_mismatch");
+            }
+            Err(fault) if fault.code == "oidc_email_mismatch" => {
+                return clear_error("oidc_email_mismatch");
+            }
+            Err(fault) if fault.code == "oidc_identity_conflict" => {
+                return clear_error("oidc_identity_conflict");
+            }
+            Err(fault) if fault.code == "permission_denied" => {
+                return clear_error("oidc_access_denied");
+            }
+            Err(_) => return clear_error("oidc_internal"),
+        }
+    }
     let auth_reply = match finish_oidc_sign_in(
         browser,
         &mut db,
         &provider,
+        expected_version,
         &claims,
         raw_email,
         &normalized_email,
@@ -879,6 +1199,12 @@ pub(crate) async fn serve_callback(
     .await
     {
         Ok(reply) => reply,
+        Err(fault) if fault.code == "oidc_provider_disabled" => {
+            return clear_error("oidc_provider_disabled");
+        }
+        Err(fault) if fault.code == "oidc_provider_changed" => {
+            return clear_error("oidc_state");
+        }
         Err(fault) if fault.code == "oidc_link_required" => {
             return clear_error("oidc_link_required");
         }
@@ -993,10 +1319,249 @@ async fn consume_pending_invite(tx: &Transaction<'_>, invite_id: &str) -> AuthRe
     Ok(())
 }
 
+/// Pure snapshot check enforcing that the OIDC provider was neither disabled,
+/// deleted, nor modified while an authorization callback was in flight.
+pub(crate) fn check_provider_snapshot_unchanged(
+    enabled_and_tenant_live: bool,
+    live_tenant_id: &str,
+    live_issuer: &str,
+    live_version: i64,
+    expected_tenant_id: &str,
+    expected_issuer: &str,
+    expected_version: i64,
+) -> AuthResult<()> {
+    if !enabled_and_tenant_live {
+        return Err(Fault::new(
+            403,
+            "oidc_provider_disabled",
+            "OIDC provider has been disabled",
+        ));
+    }
+    if !live_tenant_id.eq_ignore_ascii_case(expected_tenant_id)
+        || live_issuer != expected_issuer
+        || live_version != expected_version
+    {
+        return Err(Fault::new(
+            409,
+            "oidc_provider_changed",
+            "OIDC provider configuration changed during authentication",
+        ));
+    }
+    Ok(())
+}
+
+/// Locks the OIDC provider row `FOR SHARE` inside the final commit transaction
+/// and re-verifies that the provider is still enabled, belongs to the expected
+/// tenant and issuer, and matches `expected_version`.
+async fn verify_provider_unchanged_in_tx(
+    tx: &Transaction<'_>,
+    provider: &OidcProvider,
+    expected_version: i64,
+) -> AuthResult<()> {
+    let row = tx
+        .query_opt(
+            "SELECT p.enabled, p.tenant_id::text, p.issuer, p.config_version,
+                    t.deleted_at IS NOT NULL AS tenant_deleted
+             FROM scenery.scenery_auth_oidc_providers AS p
+             JOIN scenery.scenery_auth_tenants AS t ON t.id = p.tenant_id
+             WHERE p.id = $1::text::uuid
+             FOR SHARE OF p",
+            &[&provider.id],
+        )
+        .await
+        .map_err(Fault::internal)?;
+    let Some(row) = row else {
+        return Err(Fault::new(
+            403,
+            "oidc_provider_disabled",
+            "OIDC provider is no longer available",
+        ));
+    };
+    let enabled: bool = row.get(0);
+    let live_tenant_id: String = row.get(1);
+    let live_issuer: String = row.get(2);
+    let live_version: i64 = row.get(3);
+    let tenant_deleted: bool = row.get(4);
+    check_provider_snapshot_unchanged(
+        enabled && !tenant_deleted,
+        &live_tenant_id,
+        &live_issuer,
+        live_version,
+        &provider.tenant_id,
+        &provider.issuer,
+        expected_version,
+    )
+}
+
+async fn verify_link_session_cookie(
+    db: &impl GenericClient,
+    browser: &Browser<'_>,
+    target: &OidcLinkTarget,
+    tenant_id: &str,
+) -> AuthResult<()> {
+    let row = db
+        .query_opt(
+            "SELECT s.token_hash,
+                    CASE WHEN s.previous_token_expires_at > now() THEN s.previous_token_hash ELSE '' END
+             FROM scenery.scenery_auth_refresh_sessions AS s
+             JOIN scenery.scenery_auth_users AS u ON u.id = s.user_id
+             JOIN scenery.scenery_auth_organization_memberships AS m
+               ON m.user_id = s.user_id AND m.tenant_id = $3::text::uuid
+             JOIN scenery.scenery_auth_tenants AS t ON t.id = m.tenant_id
+             WHERE s.id = $1::text::uuid
+               AND s.user_id = $2::text::uuid
+               AND s.actor_user_id IS NULL
+               AND s.operator_mode_until IS NULL
+               AND (s.sso_tenant_id IS NULL OR s.sso_tenant_id = $3::text::uuid)
+               AND s.revoked_at IS NULL
+               AND s.expires_at > now()
+               AND u.disabled_at IS NULL
+               AND u.email_verified_at IS NOT NULL
+               AND m.disabled_at IS NULL
+               AND t.deleted_at IS NULL
+             FOR SHARE OF s",
+            &[&target.session_id, &target.user_id, &tenant_id],
+        )
+        .await
+        .map_err(Fault::internal)?
+        .ok_or_else(|| {
+            Fault::new(
+                401,
+                "oidc_link_session_mismatch",
+                "matching active session is required to complete OIDC linking",
+            )
+        })?;
+    verify_refresh_cookie_for_session(
+        browser,
+        &target.session_id,
+        row.get::<_, &str>(0),
+        row.get::<_, &str>(1),
+    )
+    .map_err(|_| {
+        Fault::new(
+            401,
+            "oidc_link_session_mismatch",
+            "matching active session cookie is required to complete OIDC linking",
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_oidc_link(
+    browser: &Browser<'_>,
+    db: &mut Client,
+    provider: &OidcProvider,
+    expected_version: i64,
+    target: &OidcLinkTarget,
+    claims: &Value,
+    raw_email: &str,
+    normalized_email: &str,
+) -> AuthResult<()> {
+    let subject = text(claims, "sub");
+    if subject.is_empty() {
+        return Err(invalid("missing OIDC subject"));
+    }
+    let composite_subject = oidc_identity_subject(&provider.id, &provider.issuer, subject);
+
+    let tx = db.transaction().await.map_err(Fault::internal)?;
+    verify_provider_unchanged_in_tx(&tx, provider, expected_version).await?;
+    tx.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 733))",
+        &[&normalized_email],
+    )
+    .await
+    .map_err(Fault::internal)?;
+
+    let user_row = tx
+        .query_opt(
+            "SELECT normalized_primary_email,
+                    disabled_at IS NOT NULL AS disabled,
+                    email_verified_at IS NOT NULL AS verified
+             FROM scenery.scenery_auth_users
+             WHERE id = $1::text::uuid
+             FOR UPDATE",
+            &[&target.user_id],
+        )
+        .await
+        .map_err(Fault::internal)?
+        .ok_or_else(|| denied("user is unavailable"))?;
+    if user_row.get::<_, bool>("disabled") || !user_row.get::<_, bool>("verified") {
+        return Err(denied("user is unavailable"));
+    }
+    let user_email: String = user_row.get(0);
+    check_link_email_matches(&user_email, normalized_email)?;
+
+    // Re-verify inside the final transaction that the caller still holds the
+    // matching active authenticated session cookie and active tenant membership.
+    verify_link_session_cookie(&tx, browser, target, &provider.tenant_id).await?;
+
+    let existing_binding = tx
+        .query_opt(
+            "SELECT user_id::text
+             FROM scenery.scenery_auth_auth_identities
+             WHERE provider = 'oidc' AND provider_subject = $1
+             FOR UPDATE",
+            &[&composite_subject],
+        )
+        .await
+        .map_err(Fault::internal)?;
+    let existing_owner = existing_binding.as_ref().map(|row| row.get::<_, String>(0));
+    match decide_oidc_link_binding(existing_owner.as_deref(), &target.user_id)? {
+        OidcLinkBindingAction::AlreadyLinkedToUser => {
+            tx.execute(
+                "UPDATE scenery.scenery_auth_auth_identities
+                 SET email = $2, normalized_email = $3, updated_at = now()
+                 WHERE provider = 'oidc' AND provider_subject = $1",
+                &[&composite_subject, &raw_email, &normalized_email],
+            )
+            .await
+            .map_err(Fault::internal)?;
+        }
+        OidcLinkBindingAction::InsertNew => {
+            tx.execute(
+                "INSERT INTO scenery.scenery_auth_auth_identities
+                    (id, user_id, provider, provider_subject, email, normalized_email)
+                 VALUES (gen_random_uuid(), $1::text::uuid, 'oidc', $2, $3, $4)",
+                &[&target.user_id, &composite_subject, &raw_email, &normalized_email],
+            )
+            .await
+            .map_err(|err| {
+                if err.code() == Some(&SqlState::UNIQUE_VIOLATION) {
+                    Fault::new(
+                        409,
+                        "oidc_identity_conflict",
+                        "OIDC identity is already linked to another user",
+                    )
+                } else {
+                    Fault::internal(err)
+                }
+            })?;
+        }
+    }
+
+    let audit_claims = Claims {
+        user: target.user_id.clone(),
+        tenant: provider.tenant_id.clone(),
+        session: target.session_id.clone(),
+        ..Claims::default()
+    };
+    audit(
+        &tx,
+        browser,
+        "oidc_identity_linked",
+        &audit_claims,
+        &json!({ "provider_id": provider.id, "issuer": provider.issuer }),
+    )
+    .await?;
+    tx.commit().await.map_err(Fault::internal)?;
+    Ok(())
+}
+
 async fn finish_oidc_sign_in(
     browser: &Browser<'_>,
     db: &mut Client,
     provider: &OidcProvider,
+    expected_version: i64,
     claims: &Value,
     raw_email: &str,
     normalized_email: &str,
@@ -1010,6 +1575,9 @@ async fn finish_oidc_sign_in(
     let avatar = text(claims, "picture");
 
     let tx = db.transaction().await.map_err(Fault::internal)?;
+    // Re-check provider state under FOR SHARE inside the final transaction so a
+    // concurrent disable/modification cannot slip a session past an in-flight callback.
+    verify_provider_unchanged_in_tx(&tx, provider, expected_version).await?;
     // Serialize linking by normalized email just like Google/email sign-in.
     tx.execute(
         "SELECT pg_advisory_xact_lock(hashtextextended($1, 733))",
@@ -1578,6 +2146,39 @@ fn check_immutable_issuer(current_issuer: &str, requested_issuer: &str) -> AuthR
         ));
     }
     Ok(())
+}
+
+pub(crate) fn check_immutable_discovery_url(
+    current_discovery_url: &str,
+    requested_discovery_url: &str,
+) -> AuthResult<()> {
+    if current_discovery_url.trim() != requested_discovery_url.trim() {
+        return Err(invalid(
+            "discovery_url is immutable; create a new OIDC provider instead",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_discovery_url_for_issuer(
+    issuer: &str,
+    discovery_url: &str,
+    allow_dev_loopback: bool,
+) -> AuthResult<String> {
+    let validated = validate_optional_url(discovery_url, "discovery_url", allow_dev_loopback)?;
+    if validated.is_empty() {
+        return Ok(validated);
+    }
+    let issuer_url =
+        Url::parse(issuer).map_err(|_| invalid("issuer must be a valid public https URL"))?;
+    let discovery_parsed = Url::parse(&validated)
+        .map_err(|_| invalid("discovery_url must be a valid public https URL"))?;
+    if !issuer_url.origin().is_tuple() || issuer_url.origin() != discovery_parsed.origin() {
+        return Err(invalid(
+            "discovery_url must share the same scheme, host, and port origin as issuer",
+        ));
+    }
+    Ok(validated)
 }
 
 fn validate_issuer_url(value: &str, allow_dev_loopback: bool) -> AuthResult<String> {
@@ -2214,5 +2815,203 @@ mod tests {
         assert_eq!(post_params["client_id"], "client:abc");
         assert_eq!(post_params["client_secret"], "sec+ret/1");
         Ok(())
+    }
+
+    #[test]
+    fn discovery_url_is_immutable_on_patch_and_same_origin_as_issuer_on_create() {
+        let issuer = "https://idp.example.com/tenant/acme";
+
+        // POST: empty discovery_url is allowed (defaults to {issuer}/.well-known/openid-configuration).
+        assert_eq!(
+            validate_discovery_url_for_issuer(issuer, "", false)
+                .ok()
+                .as_deref(),
+            Some("")
+        );
+        // POST: same-origin custom path (including explicit default port :443) is allowed.
+        assert!(
+            validate_discovery_url_for_issuer(
+                issuer,
+                "https://idp.example.com/custom/.well-known/openid-configuration",
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_discovery_url_for_issuer(
+                issuer,
+                "https://idp.example.com:443/custom/.well-known/openid-configuration",
+                false
+            )
+            .is_ok()
+        );
+
+        // POST: cross-origin discovery_url (different host, port, or scheme) MUST be rejected with 400.
+        for bad in [
+            "https://evil.example.com/.well-known/openid-configuration",
+            "https://sub.idp.example.com/.well-known/openid-configuration",
+            "https://idp.example.com:8443/.well-known/openid-configuration",
+            "http://127.0.0.1:9000/.well-known/openid-configuration",
+        ] {
+            let err = validate_discovery_url_for_issuer(issuer, bad, false)
+                .expect_err("cross-origin discovery_url must be rejected on POST");
+            assert_eq!(err.status, 400, "url={bad}");
+            assert_eq!(err.code, "invalid_argument", "url={bad}");
+        }
+        // Even in dev loopback mode, different port or host is cross-origin and rejected.
+        let dev_err = validate_discovery_url_for_issuer(
+            "http://127.0.0.1:8080",
+            "http://127.0.0.1:9090/.well-known/openid-configuration",
+            true,
+        )
+        .expect_err("different port on loopback must be rejected");
+        assert_eq!(dev_err.status, 400);
+        assert_eq!(dev_err.code, "invalid_argument");
+
+        // PATCH: unchanged discovery_url is allowed; any modification is rejected with 400.
+        assert!(check_immutable_discovery_url("", "").is_ok());
+        assert!(
+            check_immutable_discovery_url(
+                "https://idp.example.com/meta",
+                "https://idp.example.com/meta"
+            )
+            .is_ok()
+        );
+        for (current, requested) in [
+            ("", "https://evil.example.com/.well-known/openid-configuration"),
+            ("", "https://idp.example.com/custom-meta"),
+            ("https://idp.example.com/meta", ""),
+            (
+                "https://idp.example.com/meta",
+                "https://evil.example.com/meta",
+            ),
+        ] {
+            let err = check_immutable_discovery_url(current, requested)
+                .expect_err("changing discovery_url on PATCH must fail");
+            assert_eq!(err.status, 400);
+            assert_eq!(err.code, "invalid_argument");
+        }
+    }
+
+    #[test]
+    fn provider_snapshot_recheck_aborts_when_disabled_or_modified() {
+        let tenant_a = "11111111-1111-1111-1111-111111111111";
+        let tenant_b = "22222222-2222-2222-2222-222222222222";
+        let issuer = "https://idp.example.com";
+
+        // Matching enabled snapshot succeeds.
+        assert!(
+            check_provider_snapshot_unchanged(true, tenant_a, issuer, 3, tenant_a, issuer, 3)
+                .is_ok()
+        );
+
+        // Disabled provider or deleted tenant aborts with oidc_provider_disabled.
+        let disabled =
+            check_provider_snapshot_unchanged(false, tenant_a, issuer, 3, tenant_a, issuer, 3)
+                .expect_err("disabled provider must abort");
+        assert_eq!(disabled.code, "oidc_provider_disabled");
+
+        // Bumped config_version during in-flight callback aborts with oidc_provider_changed.
+        let bumped =
+            check_provider_snapshot_unchanged(true, tenant_a, issuer, 4, tenant_a, issuer, 3)
+                .expect_err("modified config_version must abort");
+        assert_eq!(bumped.code, "oidc_provider_changed");
+
+        // Changed issuer or tenant_id aborts with oidc_provider_changed.
+        let issuer_changed = check_provider_snapshot_unchanged(
+            true,
+            tenant_a,
+            "https://other.example.com",
+            3,
+            tenant_a,
+            issuer,
+            3,
+        )
+        .expect_err("changed issuer must abort");
+        assert_eq!(issuer_changed.code, "oidc_provider_changed");
+
+        let tenant_changed =
+            check_provider_snapshot_unchanged(true, tenant_b, issuer, 3, tenant_a, issuer, 3)
+                .expect_err("changed tenant must abort");
+        assert_eq!(tenant_changed.code, "oidc_provider_changed");
+    }
+
+    #[test]
+    fn authenticated_oidc_link_flow_enforces_session_email_and_conflict_rules() {
+        let user_a = "11111111-1111-1111-1111-111111111111";
+        let user_b = "22222222-2222-2222-2222-222222222222";
+        let session_a = "33333333-3333-3333-3333-333333333333";
+        let tenant_a = "44444444-4444-4444-4444-444444444444";
+
+        // Start claims: standard interactive session allowed; impersonation/operator/missing session rejected.
+        let valid_claims = Claims {
+            user: user_a.into(),
+            tenant: tenant_a.into(),
+            session: session_a.into(),
+            ..Claims::default()
+        };
+        assert!(validate_link_start_claims(&valid_claims).is_ok());
+
+        let impersonated = Claims {
+            actor: user_b.into(),
+            ..valid_claims.clone()
+        };
+        assert_eq!(
+            validate_link_start_claims(&impersonated).unwrap_err().status,
+            403
+        );
+        let operator = Claims {
+            operator_mode: true,
+            ..valid_claims.clone()
+        };
+        assert_eq!(
+            validate_link_start_claims(&operator).unwrap_err().status,
+            403
+        );
+        let no_session = Claims {
+            session: String::new(),
+            ..valid_claims.clone()
+        };
+        assert_eq!(
+            validate_link_start_claims(&no_session).unwrap_err().status,
+            403
+        );
+
+        // State mode validation prevents mixing login and link states or forging partial link state.
+        assert_eq!(parse_oidc_state_mode("oidc_login", "", ""), Ok(None));
+        assert!(parse_oidc_state_mode("oidc_login", user_a, session_a).is_err());
+        assert_eq!(
+            parse_oidc_state_mode("oidc_link", user_a, session_a),
+            Ok(Some(OidcLinkTarget {
+                user_id: user_a.into(),
+                session_id: session_a.into(),
+            }))
+        );
+        assert!(parse_oidc_state_mode("oidc_link", "", session_a).is_err());
+        assert!(parse_oidc_state_mode("oidc_link", user_a, "").is_err());
+        assert!(parse_oidc_state_mode("oidc_link", "not-a-uuid", session_a).is_err());
+        assert!(parse_oidc_state_mode("login", "", "").is_err());
+
+        // Email matching prevents linking an IdP identity belonging to another email.
+        assert!(check_link_email_matches("alice@acme.test", "ALICE@acme.test").is_ok());
+        let mismatch = check_link_email_matches("alice@acme.test", "bob@acme.test")
+            .expect_err("mismatched email must be rejected");
+        assert_eq!(mismatch.status, 403);
+        assert_eq!(mismatch.code, "oidc_email_mismatch");
+
+        // Identity binding conflict returns 409 when already linked to another user,
+        // allows idempotent re-link for the same user, and inserts when unbound.
+        assert_eq!(
+            decide_oidc_link_binding(None, user_a).ok(),
+            Some(OidcLinkBindingAction::InsertNew)
+        );
+        assert_eq!(
+            decide_oidc_link_binding(Some(user_a), user_a).ok(),
+            Some(OidcLinkBindingAction::AlreadyLinkedToUser)
+        );
+        let conflict = decide_oidc_link_binding(Some(user_b), user_a)
+            .expect_err("OIDC identity already owned by another user must return 409");
+        assert_eq!(conflict.status, 409);
+        assert_eq!(conflict.code, "oidc_identity_conflict");
     }
 }

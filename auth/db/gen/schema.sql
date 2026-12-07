@@ -38,6 +38,8 @@ ALTER TABLE scenery.scenery_auth_oauth_states ADD COLUMN IF NOT EXISTS provider_
 ALTER TABLE scenery.scenery_auth_oauth_states ADD COLUMN IF NOT EXISTS tenant_id uuid;
 ALTER TABLE scenery.scenery_auth_oauth_states ADD COLUMN IF NOT EXISTS provider_issuer text NOT NULL DEFAULT '';
 ALTER TABLE scenery.scenery_auth_oauth_states ADD COLUMN IF NOT EXISTS provider_config_version bigint NOT NULL DEFAULT 0;
+ALTER TABLE scenery.scenery_auth_oauth_states ADD COLUMN IF NOT EXISTS link_user_id uuid;
+ALTER TABLE scenery.scenery_auth_oauth_states ADD COLUMN IF NOT EXISTS link_session_id uuid;
 
 CREATE TABLE IF NOT EXISTS scenery.scenery_auth_users (
   id uuid PRIMARY KEY NOT NULL,
