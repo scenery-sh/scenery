@@ -83,6 +83,12 @@ func workerSourceDigest(inputs workerInputs) string {
 	return fmt.Sprintf("%x", hash.Sum(nil))
 }
 
+func readWorkerStatus(ctx context.Context, endpoint workerDevEndpoint, result *runtimeStatus) error {
+	client := workerControlClient(endpoint.Control)
+	defer client.CloseIdleConnections()
+	return workerReadJSON(ctx, client, endpoint.Token, "/__scenery/process/v1/status", result)
+}
+
 func readWorkerSourceStatus(ctx context.Context, endpoint workerDevEndpoint, timeout time.Duration, result *runtimeSourceWait) error {
 	client := workerControlClient(endpoint.Control)
 	defer client.CloseIdleConnections()

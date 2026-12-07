@@ -807,6 +807,14 @@ impl Host {
         }
     }
 
+    pub(crate) fn dev_status(&self) -> Option<&Arc<crate::dev::Status>> {
+        self.dev_status.as_ref()
+    }
+
+    pub(crate) fn generation_receiver(&self) -> &watch::Receiver<Option<Arc<Generation>>> {
+        &self.generation
+    }
+
     pub(crate) fn generation(&self) -> Option<Arc<Generation>> {
         self.generation.borrow().clone()
     }

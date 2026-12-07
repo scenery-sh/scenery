@@ -132,6 +132,7 @@ type workerDevRouterConfig struct {
 	RedirectURL   string                  `json:"redirect_url,omitempty"`
 	AllowedHosts  []string                `json:"allowed_hosts,omitempty"`
 	DashboardAddr string                  `json:"dashboard_addr,omitempty"`
+	StatusSchema  string                  `json:"status_schema,omitempty"`
 	SpecRevision  string                  `json:"spec_revision,omitempty"`
 	Producer      machine.Producer        `json:"producer"`
 	FrontendCSP   *workerplan.FrontendCSP `json:"frontend_csp,omitempty"`
@@ -197,6 +198,7 @@ func buildWorkerDevRouterConfig(session *localagent.Session, lease localagent.Po
 		RedirectURL:   strings.TrimSpace(redirectURL),
 		AllowedHosts:  localRouterAllowedHosts(lease.Port, baseURL, redirectURL),
 		DashboardAddr: strings.TrimSpace(dashboardAddr),
+		StatusSchema:  newCLIPayloadIdentity("scenery.dev-runtime.status").SchemaRevision,
 		SpecRevision:  currentMachineSpecRevision(),
 		Producer:      machine.RuntimeProducer(),
 		FrontendCSP:   csp,

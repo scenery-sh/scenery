@@ -214,6 +214,10 @@ func (c *DevSessionController) Prepare(ctx context.Context) (*PreparedDevSession
 		}
 	}
 	prepared.Client, prepared.Session, prepared.Backend = client, &session, backend.normalized()
-	prepared.PortLease, prepared.DashboardAddr = lease, health.DashboardBackend.Addr
+	dashboardAddr := health.DashboardBackend.Addr
+	if dashboardAddr == health.RouterAddr {
+		dashboardAddr = ""
+	}
+	prepared.PortLease, prepared.DashboardAddr = lease, dashboardAddr
 	return prepared, nil
 }

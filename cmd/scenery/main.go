@@ -32,6 +32,8 @@ func main() {
 		internal := map[string]func([]string) error{
 			"worker-refresh-plan":     refreshWorkerRebuildPlan,
 			"worker-check-migrations": checkWorkerMigrationsCommand,
+			"worker-storage-rpc":      runWorkerStorageRPCCommand,
+			"worker-storage-http":     runWorkerStorageHTTPCommand,
 		}
 		if command := internal[os.Args[1]]; command != nil {
 			if err := command(os.Args[2:]); err != nil {

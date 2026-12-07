@@ -147,10 +147,18 @@ func newDevSupervisor(ctx context.Context, root string, cfg app.Config, env app.
 		cancel()
 		return nil, fmt.Errorf("development supervisor requires its acquired worktree control owner")
 	}
-	storeWriter, err := newDashboardControlPlaneClient(ctx, agent, *agentSession, token)
+	health, err := agent.Health(ctx)
 	if err != nil {
 		cancel()
 		return nil, err
+	}
+	var storeWriter dashboardControlPlaneWriter
+	if health.DashboardBackend.Addr != "" && health.DashboardBackend.Addr != health.RouterAddr {
+		storeWriter, err = newDashboardControlPlaneClient(ctx, agent, *agentSession, token)
+		if err != nil {
+			cancel()
+			return nil, err
+		}
 	}
 	appID := cfg.AppID()
 	if console == nil {

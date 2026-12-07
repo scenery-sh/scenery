@@ -18,6 +18,10 @@ impl Host {
                 .map(String::as_str);
             return json_reply(StatusCode::OK, &self.telemetry.snapshot(id));
         }
+        if request.method() == Method::GET && request.uri().path() == "/__scenery/process/v1/status"
+        {
+            return crate::dev_runtime::handle_control_status(self).await;
+        }
         if request.method() == Method::GET && request.uri().path() == "/__scenery/process/v1/source"
         {
             let Some(status) = &self.dev_status else {

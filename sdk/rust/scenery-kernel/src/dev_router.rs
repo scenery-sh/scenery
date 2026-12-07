@@ -68,7 +68,7 @@ static JS_ROOT_ASSET_REF_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("js root asset ref regex")
 });
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 pub(crate) struct Config {
     pub fd: i32,
     pub lease_port: u16,
@@ -92,6 +92,18 @@ pub(crate) struct Config {
     pub frontend_csp: Option<FrontendCsp>,
     #[serde(default)]
     pub routes: Vec<RouteEntry>,
+    #[serde(default)]
+    pub status_schema: String,
+    #[serde(default)]
+    pub victoria_traces_url: String,
+    #[serde(default)]
+    pub victoria_urls: BTreeMap<String, String>,
+    #[serde(default)]
+    pub victoria_enabled: bool,
+    #[serde(default)]
+    pub cli: String,
+    #[serde(default)]
+    pub cli_environment: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -122,6 +134,32 @@ pub(crate) struct Update {
 }
 
 #[derive(Clone)]
+pub(crate) struct RuntimeSnapshot {
+    pub lease_port: u16,
+    pub session_id: String,
+    pub app: String,
+    pub app_root: String,
+    pub allowed_hosts: Vec<String>,
+    pub routes: Vec<RouteEntry>,
+    pub status_schema: String,
+    pub victoria_traces_url: String,
+    pub victoria_urls: BTreeMap<String, String>,
+    pub victoria_enabled: bool,
+    pub cli: String,
+    pub cli_environment: Vec<String>,
+}
+
+impl RuntimeSnapshot {
+    pub(crate) fn default_app_id(&self) -> String {
+        if !self.session_id.is_empty() {
+            self.session_id.clone()
+        } else {
+            self.app.clone()
+        }
+    }
+}
+
+#[derive(Clone)]
 struct State {
     lease_port: u16,
     base_url: String,
@@ -136,12 +174,19 @@ struct State {
     producer: Value,
     frontend_csp: Option<FrontendCsp>,
     routes: Vec<RouteEntry>,
+    status_schema: String,
+    victoria_traces_url: String,
+    victoria_urls: BTreeMap<String, String>,
+    victoria_enabled: bool,
+    cli: String,
+    cli_environment: Vec<String>,
     dial_retry_budget: Duration,
     dial_retry_interval: Duration,
 }
 
 pub(crate) struct DevRouter {
     state: RwLock<State>,
+    admission: Arc<crate::dev_runtime::RuntimeAdmission>,
 }
 
 impl DevRouter {
@@ -165,10 +210,41 @@ impl DevRouter {
                 producer: config.producer,
                 frontend_csp: config.frontend_csp,
                 routes: config.routes,
+                status_schema: config.status_schema,
+                victoria_traces_url: config.victoria_traces_url,
+                victoria_urls: config.victoria_urls,
+                victoria_enabled: config.victoria_enabled,
+                cli: config.cli,
+                cli_environment: config.cli_environment,
                 dial_retry_budget: DIAL_RETRY_BUDGET,
                 dial_retry_interval: DIAL_RETRY_INTERVAL,
             }),
+            admission: Arc::new(crate::dev_runtime::RuntimeAdmission::new(
+                crate::dev_runtime::RuntimeLimits::default(),
+            )),
         })
+    }
+
+    pub(crate) fn admission(&self) -> Arc<crate::dev_runtime::RuntimeAdmission> {
+        self.admission.clone()
+    }
+
+    pub(crate) fn runtime_snapshot(&self) -> RuntimeSnapshot {
+        let state = self.state.read().expect("dev router state");
+        RuntimeSnapshot {
+            lease_port: state.lease_port,
+            session_id: state.session_id.clone(),
+            app: state.app.clone(),
+            app_root: state.app_root.clone(),
+            allowed_hosts: state.allowed_hosts.clone(),
+            routes: state.routes.clone(),
+            status_schema: state.status_schema.clone(),
+            victoria_traces_url: state.victoria_traces_url.clone(),
+            victoria_urls: state.victoria_urls.clone(),
+            victoria_enabled: state.victoria_enabled,
+            cli: state.cli.clone(),
+            cli_environment: state.cli_environment.clone(),
+        }
     }
 
     pub(crate) fn update(&self, patch: Update) -> Result<()> {
@@ -306,11 +382,19 @@ pub(crate) async fn handle(host: &Arc<Host>, request: Request<Incoming>) -> Repl
     match cleaned.as_str() {
         "/runtime/health" => return handle_runtime_health(&state, request.method()),
         "/runtime/routes" => return handle_runtime_routes(&state, request.method()),
-        "/runtime" => return handle_dashboard_proxy(&state, request, "/__scenery", true).await,
-        "/runtime/storage" => {
+        "/runtime" | "/__scenery" => {
+            if state.dashboard_addr.is_empty() {
+                return crate::dev_runtime::handle_ws(host, request).await;
+            }
+            return handle_dashboard_proxy(&state, request, "/__scenery", true).await;
+        }
+        "/runtime/storage" | "/__scenery/storage" => {
+            if state.dashboard_addr.is_empty() {
+                return crate::dev_runtime::handle_storage_transfer(host, request).await;
+            }
             return handle_dashboard_proxy(&state, request, "/__scenery/storage", false).await;
         }
-        "/runtime/config" => return empty(StatusCode::NOT_FOUND),
+        "/runtime/config" | "/__scenery/config" => return empty(StatusCode::NOT_FOUND),
         _ => {}
     }
 
@@ -1729,6 +1813,7 @@ mod tests {
                     upstream: String::new(),
                 },
             ],
+            ..Config::default()
         });
         let (addr, router_stop) = spawn_router_server(host).await;
         let client = reqwest::Client::builder()
@@ -1823,6 +1908,7 @@ mod tests {
             producer: json!({}),
             frontend_csp: None,
             routes: vec![],
+            ..Config::default()
         });
         let (addr, router_stop) = spawn_router_server(host.clone()).await;
         let client = reqwest::Client::new();
@@ -1992,6 +2078,7 @@ mod tests {
                     upstream: vite_addr.to_string(),
                 },
             ],
+            ..Config::default()
         });
         let (addr, router_stop) = spawn_router_server(host).await;
         let client = reqwest::Client::new();
@@ -2156,6 +2243,7 @@ mod tests {
             producer: json!({}),
             frontend_csp: None,
             routes: vec![],
+            ..Config::default()
         });
         let (addr, router_stop) = spawn_router_server(host).await;
 
@@ -2251,6 +2339,7 @@ mod tests {
                 backend: "web".into(),
                 upstream: vite_a.to_string(),
             }],
+            ..Config::default()
         });
         let (addr, router_stop) = spawn_router_server(host.clone()).await;
         let client = reqwest::Client::new();

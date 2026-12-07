@@ -458,7 +458,6 @@ func runWithWatch(listen devListenRequest, verbose, jsonMode, desktop bool, appR
 			supervisor.setFrontendCSP(csp)
 		}
 	}
-	preparedSession.Owner.dashboard.bindServingSupervisor(supervisor)
 	supervisor.invocationEnvironment = preparedSession.Environment
 	supervisor.worktreeControlPaths = &preparedSession.Paths
 	supervisor.worktreeRootPaths = &preparedSession.Owner.paths

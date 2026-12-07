@@ -13,6 +13,19 @@ import (
 func readWorktreeRuntimeStatus(ctx context.Context, root string, session localagent.Session) (runtimeStatus, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
+	want := newCLIPayloadIdentity("scenery.dev-runtime.status")
+	verify := func(status runtimeStatus) (runtimeStatus, error) {
+		if status.Kind != want.Kind || status.SchemaRevision != want.SchemaRevision || status.SessionID != session.SessionID || status.AppRoot != root || status.PID != session.AppPID {
+			return runtimeStatus{}, fmt.Errorf("worktree runtime status identity does not match the verified session: kind=%s schema=%s session=%s root=%s pid=%s (want session=%s root=%s pid=%s)", status.Kind, status.SchemaRevision, status.SessionID, status.AppRoot, status.PID, session.SessionID, root, session.AppPID)
+		}
+		return status, nil
+	}
+	if endpoint, found, err := readWorkerDevEndpoint(root); err == nil && found {
+		var status runtimeStatus
+		if err := readWorkerStatus(ctx, endpoint, &status); err == nil {
+			return verify(status)
+		}
+	}
 	client, err := commandWorktreeClient(ctx, root)
 	if err != nil {
 		return runtimeStatus{}, err
@@ -64,11 +77,6 @@ func readWorktreeRuntimeStatus(ctx context.Context, root string, session localag
 		if response.Error != nil {
 			return runtimeStatus{}, fmt.Errorf("worktree runtime status: %s", response.Error.Message)
 		}
-		status := response.Result
-		want := newCLIPayloadIdentity("scenery.dev-runtime.status")
-		if status.Kind != want.Kind || status.SchemaRevision != want.SchemaRevision || status.SessionID != session.SessionID || status.AppRoot != root || status.PID != session.AppPID {
-			return runtimeStatus{}, fmt.Errorf("worktree runtime status identity does not match the verified session: kind=%s schema=%s session=%s root=%s pid=%s (want session=%s root=%s pid=%s)", status.Kind, status.SchemaRevision, status.SessionID, status.AppRoot, status.PID, session.SessionID, root, session.AppPID)
-		}
-		return status, nil
+		return verify(response.Result)
 	}
 }

@@ -81,6 +81,16 @@ impl Status {
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(0)
             .min(120_000);
+        let value = self.inspect(timeout, publication).await?;
+        Ok(json_reply(hyper::StatusCode::OK, &value))
+    }
+
+    pub(crate) async fn inspect(
+        &self,
+        timeout_ms: u64,
+        publication: &watch::Receiver<Option<Arc<Generation>>>,
+    ) -> Result<Value> {
+        let timeout = timeout_ms.min(120_000);
         let started = Instant::now();
         let deadline = started + Duration::from_millis(timeout);
         let mut updates = self.update.subscribe();
@@ -105,14 +115,11 @@ impl Status {
                         .downcast_ref::<io::Error>()
                         .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
                 {
-                    return Ok(json_reply(
-                        hyper::StatusCode::OK,
-                        &json!({
-                            "kind":"scenery.dev-runtime.wait", "schema_revision":self.schema,
-                            "ok":false, "outcome":"source_missing", "source_freshness":"source_missing",
-                            "waited_ms":started.elapsed().as_millis()
-                        }),
-                    ));
+                    return Ok(json!({
+                        "kind":"scenery.dev-runtime.wait", "schema_revision":self.schema,
+                        "ok":false, "outcome":"source_missing", "source_freshness":"source_missing",
+                        "waited_ms":started.elapsed().as_millis()
+                    }));
                 }
                 Err(error) => return Err(error),
             };
@@ -170,7 +177,7 @@ impl Status {
                         result["compile_error"] = failure["stderr"].clone();
                         result["build_failure"] = failure.clone();
                     }
-                    return Ok(json_reply(hyper::StatusCode::OK, &result));
+                    return Ok(result);
                 }
             }
             // A scan only reads what changed, but it still walks the tree:

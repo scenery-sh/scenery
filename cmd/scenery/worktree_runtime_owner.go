@@ -22,7 +22,6 @@ type worktreeRuntimeOwner struct {
 	record      localagent.WorktreeRecord
 	client      *localagent.Client
 	server      *localagent.Server
-	dashboard   *agentDashboardRuntime
 	live        *localagent.ProcessLock
 	browser     net.Listener
 	cancel      context.CancelFunc
@@ -38,9 +37,6 @@ func (o *worktreeRuntimeOwner) Close() {
 	o.once.Do(func() {
 		if o.startupScan != nil {
 			_, _ = o.startupScan.wait()
-		}
-		if o.dashboard != nil {
-			_ = o.dashboard.Close()
 		}
 		if o.server != nil {
 			_ = o.server.Close()
@@ -197,24 +193,14 @@ func acquireWorktreeRuntime(ctx context.Context, machinePaths localagent.Paths, 
 	if err := localagent.EnsureDirs(controlPaths); err != nil {
 		return nil, err
 	}
-	dashboard, err := net.Listen("tcp", "127.0.0.1:0")
+	o.server, err = localagent.NewWorktreeServer(paths, record, cliBuildIdentity(), localagent.Backend{Network: "tcp", Addr: record.RouterAddress}, "", nil)
 	if err != nil {
-		return nil, err
-	}
-	o.server, err = localagent.NewWorktreeServer(paths, record, cliBuildIdentity(), localagent.Backend{Network: "tcp", Addr: dashboard.Addr().String()}, "", nil)
-	if err != nil {
-		_ = dashboard.Close()
 		return nil, err
 	}
 	// Control outlives application shutdown so owned-session cleanup and status
 	// writes can complete before the lifetime lock is released.
 	ownerCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	o.cancel = cancel
-	o.dashboard, err = startAgentDashboardListener(ownerCtx, o.server, dashboard.Addr().String(), dashboard)
-	if err != nil {
-		_ = dashboard.Close()
-		return nil, err
-	}
 	o.client = localagent.NewClient(paths.Socket)
 	o.runDone = make(chan struct{})
 	go func() {

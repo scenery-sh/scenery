@@ -27,6 +27,7 @@ mod dev;
 mod dev_build;
 mod dev_inputs;
 mod dev_router;
+mod dev_runtime;
 mod durable;
 mod durable_lifecycle;
 mod egress;
@@ -333,7 +334,28 @@ async fn run(mut input: Input) -> Result<()> {
     let mut dev_router = None;
     let mut watcher = if let Some((mut config, owned)) = input.dev.take() {
         resources = Some(owned);
-        if let Some(router_config) = config.router.take() {
+        if let Some(mut router_config) = config.router.take() {
+            if router_config.cli.is_empty() {
+                router_config.cli = config.cli.to_string_lossy().into_owned();
+            }
+            if router_config.cli_environment.is_empty() {
+                router_config.cli_environment = config.cli_environment.clone();
+            }
+            if router_config.victoria_urls.is_empty() && !config.victoria.is_empty() {
+                for (signal, endpoint) in &config.victoria {
+                    if let Some(origin) = dev_runtime::origin_from_endpoint(endpoint) {
+                        router_config.victoria_urls.insert(signal.clone(), origin);
+                    }
+                }
+                if router_config.victoria_traces_url.is_empty()
+                    && let Some(traces) = router_config.victoria_urls.get("traces")
+                {
+                    router_config.victoria_traces_url = traces.clone();
+                }
+                if !router_config.victoria_urls.is_empty() {
+                    router_config.victoria_enabled = true;
+                }
+            }
             dev_router = Some(Arc::new(dev_router::DevRouter::new(router_config)?));
         }
         let endpoint = dev::write_endpoint(
