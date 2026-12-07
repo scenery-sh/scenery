@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"slices"
 	"sync"
+	"time"
 )
 
 // Host is the runtime implementation that application-facing packages
@@ -33,6 +34,28 @@ type Host interface {
 	WakeEvent(ctx context.Context, eventName, eventID string) error
 	SealSecret(ctx context.Context, purpose, aad, tenantID string, plaintext []byte) ([]byte, error)
 	OpenSecret(ctx context.Context, purpose, aad, tenantID string, ciphertext []byte) ([]byte, error)
+	EgressFetch(ctx context.Context, req EgressRequest) (EgressResponse, error)
+}
+
+// EgressRequest describes an outbound HTTP request executed through the
+// Scenery Host's SSRF-safe egress proxy.
+type EgressRequest struct {
+	Method           string
+	URL              string
+	Headers          http.Header
+	Body             []byte
+	Timeout          time.Duration
+	MaxRedirects     *int
+	MaxResponseBytes int64
+}
+
+// EgressResponse holds the HTTP response returned by the Scenery Host's
+// SSRF-safe egress proxy.
+type EgressResponse struct {
+	StatusCode int
+	Headers    http.Header
+	Body       []byte
+	FinalURL   string
 }
 
 // Auth is the authenticated principal of the current request.

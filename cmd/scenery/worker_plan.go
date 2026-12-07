@@ -74,6 +74,9 @@ func projectWorkerServices(manifest *graph.Manifest) ([]workerplan.WorkerService
 			}
 			service.Publishers[cp.StringValue(publisher["name"])] = workerReference(resource, publisher["event"], "event")
 		}
+		if rawEgress, ok := resource.Spec["egress"].(map[string]any); ok {
+			service.Egress = projectEgressPlan(rawEgress)
+		}
 		service.Runtime = firstNonEmpty(cp.StringValue(resource.Spec["runtime"]), "go")
 		projection.services[resource.Address] = service
 	}
@@ -334,4 +337,49 @@ func workerDuration(value any) int64 {
 		return 0
 	}
 	return duration.Nanoseconds().Int64()
+}
+
+func projectEgressPlan(spec map[string]any) *workerplan.WorkerEgressPlan {
+	plan := &workerplan.WorkerEgressPlan{
+		TimeoutNanos: workerDuration(spec["timeout"]),
+	}
+	if allowHTTP, ok := spec["allow_http"].(bool); ok {
+		plan.AllowHTTP = allowHTTP
+	}
+	if rawHosts, ok := spec["allowed_hosts"].([]any); ok {
+		for _, item := range rawHosts {
+			host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(cp.StringValue(item)), "."))
+			if host != "" {
+				plan.AllowedHosts = append(plan.AllowedHosts, host)
+			}
+		}
+	}
+	if maxBytes, ok := workerInt64(spec["max_response_bytes"]); ok && maxBytes > 0 {
+		plan.MaxResponseBytes = maxBytes
+	}
+	if maxRedirects, ok := workerInt64(spec["max_redirects"]); ok && maxRedirects >= 0 {
+		value := int(maxRedirects)
+		plan.MaxRedirects = &value
+	}
+	return plan
+}
+
+func workerInt64(value any) (int64, bool) {
+	switch typed := value.(type) {
+	case int:
+		return int64(typed), true
+	case int64:
+		return typed, true
+	case float64:
+		if typed == float64(int64(typed)) {
+			return int64(typed), true
+		}
+	case map[string]any:
+		if typed["$scalar"] == "int" {
+			if parsed, err := strconv.ParseInt(cp.StringValue(typed["value"]), 10, 64); err == nil {
+				return parsed, true
+			}
+		}
+	}
+	return 0, false
 }

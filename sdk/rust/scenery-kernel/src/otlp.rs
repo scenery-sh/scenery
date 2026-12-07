@@ -334,7 +334,7 @@ fn trace(record: &Value, events: &[Value]) -> Message {
     span.number(
         6,
         match text(record, "type") {
-            "HTTP" | "DB" | "STORAGE" => 3,
+            "HTTP" | "DB" | "STORAGE" | "EGRESS" => 3,
             "PUBLISH" => 4,
             "EVENT" | "DURABLE" => 5,
             "WORKER_START" => 1,

@@ -48,27 +48,114 @@ func validateResourceSemantics(resources []Resource) []Diagnostic {
 }
 
 func validateService(resource Resource) []Diagnostic {
+	var diagnostics []Diagnostic
 	group := strings.TrimSpace(stringValue(resource.Spec["worker_group"]))
-	if group == "" {
-		return nil
+	if group != "" {
+		runtime := strings.TrimSpace(stringValue(resource.Spec["runtime"]))
+		if runtime != "" && runtime != "go" {
+			diagnostics = append(diagnostics, resourceDiagnostic("SCN2012", "worker_group is supported only for Go runtime services", resource))
+		}
+		if len(group) > 48 || group[0] < 'a' || group[0] > 'z' {
+			diagnostics = append(diagnostics, resourceDiagnostic("SCN2012", "worker_group must start with a lowercase letter and be at most 48 characters", resource))
+		} else {
+			for i := 0; i < len(group); i++ {
+				c := group[i]
+				if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' && c != '-' {
+					diagnostics = append(diagnostics, resourceDiagnostic("SCN2012", "worker_group may contain only lowercase letters, digits, hyphens, and underscores", resource))
+					break
+				}
+			}
+		}
+	}
+	if rawEgress, exists := resource.Spec["egress"]; exists && rawEgress != nil {
+		diagnostics = append(diagnostics, validateServiceEgress(resource, rawEgress)...)
+	}
+	return diagnostics
+}
+
+const (
+	maxEgressResponseBytes = 16 << 20
+	maxEgressRedirects     = 10
+)
+
+func validateServiceEgress(resource Resource, raw any) []Diagnostic {
+	egress, ok := raw.(map[string]any)
+	if !ok {
+		return []Diagnostic{resourceDiagnostic("SCN2013", "service egress must be a singleton block", resource)}
 	}
 	var diagnostics []Diagnostic
-	runtime := strings.TrimSpace(stringValue(resource.Spec["runtime"]))
-	if runtime != "" && runtime != "go" {
-		diagnostics = append(diagnostics, resourceDiagnostic("SCN2012", "worker_group is supported only for Go runtime services", resource))
+	if rawHosts, present := egress["allowed_hosts"]; present && rawHosts != nil {
+		items, ok := rawHosts.([]any)
+		if !ok {
+			diagnostics = append(diagnostics, resourceDiagnostic("SCN2013", "egress allowed_hosts must be a list of host patterns", resource))
+		} else {
+			for _, item := range items {
+				pattern, ok := item.(string)
+				if !ok || !validEgressHostPattern(pattern) {
+					diagnostics = append(diagnostics, resourceDiagnostic("SCN2013", "egress allowed_hosts entries must be hostnames or leading wildcard subdomains like *.example.com", resource))
+					break
+				}
+			}
+		}
 	}
-	if len(group) > 48 || group[0] < 'a' || group[0] > 'z' {
-		diagnostics = append(diagnostics, resourceDiagnostic("SCN2012", "worker_group must start with a lowercase letter and be at most 48 characters", resource))
-		return diagnostics
+	if rawAllowHTTP, present := egress["allow_http"]; present && rawAllowHTTP != nil {
+		if _, ok := rawAllowHTTP.(bool); !ok {
+			diagnostics = append(diagnostics, resourceDiagnostic("SCN2013", "egress allow_http must be a boolean", resource))
+		}
 	}
-	for i := 0; i < len(group); i++ {
-		c := group[i]
-		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' && c != '-' {
-			diagnostics = append(diagnostics, resourceDiagnostic("SCN2012", "worker_group may contain only lowercase letters, digits, hyphens, and underscores", resource))
-			break
+	if rawMaxBytes, present := egress["max_response_bytes"]; present && rawMaxBytes != nil {
+		maxBytes, ok := integerValue(rawMaxBytes)
+		if !ok || maxBytes <= 0 || maxBytes > maxEgressResponseBytes {
+			diagnostics = append(diagnostics, resourceDiagnostic("SCN2013", "egress max_response_bytes must be between 1 and 16777216 bytes", resource))
+		}
+	}
+	if rawMaxRedirects, present := egress["max_redirects"]; present && rawMaxRedirects != nil {
+		maxRedirects, ok := integerValue(rawMaxRedirects)
+		if !ok || maxRedirects < 0 || maxRedirects > maxEgressRedirects {
+			diagnostics = append(diagnostics, resourceDiagnostic("SCN2013", "egress max_redirects must be between 0 and 10", resource))
+		}
+	}
+	if rawTimeout, present := egress["timeout"]; present && rawTimeout != nil {
+		timeout, err := scenery.ParseDuration(stringValue(rawTimeout))
+		maxTimeout, _ := scenery.ParseDuration("60s")
+		if err != nil || timeout.Nanoseconds().Sign() <= 0 || timeout.Nanoseconds().Cmp(maxTimeout.Nanoseconds()) > 0 {
+			diagnostics = append(diagnostics, resourceDiagnostic("SCN2013", "egress timeout must be a positive duration of at most 60s", resource))
 		}
 	}
 	return diagnostics
+}
+
+func validEgressHostPattern(raw string) bool {
+	pattern := strings.TrimSpace(raw)
+	if pattern == "" || len(pattern) > 253 {
+		return false
+	}
+	if strings.ContainsAny(pattern, ":/?#@ \t\r\n") {
+		return false
+	}
+	host := strings.TrimSuffix(pattern, ".")
+	if after, wildcard := strings.CutPrefix(host, "*."); wildcard {
+		host = after
+		if !strings.Contains(host, ".") {
+			return false
+		}
+	}
+	if host == "" || strings.Contains(host, "*") {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '-' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func validateOperation(resource Resource, resources map[string]Resource) []Diagnostic {

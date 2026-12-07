@@ -37,6 +37,17 @@ type WorkerServicePlan struct {
 	Durable    map[string]WorkerDurablePlan
 	Schedules  []WorkerSchedulePlan
 	Stores     map[string]string
+	Egress     *WorkerEgressPlan `json:",omitempty"`
+}
+
+// WorkerEgressPlan defines a service's declarative outbound HTTP egress policy
+// enforced centrally by the Scenery Host.
+type WorkerEgressPlan struct {
+	AllowedHosts     []string `json:",omitempty"`
+	AllowHTTP        bool     `json:",omitempty"`
+	MaxResponseBytes int64    `json:",omitempty"`
+	MaxRedirects     *int     `json:",omitempty"`
+	TimeoutNanos     int64    `json:",omitempty"`
 }
 
 type WorkerEventPlan struct {

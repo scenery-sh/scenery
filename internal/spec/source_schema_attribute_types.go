@@ -308,6 +308,17 @@ func authoredAttributeType(revision, name string) (map[string]any, string) {
 		default:
 			return primitive("string")
 		}
+	case "scenery.service.egress":
+		switch name {
+		case "allowed_hosts":
+			return list("string")
+		case "allow_http":
+			return primitive("bool")
+		case "max_response_bytes", "max_redirects":
+			return primitive("int")
+		case "timeout":
+			return primitive("duration")
+		}
 	case "scenery.source.binding":
 		switch name {
 		case "gateway":

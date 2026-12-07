@@ -23,6 +23,7 @@ mod dev_build;
 mod dev_inputs;
 mod durable;
 mod durable_lifecycle;
+mod egress;
 mod events;
 mod frontend;
 mod frontend_dev;
