@@ -153,6 +153,34 @@ func TestDiscoverRootAuthAPIKeysValidation(t *testing.T) {
 			name: "duplicate revoke_roles entry rejected",
 			json: `{"name":"a","auth":{"enabled":true,"api_keys":{"enabled":true,"revoke_roles":["owner","owner"]}}}`,
 		},
+		{
+			name: "oidc enabled without auth.enabled",
+			json: `{"name":"a","auth":{"oidc":{"enabled":true}}}`,
+		},
+		{
+			name: "error_redirect_path without leading slash rejected",
+			json: `{"name":"a","auth":{"enabled":true,"error_redirect_path":"login"}}`,
+		},
+		{
+			name: "error_redirect_path protocol-relative rejected",
+			json: `{"name":"a","auth":{"enabled":true,"error_redirect_path":"//evil.example/login"}}`,
+		},
+		{
+			name: "named profile without key_prefix rejected",
+			json: `{"name":"a","auth":{"enabled":true,"api_keys":{"enabled":true,"profiles":{"service":{"max_active_per_tenant":5}}}}}`,
+		},
+		{
+			name: "duplicate profile key_prefix rejected",
+			json: `{"name":"a","auth":{"enabled":true,"api_keys":{"enabled":true,"profiles":{"public":{"key_prefix":"pk_"},"service":{"key_prefix":"pk_"}}}}}`,
+		},
+		{
+			name: "invalid profile name rejected",
+			json: `{"name":"a","auth":{"enabled":true,"api_keys":{"enabled":true,"profiles":{"BadProfile":{"key_prefix":"pk_"}}}}}`,
+		},
+		{
+			name: "zero profile rate_limit rejected",
+			json: `{"name":"a","auth":{"enabled":true,"api_keys":{"enabled":true,"profiles":{"public":{"key_prefix":"pk_","rate_limit":{"burst":10}}}}}}`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -161,6 +189,51 @@ func TestDiscoverRootAuthAPIKeysValidation(t *testing.T) {
 				t.Fatalf("DiscoverRoot accepted invalid config %s", tc.name)
 			}
 		})
+	}
+}
+
+func TestDiscoverRootAuthNamedAPIKeyProfilesOIDCAndErrorRedirect(t *testing.T) {
+	valid := t.TempDir()
+	writeAppTestFile(t, valid, ".scenery.json", `{
+		"name": "b2bapp",
+		"auth": {
+			"enabled": true,
+			"error_redirect_path": "/login",
+			"oidc": { "enabled": true },
+			"api_keys": {
+				"enabled": true,
+				"profiles": {
+					"public": {
+						"key_prefix": "pk_",
+						"max_active_per_tenant": 10,
+						"allowed_scopes": { "maps:read": ["member", "owner"] },
+						"rate_limit": { "per_minute": 120, "burst": 20 }
+					},
+					"service": {
+						"key_prefix": "sk_",
+						"max_active_per_tenant": 5,
+						"revoke_roles": ["owner"],
+						"allowed_scopes": { "maps:write": ["owner"] },
+						"rate_limit": { "limit": 1000, "window_seconds": 3600, "burst": 50 }
+					}
+				}
+			}
+		}
+	}`)
+	_, cfg, err := DiscoverRoot(valid)
+	if err != nil {
+		t.Fatalf("DiscoverRoot rejected valid B2B auth config: %v", err)
+	}
+	if cfg.Auth.ErrorRedirectPath != "/login" || !cfg.Auth.OIDC.Enabled || len(cfg.Auth.APIKeys.Profiles) != 2 {
+		t.Fatalf("unexpected Auth config: %+v", cfg.Auth)
+	}
+	pub := cfg.Auth.APIKeys.Profiles["public"]
+	svc := cfg.Auth.APIKeys.Profiles["service"]
+	if pub.KeyPrefix != "pk_" || pub.RateLimit == nil || pub.RateLimit.PerMinute != 120 {
+		t.Fatalf("unexpected public profile: %+v", pub)
+	}
+	if svc.KeyPrefix != "sk_" || svc.RateLimit == nil || svc.RateLimit.WindowSeconds != 3600 {
+		t.Fatalf("unexpected service profile: %+v", svc)
 	}
 }
 

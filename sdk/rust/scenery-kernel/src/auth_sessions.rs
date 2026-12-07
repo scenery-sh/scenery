@@ -46,7 +46,7 @@ pub(crate) async fn signup(browser: &Browser<'_>, input: &Value) -> AuthResult<R
     .await
     .map_err(Fault::internal)??;
     let redirect = safe_redirect(text(input, "redirect_path"));
-    let (user_id, token) = {
+    let (enqueued, token) = {
         let mut db = browser.connect().await?;
         let tx = db.transaction().await.map_err(Fault::internal)?;
         tx.execute(
@@ -62,7 +62,6 @@ pub(crate) async fn signup(browser: &Browser<'_>, input: &Value) -> AuthResult<R
                              AND t.purpose = 'email_verification'
                              AND t.consumed_at IS NULL
                              AND t.expires_at > now()
-                             AND (t.metadata_json->>'delivered') = 'true'
                        )
                    )
                )
@@ -98,62 +97,249 @@ pub(crate) async fn signup(browser: &Browser<'_>, input: &Value) -> AuthResult<R
             86400,
         )
         .await?;
+        let enqueued = crate::auth_delivery::enqueue_in_tx(
+            browser.host,
+            &tx,
+            &crate::auth_delivery::DeliveryEvent {
+                kind: "auth.email_verification",
+                email: address,
+                token: &token,
+                tenant_id: None,
+                role: None,
+                redirect_path: Some(redirect),
+                expires_in_secs: 86400,
+            },
+        )
+        .await?;
         audit(&tx, browser, "signup_email", &claims, &json!({})).await?;
         tx.commit().await.map_err(Fault::internal)?;
-        (user, token)
+        (enqueued, token)
     };
-    // Release the pooled DB connection before performing external webhook HTTP
-    // delivery so a slow webhook cannot exhaust the shared auth/durable pool.
-    let outcome = match crate::auth_delivery::deliver(
-        browser.host,
-        crate::auth_delivery::DeliveryEvent {
-            kind: "auth.email_verification",
-            email: address,
-            token: &token,
-            tenant_id: None,
-            role: None,
-            redirect_path: Some(redirect),
-            expires_in_secs: 86400,
-        },
-    )
-    .await
-    {
-        Ok(outcome) => {
-            if let Ok(db) = browser.connect().await {
-                let _ = db
-                    .execute(
-                        "UPDATE scenery.scenery_auth_one_time_tokens
-                         SET metadata_json = COALESCE(metadata_json, '{}'::jsonb) || '{\"delivered\":true}'::jsonb
-                         WHERE purpose = 'email_verification' AND token_hash = $1 AND consumed_at IS NULL",
-                        &[&token_hash(&token)],
-                    )
-                    .await;
-            }
-            outcome
-        }
-        Err(fault) => {
-            if let Ok(db) = browser.connect().await {
-                let _ = db
-                    .execute(
-                        "DELETE FROM scenery.scenery_auth_users
-                         WHERE id = $1::text::uuid
-                           AND email_verified_at IS NULL
-                           AND NOT EXISTS (
-                               SELECT 1 FROM scenery.scenery_auth_organization_memberships m
-                               WHERE m.user_id = id
-                           )",
-                        &[&user_id],
-                    )
-                    .await;
-            }
-            return Err(fault);
-        }
-    };
+    // Release the pooled DB connection before performing external HTTP delivery
+    // so a slow webhook/email provider cannot exhaust the shared auth pool.
+    let outcome = crate::auth_delivery::finish_delivery(browser.host, enqueued).await;
     let mut reply = json!({"requires_email_verification":true, "email":address});
     if outcome == crate::auth_delivery::DeliveryOutcome::DevInline {
         reply["dev_verification_token"] = json!(token);
     }
     Ok(ok(&reply))
+}
+
+/// Initiates a password reset flow for an email address.
+/// Always returns a generic 200 response outside development (anti-enumeration)
+/// while enforcing rate limiting and durable outbox delivery for active accounts.
+pub(crate) async fn request_password_reset(
+    browser: &Browser<'_>,
+    input: &Value,
+) -> AuthResult<Reply> {
+    let address = text(input, "email");
+    let normalized = email(address)?;
+    let redirect = safe_redirect(text(input, "redirect_path"));
+    crate::auth_delivery::ensure_configured(browser.host, "auth.password_reset")?;
+    let enqueued_token = {
+        let mut db = browser.connect().await?;
+        rate_limit(browser, &db, "password_reset_request", &normalized).await?;
+        let tx = db.transaction().await.map_err(Fault::internal)?;
+        let existing = tx
+            .query_opt(
+                "SELECT u.id::text, u.primary_email, u.disabled_at IS NOT NULL AS disabled
+                 FROM scenery.scenery_auth_users AS u
+                 WHERE u.normalized_primary_email = $1
+                 FOR UPDATE",
+                &[&normalized],
+            )
+            .await
+            .map_err(Fault::internal)?;
+        let issued = if let Some(row) = existing
+            && !row.get::<_, bool>("disabled")
+        {
+            let user_id: String = row.get(0);
+            let primary_email: String = row.get(1);
+            // Invalidate any prior outstanding password reset tokens for this user.
+            tx.execute(
+                "UPDATE scenery.scenery_auth_one_time_tokens
+                 SET consumed_at = now()
+                 WHERE purpose = 'password_reset'
+                   AND user_id = $1::text::uuid
+                   AND consumed_at IS NULL",
+                &[&user_id],
+            )
+            .await
+            .map_err(Fault::internal)?;
+            let claims = Claims {
+                user: user_id,
+                ..Claims::default()
+            };
+            let token = issue_once(
+                &tx,
+                "password_reset",
+                &claims,
+                &primary_email,
+                &normalized,
+                json!({"redirect_path": redirect}),
+                3600,
+            )
+            .await?;
+            let enqueued = crate::auth_delivery::enqueue_in_tx(
+                browser.host,
+                &tx,
+                &crate::auth_delivery::DeliveryEvent {
+                    kind: "auth.password_reset",
+                    email: &primary_email,
+                    token: &token,
+                    tenant_id: None,
+                    role: None,
+                    redirect_path: Some(redirect),
+                    expires_in_secs: 3600,
+                },
+            )
+            .await?;
+            audit(&tx, browser, "password_reset_requested", &claims, &json!({})).await?;
+            Some((enqueued, token))
+        } else {
+            None
+        };
+        tx.commit().await.map_err(Fault::internal)?;
+        issued
+    };
+    let mut reply = json!({"ok": true});
+    if let Some((enqueued, token)) = enqueued_token {
+        let outcome = crate::auth_delivery::finish_delivery(browser.host, enqueued).await;
+        if outcome == crate::auth_delivery::DeliveryOutcome::DevInline {
+            reply["dev_reset_token"] = json!(token);
+        }
+    }
+    Ok(ok(&reply))
+}
+
+/// Completes a password reset using a single-use token, updates the user's
+/// Argon2id password hash, revokes all active refresh sessions, and records
+/// an auth audit event.
+pub(crate) async fn confirm_password_reset(
+    browser: &Browser<'_>,
+    input: &Value,
+) -> AuthResult<Reply> {
+    let token = text(input, "token");
+    if token.is_empty() {
+        return Err(invalid("token is required"));
+    }
+    let password = input["password"].as_str().unwrap_or_default();
+    if !(10..=1024).contains(&password.len()) {
+        return Err(invalid("password must contain between 10 and 1024 bytes"));
+    }
+    {
+        let db = browser.connect().await?;
+        rate_limit(browser, &db, "password_reset_confirm", "").await?;
+    }
+    let password = password.to_owned();
+    let permit = PASSWORD_SLOTS.acquire().await.map_err(Fault::internal)?;
+    let hash = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        hash_password(&password)
+    })
+    .await
+    .map_err(Fault::internal)??;
+
+    let revoked_sessions = {
+        let mut db = browser.connect().await?;
+        let tx = db.transaction().await.map_err(Fault::internal)?;
+        let consumed = consume_once(&tx, "password_reset", token).await?;
+        let user_id: String = consumed.get(0);
+        if user_id.is_empty() {
+            return Err(invalid("token is invalid or expired"));
+        }
+        let account = tx
+            .query_opt(
+                "SELECT primary_email, normalized_primary_email, disabled_at IS NOT NULL AS disabled
+                 FROM scenery.scenery_auth_users
+                 WHERE id = $1::text::uuid
+                 FOR UPDATE",
+                &[&user_id],
+            )
+            .await
+            .map_err(Fault::internal)?
+            .ok_or_else(|| invalid("token is invalid or expired"))?;
+        if account.get::<_, bool>("disabled") {
+            return Err(denied("user is disabled"));
+        }
+        let primary_email: String = account.get(0);
+        let normalized_email: String = account.get(1);
+        tx.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 733))",
+            &[&normalized_email],
+        )
+        .await
+        .map_err(Fault::internal)?;
+        let updated = tx
+            .execute(
+                "UPDATE scenery.scenery_auth_auth_identities
+                 SET password_hash = $2, updated_at = now()
+                 WHERE user_id = $1::text::uuid AND provider = 'email'",
+                &[&user_id, &hash],
+            )
+            .await
+            .map_err(Fault::internal)?;
+        if updated == 0 {
+            tx.execute(
+                "INSERT INTO scenery.scenery_auth_auth_identities
+                    (id, user_id, provider, provider_subject, email, normalized_email, password_hash)
+                 VALUES (gen_random_uuid(), $1::text::uuid, 'email', $2, $3, $2, $4)",
+                &[&user_id, &normalized_email, &primary_email, &hash],
+            )
+            .await
+            .map_err(Fault::internal)?;
+        }
+        tx.execute(
+            "UPDATE scenery.scenery_auth_users
+             SET email_verified_at = COALESCE(email_verified_at, now()), updated_at = now()
+             WHERE id = $1::text::uuid",
+            &[&user_id],
+        )
+        .await
+        .map_err(Fault::internal)?;
+        tx.execute(
+            "UPDATE scenery.scenery_auth_one_time_tokens
+             SET consumed_at = now()
+             WHERE purpose = 'password_reset'
+               AND user_id = $1::text::uuid
+               AND consumed_at IS NULL",
+            &[&user_id],
+        )
+        .await
+        .map_err(Fault::internal)?;
+        let revoked_rows = tx
+            .query(
+                "UPDATE scenery.scenery_auth_refresh_sessions
+                 SET revoked_at = now(), revoked_reason = 'password_reset', updated_at = now()
+                 WHERE user_id = $1::text::uuid AND revoked_at IS NULL
+                 RETURNING id::text",
+                &[&user_id],
+            )
+            .await
+            .map_err(Fault::internal)?;
+        let revoked_ids: Vec<String> = revoked_rows.iter().map(|row| row.get(0)).collect();
+        let claims = Claims {
+            user: user_id,
+            ..Claims::default()
+        };
+        audit(
+            &tx,
+            browser,
+            "password_reset_completed",
+            &claims,
+            &json!({"revoked_sessions": revoked_ids.len()}),
+        )
+        .await?;
+        tx.commit().await.map_err(Fault::internal)?;
+        revoked_ids
+    };
+    for session_id in &revoked_sessions {
+        browser.host.live_hub.revoke_session(session_id);
+    }
+    let mut reply = ok(&json!({"ok": true}));
+    browser.set_cookie(&mut reply, "", 0);
+    browser.set_media_cookie(&mut reply, "", 0);
+    Ok(reply)
 }
 
 pub(crate) async fn verify_email(

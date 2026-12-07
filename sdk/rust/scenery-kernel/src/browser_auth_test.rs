@@ -717,6 +717,101 @@ fn refresh_cookie_scoping_separates_local_authority_from_production() -> Result<
     Ok(())
 }
 
+/// Verifies configurable `error_redirect_path` for Google OAuth & OIDC callbacks,
+/// OIDC route gating + same-origin admin enforcement, and password reset gating
+/// + cross-site form refusal.
+#[tokio::test]
+async fn custom_error_redirect_path_oidc_and_password_reset_routes() -> Result<()> {
+    let app = TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", app.local_addr()?);
+    let (host, generation) = auth_host_with_options(&base, "http://127.0.0.1:9", true, true, true)?;
+    let mut host = Arc::try_unwrap(host).ok().expect("unshared host");
+    {
+        let auth = host.bundle.auth.as_mut().expect("auth plan");
+        auth.error_redirect_path = "/custom-login".into();
+        auth.oidc.enabled = true;
+    }
+    let host = Arc::new(host);
+    let app_server = serve(app, move |request| {
+        let (host, generation) = (host.clone(), generation.clone());
+        async move { gateway::ingress(&host, generation, request, false).await }
+    });
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+
+    // Google callback without binding cookie redirects to custom error_redirect_path.
+    let google_cb = http
+        .get(format!("{base}/auth/google/callback?state=s1&code=c1"))
+        .send()
+        .await?;
+    assert_eq!(google_cb.status(), StatusCode::FOUND);
+    assert!(
+        google_cb.headers()["location"]
+            .to_str()?
+            .ends_with("/custom-login?error=oauth_state")
+    );
+
+    // OIDC callback without binding cookie redirects to custom error_redirect_path.
+    let oidc_cb = http
+        .get(format!("{base}/auth/oidc/callback?state=s1&code=c1"))
+        .send()
+        .await?;
+    assert_eq!(oidc_cb.status(), StatusCode::FOUND);
+    assert!(
+        oidc_cb.headers()["location"]
+            .to_str()?
+            .ends_with("/custom-login?error=oidc_state")
+    );
+
+    // OIDC callback with provider error query redirects to custom error_redirect_path.
+    let oidc_err = http
+        .get(format!("{base}/auth/oidc/callback?error=access_denied"))
+        .send()
+        .await?;
+    assert_eq!(oidc_err.status(), StatusCode::FOUND);
+    assert!(
+        oidc_err.headers()["location"]
+            .to_str()?
+            .ends_with("/custom-login?error=oidc_oauth")
+    );
+
+    // Password reset endpoints refuse non-JSON cross-site forms.
+    for path in ["password-reset/request", "password-reset/confirm"] {
+        let resp = http
+            .post(format!("{base}/auth/{path}"))
+            .header("content-type", "text/plain")
+            .body(r#"{"email":"a@b.com"}"#)
+            .send()
+            .await?;
+        assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE, "{path}");
+    }
+
+    // Tenant-admin OIDC provider management requires same-origin & bearer auth.
+    let cross_origin_oidc_admin = http
+        .post(format!(
+            "{base}/auth/organizations/00000000-0000-0000-0000-000000000001/oidc-providers"
+        ))
+        .header("origin", "https://evil.example")
+        .header("content-type", "application/json")
+        .body(r#"{"issuer":"https://idp.example","client_id":"cid"}"#)
+        .send()
+        .await?;
+    assert_eq!(cross_origin_oidc_admin.status(), StatusCode::FORBIDDEN);
+
+    let unauth_oidc_admin = http
+        .get(format!(
+            "{base}/auth/organizations/00000000-0000-0000-0000-000000000001/oidc-providers"
+        ))
+        .send()
+        .await?;
+    assert_eq!(unauth_oidc_admin.status(), StatusCode::UNAUTHORIZED);
+
+    app_server.abort();
+    Ok(())
+}
+
 fn serve<F, R>(listener: TcpListener, route: F) -> tokio::task::JoinHandle<()>
 where
     F: Fn(Request<Incoming>) -> R + Clone + Send + 'static,

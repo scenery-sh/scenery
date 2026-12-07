@@ -46,7 +46,8 @@ pub(crate) async fn serve(
         api.as_ref(),
         app.as_ref(),
     );
-    let fallback = || redirect(&format!("{app_url}/sign-in?error=google_internal"));
+    let error_path = browser.host.auth_error_redirect_path();
+    let fallback = || redirect(&format!("{app_url}{error_path}?error=google_internal"));
 
     if matches!(route, Route::GoogleStart) {
         if client.is_empty() || secret.is_empty() || api_url.is_empty() {
@@ -86,7 +87,7 @@ pub(crate) async fn serve(
         set_binding_cookie(&mut reply, &callback_url, &binding);
         return Ok(reply);
     }
-    let error = |code: &str| redirect(&format!("{app_url}/sign-in?error={code}"));
+    let error = |code: &str| redirect(&format!("{app_url}{error_path}?error={code}"));
     if !get("error").is_empty() {
         return error("google_oauth");
     }
@@ -132,7 +133,7 @@ pub(crate) async fn serve(
                 code,
             ))
         } else {
-            redirect(&format!("{app_url}/sign-in?error={code}"))
+            redirect(&format!("{app_url}{error_path}?error={code}"))
         }
     };
     let clear_error = |code: &str| {
@@ -631,13 +632,14 @@ async fn finish(
     Ok(reply)
 }
 
-fn resolved_urls(
+pub(crate) fn resolved_urls_for(
     development: bool,
     headers: &hyper::HeaderMap,
     authority: &str,
     mount: &str,
     api: Option<&Url>,
     app: Option<&Url>,
+    callback_path: &str,
 ) -> (String, String, String) {
     let origin = external_origin_with_api(development, headers, authority, api);
     let api_url = if !origin.is_empty() {
@@ -655,9 +657,28 @@ fn resolved_urls(
     let callback = if api_url.is_empty() {
         String::new()
     } else {
-        format!("{api_url}/auth/google/callback")
+        format!("{api_url}{callback_path}")
     };
     (api_url, app_url, callback)
+}
+
+fn resolved_urls(
+    development: bool,
+    headers: &hyper::HeaderMap,
+    authority: &str,
+    mount: &str,
+    api: Option<&Url>,
+    app: Option<&Url>,
+) -> (String, String, String) {
+    resolved_urls_for(
+        development,
+        headers,
+        authority,
+        mount,
+        api,
+        app,
+        "/auth/google/callback",
+    )
 }
 
 fn binding_cookie_name(callback: &Url) -> String {
@@ -689,7 +710,7 @@ fn set_binding_cookie(reply: &mut Reply, callback: &Url, value: &str) {
     }
 }
 
-fn redirect(location: &str) -> AuthResult<Reply> {
+pub(crate) fn redirect(location: &str) -> AuthResult<Reply> {
     if location.to_ascii_lowercase().contains("scenery")
         || location.contains(['\r', '\n', '\0', '\\'])
     {

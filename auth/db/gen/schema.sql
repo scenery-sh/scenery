@@ -34,6 +34,8 @@ ALTER TABLE scenery.scenery_auth_oauth_states ADD COLUMN IF NOT EXISTS purpose t
 ALTER TABLE scenery.scenery_auth_oauth_states ADD COLUMN IF NOT EXISTS reason text NOT NULL DEFAULT '';
 ALTER TABLE scenery.scenery_auth_oauth_states ADD COLUMN IF NOT EXISTS client_challenge text NOT NULL DEFAULT '';
 ALTER TABLE scenery.scenery_auth_oauth_states ADD COLUMN IF NOT EXISTS browser_hash text NOT NULL DEFAULT '';
+ALTER TABLE scenery.scenery_auth_oauth_states ADD COLUMN IF NOT EXISTS provider_id uuid;
+ALTER TABLE scenery.scenery_auth_oauth_states ADD COLUMN IF NOT EXISTS tenant_id uuid;
 
 CREATE TABLE IF NOT EXISTS scenery.scenery_auth_users (
   id uuid PRIMARY KEY NOT NULL,
@@ -84,7 +86,7 @@ CREATE INDEX IF NOT EXISTS auth_events_user_id_idx ON scenery.scenery_auth_auth_
 CREATE TABLE IF NOT EXISTS scenery.scenery_auth_auth_identities (
   id uuid PRIMARY KEY NOT NULL,
   user_id uuid NOT NULL,
-  provider text NOT NULL CHECK (provider IN ('email', 'google')),
+  provider text NOT NULL CHECK (provider IN ('email', 'google', 'oidc')),
   provider_subject text NOT NULL,
   email text NOT NULL DEFAULT '',
   normalized_email text NOT NULL DEFAULT '',
@@ -93,6 +95,20 @@ CREATE TABLE IF NOT EXISTS scenery.scenery_auth_auth_identities (
   updated_at timestamptz NOT NULL DEFAULT now(),
   FOREIGN KEY (user_id) REFERENCES scenery.scenery_auth_users (id) ON DELETE CASCADE
 );
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'scenery.scenery_auth_auth_identities'::regclass
+      AND conname = 'scenery_auth_auth_identities_provider_check'
+  ) THEN
+    ALTER TABLE scenery.scenery_auth_auth_identities
+      DROP CONSTRAINT scenery_auth_auth_identities_provider_check;
+  END IF;
+  ALTER TABLE scenery.scenery_auth_auth_identities
+    ADD CONSTRAINT scenery_auth_auth_identities_provider_check
+    CHECK (provider IN ('email', 'google', 'oidc'));
+END $$;
 CREATE INDEX IF NOT EXISTS auth_identities_normalized_email_idx ON scenery.scenery_auth_auth_identities (normalized_email);
 CREATE UNIQUE INDEX IF NOT EXISTS auth_identities_provider_subject_key ON scenery.scenery_auth_auth_identities (provider, provider_subject);
 CREATE INDEX IF NOT EXISTS auth_identities_user_id_idx ON scenery.scenery_auth_auth_identities (user_id);
@@ -225,6 +241,7 @@ CREATE TABLE IF NOT EXISTS scenery.scenery_auth_api_keys (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   tenant_id uuid NOT NULL REFERENCES scenery.scenery_auth_tenants (id) ON DELETE CASCADE,
   created_by_user_id uuid NOT NULL REFERENCES scenery.scenery_auth_users (id) ON DELETE CASCADE,
+  profile text NOT NULL DEFAULT 'default',
   name text NOT NULL,
   key_prefix text NOT NULL,
   key_hash text NOT NULL UNIQUE,
@@ -234,5 +251,42 @@ CREATE TABLE IF NOT EXISTS scenery.scenery_auth_api_keys (
   revoked_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE scenery.scenery_auth_api_keys ADD COLUMN IF NOT EXISTS profile text NOT NULL DEFAULT 'default';
 CREATE INDEX IF NOT EXISTS api_keys_tenant_id_idx ON scenery.scenery_auth_api_keys (tenant_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS api_keys_created_by_user_id_idx ON scenery.scenery_auth_api_keys (created_by_user_id);
+CREATE INDEX IF NOT EXISTS api_keys_tenant_profile_idx ON scenery.scenery_auth_api_keys (tenant_id, profile) WHERE revoked_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS scenery.scenery_auth_oidc_providers (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES scenery.scenery_auth_tenants (id) ON DELETE CASCADE,
+  name text NOT NULL DEFAULT '',
+  issuer text NOT NULL,
+  discovery_url text NOT NULL DEFAULT '',
+  client_id text NOT NULL,
+  client_secret_ciphertext bytea,
+  client_secret_ref text NOT NULL DEFAULT '',
+  email_domains text[] NOT NULL DEFAULT '{}'::text[],
+  scopes text NOT NULL DEFAULT 'openid email profile',
+  jit_provisioning boolean NOT NULL DEFAULT true,
+  enabled boolean NOT NULL DEFAULT true,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS oidc_providers_tenant_issuer_key ON scenery.scenery_auth_oidc_providers (tenant_id, issuer);
+CREATE INDEX IF NOT EXISTS oidc_providers_tenant_id_idx ON scenery.scenery_auth_oidc_providers (tenant_id);
+
+CREATE TABLE IF NOT EXISTS scenery.scenery_auth_delivery_outbox (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  event_kind text NOT NULL,
+  recipient_email text NOT NULL,
+  payload_ciphertext bytea NOT NULL,
+  status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'delivered', 'failed')),
+  attempts integer NOT NULL DEFAULT 0,
+  max_attempts integer NOT NULL DEFAULT 6,
+  next_attempt_at timestamptz NOT NULL DEFAULT now(),
+  last_error text NOT NULL DEFAULT '',
+  delivered_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS auth_delivery_outbox_pending_idx ON scenery.scenery_auth_delivery_outbox (next_attempt_at) WHERE status = 'pending';

@@ -13,7 +13,9 @@ use crate::auth::{Claims, DevBootstrap, MEDIA_ACCESS_COOKIE, cookie};
 use crate::connections::browser as connection_browser;
 use crate::database::Session;
 use crate::host::{Fault, Host, Reply, append_header, header, json_reply};
-use crate::{auth_api_keys, auth_google, auth_organizations, auth_sessions, transport, values};
+use crate::{
+    auth_api_keys, auth_google, auth_oidc, auth_organizations, auth_sessions, transport, values,
+};
 
 pub(crate) type AuthResult<T> = Result<T, Fault>;
 
@@ -22,6 +24,8 @@ pub(crate) enum Route<'a> {
     Signup,
     VerifyEmail,
     Login,
+    RequestPasswordReset,
+    ConfirmPasswordReset,
     Refresh,
     Logout,
     Me,
@@ -43,6 +47,13 @@ pub(crate) enum Route<'a> {
     MediaAccess,
     GoogleStart,
     GoogleCallback,
+    OidcDiscover,
+    OidcStart,
+    OidcCallback,
+    OidcProvidersList(&'a str),
+    OidcProvidersCreate(&'a str),
+    OidcProvidersUpdate(&'a str, &'a str),
+    OidcProvidersDelete(&'a str, &'a str),
     Connection(connection_browser::Route<'a>),
 }
 
@@ -66,6 +77,10 @@ impl Route<'_> {
                 | Self::ApiKeysCreate
                 | Self::ApiKeysRevoke(_)
                 | Self::MediaAccess
+                | Self::OidcProvidersList(_)
+                | Self::OidcProvidersCreate(_)
+                | Self::OidcProvidersUpdate(_, _)
+                | Self::OidcProvidersDelete(_, _)
                 | Self::Connection(
                     connection_browser::Route::Start(_)
                         | connection_browser::Route::Status(_)
@@ -86,6 +101,10 @@ impl Route<'_> {
                 | Self::ApiKeysCreate
                 | Self::ApiKeysRevoke(_)
                 | Self::MediaAccess
+                | Self::OidcProvidersList(_)
+                | Self::OidcProvidersCreate(_)
+                | Self::OidcProvidersUpdate(_, _)
+                | Self::OidcProvidersDelete(_, _)
         )
     }
 
@@ -103,6 +122,10 @@ impl Route<'_> {
                 | Self::ApiKeysCreate
                 | Self::ApiKeysRevoke(_)
                 | Self::MediaAccess
+                | Self::OidcProvidersList(_)
+                | Self::OidcProvidersCreate(_)
+                | Self::OidcProvidersUpdate(_, _)
+                | Self::OidcProvidersDelete(_, _)
         )
     }
 }
@@ -121,6 +144,16 @@ pub(crate) fn route<'a>(host: &Host, method: &Method, path: &'a str) -> Option<R
         }
         (&Method::POST, ["auth", "login", "email"]) if config.email_password.enabled => {
             Some(Route::Login)
+        }
+        (&Method::POST, ["auth", "password-reset", "request"])
+            if config.email_password.enabled =>
+        {
+            Some(Route::RequestPasswordReset)
+        }
+        (&Method::POST, ["auth", "password-reset", "confirm"])
+            if config.email_password.enabled =>
+        {
+            Some(Route::ConfirmPasswordReset)
         }
         (&Method::POST, ["auth", "refresh"]) => Some(Route::Refresh),
         (&Method::POST, ["auth", "logout"]) => Some(Route::Logout),
@@ -159,6 +192,33 @@ pub(crate) fn route<'a>(host: &Host, method: &Method, path: &'a str) -> Option<R
         (&Method::GET, ["auth", "google", "callback"]) if config.google_o_auth.enabled => {
             Some(Route::GoogleCallback)
         }
+        (&Method::GET, ["auth", "oidc", "discover"]) if config.oidc.enabled => {
+            Some(Route::OidcDiscover)
+        }
+        (&Method::GET, ["auth", "oidc", "start"]) if config.oidc.enabled => Some(Route::OidcStart),
+        (&Method::GET, ["auth", "oidc", "callback"]) if config.oidc.enabled => {
+            Some(Route::OidcCallback)
+        }
+        (&Method::GET, ["auth", "organizations", tenant, "oidc-providers"])
+            if config.oidc.enabled =>
+        {
+            Some(Route::OidcProvidersList(tenant))
+        }
+        (&Method::POST, ["auth", "organizations", tenant, "oidc-providers"])
+            if config.oidc.enabled =>
+        {
+            Some(Route::OidcProvidersCreate(tenant))
+        }
+        (&Method::PATCH, ["auth", "organizations", tenant, "oidc-providers", id])
+            if config.oidc.enabled =>
+        {
+            Some(Route::OidcProvidersUpdate(tenant, id))
+        }
+        (&Method::DELETE, ["auth", "organizations", tenant, "oidc-providers", id])
+            if config.oidc.enabled =>
+        {
+            Some(Route::OidcProvidersDelete(tenant, id))
+        }
         _ => connection_browser::Route::select(method, &path, &config.connections)
             .map(Route::Connection),
     }
@@ -187,6 +247,11 @@ async fn dispatch(
         route,
         Route::GoogleStart
             | Route::GoogleCallback
+            | Route::OidcDiscover
+            | Route::OidcStart
+            | Route::OidcCallback
+            | Route::OidcProvidersList(_)
+            | Route::OidcProvidersDelete(_, _)
             | Route::Refresh
             | Route::Logout
             | Route::Me
@@ -206,6 +271,12 @@ async fn dispatch(
     let browser = Browser::new(host, &parts.headers, &parts.uri, mount);
     if matches!(route, Route::GoogleStart | Route::GoogleCallback) {
         return auth_google::serve(&browser, route, parts.uri.query()).await;
+    }
+    match route {
+        Route::OidcDiscover => return auth_oidc::discover(&browser, parts.uri.query()).await,
+        Route::OidcStart => return auth_oidc::serve_start(&browser, parts.uri.query()).await,
+        Route::OidcCallback => return auth_oidc::serve_callback(&browser, parts.uri.query()).await,
+        _ => {}
     }
     if route.same_origin_only() {
         browser.require_same_origin()?;
@@ -241,6 +312,12 @@ async fn dispatch(
         // before slow work so they cannot exhaust the shared pool.
         Route::Signup => return auth_sessions::signup(&browser, &input).await,
         Route::Login => return auth_sessions::login(&browser, &input).await,
+        Route::RequestPasswordReset => {
+            return auth_sessions::request_password_reset(&browser, &input).await;
+        }
+        Route::ConfirmPasswordReset => {
+            return auth_sessions::confirm_password_reset(&browser, &input).await;
+        }
         Route::Invite(tenant) => {
             return auth_organizations::serve_invite(&browser, &user, tenant, &input).await;
         }
@@ -268,6 +345,18 @@ async fn dispatch(
         Route::ApiKeysList => auth_api_keys::list(&browser, &db, &user).await,
         Route::ApiKeysCreate => auth_api_keys::create(&browser, &mut db, &user, &input).await,
         Route::ApiKeysRevoke(id) => auth_api_keys::revoke(&browser, &mut db, &user, id).await,
+        Route::OidcProvidersList(tenant) => {
+            auth_oidc::list_providers(&db, &user, tenant).await
+        }
+        Route::OidcProvidersCreate(tenant) => {
+            auth_oidc::create_provider(&browser, &mut db, &user, tenant, &input).await
+        }
+        Route::OidcProvidersUpdate(tenant, id) => {
+            auth_oidc::update_provider(&browser, &mut db, &user, tenant, id, &input).await
+        }
+        Route::OidcProvidersDelete(tenant, id) => {
+            auth_oidc::delete_provider(&browser, &mut db, &user, tenant, id).await
+        }
         _ => auth_organizations::serve(&browser, &mut db, &user, route, &input).await,
     }
 }

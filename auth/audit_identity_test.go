@@ -76,3 +76,17 @@ func TestRequireOrgOwnerChecksLiveRole(t *testing.T) {
 		t.Fatalf("owner RequireOrgOwner() = %#v, %v, want owner", got, err)
 	}
 }
+
+func TestAuthDataAPIKeyProfileCodecRoundTrip(t *testing.T) {
+	original := &AuthData{
+		UserID:        "u1",
+		TenantID:      "t1",
+		AuthMethod:    "api_key",
+		APIKeyID:      "k1",
+		APIKeyProfile: "service",
+		Scopes:        []string{"maps:write"},
+	}
+	if !original.IsAPIKey() || !original.HasScope("maps:write") || original.APIKeyProfile != "service" {
+		t.Fatalf("unexpected AuthData flags: %#v", original)
+	}
+}

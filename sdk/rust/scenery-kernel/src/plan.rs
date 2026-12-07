@@ -85,8 +85,12 @@ pub(crate) struct Auth {
     #[serde(rename = "bootstrap_sql", default)]
     pub bootstrap_sql: String,
     pub enabled: bool,
+    #[serde(default)]
+    pub error_redirect_path: String,
     #[serde(rename = "GoogleOAuth")]
     pub google_o_auth: GoogleOAuth,
+    #[serde(rename = "OIDC", default)]
+    pub oidc: Oidc,
     #[serde(rename = "EmailPassword", default)]
     pub email_password: EmailPassword,
     #[serde(rename = "APIKeys", default)]
@@ -105,12 +109,32 @@ pub(crate) struct GoogleOAuth {
 }
 
 #[derive(Deserialize, Default)]
-pub(crate) struct EmailPassword {
+pub(crate) struct Oidc {
     #[serde(rename = "Enabled", default)]
     pub enabled: bool,
 }
 
 #[derive(Deserialize, Default)]
+pub(crate) struct EmailPassword {
+    #[serde(rename = "Enabled", default)]
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Default)]
+pub(crate) struct ApiKeyProfile {
+    #[serde(rename = "KeyPrefix", default)]
+    pub key_prefix: String,
+    #[serde(rename = "AllowedScopes", default)]
+    pub allowed_scopes: BTreeMap<String, Vec<String>>,
+    #[serde(rename = "MaxActivePerTenant", default)]
+    pub max_active_per_tenant: i32,
+    #[serde(rename = "RevokeRoles", default)]
+    pub revoke_roles: Vec<String>,
+    #[serde(rename = "RateLimit", default)]
+    pub rate_limit: Option<RateLimit>,
+}
+
+#[derive(Clone, Debug, Deserialize, Default)]
 pub(crate) struct ApiKeys {
     #[serde(rename = "Enabled", default)]
     pub enabled: bool,
@@ -122,6 +146,116 @@ pub(crate) struct ApiKeys {
     pub max_active_per_tenant: i32,
     #[serde(rename = "RevokeRoles", default)]
     pub revoke_roles: Vec<String>,
+    #[serde(rename = "RateLimit", default)]
+    pub rate_limit: Option<RateLimit>,
+    #[serde(rename = "Profiles", default)]
+    pub profiles: BTreeMap<String, ApiKeyProfile>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ResolvedApiKeyProfile<'a> {
+    pub name: &'a str,
+    pub key_prefix: &'a str,
+    pub allowed_scopes: &'a BTreeMap<String, Vec<String>>,
+    pub max_active_per_tenant: i32,
+    pub revoke_roles: &'a [String],
+    pub rate_limit: Option<&'a RateLimit>,
+}
+
+impl ApiKeys {
+    fn fallback_prefix(&self) -> &str {
+        let trimmed = self.key_prefix.trim();
+        if trimmed.is_empty() { "ak_" } else { trimmed }
+    }
+
+    fn flat_default_profile(&self) -> ResolvedApiKeyProfile<'_> {
+        ResolvedApiKeyProfile {
+            name: "default",
+            key_prefix: self.fallback_prefix(),
+            allowed_scopes: &self.allowed_scopes,
+            max_active_per_tenant: self.max_active_per_tenant,
+            revoke_roles: self.revoke_roles.as_slice(),
+            rate_limit: self.rate_limit.as_ref(),
+        }
+    }
+
+    fn has_flat_config(&self) -> bool {
+        !self.allowed_scopes.is_empty()
+            || self.max_active_per_tenant > 0
+            || self.rate_limit.is_some()
+            || !self.key_prefix.trim().is_empty()
+    }
+
+    pub(crate) fn resolve_profile(&self, requested: &str) -> Option<ResolvedApiKeyProfile<'_>> {
+        let name = requested.trim();
+        if self.profiles.is_empty() {
+            return if name.is_empty() || name == "default" {
+                Some(self.flat_default_profile())
+            } else {
+                None
+            };
+        }
+        let target = if name.is_empty() {
+            if self.profiles.contains_key("default") {
+                "default"
+            } else if self.profiles.len() == 1 && !self.has_flat_config() {
+                self.profiles.keys().next()?.as_str()
+            } else if self.has_flat_config() {
+                return Some(self.flat_default_profile());
+            } else {
+                return None;
+            }
+        } else {
+            name
+        };
+        if let Some((profile_name, profile)) = self.profiles.get_key_value(target) {
+            let prefix = profile.key_prefix.trim();
+            let key_prefix = if prefix.is_empty() {
+                self.fallback_prefix()
+            } else {
+                prefix
+            };
+            let revoke_roles = if profile.revoke_roles.is_empty() {
+                self.revoke_roles.as_slice()
+            } else {
+                profile.revoke_roles.as_slice()
+            };
+            return Some(ResolvedApiKeyProfile {
+                name: profile_name.as_str(),
+                key_prefix,
+                allowed_scopes: &profile.allowed_scopes,
+                max_active_per_tenant: profile.max_active_per_tenant,
+                revoke_roles,
+                rate_limit: profile.rate_limit.as_ref(),
+            });
+        }
+        if target == "default" && self.has_flat_config() {
+            return Some(self.flat_default_profile());
+        }
+        None
+    }
+
+    pub(crate) fn all_key_prefixes(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        if self.profiles.is_empty() || self.has_flat_config() {
+            out.push(self.fallback_prefix());
+        }
+        for profile in self.profiles.values() {
+            let prefix = profile.key_prefix.trim();
+            let effective = if prefix.is_empty() {
+                self.fallback_prefix()
+            } else {
+                prefix
+            };
+            if !out.contains(&effective) {
+                out.push(effective);
+            }
+        }
+        if out.is_empty() {
+            out.push("ak_");
+        }
+        out
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Default)]
@@ -133,6 +267,12 @@ pub(crate) struct AuthDelivery {
     pub webhook_url: String,
     #[serde(default)]
     pub webhook_secret_env: String,
+    #[serde(default)]
+    pub from: String,
+    #[serde(rename = "ResendAPIKeyEnv", default)]
+    pub resend_api_key_env: String,
+    #[serde(rename = "ResendAPIURL", default)]
+    pub resend_api_url: String,
 }
 
 #[derive(Deserialize)]

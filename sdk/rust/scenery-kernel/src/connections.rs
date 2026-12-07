@@ -568,37 +568,71 @@ pub(crate) async fn verify_id_token(
     let (message, sig) = token.rsplit_once('.').context("invalid identity token")?;
     let (header, claims) = message.split_once('.').context("invalid identity token")?;
     let header = values::parse(&URL_SAFE_NO_PAD.decode(header)?)?;
-    ensure!(header["alg"] == "RS256", "invalid identity token algorithm");
-    let kid = header["kid"]
+    let alg = header["alg"]
         .as_str()
-        .filter(|value| !value.is_empty())
-        .context("missing identity key id")?;
+        .context("invalid identity token algorithm")?;
+    ensure!(
+        matches!(alg, "RS256" | "ES256"),
+        "invalid identity token algorithm"
+    );
+    let kid = header["kid"].as_str().filter(|value| !value.is_empty());
     let mut response = client
         .get(trusted_url(jwks_url)?)
         .send()
         .await?
         .error_for_status()?;
     let keys = values::parse(&limited(&mut response, 64 << 10).await?)?;
-    let key = keys["keys"]
-        .as_array()
-        .and_then(|keys| {
-            keys.iter().find(|key| {
-                key["kid"] == kid
-                    && key["kty"] == "RSA"
-                    && key["alg"].as_str().is_none_or(|alg| alg == "RS256")
-                    && key["use"].as_str().is_none_or(|use_| use_ == "sig")
-            })
-        })
-        .context("identity key unavailable")?;
-    let n = URL_SAFE_NO_PAD.decode(key["n"].as_str().context("invalid identity key")?)?;
-    let e = URL_SAFE_NO_PAD.decode(key["e"].as_str().context("invalid identity key")?)?;
-    RsaPublicKeyComponents { n: &n, e: &e }
-        .verify(
-            &signature::RSA_PKCS1_2048_8192_SHA256,
-            message.as_bytes(),
-            &URL_SAFE_NO_PAD.decode(sig)?,
-        )
-        .map_err(|_| anyhow::anyhow!("invalid identity signature"))?;
+    let jwks = keys["keys"].as_array().context("identity keys unavailable")?;
+    let matching = |key: &&Value| {
+        let kty_ok = match alg {
+            "RS256" => key["kty"] == "RSA",
+            "ES256" => key["kty"] == "EC" && key["crv"] == "P-256",
+            _ => false,
+        };
+        kty_ok
+            && key["alg"].as_str().is_none_or(|kalg| kalg == alg)
+            && key["use"].as_str().is_none_or(|use_| use_ == "sig")
+    };
+    let key = if let Some(kid) = kid {
+        jwks.iter()
+            .find(|key| key["kid"] == kid && matching(key))
+            .context("identity key unavailable")?
+    } else {
+        let mut candidates = jwks.iter().filter(matching);
+        let first = candidates.next().context("identity key unavailable")?;
+        ensure!(
+            candidates.next().is_none(),
+            "ambiguous identity key without kid"
+        );
+        first
+    };
+    let sig_bytes = URL_SAFE_NO_PAD.decode(sig)?;
+    match alg {
+        "RS256" => {
+            let n = URL_SAFE_NO_PAD.decode(key["n"].as_str().context("invalid identity key")?)?;
+            let e = URL_SAFE_NO_PAD.decode(key["e"].as_str().context("invalid identity key")?)?;
+            RsaPublicKeyComponents { n: &n, e: &e }
+                .verify(
+                    &signature::RSA_PKCS1_2048_8192_SHA256,
+                    message.as_bytes(),
+                    &sig_bytes,
+                )
+                .map_err(|_| anyhow::anyhow!("invalid identity signature"))?;
+        }
+        "ES256" => {
+            let x = URL_SAFE_NO_PAD.decode(key["x"].as_str().context("invalid identity key")?)?;
+            let y = URL_SAFE_NO_PAD.decode(key["y"].as_str().context("invalid identity key")?)?;
+            ensure!(x.len() == 32 && y.len() == 32, "invalid EC identity key");
+            let mut uncompressed = Vec::with_capacity(65);
+            uncompressed.push(0x04);
+            uncompressed.extend_from_slice(&x);
+            uncompressed.extend_from_slice(&y);
+            signature::UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_FIXED, uncompressed)
+                .verify(message.as_bytes(), &sig_bytes)
+                .map_err(|_| anyhow::anyhow!("invalid identity signature"))?;
+        }
+        _ => unreachable!(),
+    }
     let claims = values::parse(&URL_SAFE_NO_PAD.decode(claims)?)?;
     let now = OffsetDateTime::now_utc().unix_timestamp();
     ensure!(
@@ -618,7 +652,7 @@ pub(crate) fn valid_audience(claims: &Value, audience: &str) -> bool {
         })
 }
 
-fn trusted_url(raw: &str) -> Result<url::Url> {
+pub(crate) fn trusted_url(raw: &str) -> Result<url::Url> {
     let url = url::Url::parse(raw)?;
     ensure!(
         url.host().is_some()

@@ -42,6 +42,8 @@ pub(crate) struct Claims {
     #[serde(skip)]
     pub api_key_id: String,
     #[serde(skip)]
+    pub api_key_profile: String,
+    #[serde(skip)]
     pub scopes: Vec<String>,
 }
 
@@ -239,6 +241,7 @@ impl Authentication {
             org_role: String::new(),
             auth_method: "media_cookie".into(),
             api_key_id: String::new(),
+            api_key_profile: String::new(),
             scopes: Vec::new(),
         })
     }
@@ -295,7 +298,10 @@ impl Claims {
             "ActorUserID": self.actor, "ImpersonationID": self.impersonation_id,
             "Superadmin": self.superadmin, "OperatorMode": self.operator_mode,
             "OrgRole": self.org_role,
-            "AuthMethod": self.auth_method, "APIKeyID": self.api_key_id, "Scopes": self.scopes,
+            "AuthMethod": self.auth_method,
+            "APIKeyID": self.api_key_id,
+            "APIKeyProfile": self.api_key_profile,
+            "Scopes": self.scopes,
         })
     }
 
@@ -526,7 +532,7 @@ struct MediaAccessToken {
 }
 
 /// Extracts an API key credential from `X-API-Key` or from `Authorization`
-/// (`Bearer <key>` / `ApiKey <key>`) when the value starts with the configured
+/// (`Bearer <key>` / `ApiKey <key>`) when the value starts with any configured
 /// key prefix and is not a dotted JWT.
 pub(crate) fn extract_api_key<'a>(headers: &'a HeaderMap, configured_prefix: &str) -> Option<&'a str> {
     let prefix = if configured_prefix.trim().is_empty() {
@@ -534,6 +540,14 @@ pub(crate) fn extract_api_key<'a>(headers: &'a HeaderMap, configured_prefix: &st
     } else {
         configured_prefix.trim()
     };
+    extract_api_key_with_prefixes(headers, &[prefix])
+}
+
+/// Extracts an API key credential matching any configured profile prefix.
+pub(crate) fn extract_api_key_with_prefixes<'a>(
+    headers: &'a HeaderMap,
+    prefixes: &[&str],
+) -> Option<&'a str> {
     if let Some(raw) = headers
         .get("x-api-key")
         .and_then(|value| value.to_str().ok())
@@ -549,7 +563,15 @@ pub(crate) fn extract_api_key<'a>(headers: &'a HeaderMap, configured_prefix: &st
         .strip_prefix("Bearer ")
         .or_else(|| auth.strip_prefix("ApiKey "))
         .map(str::trim)?;
-    if token.starts_with(prefix) && !token.contains('.') && valid_api_key_syntax(token) {
+    let matches_prefix = if prefixes.is_empty() {
+        token.starts_with("ak_")
+    } else {
+        prefixes.iter().any(|prefix| {
+            let p = prefix.trim();
+            !p.is_empty() && token.starts_with(p)
+        })
+    };
+    if matches_prefix && !token.contains('.') && valid_api_key_syntax(token) {
         Some(token)
     } else {
         None
@@ -627,7 +649,9 @@ mod tests {
         let plan = Auth {
             bootstrap_sql: String::new(),
             enabled: true,
+            error_redirect_path: String::new(),
             google_o_auth: crate::plan::GoogleOAuth { enabled: false },
+            oidc: crate::plan::Oidc { enabled: false },
             email_password: crate::plan::EmailPassword { enabled: false },
             api_keys: crate::plan::ApiKeys::default(),
             delivery: crate::plan::AuthDelivery::default(),

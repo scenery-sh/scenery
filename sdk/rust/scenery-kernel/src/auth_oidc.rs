@@ -1,0 +1,1710 @@
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, ensure};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use hyper::StatusCode;
+use reqwest::Client as HttpClient;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio_postgres::{Client, GenericClient, Transaction, error::SqlState};
+use url::Url;
+
+use crate::auth::Claims;
+use crate::auth_google::{redirect, resolved_urls_for};
+use crate::auth_sessions::{SESSION_TTL, create_session, display_name};
+use crate::browser_auth::{
+    AuthResult, Browser, audit, config_url, denied, email, invalid, ok, precondition, random,
+    safe_redirect, text, token_hash, uuid,
+};
+use crate::connections::{limited, trusted_url, valid_audience, verify_id_token};
+use crate::crypto;
+use crate::host::{Fault, Reply, json_reply};
+use crate::values;
+
+const MAX_NAME_LEN: usize = 120;
+const MAX_CLIENT_ID_LEN: usize = 256;
+const MAX_SCOPES_LEN: usize = 256;
+const MAX_DOMAINS: usize = 32;
+const DISCOVERY_TTL: Duration = Duration::from_secs(300);
+const MAX_DISCOVERY_CACHE: usize = 128;
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct DiscoveryDocument {
+    pub issuer: String,
+    pub authorization_endpoint: String,
+    pub token_endpoint: String,
+    pub jwks_uri: String,
+}
+
+struct CachedDiscovery {
+    doc: DiscoveryDocument,
+    expires_at: Instant,
+}
+
+fn discovery_cache() -> &'static Mutex<HashMap<String, CachedDiscovery>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, CachedDiscovery>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct OidcProvider {
+    id: String,
+    tenant_id: String,
+    issuer: String,
+    discovery_url: String,
+    client_id: String,
+    client_secret_ciphertext: Option<Vec<u8>>,
+    client_secret_ref: String,
+    email_domains: Vec<String>,
+    scopes: String,
+    jit_provisioning: bool,
+}
+
+impl OidcProvider {
+    fn effective_discovery_url(&self) -> String {
+        let explicit = self.discovery_url.trim();
+        if !explicit.is_empty() {
+            explicit.to_owned()
+        } else {
+            format!(
+                "{}/.well-known/openid-configuration",
+                self.issuer.trim_end_matches('/')
+            )
+        }
+    }
+
+    fn resolve_client_secret(&self, browser: &Browser<'_>) -> Result<Option<String>, Fault> {
+        if let Some(ciphertext) = self
+            .client_secret_ciphertext
+            .as_deref()
+            .filter(|bytes| !bytes.is_empty())
+        {
+            let plain = crypto::open_auth_secret(
+                &browser.host.configuration,
+                browser.host.development,
+                &self.tenant_id,
+                "oidc_client_secret",
+                &self.id,
+                ciphertext,
+            )?;
+            let secret = String::from_utf8(plain)
+                .map_err(|_| Fault::internal("stored OIDC client secret is invalid UTF-8"))?;
+            return Ok((!secret.is_empty()).then_some(secret));
+        }
+        let secret_ref = self.client_secret_ref.trim();
+        if secret_ref.is_empty() {
+            return Ok(None);
+        }
+        // Only resolve referenced secrets under the dedicated `auth.oidc.`
+        // config secret namespace or `SCENERY_OIDC_SECRET_` env prefix so
+        // tenant admins can never exfiltrate unrelated host secrets.
+        let config_key = format!("auth.oidc.{secret_ref}");
+        if let Some(encoded) = browser.host.configuration["secrets"][&config_key].as_str()
+            && let Ok(bytes) = STANDARD.decode(encoded)
+            && let Ok(text) = String::from_utf8(bytes)
+        {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return Ok(Some(trimmed.to_owned()));
+            }
+        }
+        let env_key = format!(
+            "SCENERY_OIDC_SECRET_{}",
+            secret_ref.to_ascii_uppercase().replace('-', "_")
+        );
+        if let Ok(value) = std::env::var(&env_key) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Ok(Some(trimmed.to_owned()));
+            }
+        }
+        Err(Fault::new(
+            503,
+            "unavailable",
+            "referenced OIDC client secret is not configured",
+        ))
+    }
+}
+
+// --- Tenant-admin OIDC Provider Management ---
+
+pub(crate) async fn list_providers(
+    db: &Client,
+    claims: &Claims,
+    tenant: &str,
+) -> AuthResult<Reply> {
+    let tenant = uuid(tenant, "tenant_id is invalid")?;
+    require_owner(db, &claims.user, tenant).await?;
+    let rows = db
+        .query(
+            "SELECT id::text, tenant_id::text, name, issuer, discovery_url, client_id,
+                    (client_secret_ciphertext IS NOT NULL AND octet_length(client_secret_ciphertext) > 0),
+                    client_secret_ref, email_domains, scopes, jit_provisioning, enabled,
+                    to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
+                    to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')
+             FROM scenery.scenery_auth_oidc_providers
+             WHERE tenant_id = $1::text::uuid
+             ORDER BY created_at DESC, id DESC",
+            &[&tenant],
+        )
+        .await
+        .map_err(Fault::internal)?;
+    let providers: Vec<Value> = rows.iter().map(provider_row_to_json).collect();
+    Ok(ok(&json!({ "providers": providers })))
+}
+
+pub(crate) async fn create_provider(
+    browser: &Browser<'_>,
+    db: &mut Client,
+    claims: &Claims,
+    tenant: &str,
+    input: &Value,
+) -> AuthResult<Reply> {
+    if !claims.actor.is_empty() {
+        return Err(denied("impersonation sessions cannot manage OIDC providers"));
+    }
+    let tenant = uuid(tenant, "tenant_id is invalid")?;
+    let name = validate_name(text(input, "name"))?;
+    let issuer = validate_issuer_url(text(input, "issuer"))?;
+    let discovery_url = validate_optional_url(text(input, "discovery_url"), "discovery_url")?;
+    let client_id = validate_client_id(text(input, "client_id"))?;
+    let client_secret = input["client_secret"].as_str().map(str::trim).unwrap_or("");
+    let client_secret_ref = validate_secret_ref(text(input, "client_secret_ref"))?;
+    if !client_secret.is_empty() && !client_secret_ref.is_empty() {
+        return Err(invalid(
+            "specify either client_secret or client_secret_ref, not both",
+        ));
+    }
+    let email_domains = parse_email_domains(input.get("email_domains"))?;
+    let scopes = validate_scopes(text(input, "scopes"))?;
+    let jit_provisioning = input
+        .get("jit_provisioning")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let enabled = input
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let tx = db.transaction().await.map_err(Fault::internal)?;
+    require_owner(&tx, &claims.user, tenant).await?;
+    let provider_id: String = tx
+        .query_one("SELECT gen_random_uuid()::text", &[])
+        .await
+        .map_err(Fault::internal)?
+        .get(0);
+    let ciphertext = if !client_secret.is_empty() {
+        Some(crypto::seal_auth_secret(
+            &browser.host.configuration,
+            browser.host.development,
+            tenant,
+            "oidc_client_secret",
+            &provider_id,
+            client_secret.as_bytes(),
+        )?)
+    } else {
+        None
+    };
+    let row = tx
+        .query_one(
+            "INSERT INTO scenery.scenery_auth_oidc_providers (
+                id, tenant_id, name, issuer, discovery_url, client_id,
+                client_secret_ciphertext, client_secret_ref, email_domains,
+                scopes, jit_provisioning, enabled
+             )
+             VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+             RETURNING id::text, tenant_id::text, name, issuer, discovery_url, client_id,
+                       (client_secret_ciphertext IS NOT NULL AND octet_length(client_secret_ciphertext) > 0),
+                       client_secret_ref, email_domains, scopes, jit_provisioning, enabled,
+                       to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
+                       to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+            &[
+                &provider_id,
+                &tenant,
+                &name,
+                &issuer,
+                &discovery_url,
+                &client_id,
+                &ciphertext,
+                &client_secret_ref,
+                &email_domains,
+                &scopes,
+                &jit_provisioning,
+                &enabled,
+            ],
+        )
+        .await
+        .map_err(duplicate_issuer)?;
+    let mut audit_claims = claims.clone();
+    audit_claims.tenant = tenant.into();
+    audit(
+        &tx,
+        browser,
+        "oidc_provider_created",
+        &audit_claims,
+        &json!({ "provider_id": provider_id, "issuer": issuer, "enabled": enabled }),
+    )
+    .await?;
+    tx.commit().await.map_err(Fault::internal)?;
+    Ok(json_reply(
+        StatusCode::CREATED,
+        &json!({ "provider": provider_row_to_json(&row) }),
+    ))
+}
+
+pub(crate) async fn update_provider(
+    browser: &Browser<'_>,
+    db: &mut Client,
+    claims: &Claims,
+    tenant: &str,
+    provider_id: &str,
+    input: &Value,
+) -> AuthResult<Reply> {
+    if !claims.actor.is_empty() {
+        return Err(denied("impersonation sessions cannot manage OIDC providers"));
+    }
+    let tenant = uuid(tenant, "tenant_id is invalid")?;
+    let provider_id = uuid(provider_id, "provider_id is invalid")?;
+    let tx = db.transaction().await.map_err(Fault::internal)?;
+    require_owner(&tx, &claims.user, tenant).await?;
+    let current = tx
+        .query_opt(
+            "SELECT name, issuer, discovery_url, client_id, client_secret_ciphertext,
+                    client_secret_ref, email_domains, scopes, jit_provisioning, enabled
+             FROM scenery.scenery_auth_oidc_providers
+             WHERE id = $1::text::uuid AND tenant_id = $2::text::uuid
+             FOR UPDATE",
+            &[&provider_id, &tenant],
+        )
+        .await
+        .map_err(Fault::internal)?
+        .ok_or_else(|| Fault::new(404, "not_found", "OIDC provider not found"))?;
+
+    let name = if input.get("name").is_some() {
+        validate_name(text(input, "name"))?.to_owned()
+    } else {
+        current.get::<_, String>(0)
+    };
+    let issuer = if input.get("issuer").is_some() {
+        validate_issuer_url(text(input, "issuer"))?
+    } else {
+        current.get::<_, String>(1)
+    };
+    let discovery_url = if input.get("discovery_url").is_some() {
+        validate_optional_url(text(input, "discovery_url"), "discovery_url")?
+    } else {
+        current.get::<_, String>(2)
+    };
+    let client_id = if input.get("client_id").is_some() {
+        validate_client_id(text(input, "client_id"))?.to_owned()
+    } else {
+        current.get::<_, String>(3)
+    };
+    let mut ciphertext: Option<Vec<u8>> = current.get(4);
+    let mut secret_ref: String = current.get(5);
+    let has_new_secret = input
+        .get("client_secret")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_new_ref = !text(input, "client_secret_ref").is_empty();
+    if has_new_secret && has_new_ref {
+        return Err(invalid(
+            "specify either client_secret or client_secret_ref, not both",
+        ));
+    }
+    if input.get("clear_client_secret").and_then(Value::as_bool) == Some(true) {
+        ciphertext = None;
+        secret_ref.clear();
+    }
+    if let Some(raw_secret) = input.get("client_secret").and_then(Value::as_str) {
+        let trimmed = raw_secret.trim();
+        if trimmed.is_empty() {
+            ciphertext = None;
+        } else {
+            ciphertext = Some(crypto::seal_auth_secret(
+                &browser.host.configuration,
+                browser.host.development,
+                tenant,
+                "oidc_client_secret",
+                provider_id,
+                trimmed.as_bytes(),
+            )?);
+            secret_ref.clear();
+        }
+    }
+    if input.get("client_secret_ref").is_some() {
+        let validated = validate_secret_ref(text(input, "client_secret_ref"))?;
+        if !validated.is_empty() {
+            ciphertext = None;
+        }
+        secret_ref = validated.to_owned();
+    }
+    let email_domains = if input.get("email_domains").is_some() {
+        parse_email_domains(input.get("email_domains"))?
+    } else {
+        current.get::<_, Vec<String>>(6)
+    };
+    let scopes = if input.get("scopes").is_some() {
+        validate_scopes(text(input, "scopes"))?
+    } else {
+        current.get::<_, String>(7)
+    };
+    let jit_provisioning = input
+        .get("jit_provisioning")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| current.get(8));
+    let enabled = input
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| current.get(9));
+
+    let row = tx
+        .query_one(
+            "UPDATE scenery.scenery_auth_oidc_providers
+             SET name = $3,
+                 issuer = $4,
+                 discovery_url = $5,
+                 client_id = $6,
+                 client_secret_ciphertext = $7,
+                 client_secret_ref = $8,
+                 email_domains = $9,
+                 scopes = $10,
+                 jit_provisioning = $11,
+                 enabled = $12,
+                 updated_at = now()
+             WHERE id = $1::text::uuid AND tenant_id = $2::text::uuid
+             RETURNING id::text, tenant_id::text, name, issuer, discovery_url, client_id,
+                       (client_secret_ciphertext IS NOT NULL AND octet_length(client_secret_ciphertext) > 0),
+                       client_secret_ref, email_domains, scopes, jit_provisioning, enabled,
+                       to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
+                       to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+            &[
+                &provider_id,
+                &tenant,
+                &name,
+                &issuer,
+                &discovery_url,
+                &client_id,
+                &ciphertext,
+                &secret_ref,
+                &email_domains,
+                &scopes,
+                &jit_provisioning,
+                &enabled,
+            ],
+        )
+        .await
+        .map_err(duplicate_issuer)?;
+    let mut audit_claims = claims.clone();
+    audit_claims.tenant = tenant.into();
+    audit(
+        &tx,
+        browser,
+        "oidc_provider_updated",
+        &audit_claims,
+        &json!({ "provider_id": provider_id, "issuer": issuer, "enabled": enabled }),
+    )
+    .await?;
+    tx.commit().await.map_err(Fault::internal)?;
+    Ok(ok(&json!({ "provider": provider_row_to_json(&row) })))
+}
+
+pub(crate) async fn delete_provider(
+    browser: &Browser<'_>,
+    db: &mut Client,
+    claims: &Claims,
+    tenant: &str,
+    provider_id: &str,
+) -> AuthResult<Reply> {
+    if !claims.actor.is_empty() {
+        return Err(denied("impersonation sessions cannot manage OIDC providers"));
+    }
+    let tenant = uuid(tenant, "tenant_id is invalid")?;
+    let provider_id = uuid(provider_id, "provider_id is invalid")?;
+    let tx = db.transaction().await.map_err(Fault::internal)?;
+    require_owner(&tx, &claims.user, tenant).await?;
+    let deleted = tx
+        .execute(
+            "DELETE FROM scenery.scenery_auth_oidc_providers
+             WHERE id = $1::text::uuid AND tenant_id = $2::text::uuid",
+            &[&provider_id, &tenant],
+        )
+        .await
+        .map_err(Fault::internal)?;
+    if deleted == 0 {
+        return Err(Fault::new(404, "not_found", "OIDC provider not found"));
+    }
+    let mut audit_claims = claims.clone();
+    audit_claims.tenant = tenant.into();
+    audit(
+        &tx,
+        browser,
+        "oidc_provider_deleted",
+        &audit_claims,
+        &json!({ "provider_id": provider_id }),
+    )
+    .await?;
+    tx.commit().await.map_err(Fault::internal)?;
+    Ok(ok(&json!({ "ok": true })))
+}
+
+// --- Public Discovery & Authorization Code + PKCE Flow ---
+
+pub(crate) async fn discover(browser: &Browser<'_>, query: Option<&str>) -> AuthResult<Reply> {
+    let params = values::query_pairs(query);
+    let get = |key: &str| {
+        params
+            .get(key)
+            .and_then(|items| items.first())
+            .map_or("", |value| value.trim())
+    };
+    let raw_email = get("email");
+    let raw_tenant = get("tenant_id");
+    let db = browser.connect().await?;
+    let rows = if !raw_email.is_empty() {
+        let normalized = email(raw_email)?;
+        let domain = email_domain(&normalized)?;
+        db.query(
+            "SELECT p.id::text, p.tenant_id::text, p.name
+             FROM scenery.scenery_auth_oidc_providers AS p
+             JOIN scenery.scenery_auth_tenants AS t ON t.id = p.tenant_id
+             WHERE p.enabled = true
+               AND t.deleted_at IS NULL
+               AND $1 = ANY(p.email_domains)
+             ORDER BY p.created_at ASC, p.id ASC",
+            &[&domain],
+        )
+        .await
+        .map_err(Fault::internal)?
+    } else if !raw_tenant.is_empty() {
+        let tenant = uuid(raw_tenant, "tenant_id is invalid")?;
+        db.query(
+            "SELECT p.id::text, p.tenant_id::text, p.name
+             FROM scenery.scenery_auth_oidc_providers AS p
+             JOIN scenery.scenery_auth_tenants AS t ON t.id = p.tenant_id
+             WHERE p.enabled = true
+               AND t.deleted_at IS NULL
+               AND p.tenant_id = $1::text::uuid
+             ORDER BY p.created_at ASC, p.id ASC",
+            &[&tenant],
+        )
+        .await
+        .map_err(Fault::internal)?
+    } else {
+        return Err(invalid("email or tenant_id query parameter is required"));
+    };
+    let providers: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            json!({
+                "id": row.get::<_, &str>(0),
+                "tenant_id": row.get::<_, &str>(1),
+                "name": row.get::<_, &str>(2),
+            })
+        })
+        .collect();
+    Ok(ok(&json!({ "providers": providers })))
+}
+
+pub(crate) async fn serve_start(browser: &Browser<'_>, query: Option<&str>) -> AuthResult<Reply> {
+    let params = values::query_pairs(query);
+    let get = |key: &str| {
+        params
+            .get(key)
+            .and_then(|items| items.first())
+            .map_or("", |value| value.trim())
+    };
+    let api = config_url("SCENERY_API_BASE_URL").map_err(Fault::internal)?;
+    let app = config_url("SCENERY_PUBLIC_APP_URL").map_err(Fault::internal)?;
+    let (api_url, app_url, callback) = resolved_urls_for(
+        browser.host.development,
+        browser.headers,
+        &browser.authority,
+        browser.mount,
+        api.as_ref(),
+        app.as_ref(),
+        "/auth/oidc/callback",
+    );
+    let error_path = browser.host.auth_error_redirect_path();
+    let error = |code: &str| redirect(&format!("{app_url}{error_path}?error={code}"));
+    if api_url.is_empty() {
+        return Err(Fault::new(503, "unavailable", "OIDC SSO is unavailable"));
+    }
+    let callback_url = Url::parse(&callback).map_err(Fault::internal)?;
+    let provider_id = get("provider_id");
+    let raw_email = get("email");
+    let raw_tenant = get("tenant_id");
+    let login_hint = if !raw_email.is_empty() {
+        Some(email(raw_email)?)
+    } else {
+        None
+    };
+
+    let provider = {
+        let db = browser.connect().await?;
+        lookup_provider_for_start(&db, provider_id, login_hint.as_deref(), raw_tenant).await?
+    };
+    let Some(provider) = provider else {
+        return error("oidc_provider_not_found");
+    };
+
+    // Release the DB connection while fetching remote OIDC discovery metadata.
+    let http = oidc_http_client().map_err(Fault::internal)?;
+    let doc = match fetch_discovery(&http, &provider.effective_discovery_url(), &provider.issuer)
+        .await
+    {
+        Ok(doc) => doc,
+        Err(_) => return error("oidc_discovery"),
+    };
+
+    let state = random::<32>()?;
+    let verifier = random::<48>()?;
+    let nonce = random::<24>()?;
+    let binding = random::<32>()?;
+    {
+        let db = browser.connect().await?;
+        db.execute(
+            "DELETE FROM scenery.scenery_auth_oauth_states WHERE expires_at < now()",
+            &[],
+        )
+        .await
+        .map_err(Fault::internal)?;
+        db.execute(
+            "INSERT INTO scenery.scenery_auth_oauth_states
+                (id, state_hash, pkce_verifier, nonce_hash, browser_hash, purpose, provider_id, tenant_id, redirect_path, expires_at)
+             VALUES (gen_random_uuid(), $1, $2, $3, $4, 'oidc_login', $5::text::uuid, $6::text::uuid, $7, now() + interval '10 minutes')",
+            &[
+                &token_hash(&state),
+                &verifier,
+                &token_hash(&nonce),
+                &token_hash(&binding),
+                &provider.id,
+                &provider.tenant_id,
+                &safe_redirect(get("redirect_path")),
+            ],
+        )
+        .await
+        .map_err(Fault::internal)?;
+    }
+
+    let authorize_url = build_authorize_url(
+        &doc.authorization_endpoint,
+        &provider.client_id,
+        &callback,
+        &provider.scopes,
+        &state,
+        &nonce,
+        &verifier,
+        login_hint.as_deref(),
+    )?;
+    let mut reply = redirect(authorize_url.as_str())?;
+    set_binding_cookie(&mut reply, &callback_url, &binding);
+    Ok(reply)
+}
+
+pub(crate) async fn serve_callback(
+    browser: &Browser<'_>,
+    query: Option<&str>,
+) -> AuthResult<Reply> {
+    let params = values::query_pairs(query);
+    let get = |key: &str| {
+        params
+            .get(key)
+            .and_then(|items| items.first())
+            .map_or("", |value| value.trim())
+    };
+    let api = config_url("SCENERY_API_BASE_URL").map_err(Fault::internal)?;
+    let app = config_url("SCENERY_PUBLIC_APP_URL").map_err(Fault::internal)?;
+    let (api_url, app_url, callback) = resolved_urls_for(
+        browser.host.development,
+        browser.headers,
+        &browser.authority,
+        browser.mount,
+        api.as_ref(),
+        app.as_ref(),
+        "/auth/oidc/callback",
+    );
+    let error_path = browser.host.auth_error_redirect_path();
+    let error = |code: &str| redirect(&format!("{app_url}{error_path}?error={code}"));
+    let fallback = || error("oidc_internal");
+
+    if !get("error").is_empty() {
+        return error("oidc_oauth");
+    }
+    let (state_param, code) = (get("state"), get("code"));
+    if state_param.is_empty() || code.is_empty() {
+        return error("oidc_state");
+    }
+    if api_url.is_empty() {
+        return fallback();
+    }
+    let Ok(callback_url) = Url::parse(&callback) else {
+        return fallback();
+    };
+    let binding = browser.cookie(&binding_cookie_name(&callback_url));
+    if binding.is_empty() {
+        return error("oidc_state");
+    }
+    let clear_error = |code: &str| {
+        let mut reply = error(code)?;
+        set_binding_cookie(&mut reply, &callback_url, "");
+        Ok(reply)
+    };
+
+    // Consume state and load provider configuration, then release DB before
+    // outbound OIDC token exchange and JWKS HTTP calls.
+    let (verifier, nonce_hash, redirect_path, provider) = {
+        let Ok(db) = browser.connect().await else {
+            return fallback();
+        };
+        let state_row = match db
+            .query_opt(
+                "UPDATE scenery.scenery_auth_oauth_states
+                 SET consumed_at = now()
+                 WHERE state_hash = $1
+                   AND browser_hash = $2
+                   AND browser_hash <> ''
+                   AND purpose = 'oidc_login'
+                   AND consumed_at IS NULL
+                   AND expires_at > now()
+                 RETURNING pkce_verifier, nonce_hash, redirect_path,
+                           COALESCE(provider_id::text, ''), COALESCE(tenant_id::text, '')",
+                &[&token_hash(state_param), &token_hash(binding)],
+            )
+            .await
+        {
+            Ok(Some(row)) => row,
+            Ok(None) => return clear_error("oidc_state"),
+            Err(_) => return clear_error("oidc_internal"),
+        };
+        let verifier: String = state_row.get(0);
+        let nonce_hash: String = state_row.get(1);
+        let redirect_path = safe_redirect(state_row.get(2)).to_owned();
+        let provider_id: String = state_row.get(3);
+        let tenant_id: String = state_row.get(4);
+        if provider_id.is_empty() || tenant_id.is_empty() {
+            return clear_error("oidc_state");
+        }
+        let provider = match load_enabled_provider_by_id(&db, &provider_id, &tenant_id).await {
+            Ok(Some(provider)) => provider,
+            Ok(None) => return clear_error("oidc_provider_disabled"),
+            Err(_) => return clear_error("oidc_internal"),
+        };
+        (verifier, nonce_hash, redirect_path, provider)
+    };
+
+    let client_secret = match provider.resolve_client_secret(browser) {
+        Ok(secret) => secret,
+        Err(_) => return clear_error("oidc_config"),
+    };
+    let http = oidc_http_client().map_err(Fault::internal)?;
+    let doc = match fetch_discovery(&http, &provider.effective_discovery_url(), &provider.issuer)
+        .await
+    {
+        Ok(doc) => doc,
+        Err(_) => return clear_error("oidc_discovery"),
+    };
+    let id_token = match exchange_code(
+        &http,
+        &doc.token_endpoint,
+        &provider.client_id,
+        client_secret.as_deref(),
+        &callback,
+        code,
+        &verifier,
+    )
+    .await
+    {
+        Ok(token) => token,
+        Err(_) => return clear_error("oidc_token"),
+    };
+    let claims = match verify_id_token(&http, &doc.jwks_uri, &id_token).await {
+        Ok(claims) if valid_oidc_claims(&claims, &provider.issuer, &provider.client_id, &nonce_hash) => {
+            claims
+        }
+        _ => return clear_error("oidc_id_token"),
+    };
+
+    let raw_email = text(&claims, "email");
+    let Ok(normalized_email) = email(raw_email) else {
+        return clear_error("oidc_email_missing");
+    };
+    let email_verified = claims.get("email_verified").and_then(Value::as_bool);
+    if email_verified == Some(false) {
+        return clear_error("oidc_email_unverified");
+    }
+    if !provider.email_domains.is_empty() {
+        let Ok(domain) = email_domain(&normalized_email) else {
+            return clear_error("oidc_domain_mismatch");
+        };
+        if !provider
+            .email_domains
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(&domain))
+        {
+            return clear_error("oidc_domain_mismatch");
+        }
+    } else if email_verified != Some(true) {
+        return clear_error("oidc_email_unverified");
+    }
+
+    let Ok(mut db) = browser.connect().await else {
+        return clear_error("oidc_internal");
+    };
+    let auth_reply = match finish_oidc_sign_in(
+        browser,
+        &mut db,
+        &provider,
+        &claims,
+        raw_email,
+        &normalized_email,
+        email_verified == Some(true),
+    )
+    .await
+    {
+        Ok(reply) => reply,
+        Err(fault) if fault.code == "failed_precondition" => {
+            return clear_error("oidc_link_precondition");
+        }
+        Err(fault) if fault.code == "permission_denied" => {
+            return clear_error("oidc_access_denied");
+        }
+        Err(_) => return clear_error("oidc_internal"),
+    };
+
+    let mut response = redirect(&format!("{app_url}{redirect_path}"))?;
+    set_binding_cookie(&mut response, &callback_url, "");
+    for cookie in auth_reply.headers().get_all("set-cookie") {
+        response.headers_mut().append("set-cookie", cookie.clone());
+    }
+    Ok(response)
+}
+
+async fn finish_oidc_sign_in(
+    browser: &Browser<'_>,
+    db: &mut Client,
+    provider: &OidcProvider,
+    claims: &Value,
+    raw_email: &str,
+    normalized_email: &str,
+    email_verified: bool,
+) -> AuthResult<Reply> {
+    let subject = text(claims, "sub");
+    if subject.is_empty() {
+        return Err(invalid("missing OIDC subject"));
+    }
+    let composite_subject = format!("{}:{subject}", provider.id);
+    let name = text(claims, "name");
+    let avatar = text(claims, "picture");
+
+    let tx = db.transaction().await.map_err(Fault::internal)?;
+    // Serialize linking by normalized email just like Google/email sign-in.
+    tx.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 733))",
+        &[&normalized_email],
+    )
+    .await
+    .map_err(Fault::internal)?;
+
+    let linked = tx
+        .query_opt(
+            "SELECT user_id::text
+             FROM scenery.scenery_auth_auth_identities
+             WHERE provider = 'oidc' AND provider_subject = $1",
+            &[&composite_subject],
+        )
+        .await
+        .map_err(Fault::internal)?;
+
+    let user_id: String = if let Some(linked_row) = linked {
+        let id: String = linked_row.get(0);
+        tx.execute(
+            "UPDATE scenery.scenery_auth_users
+             SET display_name = COALESCE(NULLIF($2, ''), display_name),
+                 avatar_url = COALESCE(NULLIF($3, ''), avatar_url),
+                 updated_at = now()
+             WHERE id = $1::text::uuid",
+            &[&id, &name, &avatar],
+        )
+        .await
+        .map_err(Fault::internal)?;
+        ensure_tenant_membership(&tx, &id, &provider.tenant_id, provider.jit_provisioning).await?;
+        id
+    } else {
+        let existing = tx
+            .query_opt(
+                "SELECT id::text, email_verified_at IS NOT NULL AS verified, disabled_at IS NOT NULL AS disabled
+                 FROM scenery.scenery_auth_users
+                 WHERE normalized_primary_email = $1
+                 FOR UPDATE",
+                &[&normalized_email],
+            )
+            .await
+            .map_err(Fault::internal)?;
+        let id: String = if let Some(existing_row) = existing {
+            let id: String = existing_row.get(0);
+            if existing_row.get::<_, bool>("disabled") {
+                return Err(denied("user is disabled"));
+            }
+            // Prevent cross-tenant IdP account takeover: an existing user may
+            // only auto-link to a tenant's OIDC IdP if their email is verified
+            // AND they are already an active member (or invited) of that tenant.
+            let is_member: bool = tx
+                .query_one(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM scenery.scenery_auth_organization_memberships
+                        WHERE user_id = $1::text::uuid
+                          AND tenant_id = $2::text::uuid
+                          AND disabled_at IS NULL
+                    )",
+                    &[&id, &provider.tenant_id],
+                )
+                .await
+                .map_err(Fault::internal)?
+                .get(0);
+            let has_invite: bool = if is_member {
+                false
+            } else {
+                tx.query_one(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM scenery.scenery_auth_one_time_tokens
+                        WHERE purpose = 'invite_acceptance'
+                          AND tenant_id = $1::text::uuid
+                          AND normalized_email = $2
+                          AND consumed_at IS NULL
+                          AND expires_at > now()
+                    )",
+                    &[&provider.tenant_id, &normalized_email],
+                )
+                .await
+                .map_err(Fault::internal)?
+                .get(0)
+            };
+            if !email_verified || !existing_row.get::<_, bool>("verified") || (!is_member && !has_invite) {
+                return Err(precondition(
+                    "existing account must belong to or be invited to this organization before linking OIDC",
+                ));
+            }
+            if !is_member && has_invite {
+                tx.execute(
+                    "INSERT INTO scenery.scenery_auth_organization_memberships (id, tenant_id, user_id, role)
+                     VALUES (gen_random_uuid(), $1::text::uuid, $2::text::uuid, 'member')
+                     ON CONFLICT (user_id, tenant_id) WHERE disabled_at IS NULL DO NOTHING",
+                    &[&provider.tenant_id, &id],
+                )
+                .await
+                .map_err(Fault::internal)?;
+            }
+            id
+        } else {
+            if !provider.jit_provisioning {
+                return Err(denied("OIDC just-in-time provisioning is disabled"));
+            }
+            let id: String = tx
+                .query_one(
+                    "INSERT INTO scenery.scenery_auth_users
+                        (id, primary_email, normalized_primary_email, display_name, avatar_url, email_verified_at)
+                     VALUES (gen_random_uuid(), $1, $2, $3, $4, now())
+                     RETURNING id::text",
+                    &[
+                        &raw_email,
+                        &normalized_email,
+                        &display_name(normalized_email, name),
+                        &avatar,
+                    ],
+                )
+                .await
+                .map_err(Fault::internal)?
+                .get(0);
+            tx.execute(
+                "INSERT INTO scenery.scenery_auth_organization_memberships (id, tenant_id, user_id, role)
+                 VALUES (gen_random_uuid(), $1::text::uuid, $2::text::uuid, 'member')",
+                &[&provider.tenant_id, &id],
+            )
+            .await
+            .map_err(Fault::internal)?;
+            id
+        };
+        tx.execute(
+            "INSERT INTO scenery.scenery_auth_auth_identities
+                (id, user_id, provider, provider_subject, email, normalized_email)
+             VALUES (gen_random_uuid(), $1::text::uuid, 'oidc', $2, $3, $4)",
+            &[&id, &composite_subject, &raw_email, &normalized_email],
+        )
+        .await
+        .map_err(Fault::internal)?;
+        id
+    };
+
+    let mut session_claims = Claims {
+        user: user_id,
+        tenant: provider.tenant_id.clone(),
+        ..Claims::default()
+    };
+    let reply = create_session(browser, &tx, &mut session_claims, "", SESSION_TTL).await?;
+    audit(
+        &tx,
+        browser,
+        "login_oidc",
+        &session_claims,
+        &json!({ "provider_id": provider.id, "issuer": provider.issuer }),
+    )
+    .await?;
+    tx.commit().await.map_err(Fault::internal)?;
+    Ok(reply)
+}
+
+async fn ensure_tenant_membership(
+    tx: &Transaction<'_>,
+    user_id: &str,
+    tenant_id: &str,
+    jit_provisioning: bool,
+) -> AuthResult<()> {
+    let active: bool = tx
+        .query_one(
+            "SELECT EXISTS(
+                SELECT 1 FROM scenery.scenery_auth_organization_memberships
+                WHERE user_id = $1::text::uuid
+                  AND tenant_id = $2::text::uuid
+                  AND disabled_at IS NULL
+            )",
+            &[&user_id, &tenant_id],
+        )
+        .await
+        .map_err(Fault::internal)?
+        .get(0);
+    if active {
+        return Ok(());
+    }
+    let ever_disabled: bool = tx
+        .query_one(
+            "SELECT EXISTS(
+                SELECT 1 FROM scenery.scenery_auth_organization_memberships
+                WHERE user_id = $1::text::uuid
+                  AND tenant_id = $2::text::uuid
+                  AND disabled_at IS NOT NULL
+            )",
+            &[&user_id, &tenant_id],
+        )
+        .await
+        .map_err(Fault::internal)?
+        .get(0);
+    if ever_disabled || !jit_provisioning {
+        return Err(denied("workspace access is disabled"));
+    }
+    tx.execute(
+        "INSERT INTO scenery.scenery_auth_organization_memberships (id, tenant_id, user_id, role)
+         VALUES (gen_random_uuid(), $1::text::uuid, $2::text::uuid, 'member')",
+        &[&tenant_id, &user_id],
+    )
+    .await
+    .map_err(Fault::internal)?;
+    Ok(())
+}
+
+// --- Discovery, Token Exchange & Claim Validation ---
+
+fn oidc_http_client() -> Result<HttpClient> {
+    Ok(HttpClient::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?)
+}
+
+pub(crate) async fn fetch_discovery(
+    http: &HttpClient,
+    discovery_url: &str,
+    expected_issuer: &str,
+) -> Result<DiscoveryDocument> {
+    let cache_key = format!("{discovery_url}\0{expected_issuer}");
+    if let Ok(cache) = discovery_cache().lock()
+        && let Some(entry) = cache.get(&cache_key)
+        && entry.expires_at > Instant::now()
+    {
+        return Ok(entry.doc.clone());
+    }
+    let url = trusted_url(discovery_url)?;
+    let mut response = http.get(url).send().await?.error_for_status()?;
+    let bytes = limited(&mut response, 64 << 10).await?;
+    let doc: DiscoveryDocument = serde_json::from_slice(&bytes)?;
+    validate_discovery_document(&doc, expected_issuer)?;
+    if let Ok(mut cache) = discovery_cache().lock() {
+        if cache.len() >= MAX_DISCOVERY_CACHE {
+            let now = Instant::now();
+            cache.retain(|_, v| v.expires_at > now);
+            if cache.len() >= MAX_DISCOVERY_CACHE {
+                cache.clear();
+            }
+        }
+        cache.insert(
+            cache_key,
+            CachedDiscovery {
+                doc: doc.clone(),
+                expires_at: Instant::now() + DISCOVERY_TTL,
+            },
+        );
+    }
+    Ok(doc)
+}
+
+pub(crate) fn validate_discovery_document(
+    doc: &DiscoveryDocument,
+    expected_issuer: &str,
+) -> Result<()> {
+    ensure!(
+        doc.issuer.trim_end_matches('/') == expected_issuer.trim_end_matches('/'),
+        "OIDC discovery issuer mismatch"
+    );
+    let _ = trusted_url(&doc.authorization_endpoint)?;
+    let _ = trusted_url(&doc.token_endpoint)?;
+    let _ = trusted_url(&doc.jwks_uri)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_authorize_url(
+    authorization_endpoint: &str,
+    client_id: &str,
+    callback: &str,
+    scopes: &str,
+    state: &str,
+    nonce: &str,
+    verifier: &str,
+    login_hint: Option<&str>,
+) -> AuthResult<Url> {
+    let mut url = trusted_url(authorization_endpoint).map_err(Fault::internal)?;
+    {
+        let mut query = url.query_pairs_mut();
+        query.extend_pairs([
+            ("client_id", client_id),
+            ("redirect_uri", callback),
+            ("response_type", "code"),
+            ("scope", scopes),
+            ("state", state),
+            ("nonce", nonce),
+            ("code_challenge", &token_hash(verifier)),
+            ("code_challenge_method", "S256"),
+        ]);
+        if let Some(hint) = login_hint.filter(|h| !h.is_empty()) {
+            query.append_pair("login_hint", hint);
+        }
+    }
+    Ok(url)
+}
+
+pub(crate) async fn exchange_code(
+    http: &HttpClient,
+    token_endpoint: &str,
+    client_id: &str,
+    client_secret: Option<&str>,
+    callback: &str,
+    code: &str,
+    verifier: &str,
+) -> Result<String> {
+    let url = trusted_url(token_endpoint)?;
+    let mut form = vec![
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("client_id", client_id),
+        ("redirect_uri", callback),
+        ("code_verifier", verifier),
+    ];
+    if let Some(secret) = client_secret.filter(|s| !s.is_empty()) {
+        form.push(("client_secret", secret));
+    }
+    let mut response = http
+        .post(url)
+        .form(&form)
+        .send()
+        .await?
+        .error_for_status()?;
+    let json = values::parse(&limited(&mut response, 64 << 10).await?)?;
+    json["id_token"]
+        .as_str()
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+        .context("OIDC provider did not return an id_token")
+}
+
+pub(crate) fn valid_oidc_claims(
+    claims: &Value,
+    expected_issuer: &str,
+    client_id: &str,
+    nonce_hash: &str,
+) -> bool {
+    let iss_matches = claims["iss"]
+        .as_str()
+        .is_some_and(|iss| iss.trim_end_matches('/') == expected_issuer.trim_end_matches('/'));
+    let sub_ok = claims["sub"]
+        .as_str()
+        .is_some_and(|sub| !sub.trim().is_empty());
+    let nonce_ok = claims["nonce"]
+        .as_str()
+        .is_some_and(|nonce| token_hash(nonce) == nonce_hash);
+    iss_matches && valid_audience(claims, client_id) && sub_ok && nonce_ok
+}
+
+// --- DB Lookups & Validators ---
+
+async fn lookup_provider_for_start(
+    db: &Client,
+    provider_id: &str,
+    normalized_email: Option<&str>,
+    tenant_id: &str,
+) -> AuthResult<Option<OidcProvider>> {
+    let rows = if !provider_id.is_empty() {
+        let id = uuid(provider_id, "provider_id is invalid")?;
+        db.query(
+            "SELECT p.id::text, p.tenant_id::text, p.issuer, p.discovery_url, p.client_id,
+                    p.client_secret_ciphertext, p.client_secret_ref, p.email_domains,
+                    p.scopes, p.jit_provisioning
+             FROM scenery.scenery_auth_oidc_providers AS p
+             JOIN scenery.scenery_auth_tenants AS t ON t.id = p.tenant_id
+             WHERE p.id = $1::text::uuid AND p.enabled = true AND t.deleted_at IS NULL",
+            &[&id],
+        )
+        .await
+        .map_err(Fault::internal)?
+    } else if let Some(addr) = normalized_email {
+        let domain = email_domain(addr)?;
+        db.query(
+            "SELECT p.id::text, p.tenant_id::text, p.issuer, p.discovery_url, p.client_id,
+                    p.client_secret_ciphertext, p.client_secret_ref, p.email_domains,
+                    p.scopes, p.jit_provisioning
+             FROM scenery.scenery_auth_oidc_providers AS p
+             JOIN scenery.scenery_auth_tenants AS t ON t.id = p.tenant_id
+             WHERE p.enabled = true AND t.deleted_at IS NULL AND $1 = ANY(p.email_domains)
+             LIMIT 2",
+            &[&domain],
+        )
+        .await
+        .map_err(Fault::internal)?
+    } else if !tenant_id.is_empty() {
+        let tenant = uuid(tenant_id, "tenant_id is invalid")?;
+        db.query(
+            "SELECT p.id::text, p.tenant_id::text, p.issuer, p.discovery_url, p.client_id,
+                    p.client_secret_ciphertext, p.client_secret_ref, p.email_domains,
+                    p.scopes, p.jit_provisioning
+             FROM scenery.scenery_auth_oidc_providers AS p
+             JOIN scenery.scenery_auth_tenants AS t ON t.id = p.tenant_id
+             WHERE p.tenant_id = $1::text::uuid AND p.enabled = true AND t.deleted_at IS NULL
+             LIMIT 2",
+            &[&tenant],
+        )
+        .await
+        .map_err(Fault::internal)?
+    } else {
+        return Err(invalid("provider_id, email, or tenant_id is required"));
+    };
+    if rows.len() != 1 {
+        return Ok(None);
+    }
+    Ok(Some(row_to_provider(&rows[0])))
+}
+
+async fn load_enabled_provider_by_id(
+    db: &Client,
+    provider_id: &str,
+    tenant_id: &str,
+) -> Result<Option<OidcProvider>> {
+    let row = db
+        .query_opt(
+            "SELECT p.id::text, p.tenant_id::text, p.issuer, p.discovery_url, p.client_id,
+                    p.client_secret_ciphertext, p.client_secret_ref, p.email_domains,
+                    p.scopes, p.jit_provisioning
+             FROM scenery.scenery_auth_oidc_providers AS p
+             JOIN scenery.scenery_auth_tenants AS t ON t.id = p.tenant_id
+             WHERE p.id = $1::text::uuid
+               AND p.tenant_id = $2::text::uuid
+               AND p.enabled = true
+               AND t.deleted_at IS NULL",
+            &[&provider_id, &tenant_id],
+        )
+        .await?;
+    Ok(row.as_ref().map(row_to_provider))
+}
+
+fn row_to_provider(row: &tokio_postgres::Row) -> OidcProvider {
+    OidcProvider {
+        id: row.get(0),
+        tenant_id: row.get(1),
+        issuer: row.get(2),
+        discovery_url: row.get(3),
+        client_id: row.get(4),
+        client_secret_ciphertext: row.get(5),
+        client_secret_ref: row.get(6),
+        email_domains: row.get(7),
+        scopes: row.get(8),
+        jit_provisioning: row.get(9),
+    }
+}
+
+fn provider_row_to_json(row: &tokio_postgres::Row) -> Value {
+    let email_domains: Vec<String> = row.get(8);
+    json!({
+        "id": row.get::<_, &str>(0),
+        "tenant_id": row.get::<_, &str>(1),
+        "name": row.get::<_, &str>(2),
+        "issuer": row.get::<_, &str>(3),
+        "discovery_url": row.get::<_, &str>(4),
+        "client_id": row.get::<_, &str>(5),
+        "has_client_secret": row.get::<_, bool>(6) || !row.get::<_, &str>(7).is_empty(),
+        "client_secret_ref": row.get::<_, &str>(7),
+        "email_domains": email_domains,
+        "scopes": row.get::<_, &str>(9),
+        "jit_provisioning": row.get::<_, bool>(10),
+        "enabled": row.get::<_, bool>(11),
+        "created_at": row.get::<_, &str>(12),
+        "updated_at": row.get::<_, &str>(13),
+    })
+}
+
+async fn require_owner(db: &impl GenericClient, user_id: &str, tenant_id: &str) -> AuthResult<()> {
+    let row = db
+        .query_opt(
+            "SELECT m.role
+             FROM scenery.scenery_auth_organization_memberships AS m
+             JOIN scenery.scenery_auth_tenants AS t ON t.id = m.tenant_id
+             WHERE m.tenant_id = $1::text::uuid
+               AND m.user_id = $2::text::uuid
+               AND m.disabled_at IS NULL
+               AND t.deleted_at IS NULL",
+            &[&tenant_id, &user_id],
+        )
+        .await
+        .map_err(Fault::internal)?
+        .ok_or_else(|| denied("workspace access is disabled"))?;
+    if row.get::<_, &str>(0) != "owner" {
+        return Err(denied("workspace owner permission is required"));
+    }
+    Ok(())
+}
+
+fn validate_name(value: &str) -> AuthResult<&str> {
+    if value.len() > MAX_NAME_LEN || value.contains(char::is_control) {
+        return Err(invalid("name must be at most 120 printable characters"));
+    }
+    Ok(value)
+}
+
+fn validate_issuer_url(value: &str) -> AuthResult<String> {
+    if value.is_empty() || value.len() > 512 {
+        return Err(invalid("issuer URL is required"));
+    }
+    let parsed = trusted_url(value).map_err(|_| invalid("issuer must be a valid https URL"))?;
+    if parsed.query().is_some() {
+        return Err(invalid("issuer URL must not contain a query string"));
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_owned())
+}
+
+fn validate_optional_url(value: &str, _field: &str) -> AuthResult<String> {
+    if value.is_empty() {
+        return Ok(String::new());
+    }
+    if value.len() > 512 {
+        return Err(invalid("URL exceeds maximum length"));
+    }
+    let parsed = trusted_url(value).map_err(|_| invalid("discovery_url must be a valid https URL"))?;
+    Ok(parsed.into())
+}
+
+fn validate_client_id(value: &str) -> AuthResult<&str> {
+    if value.is_empty() || value.len() > MAX_CLIENT_ID_LEN || value.contains(char::is_control) {
+        return Err(invalid("client_id must be 1 to 256 printable characters"));
+    }
+    Ok(value)
+}
+
+fn validate_secret_ref(value: &str) -> AuthResult<&str> {
+    if value.is_empty() {
+        return Ok("");
+    }
+    let valid = value.len() <= 64
+        && value
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| {
+                b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || (i > 0 && matches!(b, b'_' | b'-'))
+            });
+    if !valid {
+        return Err(invalid(
+            "client_secret_ref must be 1 to 64 lowercase letters, digits, underscores, or hyphens",
+        ));
+    }
+    Ok(value)
+}
+
+fn validate_scopes(raw: &str) -> AuthResult<String> {
+    if raw.is_empty() {
+        return Ok("openid email profile".into());
+    }
+    if raw.len() > MAX_SCOPES_LEN || raw.contains(char::is_control) {
+        return Err(invalid("scopes must be at most 256 printable characters"));
+    }
+    let mut parts: Vec<&str> = raw.split_whitespace().collect();
+    if parts.is_empty() {
+        return Ok("openid email profile".into());
+    }
+    if !parts.contains(&"openid") {
+        parts.insert(0, "openid");
+    }
+    Ok(parts.join(" "))
+}
+
+fn parse_email_domains(value: Option<&Value>) -> AuthResult<Vec<String>> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(items) = value.as_array() else {
+        return Err(invalid("email_domains must be an array of domain strings"));
+    };
+    if items.len() > MAX_DOMAINS {
+        return Err(invalid("too many email domains"));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(raw) = item.as_str() else {
+            return Err(invalid("each email domain must be a string"));
+        };
+        let domain = raw.trim().to_ascii_lowercase();
+        if !valid_domain(&domain) {
+            return Err(invalid("email domain is invalid"));
+        }
+        if !out.contains(&domain) {
+            out.push(domain);
+        }
+    }
+    Ok(out)
+}
+
+fn valid_domain(domain: &str) -> bool {
+    !domain.is_empty()
+        && domain.len() <= 253
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+fn email_domain(normalized_email: &str) -> AuthResult<String> {
+    let (_, domain) = normalized_email
+        .split_once('@')
+        .ok_or_else(|| invalid("email is invalid"))?;
+    Ok(domain.to_ascii_lowercase())
+}
+
+fn duplicate_issuer(error: tokio_postgres::Error) -> Fault {
+    if error.code() == Some(&SqlState::UNIQUE_VIOLATION) {
+        Fault::new(
+            409,
+            "already_exists",
+            "an OIDC provider with this issuer already exists for this organization",
+        )
+    } else {
+        Fault::internal(error)
+    }
+}
+
+fn binding_cookie_name(callback: &Url) -> String {
+    let suffix = &token_hash(callback.authority())[..16];
+    if callback.scheme() == "https" {
+        format!("__Host-app_oidc_{suffix}")
+    } else {
+        format!("app_oidc_{suffix}")
+    }
+}
+
+fn set_binding_cookie(reply: &mut Reply, callback: &Url, value: &str) {
+    let expiry = if value.is_empty() {
+        "Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
+    } else {
+        "Max-Age=600"
+    };
+    let (path, secure) = if callback.scheme() == "https" {
+        ("/", "; Secure")
+    } else {
+        (callback.path(), "")
+    };
+    let cookie = format!(
+        "{}={value}; Path={path}; {expiry}; HttpOnly; SameSite=Lax{secure}",
+        binding_cookie_name(callback),
+    );
+    if let Ok(header_value) = hyper::header::HeaderValue::from_str(&cookie) {
+        reply.headers_mut().append("set-cookie", header_value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use bytes::Bytes;
+    use http_body_util::Full;
+    use hyper::service::service_fn;
+    use hyper::{Request, Response};
+    use hyper_util::rt::TokioIo;
+    use ring::rand::SystemRandom;
+    use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+    use time::OffsetDateTime;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn validates_domains_secret_refs_and_scopes() {
+        assert_eq!(
+            parse_email_domains(Some(&json!(["Acme.COM", "sub.acme.com", "acme.com"])))
+                .ok()
+                .unwrap(),
+            vec!["acme.com".to_string(), "sub.acme.com".to_string()]
+        );
+        assert!(parse_email_domains(Some(&json!(["localhost"]))).is_err());
+        assert!(parse_email_domains(Some(&json!([".bad.com"]))).is_err());
+        assert!(parse_email_domains(Some(&json!(["-bad.com"]))).is_err());
+
+        assert_eq!(validate_secret_ref("acme_okta-1").ok().unwrap(), "acme_okta-1");
+        assert!(validate_secret_ref("DATABASE_URL").is_err());
+        assert!(validate_secret_ref("../escape").is_err());
+
+        assert_eq!(validate_scopes("").ok().unwrap(), "openid email profile");
+        assert_eq!(
+            validate_scopes("email groups").ok().unwrap(),
+            "openid email groups"
+        );
+    }
+
+    #[test]
+    fn client_secret_encryption_is_tenant_and_provider_bound() {
+        let cfg = json!({
+            "secrets": {
+                "auth.jwt_secret": STANDARD.encode("super-secret-jwt-key-for-testing")
+            }
+        });
+        let ct = crypto::seal_auth_secret(
+            &cfg,
+            false,
+            "tenant-1",
+            "oidc_client_secret",
+            "prov-1",
+            b"oidc-secret-xyz",
+        )
+        .ok()
+        .unwrap();
+        let pt = crypto::open_auth_secret(
+            &cfg,
+            false,
+            "tenant-1",
+            "oidc_client_secret",
+            "prov-1",
+            &ct,
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(pt, b"oidc-secret-xyz");
+        // Cross-tenant or cross-provider AAD fails closed.
+        assert!(
+            crypto::open_auth_secret(
+                &cfg,
+                false,
+                "tenant-2",
+                "oidc_client_secret",
+                "prov-1",
+                &ct,
+            )
+            .is_err()
+        );
+        assert!(
+            crypto::open_auth_secret(
+                &cfg,
+                false,
+                "tenant-1",
+                "oidc_client_secret",
+                "prov-2",
+                &ct,
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn full_oidc_discovery_pkce_exchange_and_es256_jwks_verification() -> Result<()> {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+            .map_err(|_| anyhow::anyhow!("keygen"))?;
+        let key_pair = EcdsaKeyPair::from_pkcs8(
+            &ECDSA_P256_SHA256_FIXED_SIGNING,
+            pkcs8.as_ref(),
+            &rng,
+        )
+        .map_err(|_| anyhow::anyhow!("parse keypair"))?;
+        let pub_bytes = key_pair.public_key().as_ref();
+        assert_eq!(pub_bytes.len(), 65);
+        assert_eq!(pub_bytes[0], 0x04);
+        let x_b64 = URL_SAFE_NO_PAD.encode(&pub_bytes[1..33]);
+        let y_b64 = URL_SAFE_NO_PAD.encode(&pub_bytes[33..65]);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let issuer = format!("http://{addr}");
+        let nonce = "oidc-test-nonce";
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+
+        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"ES256","typ":"JWT","kid":"k-es256"}"#);
+        let payload = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&json!({
+                "iss": issuer,
+                "sub": "idp-user-42",
+                "aud": "client-abc",
+                "nonce": nonce,
+                "email": "alice@acme.test",
+                "email_verified": true,
+                "exp": now + 600,
+                "iat": now,
+            }))?,
+        );
+        let signing_input = format!("{header}.{payload}");
+        let sig = key_pair
+            .sign(&rng, signing_input.as_bytes())
+            .map_err(|_| anyhow::anyhow!("sign"))?;
+        let id_token = format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref()));
+
+        let issuer_srv = issuer.clone();
+        let id_token_srv = id_token.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let issuer_req = issuer_srv.clone();
+                let id_token_req = id_token_srv.clone();
+                let x = x_b64.clone();
+                let y = y_b64.clone();
+                let io = TokioIo::new(stream);
+                tokio::spawn(async move {
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(
+                            io,
+                            service_fn(move |req: Request<hyper::body::Incoming>| {
+                                let issuer_res = issuer_req.clone();
+                                let id_token_res = id_token_req.clone();
+                                let x_res = x.clone();
+                                let y_res = y.clone();
+                                async move {
+                                    let body = match req.uri().path() {
+                                        "/.well-known/openid-configuration" => json!({
+                                            "issuer": issuer_res,
+                                            "authorization_endpoint": format!("{issuer_res}/authorize"),
+                                            "token_endpoint": format!("{issuer_res}/token"),
+                                            "jwks_uri": format!("{issuer_res}/jwks"),
+                                        })
+                                        .to_string(),
+                                        "/token" => json!({
+                                            "access_token": "at-1",
+                                            "token_type": "Bearer",
+                                            "id_token": id_token_res,
+                                        })
+                                        .to_string(),
+                                        "/jwks" => json!({
+                                            "keys": [{
+                                                "kty": "EC",
+                                                "crv": "P-256",
+                                                "alg": "ES256",
+                                                "use": "sig",
+                                                "kid": "k-es256",
+                                                "x": x_res,
+                                                "y": y_res,
+                                            }]
+                                        })
+                                        .to_string(),
+                                        _ => return Ok::<_, hyper::Error>(
+                                            Response::builder()
+                                                .status(StatusCode::NOT_FOUND)
+                                                .body(Full::new(Bytes::new()))
+                                                .unwrap(),
+                                        ),
+                                    };
+                                    Ok::<_, hyper::Error>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header("content-type", "application/json")
+                                            .body(Full::new(Bytes::from(body)))
+                                            .unwrap(),
+                                    )
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let http = oidc_http_client()?;
+        let discovery_url = format!("{issuer}/.well-known/openid-configuration");
+        let doc = fetch_discovery(&http, &discovery_url, &issuer).await?;
+        assert_eq!(doc.token_endpoint, format!("{issuer}/token"));
+        // Mismatched issuer must fail closed.
+        assert!(
+            validate_discovery_document(&doc, "https://other-idp.example").is_err()
+        );
+
+        let auth_url = build_authorize_url(
+            &doc.authorization_endpoint,
+            "client-abc",
+            "http://127.0.0.1/auth/oidc/callback",
+            "openid email profile",
+            "st-1",
+            nonce,
+            "pkce-verifier-1",
+            Some("alice@acme.test"),
+        )
+        .map_err(|_| anyhow::anyhow!("authorize url"))?;
+        let pairs: HashMap<_, _> = auth_url.query_pairs().collect();
+        assert_eq!(pairs["code_challenge_method"], "S256");
+        assert_eq!(pairs["code_challenge"], token_hash("pkce-verifier-1"));
+        assert_eq!(pairs["login_hint"], "alice@acme.test");
+
+        let exchanged = exchange_code(
+            &http,
+            &doc.token_endpoint,
+            "client-abc",
+            Some("secret-1"),
+            "http://127.0.0.1/auth/oidc/callback",
+            "code-123",
+            "pkce-verifier-1",
+        )
+        .await?;
+        let verified = verify_id_token(&http, &doc.jwks_uri, &exchanged).await?;
+        assert!(valid_oidc_claims(
+            &verified,
+            &issuer,
+            "client-abc",
+            &token_hash(nonce),
+        ));
+        assert!(!valid_oidc_claims(
+            &verified,
+            &issuer,
+            "wrong-client",
+            &token_hash(nonce),
+        ));
+        assert!(!valid_oidc_claims(
+            &verified,
+            &issuer,
+            "client-abc",
+            &token_hash("wrong-nonce"),
+        ));
+        server.abort();
+        Ok(())
+    }
+}

@@ -689,6 +689,7 @@ pub(crate) fn dispatch_memo(call: &Call) -> Value {
         "tenant_id": call.principal.as_ref().map(|claims| &claims.tenant),
         "auth_method": call.principal.as_ref().map(|claims| &claims.auth_method),
         "api_key_id": call.principal.as_ref().map(|claims| &claims.api_key_id),
+        "api_key_profile": call.principal.as_ref().map(|claims| &claims.api_key_profile),
         "scopes": call.principal.as_ref().map(|claims| &claims.scopes),
         "cron_idempotency_key": call.cron_idempotency_key,
         "event_depth": call.event_depth,
@@ -1218,6 +1219,10 @@ async fn execute_next(
             .as_str()
             .unwrap_or_default()
             .to_owned();
+        let api_key_profile = job.memo["api_key_profile"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
         let scopes = job.memo["scopes"]
             .as_array()
             .map(|items| {
@@ -1232,6 +1237,7 @@ async fn execute_next(
             tenant: job.memo["tenant_id"].as_str().unwrap_or_default().into(),
             auth_method,
             api_key_id,
+            api_key_profile,
             scopes,
             ..Claims::default()
         });

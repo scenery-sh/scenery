@@ -1,15 +1,26 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use hmac::{Hmac, KeyInit, Mac};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Sha256;
+use tokio_postgres::GenericClient;
+use tokio_util::sync::CancellationToken;
 
+use crate::crypto;
 use crate::host::{Fault, Host};
 use crate::plan::AuthDelivery;
 
 type HmacSha256 = Hmac<Sha256>;
 
-const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(5);
+const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_RESEND_URL: &str = "https://api.resend.com/emails";
+const MAX_OUTBOX_ATTEMPTS: i32 = 6;
+const OUTBOX_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const OUTBOX_LEASE_SECS: i32 = 60;
+const MAX_DEV_CAPTURES: usize = 64;
+
 static DELIVERY_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -19,8 +30,23 @@ pub(crate) enum DeliveryOutcome {
     /// Production `copyable_link` mode for organization invites: caller returns
     /// the raw invite token to the authenticated inviter.
     CopyableLink,
-    /// Production `webhook` mode: token was delivered out-of-band.
+    /// Out-of-band provider delivery (`webhook` or `resend`), persisted in the
+    /// durable outbox and delivered immediately or retried with backoff.
     Delivered,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct OwnedDeliveryEvent {
+    pub kind: String,
+    pub email: String,
+    pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_path: Option<String>,
+    pub expires_in_secs: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -34,21 +60,81 @@ pub(crate) struct DeliveryEvent<'a> {
     pub expires_in_secs: u64,
 }
 
+impl DeliveryEvent<'_> {
+    pub(crate) fn to_owned(&self) -> OwnedDeliveryEvent {
+        OwnedDeliveryEvent {
+            kind: self.kind.to_owned(),
+            email: self.email.to_owned(),
+            token: self.token.to_owned(),
+            tenant_id: self.tenant_id.map(str::to_owned),
+            role: self.role.map(str::to_owned),
+            redirect_path: self.redirect_path.map(str::to_owned),
+            expires_in_secs: self.expires_in_secs,
+        }
+    }
+}
+
+/// Captured auth token delivery recorded in development mode for local
+/// inspection and automated testing.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub(crate) struct CapturedDelivery {
+    pub kind: String,
+    pub email: String,
+    pub token: String,
+    pub tenant_id: Option<String>,
+    pub role: Option<String>,
+    pub redirect_path: Option<String>,
+    pub expires_in_secs: u64,
+}
+
+/// Post-commit action returned by `enqueue_in_tx`.
+pub(crate) enum EnqueuedDelivery {
+    DevInline(OwnedDeliveryEvent),
+    CopyableLink,
+    Outbox {
+        id: String,
+        event: OwnedDeliveryEvent,
+    },
+}
+
+enum SendError {
+    NotConfigured(Fault),
+    Transient(String),
+    Permanent(String),
+}
+
 /// Validates whether auth token delivery is configured for `kind` before a
 /// database write runs.
 pub(crate) fn ensure_configured(host: &Host, kind: &str) -> Result<(), Fault> {
     if host.development {
         return Ok(());
     }
-    let delivery = host
-        .bundle
-        .auth
-        .as_ref()
-        .map(|auth| &auth.delivery)
-        .cloned()
-        .unwrap_or_default();
-    match resolve_mode(&delivery) {
-        Some("webhook") => Ok(()),
+    let delivery = host_delivery(host);
+    validate_provider_configured(&delivery, kind)
+}
+
+fn validate_provider_configured(delivery: &AuthDelivery, kind: &str) -> Result<(), Fault> {
+    match resolve_mode(delivery) {
+        Some("webhook") => {
+            if resolve_webhook_url(delivery).is_empty() {
+                return Err(Fault::new(
+                    503,
+                    "delivery_not_configured",
+                    "auth token delivery webhook URL is not configured",
+                ));
+            }
+            Ok(())
+        }
+        Some("resend") => {
+            if delivery.from.trim().is_empty() || resolve_resend_api_key(delivery).is_none() {
+                return Err(Fault::new(
+                    503,
+                    "delivery_not_configured",
+                    "auth token delivery Resend configuration is incomplete",
+                ));
+            }
+            Ok(())
+        }
         Some("copyable_link") if kind == "auth.invite" => Ok(()),
         _ => Err(Fault::new(
             503,
@@ -58,57 +144,58 @@ pub(crate) fn ensure_configured(host: &Host, kind: &str) -> Result<(), Fault> {
     }
 }
 
-/// Delivers an issued invite or email-verification token according to the
-/// host's auth delivery configuration. Outside development, fails closed if no
-/// delivery channel is configured or if webhook delivery fails.
-pub(crate) async fn deliver(host: &Host, event: DeliveryEvent<'_>) -> Result<DeliveryOutcome, Fault> {
+/// Atomically records an auth delivery inside the caller's database transaction.
+/// For out-of-band modes (`webhook`, `resend`), the event payload is encrypted
+/// with AES-256-GCM and persisted in `scenery.scenery_auth_delivery_outbox` so
+/// transient provider outages are retried durably with exponential backoff.
+pub(crate) async fn enqueue_in_tx(
+    host: &Host,
+    tx: &impl GenericClient,
+    event: &DeliveryEvent<'_>,
+) -> Result<EnqueuedDelivery, Fault> {
+    let owned = event.to_owned();
     if host.development {
-        return Ok(DeliveryOutcome::DevInline);
+        return Ok(EnqueuedDelivery::DevInline(owned));
     }
-    let delivery = host
-        .bundle
-        .auth
-        .as_ref()
-        .map(|auth| &auth.delivery)
-        .cloned()
-        .unwrap_or_default();
-    deliver_with_config(&delivery, event).await
-}
-
-fn resolve_mode(delivery: &AuthDelivery) -> Option<&str> {
-    let mode = delivery.mode.trim();
-    if !mode.is_empty() {
-        return Some(mode);
-    }
-    None
-}
-
-async fn deliver_with_config(
-    delivery: &AuthDelivery,
-    event: DeliveryEvent<'_>,
-) -> Result<DeliveryOutcome, Fault> {
-    match resolve_mode(delivery) {
-        Some("copyable_link") if event.kind == "auth.invite" => Ok(DeliveryOutcome::CopyableLink),
-        Some("webhook") => {
-            let url = std::env::var("SCENERY_AUTH_DELIVERY_WEBHOOK_URL")
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| delivery.webhook_url.trim().to_owned());
-            if url.is_empty() {
-                return Err(Fault::new(
-                    503,
-                    "delivery_not_configured",
-                    "auth token delivery webhook URL is not configured",
-                ));
-            }
-            let secret = if !delivery.webhook_secret_env.trim().is_empty() {
-                std::env::var(delivery.webhook_secret_env.trim()).ok()
-            } else {
-                std::env::var("SCENERY_AUTH_DELIVERY_WEBHOOK_SECRET").ok()
-            };
-            post_webhook(&url, secret.as_deref(), &event).await?;
-            Ok(DeliveryOutcome::Delivered)
+    let delivery = host_delivery(host);
+    validate_provider_configured(&delivery, event.kind)?;
+    match resolve_mode(&delivery) {
+        Some("copyable_link") if event.kind == "auth.invite" => {
+            Ok(EnqueuedDelivery::CopyableLink)
+        }
+        Some("webhook" | "resend") => {
+            let id: String = tx
+                .query_one("SELECT gen_random_uuid()::text", &[])
+                .await
+                .map_err(Fault::internal)?
+                .get(0);
+            let plaintext = serde_json::to_vec(&owned).map_err(Fault::internal)?;
+            let ciphertext = crypto::seal_auth_secret(
+                &host.configuration,
+                host.development,
+                "",
+                "auth_delivery_outbox",
+                &id,
+                &plaintext,
+            )?;
+            // Insert with an initial 60s lease so the background worker does
+            // not race with our immediate post-commit delivery attempt.
+            tx.execute(
+                "INSERT INTO scenery.scenery_auth_delivery_outbox
+                    (id, event_kind, recipient_email, payload_ciphertext, status, attempts, max_attempts, next_attempt_at)
+                 VALUES ($1::text::uuid, $2, $3, $4, 'pending', 0, $5, now() + make_interval(secs => $6::int))",
+                &[
+                    &id,
+                    &owned.kind,
+                    &owned.email,
+                    &ciphertext,
+                    &MAX_OUTBOX_ATTEMPTS,
+                    &OUTBOX_LEASE_SECS,
+                ],
+            )
+            .await
+            .map_err(Fault::internal)?;
+            Ok(EnqueuedDelivery::Outbox { id, event: owned })
         }
         _ => Err(Fault::new(
             503,
@@ -118,22 +205,461 @@ async fn deliver_with_config(
     }
 }
 
-fn build_payload(event: &DeliveryEvent<'_>) -> Value {
+/// Completes delivery after the caller's DB transaction has committed (and its
+/// DB connection has been released). Performs one immediate delivery attempt
+/// for outbox items; on transient errors, schedules exponential backoff retry
+/// in PostgreSQL and wakes the background worker.
+pub(crate) async fn finish_delivery(host: &Host, enqueued: EnqueuedDelivery) -> DeliveryOutcome {
+    match enqueued {
+        EnqueuedDelivery::DevInline(event) => {
+            record_dev_capture(host, event);
+            DeliveryOutcome::DevInline
+        }
+        EnqueuedDelivery::CopyableLink => DeliveryOutcome::CopyableLink,
+        EnqueuedDelivery::Outbox { id, event } => {
+            let delivery = host_delivery(host);
+            let result = send_once(&delivery, &id, &event).await;
+            update_outbox_after_attempt(host, &id, 1, MAX_OUTBOX_ATTEMPTS, result).await;
+            DeliveryOutcome::Delivered
+        }
+    }
+}
+
+fn record_dev_capture(host: &Host, event: OwnedDeliveryEvent) {
+    let Ok(mut guard) = host.dev_auth_deliveries.lock() else {
+        return;
+    };
+    if guard.len() >= MAX_DEV_CAPTURES {
+        guard.remove(0);
+    }
+    guard.push(CapturedDelivery {
+        kind: event.kind,
+        email: event.email,
+        token: event.token,
+        tenant_id: event.tenant_id,
+        role: event.role,
+        redirect_path: event.redirect_path,
+        expires_in_secs: event.expires_in_secs,
+    });
+}
+
+/// Background worker that drains due `scenery.scenery_auth_delivery_outbox`
+/// items with exponential backoff across restarts and replicas.
+pub(crate) async fn run(host: Arc<Host>, stop: CancellationToken) {
+    let Some(auth) = host.bundle.auth.as_ref().filter(|auth| auth.enabled) else {
+        return;
+    };
+    if host.development || !matches!(resolve_mode(&auth.delivery), Some("webhook" | "resend")) {
+        return;
+    }
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => return,
+            () = host.auth_delivery_notify.notified() => {}
+            () = tokio::time::sleep(OUTBOX_POLL_INTERVAL) => {}
+        }
+        if stop.is_cancelled() {
+            return;
+        }
+        let _ = process_due_outbox_batch(&host).await;
+    }
+}
+
+/// Claims and processes one batch of due outbox items. Exposed `pub(crate)` so
+/// tests can drive retry cycles deterministically without sleeping.
+pub(crate) async fn process_due_outbox_batch(host: &Host) -> usize {
+    if host.ensure_auth_schema().await.is_err() {
+        return 0;
+    }
+    let delivery = host_delivery(host);
+    if !matches!(resolve_mode(&delivery), Some("webhook" | "resend")) {
+        return 0;
+    }
+    let claimed = {
+        let Ok(mut db) = host.sessions.acquire().await else {
+            return 0;
+        };
+        let Ok(tx) = db.transaction().await else {
+            return 0;
+        };
+        let rows = match tx
+            .query(
+                "WITH due AS (
+                    SELECT id
+                    FROM scenery.scenery_auth_delivery_outbox
+                    WHERE status = 'pending' AND next_attempt_at <= now()
+                    ORDER BY next_attempt_at ASC
+                    LIMIT 16
+                    FOR UPDATE SKIP LOCKED
+                 )
+                 UPDATE scenery.scenery_auth_delivery_outbox AS o
+                 SET next_attempt_at = now() + make_interval(secs => $1::int),
+                     updated_at = now()
+                 FROM due
+                 WHERE o.id = due.id
+                 RETURNING o.id::text, o.payload_ciphertext, o.attempts, o.max_attempts",
+                &[&OUTBOX_LEASE_SECS],
+            )
+            .await
+        {
+            Ok(rows) => rows,
+            Err(_) => return 0,
+        };
+        // Opportunistically prune old terminal records (> 7 days).
+        let _ = tx
+            .execute(
+                "DELETE FROM scenery.scenery_auth_delivery_outbox
+                 WHERE status IN ('delivered', 'failed')
+                   AND updated_at < now() - interval '7 days'",
+                &[],
+            )
+            .await;
+        if tx.commit().await.is_err() {
+            return 0;
+        }
+        rows
+    };
+
+    let count = claimed.len();
+    for row in claimed {
+        let id: String = row.get(0);
+        let ciphertext: Vec<u8> = row.get(1);
+        let attempts: i32 = row.get(2);
+        let max_attempts: i32 = row.get(3);
+        let next_attempt_num = attempts.saturating_add(1);
+        let event = match decrypt_outbox_payload(host, &id, &ciphertext) {
+            Ok(event) => event,
+            Err(err) => {
+                update_outbox_after_attempt(
+                    host,
+                    &id,
+                    next_attempt_num,
+                    max_attempts,
+                    Err(SendError::Permanent(err)),
+                )
+                .await;
+                continue;
+            }
+        };
+        let result = send_once(&delivery, &id, &event).await;
+        update_outbox_after_attempt(host, &id, next_attempt_num, max_attempts, result).await;
+    }
+    count
+}
+
+fn decrypt_outbox_payload(
+    host: &Host,
+    id: &str,
+    ciphertext: &[u8],
+) -> Result<OwnedDeliveryEvent, String> {
+    let plaintext = crypto::open_auth_secret(
+        &host.configuration,
+        host.development,
+        "",
+        "auth_delivery_outbox",
+        id,
+        ciphertext,
+    )
+    .map_err(|_| "failed to decrypt outbox payload".to_owned())?;
+    serde_json::from_slice(&plaintext).map_err(|_| "corrupt outbox payload".to_owned())
+}
+
+async fn update_outbox_after_attempt(
+    host: &Host,
+    id: &str,
+    attempts: i32,
+    max_attempts: i32,
+    result: Result<(), SendError>,
+) {
+    let Ok(db) = host.sessions.acquire().await else {
+        return;
+    };
+    match result {
+        Ok(()) => {
+            let _ = db
+                .execute(
+                    "UPDATE scenery.scenery_auth_delivery_outbox
+                     SET status = 'delivered',
+                         attempts = $2,
+                         delivered_at = now(),
+                         last_error = '',
+                         updated_at = now()
+                     WHERE id = $1::text::uuid",
+                    &[&id, &attempts],
+                )
+                .await;
+        }
+        Err(SendError::Permanent(err)) => {
+            let err = truncate_error(&err);
+            let _ = db
+                .execute(
+                    "UPDATE scenery.scenery_auth_delivery_outbox
+                     SET status = 'failed',
+                         attempts = $2,
+                         last_error = $3,
+                         updated_at = now()
+                     WHERE id = $1::text::uuid",
+                    &[&id, &attempts, &err],
+                )
+                .await;
+        }
+        Err(SendError::Transient(err)) => {
+            let err = truncate_error(&err);
+            if attempts >= max_attempts {
+                let _ = db
+                    .execute(
+                        "UPDATE scenery.scenery_auth_delivery_outbox
+                         SET status = 'failed',
+                             attempts = $2,
+                             last_error = $3,
+                             updated_at = now()
+                         WHERE id = $1::text::uuid",
+                        &[&id, &attempts, &err],
+                    )
+                    .await;
+            } else {
+                let backoff_secs = retry_backoff_seconds(attempts);
+                let _ = db
+                    .execute(
+                        "UPDATE scenery.scenery_auth_delivery_outbox
+                         SET status = 'pending',
+                             attempts = $2,
+                             next_attempt_at = now() + make_interval(secs => $3::int),
+                             last_error = $4,
+                             updated_at = now()
+                         WHERE id = $1::text::uuid",
+                        &[&id, &attempts, &backoff_secs, &err],
+                    )
+                    .await;
+                host.auth_delivery_notify.notify_one();
+            }
+        }
+        Err(SendError::NotConfigured(fault)) => {
+            let err = truncate_error(fault.code);
+            let _ = db
+                .execute(
+                    "UPDATE scenery.scenery_auth_delivery_outbox
+                     SET status = 'failed',
+                         attempts = $2,
+                         last_error = $3,
+                         updated_at = now()
+                     WHERE id = $1::text::uuid",
+                    &[&id, &attempts, &err],
+                )
+                .await;
+        }
+    }
+}
+
+pub(crate) fn retry_backoff_seconds(attempts: i32) -> i32 {
+    match attempts {
+        ..=1 => 5,
+        2 => 15,
+        3 => 60,
+        4 => 300,
+        _ => 900,
+    }
+}
+
+fn truncate_error(raw: &str) -> String {
+    raw.chars().take(240).collect()
+}
+
+fn host_delivery(host: &Host) -> AuthDelivery {
+    host.bundle
+        .auth
+        .as_ref()
+        .map(|auth| auth.delivery.clone())
+        .unwrap_or_default()
+}
+
+fn resolve_mode(delivery: &AuthDelivery) -> Option<&str> {
+    let mode = delivery.mode.trim();
+    if !mode.is_empty() {
+        Some(mode)
+    } else {
+        None
+    }
+}
+
+fn resolve_webhook_url(delivery: &AuthDelivery) -> String {
+    std::env::var("SCENERY_AUTH_DELIVERY_WEBHOOK_URL")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| delivery.webhook_url.trim().to_owned())
+}
+
+fn resolve_webhook_secret(delivery: &AuthDelivery) -> Option<String> {
+    if !delivery.webhook_secret_env.trim().is_empty() {
+        std::env::var(delivery.webhook_secret_env.trim()).ok()
+    } else {
+        std::env::var("SCENERY_AUTH_DELIVERY_WEBHOOK_SECRET").ok()
+    }
+}
+
+fn resolve_resend_url(delivery: &AuthDelivery) -> String {
+    std::env::var("SCENERY_AUTH_DELIVERY_RESEND_URL")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            let configured = delivery.resend_api_url.trim();
+            (!configured.is_empty()).then(|| configured.to_owned())
+        })
+        .unwrap_or_else(|| DEFAULT_RESEND_URL.to_owned())
+}
+
+fn resolve_resend_api_key(delivery: &AuthDelivery) -> Option<String> {
+    let env_name = if !delivery.resend_api_key_env.trim().is_empty() {
+        delivery.resend_api_key_env.trim()
+    } else {
+        "RESEND_API_KEY"
+    };
+    std::env::var(env_name)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+async fn send_once(
+    delivery: &AuthDelivery,
+    delivery_id: &str,
+    event: &OwnedDeliveryEvent,
+) -> Result<(), SendError> {
+    match resolve_mode(delivery) {
+        Some("webhook") => {
+            let url = resolve_webhook_url(delivery);
+            if url.is_empty() {
+                return Err(SendError::NotConfigured(Fault::new(
+                    503,
+                    "delivery_not_configured",
+                    "auth token delivery webhook URL is not configured",
+                )));
+            }
+            let secret = resolve_webhook_secret(delivery);
+            post_webhook_once(&url, secret.as_deref(), delivery_id, event).await
+        }
+        Some("resend") => {
+            let from = delivery.from.trim();
+            let Some(api_key) = resolve_resend_api_key(delivery) else {
+                return Err(SendError::NotConfigured(Fault::new(
+                    503,
+                    "delivery_not_configured",
+                    "Resend API key is not configured",
+                )));
+            };
+            if from.is_empty() {
+                return Err(SendError::NotConfigured(Fault::new(
+                    503,
+                    "delivery_not_configured",
+                    "Resend sender address is not configured",
+                )));
+            }
+            let url = resolve_resend_url(delivery);
+            let app_url = std::env::var("SCENERY_PUBLIC_APP_URL")
+                .ok()
+                .map(|v| v.trim().trim_end_matches('/').to_owned())
+                .unwrap_or_default();
+            post_resend_once(&url, &api_key, from, &app_url, delivery_id, event).await
+        }
+        _ => Err(SendError::NotConfigured(Fault::new(
+            503,
+            "delivery_not_configured",
+            "auth token delivery is not configured",
+        ))),
+    }
+}
+
+fn build_webhook_payload(event: &OwnedDeliveryEvent) -> Value {
     let mut obj = serde_json::Map::new();
     obj.insert("event".into(), json!(event.kind));
     obj.insert("email".into(), json!(event.email));
     obj.insert("token".into(), json!(event.token));
     obj.insert("expires_in_seconds".into(), json!(event.expires_in_secs));
-    if let Some(tenant) = event.tenant_id.filter(|v| !v.is_empty()) {
+    if let Some(tenant) = event.tenant_id.as_deref().filter(|v| !v.is_empty()) {
         obj.insert("tenant_id".into(), json!(tenant));
     }
-    if let Some(role) = event.role.filter(|v| !v.is_empty()) {
+    if let Some(role) = event.role.as_deref().filter(|v| !v.is_empty()) {
         obj.insert("role".into(), json!(role));
     }
-    if let Some(redirect) = event.redirect_path.filter(|v| !v.is_empty()) {
+    if let Some(redirect) = event.redirect_path.as_deref().filter(|v| !v.is_empty()) {
         obj.insert("redirect_path".into(), json!(redirect));
     }
     Value::Object(obj)
+}
+
+fn build_resend_payload(from: &str, app_url: &str, event: &OwnedDeliveryEvent) -> Value {
+    let (subject, action_label, default_path) = match event.kind.as_str() {
+        "auth.email_verification" => (
+            "Verify your email address",
+            "Verify email",
+            "/verify-email",
+        ),
+        "auth.password_reset" => (
+            "Reset your password",
+            "Reset password",
+            "/reset-password",
+        ),
+        "auth.invite" => (
+            "You have been invited to join a workspace",
+            "Accept invitation",
+            "/accept-invite",
+        ),
+        _ => ("Authentication notice", "Continue", "/"),
+    };
+    let encoded_token: String =
+        url::form_urlencoded::byte_serialize(event.token.as_bytes()).collect();
+    let link = if !app_url.is_empty() {
+        format!("{app_url}{default_path}?token={encoded_token}")
+    } else {
+        String::new()
+    };
+    let text = if link.is_empty() {
+        format!(
+            "{subject}\n\nUse the following single-use token to continue:\n{}\n\nThis token expires in {} minutes.",
+            event.token,
+            (event.expires_in_secs / 60).max(1)
+        )
+    } else {
+        format!(
+            "{subject}\n\n{action_label}: {link}\n\nThis link expires in {} minutes.",
+            (event.expires_in_secs / 60).max(1)
+        )
+    };
+    let html = if link.is_empty() {
+        format!(
+            "<p>{subject}</p><p>Use the following single-use token to continue:</p><p><code>{}</code></p>",
+            html_escape(&event.token)
+        )
+    } else {
+        let escaped = html_escape(&link);
+        format!(
+            "<p>{subject}</p><p><a href=\"{escaped}\">{action_label}</a></p>"
+        )
+    };
+    json!({
+        "from": from,
+        "to": [event.email],
+        "subject": subject,
+        "text": text,
+        "html": html,
+    })
+}
+
+fn html_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 pub(crate) fn sign_payload(secret: &str, body: &[u8]) -> Result<String, Fault> {
@@ -143,72 +669,83 @@ pub(crate) fn sign_payload(secret: &str, body: &[u8]) -> Result<String, Fault> {
     Ok(format!("sha256={}", crate::process::hex(&bytes)))
 }
 
-fn webhook_client() -> &'static reqwest::Client {
+fn http_client() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
-            .timeout(WEBHOOK_TIMEOUT)
+            .timeout(HTTP_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .expect("auth delivery webhook HTTP client")
+            .expect("auth delivery HTTP client")
     })
 }
 
-async fn post_webhook(
+async fn post_webhook_once(
     url: &str,
     secret: Option<&str>,
-    event: &DeliveryEvent<'_>,
-) -> Result<(), Fault> {
-    let _permit = tokio::time::timeout(WEBHOOK_TIMEOUT, DELIVERY_SLOTS.acquire())
+    delivery_id: &str,
+    event: &OwnedDeliveryEvent,
+) -> Result<(), SendError> {
+    let _permit = tokio::time::timeout(HTTP_TIMEOUT, DELIVERY_SLOTS.acquire())
         .await
-        .map_err(|_| Fault::new(503, "delivery_busy", "auth token delivery is busy"))?
-        .map_err(Fault::internal)?;
-    let body = serde_json::to_vec(&build_payload(event)).map_err(Fault::internal)?;
+        .map_err(|_| SendError::Transient("delivery semaphore timeout".into()))?
+        .map_err(|_| SendError::Transient("delivery semaphore closed".into()))?;
+    let body = serde_json::to_vec(&build_webhook_payload(event))
+        .map_err(|e| SendError::Permanent(e.to_string()))?;
     let signature = secret
         .filter(|s| !s.is_empty())
         .map(|s| sign_payload(s, &body))
-        .transpose()?;
-    let client = webhook_client();
-    let mut last_err = None;
-    for attempt in 0..2 {
-        let mut req = client
-            .post(url)
-            .header("content-type", "application/json")
-            .body(body.clone());
-        if let Some(ref sig) = signature {
-            req = req.header("x-scenery-signature-256", sig.as_str());
-        }
-        match req.send().await {
-            Ok(response) if response.status().is_success() => return Ok(()),
-            Ok(response) if response.status().is_server_error() && attempt == 0 => {
-                last_err = Some(Fault::new(
-                    502,
-                    "delivery_failed",
-                    "auth token delivery webhook rejected the request",
-                ));
-            }
-            Ok(_) => {
-                return Err(Fault::new(
-                    502,
-                    "delivery_failed",
-                    "auth token delivery webhook rejected the request",
-                ));
-            }
-            Err(_) => {
-                last_err = Some(Fault::new(
-                    502,
-                    "delivery_failed",
-                    "auth token delivery webhook failed",
-                ));
-            }
-        }
-        if attempt == 0 {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
+        .transpose()
+        .map_err(|_| SendError::Permanent("failed to sign webhook payload".into()))?;
+    let mut req = http_client()
+        .post(url)
+        .header("content-type", "application/json")
+        .header("x-scenery-delivery-id", delivery_id)
+        .body(body);
+    if let Some(ref sig) = signature {
+        req = req.header("x-scenery-signature-256", sig.as_str());
     }
-    Err(last_err.unwrap_or_else(|| {
-        Fault::new(502, "delivery_failed", "auth token delivery webhook failed")
-    }))
+    classify_http_result(req.send().await)
+}
+
+async fn post_resend_once(
+    url: &str,
+    api_key: &str,
+    from: &str,
+    app_url: &str,
+    delivery_id: &str,
+    event: &OwnedDeliveryEvent,
+) -> Result<(), SendError> {
+    let _permit = tokio::time::timeout(HTTP_TIMEOUT, DELIVERY_SLOTS.acquire())
+        .await
+        .map_err(|_| SendError::Transient("delivery semaphore timeout".into()))?
+        .map_err(|_| SendError::Transient("delivery semaphore closed".into()))?;
+    let body = serde_json::to_vec(&build_resend_payload(from, app_url, event))
+        .map_err(|e| SendError::Permanent(e.to_string()))?;
+    let req = http_client()
+        .post(url)
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {api_key}"))
+        .header("idempotency-key", delivery_id)
+        .body(body);
+    classify_http_result(req.send().await)
+}
+
+fn classify_http_result(
+    result: Result<reqwest::Response, reqwest::Error>,
+) -> Result<(), SendError> {
+    match result {
+        Ok(response) if response.status().is_success() => Ok(()),
+        Ok(response) => {
+            let status = response.status().as_u16();
+            if status == 408 || status == 429 || status >= 500 {
+                Err(SendError::Transient(format!("upstream returned HTTP {status}")))
+            } else {
+                Err(SendError::Permanent(format!("upstream rejected with HTTP {status}")))
+            }
+        }
+        Err(err) => Err(SendError::Transient(format!("network error: {err}"))),
+    }
 }
 
 #[cfg(test)]
@@ -222,78 +759,50 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tokio::net::TcpListener;
 
-    #[tokio::test]
-    async fn unconfigured_delivery_fails_closed() {
+    #[test]
+    fn unconfigured_delivery_fails_closed() {
         let cfg = AuthDelivery::default();
-        let err = deliver_with_config(
-            &cfg,
-            DeliveryEvent {
-                kind: "auth.invite",
-                email: "user@example.com",
-                token: "tok-123",
-                tenant_id: Some("tenant-1"),
-                role: Some("member"),
-                redirect_path: None,
-                expires_in_secs: 3600,
-            },
-        )
-        .await
-        .expect_err("unconfigured delivery must fail");
+        let err = validate_provider_configured(&cfg, "auth.invite")
+            .expect_err("unconfigured delivery must fail");
         assert_eq!(err.status, 503);
         assert_eq!(err.code, "delivery_not_configured");
     }
 
-    #[tokio::test]
-    async fn copyable_link_allows_invite_and_rejects_signup_verification() {
+    #[test]
+    fn copyable_link_allows_invite_and_rejects_verification_and_password_reset() {
         let cfg = AuthDelivery {
             mode: "copyable_link".into(),
-            webhook_url: String::new(),
-            webhook_secret_env: String::new(),
+            ..AuthDelivery::default()
         };
-        let invite = deliver_with_config(
-            &cfg,
-            DeliveryEvent {
-                kind: "auth.invite",
-                email: "user@example.com",
-                token: "tok-invite",
-                tenant_id: Some("tenant-1"),
-                role: Some("member"),
-                redirect_path: None,
-                expires_in_secs: 3600,
-            },
-        )
-        .await
-        .ok()
-        .expect("invite copyable_link");
-        assert_eq!(invite, DeliveryOutcome::CopyableLink);
+        assert!(validate_provider_configured(&cfg, "auth.invite").is_ok());
+        for kind in ["auth.email_verification", "auth.password_reset"] {
+            let err = validate_provider_configured(&cfg, kind)
+                .expect_err("copyable_link must not allow non-invite auth tokens");
+            assert_eq!(err.status, 503);
+        }
+    }
 
-        let verify_err = deliver_with_config(
-            &cfg,
-            DeliveryEvent {
-                kind: "auth.email_verification",
-                email: "user@example.com",
-                token: "tok-verify",
-                tenant_id: None,
-                role: None,
-                redirect_path: Some("/"),
-                expires_in_secs: 3600,
-            },
-        )
-        .await
-        .expect_err("signup verification must not expose copyable_link");
-        assert_eq!(verify_err.status, 503);
+    #[test]
+    fn backoff_schedule_increases_monotonically_and_caps() {
+        assert_eq!(retry_backoff_seconds(1), 5);
+        assert_eq!(retry_backoff_seconds(2), 15);
+        assert_eq!(retry_backoff_seconds(3), 60);
+        assert_eq!(retry_backoff_seconds(4), 300);
+        assert_eq!(retry_backoff_seconds(5), 900);
+        assert_eq!(retry_backoff_seconds(10), 900);
     }
 
     #[tokio::test]
-    async fn webhook_delivers_signed_payload_and_fails_on_non_2xx() {
+    async fn webhook_and_resend_deliver_signed_and_authenticated_payloads() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let captured = Arc::new(Mutex::new(Vec::<(Option<String>, Vec<u8>)>::new()));
+        let captured = Arc::new(Mutex::new(Vec::<(String, Option<String>, Option<String>, Vec<u8>)>::new()));
         let captured_srv = captured.clone();
         let statuses = Arc::new(Mutex::new(std::collections::VecDeque::from([
             StatusCode::OK,
             StatusCode::INTERNAL_SERVER_ERROR,
-            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_REQUEST,
+            StatusCode::OK,
         ])));
         let statuses_srv = statuses.clone();
         let server = tokio::spawn(async move {
@@ -309,13 +818,26 @@ mod tests {
                                 let captured_req = captured_conn.clone();
                                 let statuses_req = statuses_conn.clone();
                                 async move {
-                                    let sig = req
+                                    let path = req.uri().path().to_owned();
+                                    let sig_or_auth = req
                                         .headers()
                                         .get("x-scenery-signature-256")
+                                        .or_else(|| req.headers().get("authorization"))
+                                        .and_then(|v| v.to_str().ok())
+                                        .map(str::to_owned);
+                                    let delivery_id = req
+                                        .headers()
+                                        .get("x-scenery-delivery-id")
+                                        .or_else(|| req.headers().get("idempotency-key"))
                                         .and_then(|v| v.to_str().ok())
                                         .map(str::to_owned);
                                     let body = req.into_body().collect().await.unwrap().to_bytes();
-                                    captured_req.lock().unwrap().push((sig, body.to_vec()));
+                                    captured_req.lock().unwrap().push((
+                                        path,
+                                        sig_or_auth,
+                                        delivery_id,
+                                        body.to_vec(),
+                                    ));
                                     let status = statuses_req
                                         .lock()
                                         .unwrap()
@@ -335,37 +857,68 @@ mod tests {
             }
         });
 
-        let event = DeliveryEvent {
-            kind: "auth.invite",
-            email: "new@example.com",
-            token: "secret-tok",
-            tenant_id: Some("tenant-1"),
-            role: Some("owner"),
-            redirect_path: None,
-            expires_in_secs: 86400,
+        let event = OwnedDeliveryEvent {
+            kind: "auth.password_reset".into(),
+            email: "user@example.com".into(),
+            token: "reset-tok-xyz".into(),
+            tenant_id: None,
+            role: None,
+            redirect_path: Some("/reset".into()),
+            expires_in_secs: 3600,
         };
-        let url = format!("http://{addr}/hook");
+        let hook_url = format!("http://{addr}/hook");
         assert!(
-            post_webhook(&url, Some("whsec-test"), &event)
+            post_webhook_once(&hook_url, Some("whsec-test"), "deliv-1", &event)
                 .await
-                .is_ok(),
-            "200 webhook succeeds"
+                .is_ok()
         );
-        let err = post_webhook(&url, Some("whsec-test"), &event)
+        assert!(matches!(
+            post_webhook_once(&hook_url, Some("whsec-test"), "deliv-1", &event).await,
+            Err(SendError::Transient(_))
+        ));
+        assert!(matches!(
+            post_webhook_once(&hook_url, Some("whsec-test"), "deliv-1", &event).await,
+            Err(SendError::Permanent(_))
+        ));
+
+        let resend_url = format!("http://{addr}/emails");
+        assert!(
+            post_resend_once(
+                &resend_url,
+                "re_test_key",
+                "Auth <no-reply@example.com>",
+                "https://app.example.com",
+                "deliv-2",
+                &event,
+            )
             .await
-            .expect_err("500 webhook fails after retry");
-        assert_eq!(err.status, 502);
-        assert_eq!(err.code, "delivery_failed");
+            .is_ok()
+        );
         server.abort();
 
         let records = captured.lock().unwrap();
-        assert_eq!(records.len(), 3);
-        let (sig, body) = &records[0];
+        assert_eq!(records.len(), 4);
+        let (_, sig, id, body) = &records[0];
         let expected_sig = sign_payload("whsec-test", body).ok().unwrap();
         assert_eq!(sig.as_deref(), Some(expected_sig.as_str()));
+        assert_eq!(id.as_deref(), Some("deliv-1"));
         let parsed: Value = serde_json::from_slice(body).unwrap();
-        assert_eq!(parsed["event"], "auth.invite");
-        assert_eq!(parsed["token"], "secret-tok");
-        assert_eq!(parsed["email"], "new@example.com");
+        assert_eq!(parsed["event"], "auth.password_reset");
+        assert_eq!(parsed["token"], "reset-tok-xyz");
+
+        let (path, auth, idemp, resend_body) = &records[3];
+        assert_eq!(path, "/emails");
+        assert_eq!(auth.as_deref(), Some("Bearer re_test_key"));
+        assert_eq!(idemp.as_deref(), Some("deliv-2"));
+        let resend_json: Value = serde_json::from_slice(resend_body).unwrap();
+        assert_eq!(resend_json["from"], "Auth <no-reply@example.com>");
+        assert_eq!(resend_json["to"], json!(["user@example.com"]));
+        assert_eq!(resend_json["subject"], "Reset your password");
+        assert!(
+            resend_json["html"]
+                .as_str()
+                .unwrap()
+                .contains("https://app.example.com/reset-password?token=reset-tok-xyz")
+        );
     }
 }

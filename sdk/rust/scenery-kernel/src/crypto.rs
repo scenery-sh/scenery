@@ -206,6 +206,102 @@ fn resolve_keyring(config: &Value, development: bool) -> Result<KeyRing, Fault> 
     Ok(KeyRing { primary, previous })
 }
 
+/// Seals a host-internal auth secret (such as a per-tenant OIDC client secret
+/// or a durable auth delivery outbox payload) with AES-256-GCM bound to
+/// `(tenant_id, purpose, aad)`. Uses `crypto.seal_key`, `auth.token_cipher_key`,
+/// or a domain-separated key derived from `auth.jwt_secret` (and in dev mode,
+/// the deterministic dev seed).
+pub(crate) fn seal_auth_secret(
+    config: &Value,
+    development: bool,
+    tenant_id: &str,
+    purpose: &str,
+    aad: &str,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, Fault> {
+    let entries = resolve_auth_key_entries(config, development)?;
+    let full_aad = build_aad("framework/auth", tenant_id, purpose, aad);
+    seal_bytes(&entries[0], &full_aad, plaintext)
+}
+
+/// Opens a host-internal auth secret previously sealed with `seal_auth_secret`,
+/// trying primary and rotation fallback keys.
+pub(crate) fn open_auth_secret(
+    config: &Value,
+    development: bool,
+    tenant_id: &str,
+    purpose: &str,
+    aad: &str,
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, Fault> {
+    let entries = resolve_auth_key_entries(config, development)?;
+    let full_aad = build_aad("framework/auth", tenant_id, purpose, aad);
+    let auth_failed = || Fault::new(400, "invalid_argument", "ciphertext authentication failed");
+    if ciphertext.len() < MIN_ENVELOPE_LEN || ciphertext[0] != ENVELOPE_VERSION {
+        return Err(auth_failed());
+    }
+    let key_id = &ciphertext[1..1 + KEY_ID_LEN];
+    let nonce_bytes = &ciphertext[1 + KEY_ID_LEN..1 + KEY_ID_LEN + NONCE_LEN];
+    let body = &ciphertext[1 + KEY_ID_LEN + NONCE_LEN..];
+    for candidate in &entries {
+        if candidate.id != key_id {
+            continue;
+        }
+        let nonce = Nonce::try_assume_unique_for_key(nonce_bytes).map_err(|_| auth_failed())?;
+        let mut buf = body.to_vec();
+        if let Ok(plain) = candidate.key.open_in_place(nonce, Aad::from(&full_aad), &mut buf) {
+            return Ok(plain.to_vec());
+        }
+    }
+    Err(auth_failed())
+}
+
+fn resolve_auth_key_entries(config: &Value, development: bool) -> Result<Vec<KeyEntry>, Fault> {
+    let mut raw_keys: Vec<[u8; 32]> = Vec::new();
+    for secret_key in ["crypto.seal_key", "auth.token_cipher_key", "crypto.seal_key_previous"] {
+        if let Some(bytes) = decode_configured_key(config, secret_key)?
+            && !raw_keys.contains(&bytes)
+        {
+            raw_keys.push(bytes);
+        }
+    }
+    if let Some(jwt_derived) = derive_jwt_auth_box_key(config)
+        && !raw_keys.contains(&jwt_derived)
+    {
+        raw_keys.push(jwt_derived);
+    }
+    if raw_keys.is_empty() {
+        if !development {
+            return Err(Fault::new(
+                503,
+                "unavailable",
+                "auth encryption key is not configured",
+            ));
+        }
+        raw_keys.push(derive_dev_key(config));
+    }
+    raw_keys.iter().map(build_key_entry).collect()
+}
+
+fn derive_jwt_auth_box_key(config: &Value) -> Option<[u8; 32]> {
+    let encoded = config["secrets"]["auth.jwt_secret"].as_str()?;
+    let raw = STANDARD.decode(encoded).ok()?;
+    let trimmed = match std::str::from_utf8(&raw) {
+        Ok(text) => text.trim().as_bytes(),
+        Err(_) => raw.trim_ascii(),
+    };
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"scenery:auth-secret-box:v1:");
+    hasher.update(trimmed);
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    Some(out)
+}
+
 fn decode_configured_key(config: &Value, key: &str) -> Result<Option<[u8; 32]>, Fault> {
     let Some(encoded) = config["secrets"][key].as_str() else {
         return Ok(None);

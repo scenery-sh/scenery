@@ -8,6 +8,7 @@ mod auth;
 mod auth_api_keys;
 mod auth_delivery;
 mod auth_google;
+mod auth_oidc;
 mod auth_organizations;
 mod auth_sessions;
 mod authz_cache;
@@ -396,6 +397,7 @@ async fn run(mut input: Input) -> Result<()> {
         eprintln!("application ready on {address}");
         let engine = tokio::spawn(Engine::run(host.clone(), stop.clone()));
         let scheduler = tokio::spawn(schedule::run(host.clone(), stop.clone()));
+        let auth_deliverer = tokio::spawn(auth_delivery::run(host.clone(), stop.clone()));
         let result = tokio::select! {
             result = serve_public(listener, host.clone(), stop.clone()) => result,
             result = &mut supervisor => result?.and_then(|()| {
@@ -421,6 +423,14 @@ async fn run(mut input: Input) -> Result<()> {
         {
             scheduler.abort();
             let _ = scheduler.await;
+        }
+        let mut auth_deliverer = auth_deliverer;
+        if tokio::time::timeout(DRAIN_TIMEOUT, &mut auth_deliverer)
+            .await
+            .is_err()
+        {
+            auth_deliverer.abort();
+            let _ = auth_deliverer.await;
         }
         result
     }.await;

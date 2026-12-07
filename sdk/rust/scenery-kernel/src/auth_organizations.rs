@@ -76,7 +76,7 @@ pub(crate) async fn serve_invite(
     let role = text(input, "role");
     let role = checked_role(if role.is_empty() { "member" } else { role })?;
     crate::auth_delivery::ensure_configured(browser.host, "auth.invite")?;
-    let token = {
+    let (enqueued, token) = {
         let mut db = browser.connect().await?;
         let tx = db.transaction().await.map_err(Fault::internal)?;
         require_owner(&tx, &claims.user, tenant).await?;
@@ -92,6 +92,20 @@ pub(crate) async fn serve_invite(
             7 * 86400,
         )
         .await?;
+        let enqueued = crate::auth_delivery::enqueue_in_tx(
+            browser.host,
+            &tx,
+            &crate::auth_delivery::DeliveryEvent {
+                kind: "auth.invite",
+                email: address,
+                token: &token,
+                tenant_id: Some(tenant),
+                role: Some(role),
+                redirect_path: None,
+                expires_in_secs: 7 * 86400,
+            },
+        )
+        .await?;
         audit(
             &tx,
             browser,
@@ -101,36 +115,9 @@ pub(crate) async fn serve_invite(
         )
         .await?;
         tx.commit().await.map_err(Fault::internal)?;
-        token
+        (enqueued, token)
     };
-    let outcome = match crate::auth_delivery::deliver(
-        browser.host,
-        crate::auth_delivery::DeliveryEvent {
-            kind: "auth.invite",
-            email: address,
-            token: &token,
-            tenant_id: Some(tenant),
-            role: Some(role),
-            redirect_path: None,
-            expires_in_secs: 7 * 86400,
-        },
-    )
-    .await
-    {
-        Ok(outcome) => outcome,
-        Err(fault) => {
-            if let Ok(db) = browser.connect().await {
-                let _ = db
-                    .execute(
-                        "DELETE FROM scenery.scenery_auth_one_time_tokens
-                         WHERE purpose = 'invite_acceptance' AND token_hash = $1 AND consumed_at IS NULL",
-                        &[&token_hash(&token)],
-                    )
-                    .await;
-            }
-            return Err(fault);
-        }
-    };
+    let outcome = crate::auth_delivery::finish_delivery(browser.host, enqueued).await;
     let mut result = json!({"ok":true,"email":address});
     match outcome {
         crate::auth_delivery::DeliveryOutcome::DevInline => {
