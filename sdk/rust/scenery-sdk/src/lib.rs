@@ -19,7 +19,7 @@ use scenery_wire::{
     BindingCallRef, BindingReply, CAPABILITY_PREFIX, CONTRACT_HEADER, ConnectionTokenReply,
     ConnectionTokenRequest, Delivery, EVENTS_MEDIA_TYPE, EventEmitCallRef, IMPLEMENTATION_HEADER,
     INVOKE_PATH, InvocationOutcome, MAX_METADATA, READY_PATH, RawEvent, SCOPE_HEADER,
-    STREAM_MEDIA_TYPE, STREAM_SIZE_HEADER,
+    STREAM_FIELD_HEADER, STREAM_MEDIA_TYPE, STREAM_SIZE_HEADER,
 };
 use serde::Serialize;
 use serde_json::value::RawValue;
@@ -625,19 +625,202 @@ async fn handle(
     Ok(response)
 }
 
+const MAX_STREAMED_BODY_BYTES: usize = 2 << 30;
+
+/// Streaming standard base64 encoder that writes directly into a quoted JSON
+/// string literal (`"..."`) chunk-by-chunk without holding simultaneous raw and
+/// encoded copies in memory.
+struct Base64JsonEncoder {
+    out: String,
+    rem: [u8; 3],
+    rem_len: usize,
+}
+
+impl Base64JsonEncoder {
+    fn with_capacity_for(raw_len: usize) -> Self {
+        let encoded_len = raw_len.div_ceil(3).saturating_mul(4);
+        let mut out = String::with_capacity(encoded_len.saturating_add(2));
+        out.push('"');
+        Self {
+            out,
+            rem: [0; 3],
+            rem_len: 0,
+        }
+    }
+
+    fn push(&mut self, mut data: &[u8]) {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        if self.rem_len > 0 {
+            let need = 3 - self.rem_len;
+            let take = need.min(data.len());
+            self.rem[self.rem_len..self.rem_len + take].copy_from_slice(&data[..take]);
+            self.rem_len += take;
+            data = &data[take..];
+            if self.rem_len == 3 {
+                let n = ((self.rem[0] as u32) << 16)
+                    | ((self.rem[1] as u32) << 8)
+                    | (self.rem[2] as u32);
+                self.out.push(TABLE[((n >> 18) & 63) as usize] as char);
+                self.out.push(TABLE[((n >> 12) & 63) as usize] as char);
+                self.out.push(TABLE[((n >> 6) & 63) as usize] as char);
+                self.out.push(TABLE[(n & 63) as usize] as char);
+                self.rem_len = 0;
+            }
+        }
+        let mut chunks = data.chunks_exact(3);
+        for chunk in &mut chunks {
+            let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
+            self.out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            self.out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            self.out.push(TABLE[((n >> 6) & 63) as usize] as char);
+            self.out.push(TABLE[(n & 63) as usize] as char);
+        }
+        let tail = chunks.remainder();
+        if !tail.is_empty() {
+            self.rem[..tail.len()].copy_from_slice(tail);
+            self.rem_len = tail.len();
+        }
+    }
+
+    fn finish(mut self) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        match self.rem_len {
+            1 => {
+                let n = (self.rem[0] as u32) << 16;
+                self.out.push(TABLE[((n >> 18) & 63) as usize] as char);
+                self.out.push(TABLE[((n >> 12) & 63) as usize] as char);
+                self.out.push('=');
+                self.out.push('=');
+            }
+            2 => {
+                let n = ((self.rem[0] as u32) << 16) | ((self.rem[1] as u32) << 8);
+                self.out.push(TABLE[((n >> 18) & 63) as usize] as char);
+                self.out.push(TABLE[((n >> 12) & 63) as usize] as char);
+                self.out.push(TABLE[((n >> 6) & 63) as usize] as char);
+                self.out.push('=');
+            }
+            _ => {}
+        }
+        self.out.push('"');
+        self.out
+    }
+}
+
+async fn read_streamed_invocation<B>(
+    headers: &hyper::HeaderMap,
+    mut body: B,
+) -> std::result::Result<Invocation, StatusCode>
+where
+    B: hyper::body::Body<Data = Bytes> + Unpin,
+{
+    let stream_size: usize = headers
+        .get(STREAM_SIZE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|&n| n <= MAX_STREAMED_BODY_BYTES)
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    let field = headers
+        .get(STREAM_FIELD_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+
+    let mut header_buf = BytesMut::new();
+    let mut meta_len: Option<usize> = None;
+    let mut invocation: Option<Invocation> = None;
+    let mut encoder = Base64JsonEncoder::with_capacity_for(stream_size);
+    let mut streamed_bytes: usize = 0;
+
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|_| StatusCode::BAD_REQUEST)?;
+        let Ok(mut chunk) = frame.into_data() else {
+            continue;
+        };
+        if invocation.is_none() {
+            if meta_len.is_none() {
+                let need = 4 - header_buf.len();
+                let take = need.min(chunk.len());
+                header_buf.extend_from_slice(&chunk.split_to(take));
+                if header_buf.len() == 4 {
+                    let len = u32::from_be_bytes([
+                        header_buf[0],
+                        header_buf[1],
+                        header_buf[2],
+                        header_buf[3],
+                    ]) as usize;
+                    if len == 0 || len > MAX_METADATA {
+                        return Err(StatusCode::BAD_REQUEST);
+                    }
+                    header_buf.clear();
+                    meta_len = Some(len);
+                }
+            }
+            if let Some(len) = meta_len
+                && !chunk.is_empty()
+            {
+                let need = len - header_buf.len();
+                let take = need.min(chunk.len());
+                header_buf.extend_from_slice(&chunk.split_to(take));
+                if header_buf.len() == len {
+                    let parsed: Invocation =
+                        serde_json::from_slice(&header_buf).map_err(|_| StatusCode::BAD_REQUEST)?;
+                    header_buf.clear();
+                    invocation = Some(parsed);
+                }
+            }
+        }
+        if invocation.is_some() && !chunk.is_empty() {
+            streamed_bytes = streamed_bytes
+                .checked_add(chunk.len())
+                .filter(|&n| n <= stream_size)
+                .ok_or(StatusCode::BAD_REQUEST)?;
+            encoder.push(&chunk);
+        }
+    }
+
+    let mut invocation = invocation.ok_or(StatusCode::BAD_REQUEST)?;
+    if streamed_bytes != stream_size {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let encoded_json =
+        RawValue::from_string(encoder.finish()).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if field.is_empty() {
+        invocation.input = encoded_json;
+        return Ok(invocation);
+    }
+    let mut obj: std::collections::BTreeMap<String, Box<RawValue>> =
+        serde_json::from_str(invocation.input.get()).map_err(|_| StatusCode::BAD_REQUEST)?;
+    obj.insert(field, encoded_json);
+    let merged = serde_json::to_string(&obj).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    invocation.input = RawValue::from_string(merged).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(invocation)
+}
+
 async fn invoke(
     request: Request<Incoming>,
     identity: &Identity,
     host: Host,
     handler: Arc<impl Fn(Invocation, Context) -> HandlerFuture>,
 ) -> std::result::Result<Response<Body>, StatusCode> {
-    let raw = Limited::new(request.into_body(), MAX_METADATA)
-        .collect()
-        .await
-        .map_err(|_| StatusCode::BAD_REQUEST)?
-        .to_bytes();
-    let invocation: Invocation =
-        serde_json::from_slice(&raw).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let is_streamed = request
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().starts_with(STREAM_MEDIA_TYPE));
+    let invocation = if is_streamed {
+        let (parts, body) = request.into_parts();
+        read_streamed_invocation(&parts.headers, body).await?
+    } else {
+        let raw = Limited::new(request.into_body(), MAX_METADATA)
+            .collect()
+            .await
+            .map_err(|_| StatusCode::BAD_REQUEST)?
+            .to_bytes();
+        serde_json::from_slice(&raw).map_err(|_| StatusCode::BAD_REQUEST)?
+    };
     if invocation.service != identity.service
         || invocation.context.contract_revision != identity.contract_revision
     {

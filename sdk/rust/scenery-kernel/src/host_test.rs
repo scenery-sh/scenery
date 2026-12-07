@@ -735,3 +735,418 @@ async fn cold_and_coalesced_worker_startup_emit_worker_start_spans() {
         "warm worker must proceed directly to WORKER span: {warm_spans:?}"
     );
 }
+
+#[tokio::test]
+async fn authz_check_e2e_caches_separates_sessions_and_invalidates_on_event() {
+    use http_body_util::BodyExt;
+    use hyper::service::service_fn;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let directory = tempfile::tempdir().unwrap();
+    let worker_socket = directory.path().join("worker.sock");
+    let listener = tokio::net::UnixListener::bind(&worker_socket).unwrap();
+
+    let check_calls = Arc::new(AtomicUsize::new(0));
+    let read_calls = Arc::new(AtomicUsize::new(0));
+    let allow_flag = Arc::new(AtomicBool::new(true));
+
+    let server_check_calls = Arc::clone(&check_calls);
+    let server_read_calls = Arc::clone(&read_calls);
+    let server_allow_flag = Arc::clone(&allow_flag);
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let cc = Arc::clone(&server_check_calls);
+            let rc = Arc::clone(&server_read_calls);
+            let af = Arc::clone(&server_allow_flag);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                    let cc = Arc::clone(&cc);
+                    let rc = Arc::clone(&rc);
+                    let af = Arc::clone(&af);
+                    async move {
+                        let raw = req.into_body().collect().await.unwrap().to_bytes();
+                        let inv: Value = serde_json::from_slice(&raw).unwrap();
+                        let op = inv["operation"].as_str().unwrap_or("");
+                        let outcome = if op == "projects/operation/check_access" {
+                            cc.fetch_add(1, Ordering::SeqCst);
+                            json!({"kind": "result", "name": "ok", "value": {"allowed": af.load(Ordering::SeqCst)}})
+                        } else {
+                            rc.fetch_add(1, Ordering::SeqCst);
+                            json!({"kind": "result", "name": "ok", "value": {"id": inv["input"]["project_id"]}})
+                        };
+                        let body = serde_json::to_vec(&json!({"outcome": outcome})).unwrap();
+                        let mut resp = hyper::Response::new(
+                            http_body_util::Full::new(bytes::Bytes::from(body)),
+                        );
+                        resp.headers_mut().insert(
+                            "content-type",
+                            HeaderValue::from_static("application/json"),
+                        );
+                        resp.headers_mut().insert(
+                            scenery_wire::CONTRACT_HEADER,
+                            HeaderValue::from_static("contract"),
+                        );
+                        resp.headers_mut().insert(
+                            scenery_wire::IMPLEMENTATION_HEADER,
+                            HeaderValue::from_static("implementation"),
+                        );
+                        Ok::<_, std::convert::Infallible>(resp)
+                    }
+                });
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let service: crate::plan::Service = serde_json::from_value(json!({
+        "Address": "projects/service/projects",
+        "Module": "projects",
+        "Name": "projects",
+        "Process": "projects",
+        "Runtime": "go",
+        "Operations": {
+            "projects/operation/check_access": {"Input": "json", "Outcomes": {"result.ok": "json"}},
+            "projects/operation/read_project": {"Input": "json", "Outcomes": {"result.ok": "json"}}
+        },
+        "Clients": {},
+        "Bindings": [{
+            "Address": "projects/binding/read_project",
+            "Operation": "projects/operation/read_project",
+            "Visibility": "public",
+            "Delivery": "call",
+            "Execution": "",
+            "Policy": {
+                "BindingAddress": "projects/binding/read_project",
+                "AuthorizationStrategy": "deny_unless_allowed",
+                "AuthorizationRules": [{"Effect": "allow", "Expression": "true"}],
+                "AuthzCheck": {
+                    "Service": "projects/service/projects",
+                    "Operation": "projects/operation/check_access",
+                    "ResourceKey": "project_id",
+                    "Action": "read",
+                    "CacheTTLNanos": 30_000_000_000u64,
+                    "InvalidateOn": ["project.membership_changed"]
+                },
+                "TotalInvocationTimeoutNanos": 5_000_000_000u64,
+                "MaxRequestHeaderBytes": 0,
+                "CORS": "none",
+                "AllowedOrigins": [],
+                "TransportStatuses": {}
+            }
+        }],
+        "Durable": {},
+        "Schedules": [],
+        "Stores": {}
+    }))
+    .unwrap();
+    let bundle = crate::plan::Bundle {
+        version: 1,
+        contract_revision: "contract".into(),
+        host: crate::plan::HostPlan {
+            name: "demo".into(),
+            observability: Default::default(),
+            security_headers: Default::default(),
+            database_max_connections: 0,
+            workers: vec![service],
+            events: vec![],
+            mcp_servers: Default::default(),
+            assistants: vec![],
+        },
+        types: Default::default(),
+        programs: vec![],
+        frontend: None,
+        assets: vec![],
+        auth: None,
+        host_config_keys: vec![],
+        reports: crate::plan::ReportIdentity {
+            schema_revision: "sha256:test".into(),
+            producer_version: "v1.0.0".into(),
+        },
+    };
+    let warm_worker = Arc::new(crate::process::Worker::test_worker(directory.path()).unwrap());
+    let generation = Arc::new(Generation {
+        number: 1,
+        identity: crate::process::BuildIdentity {
+            contract_revision: "contract".into(),
+            implementation_revision: "implementation".into(),
+            build_input_digest: "inputs".into(),
+            go_target: "test".into(),
+        },
+        workers: std::collections::BTreeMap::from([(
+            "projects".to_owned(),
+            Arc::new(WorkerSlot::warm(
+                directory.path().to_path_buf(),
+                warm_worker.clone(),
+            )),
+        )]),
+        retired: CancellationToken::new(),
+    });
+    let (_gen_tx, gen_rx) = watch::channel(Some(generation.clone()));
+    let stop = CancellationToken::new();
+    let host = Host::new(
+        bundle,
+        json!({}),
+        crate::otlp::Export::default(),
+        "control".into(),
+        Mode::Production,
+        (
+            stop.clone(),
+            crate::assistant::Gateway::new(None, None, &[]).unwrap(),
+        ),
+        gen_rx,
+    )
+    .unwrap();
+
+    let make_call = |session: &str| {
+        let mut call = Call::new(
+            generation.clone(),
+            &HeaderMap::new(),
+            "GET",
+            "/projects/p-1",
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        call.principal = Some(crate::auth::Claims {
+            user: "user-1".into(),
+            tenant: "tenant-1".into(),
+            session: session.into(),
+            auth_method: "session".into(),
+            ..Default::default()
+        });
+        call
+    };
+
+    let svc = &host.bundle.host.workers[0];
+    let binding = &svc.bindings[0];
+
+    // 1. First call invokes check_access and read_project, and caches the allow decision.
+    let res1 = match host
+        .dispatch(&make_call("sess-A"), svc, binding, json!({"project_id": "p-1"}))
+        .await
+    {
+        Ok(res) => res,
+        Err(fault) => panic!("first call allowed, got {} {}", fault.status, fault.message),
+    };
+    assert_eq!(res1.payload["id"], "p-1");
+    assert_eq!(check_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(read_calls.load(Ordering::SeqCst), 1);
+
+    // 2. Second call in same session hits AuthzCache (check_access is NOT invoked again).
+    if let Err(fault) = host
+        .dispatch(&make_call("sess-A"), svc, binding, json!({"project_id": "p-1"}))
+        .await
+    {
+        panic!("cached call allowed, got {} {}", fault.status, fault.message);
+    }
+    assert_eq!(check_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(read_calls.load(Ordering::SeqCst), 2);
+
+    // 3. Call in a different session misses cache and re-evaluates check_access.
+    if let Err(fault) = host
+        .dispatch(&make_call("sess-B"), svc, binding, json!({"project_id": "p-1"}))
+        .await
+    {
+        panic!(
+            "different session allowed, got {} {}",
+            fault.status, fault.message
+        );
+    }
+    assert_eq!(check_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(read_calls.load(Ordering::SeqCst), 3);
+
+    // 4. Event invalidation evicts cached entries; revoked check fails with 403 and skips read_project.
+    allow_flag.store(false, Ordering::SeqCst);
+    host.authz_cache
+        .invalidate_tenant_event("tenant-1", "project.membership_changed");
+    let denied = host
+        .dispatch(&make_call("sess-A"), svc, binding, json!({"project_id": "p-1"}))
+        .await
+        .err()
+        .expect("revoked call must fail");
+    assert_eq!(denied.status, 403);
+    assert_eq!(check_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(read_calls.load(Ordering::SeqCst), 3);
+
+    warm_worker.stop_process();
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn object_stream_e2e_worker_returns_object_ref_over_uds() {
+    use http_body_util::BodyExt;
+    use hyper::service::service_fn;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+
+    let directory = tempfile::tempdir().unwrap();
+    let worker_socket = directory.path().join("worker.sock");
+    let listener = tokio::net::UnixListener::bind(&worker_socket).unwrap();
+
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| async move {
+                    let _ = req.into_body().collect().await.unwrap();
+                    let body = serde_json::to_vec(&json!({
+                        "outcome": {"kind": "result", "name": "ok", "value": ""},
+                        "object": {
+                            "store": "storage",
+                            "key": "models/scene.glb",
+                            "tenant_id": "tenant-1",
+                            "content_type": "model/gltf-binary",
+                            "cache_control": "public, max-age=3600",
+                            "content_disposition": "attachment; filename=\"scene.glb\""
+                        }
+                    }))
+                    .unwrap();
+                    let mut resp = hyper::Response::new(http_body_util::Full::new(
+                        bytes::Bytes::from(body),
+                    ));
+                    resp.headers_mut().insert(
+                        "content-type",
+                        HeaderValue::from_static(scenery_wire::OBJECT_MEDIA_TYPE),
+                    );
+                    resp.headers_mut().insert(
+                        scenery_wire::CONTRACT_HEADER,
+                        HeaderValue::from_static("contract"),
+                    );
+                    resp.headers_mut().insert(
+                        scenery_wire::IMPLEMENTATION_HEADER,
+                        HeaderValue::from_static("implementation"),
+                    );
+                    Ok::<_, std::convert::Infallible>(resp)
+                });
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let service: crate::plan::Service = serde_json::from_value(json!({
+        "Address": "drive/service/drive",
+        "Module": "drive",
+        "Name": "drive",
+        "Process": "drive",
+        "Runtime": "go",
+        "Operations": {
+            "drive/operation/download": {"Input": "json", "Outcomes": {"result.ok": "bytes"}}
+        },
+        "Clients": {},
+        "Bindings": [{
+            "Address": "drive/binding/download",
+            "Operation": "drive/operation/download",
+            "Visibility": "public",
+            "Delivery": "call",
+            "Execution": "",
+            "Policy": {
+                "BindingAddress": "drive/binding/download",
+                "AuthorizationStrategy": "public",
+                "AuthorizationRules": [],
+                "TotalInvocationTimeoutNanos": 5_000_000_000u64,
+                "MaxRequestHeaderBytes": 0,
+                "CORS": "none",
+                "AllowedOrigins": [],
+                "TransportStatuses": {}
+            }
+        }],
+        "Durable": {},
+        "Schedules": [],
+        "Stores": {"storage": "app"}
+    }))
+    .unwrap();
+    let bundle = crate::plan::Bundle {
+        version: 1,
+        contract_revision: "contract".into(),
+        host: crate::plan::HostPlan {
+            name: "demo".into(),
+            observability: Default::default(),
+            security_headers: Default::default(),
+            database_max_connections: 0,
+            workers: vec![service],
+            events: vec![],
+            mcp_servers: Default::default(),
+            assistants: vec![],
+        },
+        types: Default::default(),
+        programs: vec![],
+        frontend: None,
+        assets: vec![],
+        auth: None,
+        host_config_keys: vec![],
+        reports: crate::plan::ReportIdentity {
+            schema_revision: "sha256:test".into(),
+            producer_version: "v1.0.0".into(),
+        },
+    };
+    let warm_worker = Arc::new(crate::process::Worker::test_worker(directory.path()).unwrap());
+    let generation = Arc::new(Generation {
+        number: 1,
+        identity: crate::process::BuildIdentity {
+            contract_revision: "contract".into(),
+            implementation_revision: "implementation".into(),
+            build_input_digest: "inputs".into(),
+            go_target: "test".into(),
+        },
+        workers: std::collections::BTreeMap::from([(
+            "drive".to_owned(),
+            Arc::new(WorkerSlot::warm(
+                directory.path().to_path_buf(),
+                warm_worker.clone(),
+            )),
+        )]),
+        retired: CancellationToken::new(),
+    });
+    let (_gen_tx, gen_rx) = watch::channel(Some(generation.clone()));
+    let stop = CancellationToken::new();
+    let host = Host::new(
+        bundle,
+        json!({}),
+        crate::otlp::Export::default(),
+        "control".into(),
+        Mode::Production,
+        (
+            stop.clone(),
+            crate::assistant::Gateway::new(None, None, &[]).unwrap(),
+        ),
+        gen_rx,
+    )
+    .unwrap();
+
+    let call = Call::new(
+        generation.clone(),
+        &HeaderMap::new(),
+        "GET",
+        "/drive/scene.glb",
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let svc = &host.bundle.host.workers[0];
+    let binding = &svc.bindings[0];
+    let outcome = match host.dispatch(&call, svc, binding, json!({})).await {
+        Ok(res) => res,
+        Err(fault) => panic!("download failed: {} {}", fault.status, fault.message),
+    };
+    assert!(outcome.stream.is_none());
+    let obj = outcome.object.expect("expected ObjectRef on outcome");
+    assert_eq!(obj.store, "storage");
+    assert_eq!(obj.key, "models/scene.glb");
+    assert_eq!(obj.tenant_id.as_deref(), Some("tenant-1"));
+    assert_eq!(obj.content_type.as_deref(), Some("model/gltf-binary"));
+    assert_eq!(obj.cache_control.as_deref(), Some("public, max-age=3600"));
+    assert_eq!(
+        obj.content_disposition.as_deref(),
+        Some("attachment; filename=\"scene.glb\"")
+    );
+
+    warm_worker.stop_process();
+    server_task.abort();
+}

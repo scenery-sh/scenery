@@ -44,6 +44,39 @@ func TestDiscoverDBMigrationPlansAutoDiscover(t *testing.T) {
 		t.Fatalf("unexpected plan: %+v", plans[0])
 	}
 
+	// Nested modules (e.g. solar/designs) resolve via ConsumerDirs before root fallback.
+	nestedMigDir := filepath.Join(root, "solar", "designs", "db", "migrations")
+	if err := os.MkdirAll(nestedMigDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nestedMigDir, "0001_designs.sql"), []byte("CREATE TABLE runs (id text PRIMARY KEY);\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	nestedVerify := filepath.Join(root, "solar", "designs", "db", "initial-verification.sql")
+	if err := os.WriteFile(nestedVerify, []byte("SELECT 1 FROM runs LIMIT 1;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	nestedReqs := compiler.SQLRequirements{
+		{Name: "orders", Schema: "orders"},
+		{Name: "designs", Schema: "designs", ConsumerDirs: []string{"solar/designs"}},
+	}
+	nestedPlans, err := discoverDBMigrationPlans(root, cfg, nestedReqs)
+	if err != nil {
+		t.Fatalf("nested discoverDBMigrationPlans failed: %v", err)
+	}
+	if len(nestedPlans) != 2 {
+		t.Fatalf("expected 2 auto-discovered plans (root + nested), got %d: %+v", len(nestedPlans), nestedPlans)
+	}
+	foundNested := false
+	for _, p := range nestedPlans {
+		if p.Service == "designs" && len(p.Migrations) == 1 && p.InitialVerification != nil {
+			foundNested = true
+		}
+	}
+	if !foundNested {
+		t.Fatalf("expected nested solar/designs migration plan with initial verification, got %+v", nestedPlans)
+	}
+
 	// Mixing migrations_auto_discover with database.apply.command must be rejected.
 	conflict := []byte(`{"name":"demo","envs":{"local":{"default":true,"port":4920}},"database":{"migrations_auto_discover":true,"apply":{"command":"echo migrate"}}}`)
 	if _, err := appcfg.ParseConfig(t.TempDir(), conflict); err == nil {

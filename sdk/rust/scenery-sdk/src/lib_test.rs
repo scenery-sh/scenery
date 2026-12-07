@@ -289,3 +289,80 @@ fn runtime_parity_v1_transport_errors() {
         );
     }
 }
+
+#[test]
+fn streamed_binary_invocation_decodes_field_and_top_level_and_rejects_mismatch() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let make_frame = |meta: &[u8], payload: &[u8]| {
+            let mut buf = BytesMut::with_capacity(4 + meta.len() + payload.len());
+            buf.put_u32(meta.len() as u32);
+            buf.extend_from_slice(meta);
+            buf.extend_from_slice(payload);
+            Full::new(buf.freeze())
+        };
+        let payload = b"hello streamed rust binary world!";
+        let meta = serde_json::to_vec(&serde_json::json!({
+            "service": "lidar/service/lidar",
+            "operation": "lidar/operation/upload",
+            "mode": "direct",
+            "context": {
+                "invocation_id": "inv-1",
+                "scope": "scope-1",
+                "generation": 1,
+                "contract_revision": "rev-1"
+            },
+            "input": {"filename": "scan.laz", "content": ""}
+        }))
+        .unwrap();
+
+        // 1. Named field injection (`x-worker-stream-field: content`).
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert(
+            STREAM_SIZE_HEADER,
+            payload.len().to_string().parse().unwrap(),
+        );
+        headers.insert(STREAM_FIELD_HEADER, "content".parse().unwrap());
+        let inv = match read_streamed_invocation(&headers, make_frame(&meta, payload)).await {
+            Ok(inv) => inv,
+            Err(status) => panic!("decode named-field streamed invocation failed: {status}"),
+        };
+        let parsed: serde_json::Value = serde_json::from_str(inv.input.get()).unwrap();
+        assert_eq!(parsed["filename"], "scan.laz");
+        assert_eq!(
+            parsed["content"].as_str().unwrap(),
+            "aGVsbG8gc3RyZWFtZWQgcnVzdCBiaW5hcnkgd29ybGQh"
+        );
+
+        // 2. Top-level bytes input (empty stream field header).
+        let mut top_headers = hyper::HeaderMap::new();
+        top_headers.insert(STREAM_SIZE_HEADER, "3".parse().unwrap());
+        let inv_top = match read_streamed_invocation(&top_headers, make_frame(&meta, b"abc")).await {
+            Ok(inv) => inv,
+            Err(status) => panic!("decode top-level streamed invocation failed: {status}"),
+        };
+        assert_eq!(inv_top.input.get(), "\"YWJj\"");
+
+        // 3. Mismatched stream size fails closed with 400 Bad Request.
+        let mut bad_headers = hyper::HeaderMap::new();
+        bad_headers.insert(STREAM_SIZE_HEADER, "99".parse().unwrap());
+        let err = read_streamed_invocation(&bad_headers, make_frame(&meta, b"short"))
+            .await
+            .err()
+            .expect("expected 400 Bad Request on mismatched size");
+        assert_eq!(err, StatusCode::BAD_REQUEST);
+    });
+}
+
+#[test]
+fn startup_config_parses_native_sql_databases_map() {
+    let raw = r#"{"config":null,"databases":{"orders":"postgres://app:pw@127.0.0.1:5432/db?search_path=orders,scenery"}}"#;
+    let parsed: StartupConfig = serde_json::from_str(raw).expect("parse StartupConfig");
+    assert_eq!(
+        parsed.databases.get("orders").map(String::as_str),
+        Some("postgres://app:pw@127.0.0.1:5432/db?search_path=orders,scenery")
+    );
+}

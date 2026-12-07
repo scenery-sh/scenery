@@ -445,19 +445,22 @@ func TestHTTPValidationRejectsNonStreamedBodyLimitsAboveWorkerEnvelope(t *testin
 		return resources
 	}
 
-	// Streamed bytes body on Go workers allows 24 MiB and 200 MiB (carried
-	// out-of-band as a worker stream), while limits above 2 GiB fail SCN2120.
+	// Streamed bytes body on Go and Rust workers allows 24 MiB and 200 MiB
+	// (carried out-of-band as a worker stream), while limits above 2 GiB fail SCN2120.
 	for _, limit := range []string{"25165824", "209715200"} {
-		res := makeBinding("209715200", limit, map[string]any{"codec": "bytes"})
-		if hasDiagnostic(validateHTTPResources(res), "SCN2120") {
-			t.Fatalf("streamed bytes body limit %s should pass for Go worker", limit)
+		for _, rt := range []string{"go", "rust"} {
+			res := makeBinding("209715200", limit, map[string]any{"codec": "bytes"})
+			res[1].Spec["runtime"] = rt
+			if hasDiagnostic(validateHTTPResources(res), "SCN2120") {
+				t.Fatalf("streamed bytes body limit %s should pass for %s worker", limit, rt)
+			}
 		}
-		// Non-Go runtimes do not support streamed Worker ABI frames yet and
+		// Other runtimes do not support streamed Worker ABI frames yet and
 		// must stay capped at the 32 MiB JSON envelope limit.
-		for _, rt := range []string{"rust", "js", "python"} {
-			nonGo := makeBinding("209715200", limit, map[string]any{"codec": "bytes"})
-			nonGo[1].Spec["runtime"] = rt
-			if !hasDiagnostic(validateHTTPResources(nonGo), "SCN2120") {
+		for _, rt := range []string{"js", "python"} {
+			nonStreamed := makeBinding("209715200", limit, map[string]any{"codec": "bytes"})
+			nonStreamed[1].Spec["runtime"] = rt
+			if !hasDiagnostic(validateHTTPResources(nonStreamed), "SCN2120") {
 				t.Fatalf("expected SCN2120 for %s worker bytes limit %s", rt, limit)
 			}
 		}

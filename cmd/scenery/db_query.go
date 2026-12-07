@@ -91,7 +91,9 @@ func dbQueryBinding(compiled *compiler.Result, service string) (compiler.SQLBind
 		for _, requirement := range compiled.SQLRequirements {
 			if requirement.Kind == compiler.SQLDataSource && slices.Contains(requirement.Consumers, resource.Address) {
 				binding := compiler.SQLBinding{Name: requirement.Name, Schema: requirement.Schema}
-				if !slices.Contains(bindings, binding) {
+				if !slices.ContainsFunc(bindings, func(existing compiler.SQLBinding) bool {
+					return existing.Name == binding.Name && existing.Schema == binding.Schema
+				}) {
 					bindings = append(bindings, binding)
 				}
 			}

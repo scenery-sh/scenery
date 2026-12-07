@@ -1,6 +1,6 @@
 {
   "compatibility_catalog": "scenery.compatibility-core",
-  "content_digest": "sha256:cf1e7493c687b8b5a1b89c4e186f82434704e4f2e18363c347a8a08a286f9b90",
+  "content_digest": "sha256:16aad849501a90647cabfc9b85315e02808f005ea06e2ae034fac5dfb5b0b681",
   "contract_revision": "sha256:85d5aa57f0b64029917ffe86e82ad9a62b8d739407e3b35010c3b7ac4edc735e",
   "covered_bindings": [
     "inbox/binding/receive_http",
@@ -22,6 +22,7 @@
     "auth.ts",
     "client.ts",
     "index.ts",
+    "live.ts",
     "metadata.ts",
     "runtime.ts",
     "services/inbox.ts",
@@ -38,7 +39,9 @@
   },
   "package": "@example/webhook-client",
   "producer": {
-    "version": "dev",
+    "version": "v0.3.7-0.20261207102145-3c4fd0b2792c+dirty",
+    "commit": "3c4fd0b2792cc69bd273beefc99334a40bc38bcd",
+    "built_at": "2026-12-07T10:21:45Z",
     "toolchain": {
       "go_version": "go1.27.0"
     }

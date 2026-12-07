@@ -171,7 +171,9 @@ func (dev *workerDevelopment) inputScopeRoots() []string {
 			if binding.Schema == "scenery" {
 				continue
 			}
-			raw = append(raw, filepath.ToSlash(filepath.Join(binding.Name, "db", "migrations")))
+			for _, baseDir := range autoDiscoverMigrationBaseDirs(binding) {
+				raw = append(raw, filepath.ToSlash(filepath.Join(baseDir, "db", "migrations")))
+			}
 		}
 	}
 	for _, item := range dev.js {

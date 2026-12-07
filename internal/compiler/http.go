@@ -408,7 +408,7 @@ func bindingSupportsStreamedBytesRequest(byAddress map[string]Resource, binding 
 		return false
 	}
 	runtime := strings.TrimSpace(stringValue(svc.Spec["runtime"]))
-	return runtime == "" || runtime == "go"
+	return runtime == "" || runtime == "go" || runtime == "rust"
 }
 
 func validateHTTPRequestBodyEnvelopeLimit(byAddress map[string]Resource, binding Resource, httpSpec, body map[string]any) []Diagnostic {

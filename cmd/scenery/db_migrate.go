@@ -151,6 +151,28 @@ func writeDBLifecycleJSON(stdout io.Writer, result any, resultErr error) error {
 	return nil
 }
 
+// autoDiscoverMigrationBaseDirs returns the ordered, deduplicated workspace
+// base directories checked for `<dir>/db/migrations` for one SQL binding:
+// first the compiled source directories of its consuming services (supporting
+// nested modules such as `solar/designs`), then `<binding.Name>` at root.
+func autoDiscoverMigrationBaseDirs(binding compiler.SQLBinding) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(dir string) {
+		dir = filepath.ToSlash(strings.TrimSpace(dir))
+		if dir == "" || dir == "." || seen[dir] {
+			return
+		}
+		seen[dir] = true
+		out = append(out, dir)
+	}
+	for _, dir := range binding.Dirs {
+		add(dir)
+	}
+	add(binding.Name)
+	return out
+}
+
 // Discover all source inputs before allocation or SQL. Files are immutable
 // within this invocation and contiguous by revision, not filesystem order.
 func discoverDBMigrationPlans(root string, cfg appcfg.Config, requirements compiler.SQLRequirements) ([]dbMigrationPlan, error) {
@@ -164,31 +186,35 @@ func discoverDBMigrationPlans(root string, cfg appcfg.Config, requirements compi
 			if binding.Schema == "scenery" || explicit[binding.Name] {
 				continue
 			}
-			conventionDir := filepath.ToSlash(filepath.Join(binding.Name, "db", "migrations"))
-			absDir := filepath.Join(root, filepath.FromSlash(conventionDir))
-			entries, err := os.ReadDir(absDir)
-			if err != nil {
-				continue
-			}
-			hasSQL := false
-			for _, e := range entries {
-				if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
-					hasSQL = true
-					break
+			candidates := autoDiscoverMigrationBaseDirs(binding)
+			for _, baseDir := range candidates {
+				conventionDir := filepath.ToSlash(filepath.Join(baseDir, "db", "migrations"))
+				absDir := filepath.Join(root, filepath.FromSlash(conventionDir))
+				entries, err := os.ReadDir(absDir)
+				if err != nil {
+					continue
 				}
+				hasSQL := false
+				for _, e := range entries {
+					if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
+						hasSQL = true
+						break
+					}
+				}
+				if !hasSQL {
+					continue
+				}
+				autoEntry := appcfg.DatabaseMigrationConfig{
+					Service:   binding.Name,
+					Directory: conventionDir,
+				}
+				verifyRel := filepath.ToSlash(filepath.Join(baseDir, "db", "initial-verification.sql"))
+				if info, err := os.Stat(filepath.Join(root, filepath.FromSlash(verifyRel))); err == nil && info.Mode().IsRegular() {
+					autoEntry.InitialVerification = verifyRel
+				}
+				configuredList = append(configuredList, autoEntry)
+				break
 			}
-			if !hasSQL {
-				continue
-			}
-			autoEntry := appcfg.DatabaseMigrationConfig{
-				Service:   binding.Name,
-				Directory: conventionDir,
-			}
-			verifyRel := filepath.ToSlash(filepath.Join(binding.Name, "db", "initial-verification.sql"))
-			if info, err := os.Stat(filepath.Join(root, filepath.FromSlash(verifyRel))); err == nil && info.Mode().IsRegular() {
-				autoEntry.InitialVerification = verifyRel
-			}
-			configuredList = append(configuredList, autoEntry)
 		}
 	}
 	if len(configuredList) > 256 {

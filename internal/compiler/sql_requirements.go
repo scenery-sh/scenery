@@ -2,8 +2,10 @@ package compiler
 
 import (
 	"fmt"
+	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 
 	"scenery.sh/internal/postgresname"
 )
@@ -30,6 +32,7 @@ type SQLRequirement struct {
 	Schema       string             `json:"schema"`
 	Lifecycle    string             `json:"lifecycle"`
 	Consumers    []string           `json:"consumers"`
+	ConsumerDirs []string           `json:"consumer_dirs,omitempty"`
 	Origin       Origin             `json:"origin"`
 }
 
@@ -40,29 +43,63 @@ type SQLRequirements []SQLRequirement
 type SQLBinding struct {
 	Name   string
 	Schema string
+	Dirs   []string
 }
 
 func (requirements SQLRequirements) Binding(name string) (SQLBinding, bool) {
+	var found bool
+	var out SQLBinding
 	for _, requirement := range requirements {
 		if requirement.Name == name {
-			return SQLBinding{Name: requirement.Name, Schema: requirement.Schema}, true
+			if !found {
+				out = SQLBinding{Name: requirement.Name, Schema: requirement.Schema}
+				found = true
+			}
+			out.Dirs = append(out.Dirs, requirement.ConsumerDirs...)
 		}
 	}
-	return SQLBinding{}, false
+	if !found {
+		return SQLBinding{}, false
+	}
+	sort.Strings(out.Dirs)
+	out.Dirs = slices.Compact(out.Dirs)
+	return out, true
 }
 
 // Bindings returns the distinct local SQL bindings.
 func (requirements SQLRequirements) Bindings() []SQLBinding {
-	byName := map[string]SQLBinding{}
+	byName := map[string]*SQLBinding{}
 	for _, requirement := range requirements {
-		byName[requirement.Name] = SQLBinding{Name: requirement.Name, Schema: requirement.Schema}
+		entry := byName[requirement.Name]
+		if entry == nil {
+			entry = &SQLBinding{Name: requirement.Name, Schema: requirement.Schema}
+			byName[requirement.Name] = entry
+		}
+		entry.Dirs = append(entry.Dirs, requirement.ConsumerDirs...)
 	}
 	bindings := make([]SQLBinding, 0, len(byName))
 	for _, binding := range byName {
-		bindings = append(bindings, binding)
+		sort.Strings(binding.Dirs)
+		binding.Dirs = slices.Compact(binding.Dirs)
+		bindings = append(bindings, *binding)
 	}
 	sort.Slice(bindings, func(i, j int) bool { return bindings[i].Name < bindings[j].Name })
 	return bindings
+}
+
+func resourceSourceDir(resource Resource) string {
+	sourceID := strings.TrimSpace(resource.Origin.SourceID)
+	if sourceID == "" && resource.Origin.DeclarationRange != nil {
+		sourceID = strings.TrimSpace(resource.Origin.DeclarationRange.SourceID)
+	}
+	if sourceID == "" {
+		return ""
+	}
+	dir := filepath.ToSlash(filepath.Dir(filepath.FromSlash(sourceID)))
+	if dir == "" || dir == "." || strings.HasPrefix(dir, "..") || filepath.IsAbs(dir) {
+		return ""
+	}
+	return dir
 }
 
 // ProjectSQLRequirements uses the same service, dependency and durable
@@ -96,6 +133,9 @@ func ProjectSQLRequirements(resources []Resource, authEnabled bool) (SQLRequirem
 				byRequirement[instance.Address] = requirement
 			}
 			requirement.Consumers = append(requirement.Consumers, service.Address)
+			if dir := resourceSourceDir(service); dir != "" {
+				requirement.ConsumerDirs = append(requirement.ConsumerDirs, dir)
+			}
 		}
 		for _, execution := range DurableExecutionsForOperations(resources, ServiceOperations(resources, service)) {
 			engineAddress := resolveResourceRef(execution, refString(execution.Spec["engine"]), "execution_engine")
@@ -128,6 +168,8 @@ func ProjectSQLRequirements(resources []Resource, authEnabled bool) (SQLRequirem
 	for _, requirement := range byRequirement {
 		sort.Strings(requirement.Consumers)
 		requirement.Consumers = slices.Compact(requirement.Consumers)
+		sort.Strings(requirement.ConsumerDirs)
+		requirement.ConsumerDirs = slices.Compact(requirement.ConsumerDirs)
 		result = append(result, *requirement)
 	}
 	if authEnabled {
