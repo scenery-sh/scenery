@@ -541,8 +541,11 @@ async fn read_request_budgeted(
     read_limit: usize,
     permit: &mut BodyPermit,
 ) -> Result<ChunkedBody, Fault> {
+    const COALESCE_BLOCK: usize = 64 << 10;
+    const CHUNK_META_OVERHEAD: usize = 64;
     let (parts, mut body) = request.into_parts();
     let mut chunks = Vec::new();
+    let mut staging: Vec<u8> = Vec::new();
     let mut total_len = 0usize;
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|_| Fault::invalid())?;
@@ -556,12 +559,39 @@ async fn read_request_budgeted(
             if next_len > read_limit {
                 return Err(payload_too_large());
             }
-            // Acquire exact chunk bytes BEFORE retaining `chunk`, avoiding
-            // Vec doubling over-allocations.
-            permit.try_grow_to(next_len)?;
+            // Account for payload bytes plus per-chunk descriptor overhead and
+            // bounded staging capacity BEFORE retaining the chunk.
+            let overhead = chunks
+                .len()
+                .saturating_add(2)
+                .saturating_mul(CHUNK_META_OVERHEAD);
+            let accounted = next_len
+                .checked_add(overhead)
+                .ok_or_else(overloaded)?;
+            permit.try_grow_to(accounted)?;
             total_len = next_len;
-            chunks.push(chunk);
+            if chunk.len() >= COALESCE_BLOCK / 2 {
+                if !staging.is_empty() {
+                    chunks.push(Bytes::from(std::mem::take(&mut staging)));
+                }
+                chunks.push(chunk);
+            } else {
+                if staging.is_empty() {
+                    staging.reserve_exact(COALESCE_BLOCK.min(read_limit - (total_len - chunk.len())));
+                }
+                if staging.len() + chunk.len() > COALESCE_BLOCK {
+                    chunks.push(Bytes::from(std::mem::take(&mut staging)));
+                    staging.reserve_exact(COALESCE_BLOCK.min(read_limit - (total_len - chunk.len())));
+                }
+                staging.extend_from_slice(&chunk);
+                if staging.len() >= COALESCE_BLOCK {
+                    chunks.push(Bytes::from(std::mem::take(&mut staging)));
+                }
+            }
         }
+    }
+    if !staging.is_empty() {
+        chunks.push(Bytes::from(staging));
     }
     // Lift the upload read deadline once the body is fully received so handler
     // execution is bounded by the total invocation timeout, not read_timeout.

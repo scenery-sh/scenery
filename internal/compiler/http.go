@@ -356,7 +356,7 @@ const (
 	maxStreamedRequestBytes    int64 = 2 << 30
 )
 
-func authorizationInspectsStreamedField(byAddress map[string]Resource, binding Resource, body map[string]any) bool {
+func authorizationInspectsStreamedField(byAddress map[string]Resource, binding, op Resource, body map[string]any) bool {
 	authRef := refString(binding.Spec["authorization"])
 	if authRef == "" || strings.HasPrefix(authRef, "std.authorization.") {
 		return false
@@ -367,6 +367,23 @@ func authorizationInspectsStreamedField(byAddress map[string]Resource, binding R
 		return false
 	}
 	target := strings.TrimSpace(stringValue(body["target"]))
+	whole := false
+	if to := refOrString(body["to"]); to != "" {
+		shape := resolveOperationInputShape(byAddress, op)
+		if field, isWhole, ok := resolveOperationInputTarget(op, shape, to); ok {
+			if isWhole {
+				target = ""
+				whole = true
+			} else {
+				target = field.Name
+			}
+		} else {
+			// Conservative fallback if target expression couldn't be resolved.
+			whole = true
+		}
+	} else if target == "" {
+		whole = true
+	}
 	for _, rule := range orderedChildren(auth.Spec, "rule") {
 		for _, field := range []string{"allow", "deny"} {
 			expr, _ := rule[field].(map[string]any)
@@ -374,7 +391,7 @@ func authorizationInspectsStreamedField(byAddress map[string]Resource, binding R
 			if src == "" {
 				continue
 			}
-			if target == "" {
+			if whole {
 				if strings.Contains(src, "input") {
 					return true
 				}
@@ -394,12 +411,12 @@ func bindingSupportsStreamedBytesRequest(byAddress map[string]Resource, binding 
 	if delivery != "" && delivery != "call" && delivery != "sync" && delivery != "direct" && delivery != "stream" && delivery != "stream_out" {
 		return false
 	}
-	if authorizationInspectsStreamedField(byAddress, binding, body) {
-		return false
-	}
 	opRef := resolveResourceRef(binding, refString(binding.Spec["operation"]), "operation")
 	op, ok := byAddress[opRef]
 	if !ok {
+		return false
+	}
+	if authorizationInspectsStreamedField(byAddress, binding, op, body) {
 		return false
 	}
 	svcRef := resolveResourceRef(op, refString(op.Spec["service"]), "service")

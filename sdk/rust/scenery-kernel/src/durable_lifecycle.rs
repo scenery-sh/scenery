@@ -294,7 +294,7 @@ pub(crate) async fn record_attempt_completion(
     lease_deadline: Instant,
     delay_ms: i64,
     completion: &AttemptCompletion,
-) -> Result<bool> {
+) -> Result<Option<String>> {
     let reg = &plan.registration;
     let job_id = job.id.as_str();
     match completion {
@@ -358,7 +358,7 @@ pub(crate) async fn record_attempt_completion(
                 },
             )
             .await?;
-            Ok(confirmed)
+            Ok(confirmed.then(|| "succeeded".to_owned()))
         }
         AttemptCompletion::Failed {
             error_blob,
@@ -376,12 +376,15 @@ pub(crate) async fn record_attempt_completion(
             let require_lease_unexpired = !*timed_out;
             let woke = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let woke_ref = woke.clone();
+            let final_state = Arc::new(std::sync::Mutex::new(None::<String>));
+            let final_state_ref = final_state.clone();
             let confirmed = retry_lease_write(
                 write_deadline,
                 Duration::from_millis(250),
                 Duration::from_secs(2),
                 |remaining| {
                     let woke = woke_ref.clone();
+                    let final_state = final_state_ref.clone();
                     async move {
                         let step_budget = Duration::from_secs(5).min(remaining);
                         if !has_hook {
@@ -419,7 +422,10 @@ pub(crate) async fn record_attempt_completion(
                             )
                             .await
                             {
-                                Ok(Ok(Some(_))) => LeaseAttempt::Confirmed(()),
+                                Ok(Ok(Some((_, state)))) => {
+                                    *final_state.lock().expect("final state lock") = Some(state);
+                                    LeaseAttempt::Confirmed(())
+                                }
                                 Ok(Ok(None)) => LeaseAttempt::Lost,
                                 Ok(Err(error)) => {
                                     host.engine.reset_connection(&client);
@@ -486,15 +492,16 @@ pub(crate) async fn record_attempt_completion(
                                     .await?;
                                 }
                                 tx.commit().await?;
-                                Ok(Some(enqueued))
+                                Ok(Some((enqueued, state)))
                             })
                             .await;
                             match tx_result {
-                                Ok(Ok(Some(enqueued))) => {
+                                Ok(Ok(Some((enqueued, state)))) => {
                                     conn.release();
                                     if enqueued {
                                         woke.store(true, std::sync::atomic::Ordering::SeqCst);
                                     }
+                                    *final_state.lock().expect("final state lock") = Some(state);
                                     LeaseAttempt::Confirmed(())
                                 }
                                 Ok(Ok(None)) => {
@@ -514,7 +521,8 @@ pub(crate) async fn record_attempt_completion(
             if woke.load(std::sync::atomic::Ordering::SeqCst) {
                 host.engine.wake_consumers();
             }
-            Ok(confirmed)
+            let recorded_state = final_state.lock().expect("final state lock").take();
+            Ok(confirmed.then_some(recorded_state).flatten())
         }
     }
 }

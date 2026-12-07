@@ -52,7 +52,20 @@ pub(crate) async fn signup(browser: &Browser<'_>, input: &Value) -> AuthResult<R
         tx.execute(
             "DELETE FROM scenery.scenery_auth_users AS u
              WHERE u.email_verified_at IS NULL
-               AND (u.created_at < now() - interval '24 hours' OR u.normalized_primary_email = $1)
+               AND (
+                   u.created_at < now() - interval '24 hours'
+                   OR (
+                       u.normalized_primary_email = $1
+                       AND NOT EXISTS (
+                           SELECT 1 FROM scenery.scenery_auth_one_time_tokens AS t
+                           WHERE t.user_id = u.id
+                             AND t.purpose = 'email_verification'
+                             AND t.consumed_at IS NULL
+                             AND t.expires_at > now()
+                             AND (t.metadata_json->>'delivered') = 'true'
+                       )
+                   )
+               )
                AND NOT EXISTS (
                    SELECT 1 FROM scenery.scenery_auth_auth_identities AS i
                    WHERE i.user_id = u.id AND i.provider <> 'email'
@@ -105,7 +118,19 @@ pub(crate) async fn signup(browser: &Browser<'_>, input: &Value) -> AuthResult<R
     )
     .await
     {
-        Ok(outcome) => outcome,
+        Ok(outcome) => {
+            if let Ok(db) = browser.connect().await {
+                let _ = db
+                    .execute(
+                        "UPDATE scenery.scenery_auth_one_time_tokens
+                         SET metadata_json = COALESCE(metadata_json, '{}'::jsonb) || '{\"delivered\":true}'::jsonb
+                         WHERE purpose = 'email_verification' AND token_hash = $1 AND consumed_at IS NULL",
+                        &[&token_hash(&token)],
+                    )
+                    .await;
+            }
+            outcome
+        }
         Err(fault) => {
             if let Ok(db) = browser.connect().await {
                 let _ = db

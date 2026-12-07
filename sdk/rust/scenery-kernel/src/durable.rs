@@ -1330,7 +1330,7 @@ async fn execute_next(
         }
     };
     let delay = retry_delay(reg, job.attempt);
-    let recorded = record_attempt_completion(
+    let recorded_state = record_attempt_completion(
         host,
         service,
         plan,
@@ -1341,27 +1341,18 @@ async fn execute_next(
         &completion,
     )
     .await?;
-    let terminal_state = if recorded {
-        match &completion {
-            AttemptCompletion::Succeeded(_) => Some("succeeded"),
-            AttemptCompletion::Failed { retryable, .. }
-                if !*retryable || job.attempt >= reg.max_attempts =>
-            {
-                Some("failed")
-            }
-            AttemptCompletion::Failed { .. } => None,
-        }
-    } else {
-        None
-    };
-    if let Some(state) = terminal_state {
+    if let Some(state) = recorded_state.filter(|s| matches!(s.as_str(), "succeeded" | "failed")) {
         host.live_hub.publish_job(crate::live_hub::JobProgressEvent {
             execution_id: job.id.clone(),
             service: reg.service.clone(),
             tenant_id: job_tenant,
-            state: state.into(),
+            state,
             stage: String::new(),
-            progress: if state == "succeeded" { 1.0 } else { 0.0 },
+            progress: if matches!(completion, AttemptCompletion::Succeeded(_)) {
+                1.0
+            } else {
+                0.0
+            },
             meta: None,
         });
     }
