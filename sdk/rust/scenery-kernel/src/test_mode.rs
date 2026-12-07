@@ -93,15 +93,18 @@ async fn serve_test(directory: PathBuf, launch: TestLaunch, listen: String) -> R
     let mut publication = control.publication().await;
     let assistants = assistant::Gateway::new(None, None, &launch.bundle.host.assistants)?;
     let export = otlp::Export::from_env(&|_| None)?;
-    let host = Arc::new(Host::new(
-        launch.bundle,
-        launch.snapshot,
-        export,
-        control.token().into(),
-        crate::host::Mode::Test,
-        (stop.clone(), assistants),
-        publication.clone(),
-    )?);
+    let host = Arc::new(
+        Host::new(
+            launch.bundle,
+            launch.snapshot,
+            export,
+            control.token().into(),
+            crate::host::Mode::Test,
+            (stop.clone(), assistants),
+            publication.clone(),
+        )?
+        .with_worker_restarts(control.restarts()),
+    );
     host.engine.prepare(&host).await?;
 
     let control_listener = UnixListener::bind(directory.join("control.sock"))?;

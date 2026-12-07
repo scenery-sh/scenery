@@ -222,6 +222,8 @@ func authoredAttributeType(revision, name string) (map[string]any, string) {
 			return typeExpression()
 		case "problems":
 			return list("string")
+		case "audit":
+			return primitive("bool")
 		}
 	case "scenery.operation.http":
 		switch name {

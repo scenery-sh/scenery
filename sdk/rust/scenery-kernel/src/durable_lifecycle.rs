@@ -55,6 +55,7 @@ pub(crate) fn verify_durable(workers: &[Service]) -> Result<()> {
 
 pub(crate) async fn enqueue_on_failure(
     tx: &Transaction<'_>,
+    host: &Host,
     service: &Service,
     plan: &Durable,
     job_id: &str,
@@ -80,14 +81,17 @@ pub(crate) async fn enqueue_on_failure(
         "error": error_message,
         "input": original_input,
     });
-    let memo = json!({
+    let mut memo = json!({
+        "origin": original_memo.get("origin").cloned().unwrap_or(Value::Null),
         "trace_id": original_memo.get("trace_id").cloned().unwrap_or(Value::Null),
         "traceparent": original_memo.get("traceparent").cloned().unwrap_or(Value::Null),
         "caller_binding": format!("{}:on_failure", plan.registration.address),
         "principal": original_memo.get("principal").cloned().unwrap_or(Value::Null),
+        "workload": original_memo.get("workload").cloned().unwrap_or(Value::Null),
         "tenant_id": original_memo.get("tenant_id").cloned().unwrap_or(Value::Null),
         "session_id": original_memo.get("session_id").cloned().unwrap_or(Value::Null),
         "sso_tenant_id": original_memo.get("sso_tenant_id").cloned().unwrap_or(Value::Null),
+        "actor_id": original_memo.get("actor_id").cloned().unwrap_or(Value::Null),
         "auth_method": original_memo.get("auth_method").cloned().unwrap_or(Value::Null),
         "api_key_id": original_memo.get("api_key_id").cloned().unwrap_or(Value::Null),
         "api_key_profile": original_memo.get("api_key_profile").cloned().unwrap_or(Value::Null),
@@ -96,8 +100,33 @@ pub(crate) async fn enqueue_on_failure(
         "failure_reason": reason,
         "event_depth": original_memo["event_depth"].as_u64().unwrap_or(0),
     });
+    crate::durable::stamp_durable_audit_memo(&mut memo, service, target);
     let key = format!("on_failure:{job_id}");
-    let (_, inserted) = enqueue_job(tx, target, &payload, &memo, Some(key)).await?;
+    let (target_job, inserted) = enqueue_job(tx, target, &payload, &memo, Some(key)).await?;
+    if inserted
+        && service
+            .operations
+            .get(&target.operation)
+            .is_some_and(|op| op.audit)
+        && let Some(generation) = host.generation()
+        && let Ok(target_call) =
+            crate::durable::build_durable_call(generation, target, &target_job.id, &memo)
+    {
+        let binding_ref = format!("{}:on_failure", plan.registration.address);
+        let event = crate::audit::build_operation_audit_event(
+            &target_call,
+            service,
+            &target.operation,
+            &binding_ref,
+            "enqueue",
+            &payload,
+            "accepted",
+            Some("dispatch.enqueued"),
+            Some(&target_job.id),
+            None,
+        );
+        crate::audit::insert_event_in_tx(tx, &event).await?;
+    }
     Ok(inserted)
 }
 
@@ -109,7 +138,17 @@ pub(crate) async fn expire_stale_jobs(
     step_timeout: Duration,
 ) -> Result<()> {
     let reg = &plan.registration;
-    if plan.on_failure_address().is_none() {
+    let audit_enabled = service
+        .operations
+        .get(&plan.operation)
+        .is_some_and(|op| op.audit);
+    let has_hook = plan.on_failure_address().is_some();
+    let on_failure_audited = plan
+        .on_failure_address()
+        .and_then(|addr| service.durable.get(addr))
+        .and_then(|target| service.operations.get(&target.operation))
+        .is_some_and(|op| op.audit);
+    if !has_hook && !audit_enabled {
         let expire_result = timeout(
             step_timeout,
             client.execute(
@@ -144,10 +183,11 @@ pub(crate) async fn expire_stale_jobs(
                     FROM targets t
                     WHERE j.service=$1 AND j.id=t.id
                     RETURNING j.service, j.id, j.attempt, t.timed_out
-                 ) INSERT INTO scenery.durable_job_events (service, job_id, attempt, event_type)
-                   SELECT service, id, attempt,
-                          CASE WHEN timed_out THEN 'job.timed_out' ELSE 'job.lease_expired' END
-                   FROM expired",
+                 )
+                 INSERT INTO scenery.durable_job_events (service, job_id, attempt, event_type)
+                 SELECT service, id, attempt,
+                        CASE WHEN timed_out THEN 'job.timed_out' ELSE 'job.lease_expired' END
+                 FROM expired",
                 &[&reg.service, &reg.external_name, &reg.retry_on_timeout],
             ),
         )
@@ -165,8 +205,8 @@ pub(crate) async fn expire_stale_jobs(
         };
     }
 
-    // Fast path when on_failure is configured: avoid checking out a dedicated
-    // transaction connection unless at least one stale row exists.
+    // Fast path when on_failure or audit is configured: avoid checking out a
+    // dedicated transaction connection unless at least one stale row exists.
     let has_stale = match timeout(
         step_timeout,
         client.query_one(
@@ -192,6 +232,12 @@ pub(crate) async fn expire_stale_jobs(
     };
     if !has_stale {
         return Ok(());
+    }
+
+    if audit_enabled || on_failure_audited {
+        timeout(step_timeout, host.audit.ensure_schema())
+            .await
+            .map_err(|_| anyhow::anyhow!("durable expire audit schema init timed out"))??;
     }
 
     let mut conn = timeout(step_timeout, host.engine.tx_pool.checkout())
@@ -257,25 +303,36 @@ pub(crate) async fn expire_stale_jobs(
         let timed_out: bool = row.get(3);
         let input_blob: Vec<u8> = row.get(4);
         let memo: Value = row.get(5);
-        let (reason, message) = if timed_out {
-            ("timeout", "durable attempt timed out")
-        } else {
-            ("lease_expired", "durable lease expired")
-        };
-        if enqueue_on_failure(
-            &tx,
-            service,
-            plan,
-            &id,
-            attempt,
-            reason,
-            message,
-            &input_blob,
-            &memo,
-        )
-        .await?
+        if has_hook {
+            let (reason, message) = if timed_out {
+                ("timeout", "durable attempt timed out")
+            } else {
+                ("lease_expired", "durable lease expired")
+            };
+            if enqueue_on_failure(
+                &tx,
+                host,
+                service,
+                plan,
+                &id,
+                attempt,
+                reason,
+                message,
+                &input_blob,
+                &memo,
+            )
+            .await?
+            {
+                woke = true;
+            }
+        }
+        if audit_enabled
+            && let Some(event) =
+                build_expired_job_audit_event(host, service, plan, &id, timed_out, &input_blob, &memo)
         {
-            woke = true;
+            timeout(step_timeout, crate::audit::insert_event_in_tx(&tx, &event))
+                .await
+                .map_err(|_| anyhow::anyhow!("durable expire audit insert timed out"))??;
         }
     }
     timeout(step_timeout, tx.commit())
@@ -288,6 +345,43 @@ pub(crate) async fn expire_stale_jobs(
     Ok(())
 }
 
+fn build_expired_job_audit_event(
+    host: &Host,
+    service: &Service,
+    plan: &Durable,
+    job_id: &str,
+    timed_out: bool,
+    input_blob: &[u8],
+    memo: &Value,
+) -> Option<crate::audit::AuditEvent> {
+    let generation = host.generation()?;
+    let call = crate::durable::build_durable_call(generation, plan, job_id, memo).ok()?;
+    let input = values::parse(input_blob).unwrap_or(Value::Null);
+    let (outcome, detail) = if timed_out {
+        ("timeout", "deadline_exceeded")
+    } else {
+        ("failure", "lease_expired")
+    };
+    let binding_ref = if call.caller.is_empty() {
+        plan.registration.address.as_str()
+    } else {
+        call.caller.as_str()
+    };
+    Some(crate::audit::build_operation_audit_event(
+        &call,
+        service,
+        &plan.operation,
+        binding_ref,
+        "durable",
+        &input,
+        outcome,
+        Some(detail),
+        Some(job_id),
+        None,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn record_attempt_completion(
     host: &Host,
     service: &Service,
@@ -297,6 +391,7 @@ pub(crate) async fn record_attempt_completion(
     lease_deadline: Instant,
     delay_ms: i64,
     completion: &AttemptCompletion,
+    terminal_audit_event: Option<&crate::audit::AuditEvent>,
 ) -> Result<Option<String>> {
     let reg = &plan.registration;
     let job_id = job.id.as_str();
@@ -308,16 +403,68 @@ pub(crate) async fn record_attempt_completion(
                 Duration::from_secs(2),
                 |remaining| async move {
                     let connect_budget = Duration::from_secs(5).min(remaining);
-                    let client = match timeout(connect_budget, host.engine.connection()).await {
-                        Ok(Ok(client)) => client,
+                    let Some(audit_event) = terminal_audit_event else {
+                        let client = match timeout(connect_budget, host.engine.connection()).await {
+                            Ok(Ok(client)) => client,
+                            Ok(Err(error)) => return LeaseAttempt::Retryable(error),
+                            Err(_) => {
+                                return LeaseAttempt::Retryable(anyhow::anyhow!(
+                                    "durable completion connect timed out"
+                                ));
+                            }
+                        };
+                        let Some(query_budget) = lease_deadline
+                            .checked_duration_since(Instant::now())
+                            .filter(|d| !d.is_zero())
+                            .map(|d| Duration::from_secs(5).min(d))
+                        else {
+                            return LeaseAttempt::Retryable(anyhow::anyhow!(
+                                "durable completion budget exhausted"
+                            ));
+                        };
+                        return match timeout(
+                            query_budget,
+                            client.execute(
+                                "WITH completed AS (
+                                    UPDATE scenery.durable_jobs SET
+                                      state='succeeded',
+                                      result_codec='json', result_blob=$4,
+                                      error_codec=NULL, error_blob=NULL,
+                                      lease_id=NULL, lease_owner=NULL, lease_token_hash=NULL, lease_until=NULL, timeout_at=NULL,
+                                      completed_at=now(), updated_at=now()
+                                    WHERE service=$1 AND id=$2 AND lease_id=$3 AND state='running' AND lease_until > now()
+                                    RETURNING service, id, attempt
+                                 ) INSERT INTO scenery.durable_job_events(service, job_id, attempt, event_type, payload_blob)
+                                   SELECT service, id, attempt, 'job.succeeded', $4 FROM completed",
+                                &[&reg.service, &job_id, &lease_ref, output],
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(Ok(updated)) if updated > 0 => LeaseAttempt::Confirmed(()),
+                            Ok(Ok(_)) => LeaseAttempt::Lost,
+                            Ok(Err(error)) => {
+                                host.engine.reset_connection(&client);
+                                LeaseAttempt::Retryable(error.into())
+                            }
+                            Err(_) => {
+                                host.engine.reset_connection(&client);
+                                LeaseAttempt::Retryable(anyhow::anyhow!(
+                                    "durable completion query timed out"
+                                ))
+                            }
+                        };
+                    };
+                    let mut conn = match timeout(connect_budget, host.engine.tx_pool.checkout()).await {
+                        Ok(Ok(conn)) => conn,
                         Ok(Err(error)) => return LeaseAttempt::Retryable(error),
                         Err(_) => {
                             return LeaseAttempt::Retryable(anyhow::anyhow!(
-                                "durable completion connect timed out"
+                                "durable completion tx checkout timed out"
                             ));
                         }
                     };
-                    let Some(query_budget) = lease_deadline
+                    let Some(tx_budget) = lease_deadline
                         .checked_duration_since(Instant::now())
                         .filter(|d| !d.is_zero())
                         .map(|d| Duration::from_secs(5).min(d))
@@ -326,37 +473,44 @@ pub(crate) async fn record_attempt_completion(
                             "durable completion budget exhausted"
                         ));
                     };
-                    match timeout(
-                        query_budget,
-                        client.execute(
-                            "WITH completed AS (
-                                UPDATE scenery.durable_jobs SET
-                                  state='succeeded',
-                                  result_codec='json', result_blob=$4,
-                                  error_codec=NULL, error_blob=NULL,
-                                  lease_id=NULL, lease_owner=NULL, lease_token_hash=NULL, lease_until=NULL, timeout_at=NULL,
-                                  completed_at=now(), updated_at=now()
-                                WHERE service=$1 AND id=$2 AND lease_id=$3 AND state='running' AND lease_until > now()
-                                RETURNING service, id, attempt
-                             ) INSERT INTO scenery.durable_job_events(service, job_id, attempt, event_type, payload_blob)
-                               SELECT service, id, attempt, 'job.succeeded', $4 FROM completed",
-                            &[&reg.service, &job_id, &lease_ref, output],
-                        ),
-                    )
-                    .await
-                    {
-                        Ok(Ok(updated)) if updated > 0 => LeaseAttempt::Confirmed(()),
-                        Ok(Ok(_)) => LeaseAttempt::Lost,
-                        Ok(Err(error)) => {
-                            host.engine.reset_connection(&client);
-                            LeaseAttempt::Retryable(error.into())
+                    let tx_result = timeout(tx_budget, async {
+                        let tx = conn.client_mut().transaction().await?;
+                        let updated = tx
+                            .execute(
+                                "WITH completed AS (
+                                    UPDATE scenery.durable_jobs SET
+                                      state='succeeded',
+                                      result_codec='json', result_blob=$4,
+                                      error_codec=NULL, error_blob=NULL,
+                                      lease_id=NULL, lease_owner=NULL, lease_token_hash=NULL, lease_until=NULL, timeout_at=NULL,
+                                      completed_at=now(), updated_at=now()
+                                    WHERE service=$1 AND id=$2 AND lease_id=$3 AND state='running' AND lease_until > now()
+                                    RETURNING service, id, attempt
+                                 ) INSERT INTO scenery.durable_job_events(service, job_id, attempt, event_type, payload_blob)
+                                   SELECT service, id, attempt, 'job.succeeded', $4 FROM completed",
+                                &[&reg.service, &job_id, &lease_ref, output],
+                            )
+                            .await?;
+                        if updated > 0 {
+                            crate::audit::insert_event_in_tx(&tx, audit_event).await?;
                         }
-                        Err(_) => {
-                            host.engine.reset_connection(&client);
-                            LeaseAttempt::Retryable(anyhow::anyhow!(
-                                "durable completion query timed out"
-                            ))
+                        tx.commit().await?;
+                        Ok::<_, anyhow::Error>(updated > 0)
+                    })
+                    .await;
+                    match tx_result {
+                        Ok(Ok(true)) => {
+                            conn.release();
+                            LeaseAttempt::Confirmed(())
                         }
+                        Ok(Ok(false)) => {
+                            conn.release();
+                            LeaseAttempt::Lost
+                        }
+                        Ok(Err(error)) => LeaseAttempt::Retryable(error),
+                        Err(_) => LeaseAttempt::Retryable(anyhow::anyhow!(
+                            "durable completion tx timed out"
+                        )),
                     }
                 },
             )
@@ -376,6 +530,7 @@ pub(crate) async fn record_attempt_completion(
                 lease_deadline
             };
             let has_hook = plan.on_failure_address().is_some();
+            let needs_tx = has_hook || terminal_audit_event.is_some();
             let require_lease_unexpired = !*timed_out;
             let woke = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let woke_ref = woke.clone();
@@ -390,7 +545,7 @@ pub(crate) async fn record_attempt_completion(
                     let final_state = final_state_ref.clone();
                     async move {
                         let step_budget = Duration::from_secs(5).min(remaining);
-                        if !has_hook {
+                        if !needs_tx {
                             let client = match timeout(step_budget, host.engine.connection()).await {
                                 Ok(Ok(client)) => client,
                                 Ok(Err(error)) => return LeaseAttempt::Retryable(error),
@@ -481,18 +636,24 @@ pub(crate) async fn record_attempt_completion(
                                 };
                                 let mut enqueued = false;
                                 if state == "failed" {
-                                    enqueued = enqueue_on_failure(
-                                        &tx,
-                                        service,
-                                        plan,
-                                        job_id,
-                                        attempt,
-                                        reason,
-                                        error_message,
-                                        &job.input,
-                                        &job.memo,
-                                    )
-                                    .await?;
+                                    if has_hook {
+                                        enqueued = enqueue_on_failure(
+                                            &tx,
+                                            host,
+                                            service,
+                                            plan,
+                                            job_id,
+                                            attempt,
+                                            reason,
+                                            error_message,
+                                            &job.input,
+                                            &job.memo,
+                                        )
+                                        .await?;
+                                    }
+                                    if let Some(audit_event) = terminal_audit_event {
+                                        crate::audit::insert_event_in_tx(&tx, audit_event).await?;
+                                    }
                                 }
                                 tx.commit().await?;
                                 Ok(Some((enqueued, state)))

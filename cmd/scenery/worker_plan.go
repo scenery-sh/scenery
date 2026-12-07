@@ -96,8 +96,9 @@ func projectWorkerServices(manifest *graph.Manifest) ([]workerplan.WorkerService
 				outcomes[kind+"."+cp.StringValue(variant["name"])] = workerTypeExpression(projection.resources, operation.Module, variant["type"])
 			}
 		}
+		audit, _ := operation.Spec["audit"].(bool)
 		service.Operations[operation.Address] = workerplan.WorkerOperationPlan{
-			Input: workerTypeExpression(projection.resources, operation.Module, operation.Spec["input"]), Outcomes: outcomes,
+			Input: workerTypeExpression(projection.resources, operation.Module, operation.Spec["input"]), Outcomes: outcomes, Audit: audit,
 		}
 	}
 	for _, execution := range manifest.Resources {

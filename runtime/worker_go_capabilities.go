@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strings"
 
 	"scenery.sh/errs"
 	"scenery.sh/internal/appsdk"
@@ -320,6 +322,30 @@ func EgressFetch(ctx context.Context, req appsdk.EgressRequest) (appsdk.EgressRe
 		Body:       body,
 		FinalURL:   resp.FinalURL,
 	}, nil
+}
+
+// RecordAuditEvent writes a tenant-scoped audit event through the Host capability.
+func RecordAuditEvent(ctx context.Context, payload []byte) ([]byte, error) {
+	return callWorkerCapability(ctx, http.MethodPost, "audit", json.RawMessage(payload))
+}
+
+// QueryAuditEvents queries tenant-scoped audit events through the Host capability.
+func QueryAuditEvents(ctx context.Context, rawQuery string) ([]byte, error) {
+	path := "audit"
+	if trimmed := strings.TrimPrefix(strings.TrimSpace(rawQuery), "?"); trimmed != "" {
+		path += "?" + trimmed
+	}
+	return callWorkerCapability(ctx, http.MethodGet, path, nil)
+}
+
+// GetTelemetrySummary fetches operator telemetry metrics for the requested window
+// from the Host capability.
+func GetTelemetrySummary(ctx context.Context, window string) ([]byte, error) {
+	path := "telemetry/summary"
+	if trimmed := strings.TrimSpace(window); trimmed != "" {
+		path += "?window=" + url.QueryEscape(trimmed)
+	}
+	return callWorkerCapability(ctx, http.MethodGet, path, nil)
 }
 
 func currentWorkerInvocation(ctx context.Context, invocation any) bool {

@@ -92,3 +92,15 @@ func (sdkHost) OpenSecret(ctx context.Context, purpose, aad, tenantID string, ci
 func (sdkHost) EgressFetch(ctx context.Context, req appsdk.EgressRequest) (appsdk.EgressResponse, error) {
 	return EgressFetch(ctx, req)
 }
+
+func (sdkHost) RecordAuditEvent(ctx context.Context, payload []byte) ([]byte, error) {
+	return RecordAuditEvent(ctx, payload)
+}
+
+func (sdkHost) QueryAuditEvents(ctx context.Context, rawQuery string) ([]byte, error) {
+	return QueryAuditEvents(ctx, rawQuery)
+}
+
+func (sdkHost) GetTelemetrySummary(ctx context.Context, window string) ([]byte, error) {
+	return GetTelemetrySummary(ctx, window)
+}

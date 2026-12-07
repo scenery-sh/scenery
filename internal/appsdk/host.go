@@ -35,6 +35,9 @@ type Host interface {
 	SealSecret(ctx context.Context, purpose, aad, tenantID string, plaintext []byte) ([]byte, error)
 	OpenSecret(ctx context.Context, purpose, aad, tenantID string, ciphertext []byte) ([]byte, error)
 	EgressFetch(ctx context.Context, req EgressRequest) (EgressResponse, error)
+	RecordAuditEvent(ctx context.Context, payload []byte) ([]byte, error)
+	QueryAuditEvents(ctx context.Context, rawQuery string) ([]byte, error)
+	GetTelemetrySummary(ctx context.Context, window string) ([]byte, error)
 }
 
 // EgressRequest describes an outbound HTTP request executed through the

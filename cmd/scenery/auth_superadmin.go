@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"scenery.sh/internal/envpolicy"
 	"scenery.sh/internal/postgresdb"
@@ -239,15 +240,14 @@ func executeAuthSuperadmin(ctx context.Context, opts authSuperadminOptions, data
 		if grant {
 			eventType = "superadmin_granted"
 		}
+		operator := osOperatorIdentity()
 		meta, _ := json.Marshal(map[string]string{
-			"operator": osOperatorIdentity(),
+			"operator": operator,
 			"reason":   opts.reason,
 			"source":   "cli",
 		})
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO scenery.scenery_auth_auth_events (id, event_type, user_id, metadata)
-			VALUES (gen_random_uuid(), $1, $2::uuid, $3::bytea)`, eventType, u.UserID, meta); err != nil {
-			return result, fmt.Errorf("record superadmin audit event: %w", err)
+		if err := recordSuperadminAuditEvents(ctx, tx, eventType, u.UserID, operator, meta); err != nil {
+			return result, err
 		}
 		if err := tx.Commit(ctx); err != nil {
 			return result, fmt.Errorf("commit superadmin update: %w", err)
@@ -258,6 +258,47 @@ func executeAuthSuperadmin(ctx context.Context, opts authSuperadminOptions, data
 	default:
 		return result, usageErrorf("unsupported action %q", opts.action)
 	}
+}
+
+type superadminAuditTx interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+}
+
+// recordSuperadminAuditEvents records the superadmin grant/revoke event into
+// scenery.scenery_auth_auth_events and mirrors it into scenery.audit_events
+// only when the Host-owned unified audit table already exists. The CLI never
+// runs DDL against scenery.audit_events so Host migrations always own the table
+// and backfill any earlier auth events when Host boots.
+func recordSuperadminAuditEvents(ctx context.Context, tx superadminAuditTx, eventType, targetUserID, operator string, meta []byte) error {
+	var authEventID string
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO scenery.scenery_auth_auth_events (id, event_type, user_id, metadata)
+		VALUES (gen_random_uuid(), $1, $2::uuid, $3::bytea)
+		RETURNING id::text`, eventType, targetUserID, meta).Scan(&authEventID); err != nil {
+		return fmt.Errorf("record superadmin audit event: %w", err)
+	}
+	var auditTableExists bool
+	if err := tx.QueryRow(ctx, `SELECT to_regclass('scenery.audit_events') IS NOT NULL`).Scan(&auditTableExists); err != nil {
+		return fmt.Errorf("check unified audit table: %w", err)
+	}
+	if !auditTableExists {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO scenery.audit_events (
+			id, tenant_id, actor_id, actor_type, category, action,
+			resource_type, resource_id, outcome, service, operation, metadata
+		) VALUES (
+			'auth_' || $1, '', $2, 'operator', 'auth', $3,
+			'auth', $4, 'success', 'scenery/auth', $3, $5::jsonb
+		)
+		ON CONFLICT (id) DO NOTHING`,
+		authEventID, operator, eventType, targetUserID, string(meta),
+	); err != nil {
+		return fmt.Errorf("record unified superadmin audit event: %w", err)
+	}
+	return nil
 }
 
 func osOperatorIdentity() string {

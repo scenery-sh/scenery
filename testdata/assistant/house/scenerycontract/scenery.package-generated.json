@@ -29,5 +29,5 @@
   },
   "runtime_abi_range": "scenery.go-runtime/v1",
   "schema_revision": "sha256:fa325f0aa48e8489c7ae85ab996efe2bd50962483ba9a3fcfc0e162384ffdca0",
-  "spec_revision": "sha256:76624b3eb70f59acd249a73671ca86af6a3b9540765c6ddacda724edcfa26431"
+  "spec_revision": "sha256:a436e1f2b3a662d8ea1c3949835ad1499641dd201a0971bd785f991b274f7cff"
 }

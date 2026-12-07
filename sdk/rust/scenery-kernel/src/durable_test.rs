@@ -609,7 +609,8 @@ fn staged_helpers_hash_tokens_and_bound_ttl() {
 
 #[test]
 fn incremental_v7_schema_does_not_touch_live_durable_tables() {
-    assert_eq!(SCHEMA_VERSION, 7);
+    assert_eq!(SCHEMA_V7_VERSION, 7);
+    assert_eq!(SCHEMA_VERSION, 8);
     assert_eq!(SCHEMA_LOCK_TIMEOUT_SQL, "SET LOCAL lock_timeout = '5s'");
     for expected in [
         "scenery.live_events",
@@ -916,4 +917,139 @@ async fn postgres_staged_jobs_and_events_commit_and_rollback_atomically() -> Res
         .get(0);
     assert_eq!(sub_state, "queued");
     Ok(())
+}
+
+#[tokio::test]
+async fn queue_depth_snapshot_uses_active_filter_index_and_ttl_cache() {
+    assert!(
+        QUEUE_DEPTH_SQL.contains("WHERE state <> 'succeeded'"),
+        "queue depth query must exclude completed succeeded history"
+    );
+    assert!(
+        !SCHEMA.contains("durable_jobs_active_state_idx"),
+        "v1..v6 durable_schema.sql must not build durable_jobs_active_state_idx inside the base DDL transaction"
+    );
+    assert!(
+        ACTIVE_STATE_INDEX_SQL.contains("durable_jobs_active_state_idx")
+            && ACTIVE_STATE_INDEX_SQL.contains("WHERE state <> 'succeeded'"),
+        "fresh durable schema install must define partial index for active states"
+    );
+    assert!(
+        ACTIVE_STATE_INDEX_CONCURRENTLY_SQL.contains("CREATE INDEX CONCURRENTLY IF NOT EXISTS durable_jobs_active_state_idx")
+            && ACTIVE_STATE_INDEX_CONCURRENTLY_SQL.contains("WHERE state <> 'succeeded'"),
+        "v6->v7 upgrade must build partial index CONCURRENTLY"
+    );
+
+    let engine = Engine::new();
+    let now = Instant::now();
+    let cached = crate::telemetry_summary::DurableQueueSummary {
+        available: true,
+        staged: 1,
+        queued: 4,
+        running: 2,
+        failed: 1,
+        dead_letter: 1,
+        canceled: 0,
+    };
+    engine.store_queue_depth_cache(now, cached.clone());
+
+    // Within TTL, queue_depth_snapshot returns the cached snapshot directly
+    // without touching the durable heartbeat connection or opening a DB session.
+    let sessions = crate::database::Pool::new();
+    let hit = engine.queue_depth_snapshot(&sessions).await;
+    assert!(hit.available);
+    assert_eq!(hit.queued, 4);
+    assert_eq!(hit.running, 2);
+    assert_eq!(hit.dead_letter, 1);
+
+    // After TTL expires, cached_queue_depth returns None so a fresh isolated query runs.
+    let after_ttl = now + QUEUE_DEPTH_CACHE_TTL + Duration::from_millis(1);
+    assert!(engine.cached_queue_depth(after_ttl).is_none());
+}
+
+#[test]
+fn durable_v6_and_v7_to_v8_upgrades_use_concurrent_index_without_alter_table() {
+    assert_eq!(
+        plan_durable_migration(true, true, Some(8), true),
+        DurableMigrationPlan::UpToDate
+    );
+    assert_eq!(
+        plan_durable_migration(false, false, None, false),
+        DurableMigrationPlan::BootstrapFresh
+    );
+    assert_eq!(
+        plan_durable_migration(false, true, Some(7), true),
+        DurableMigrationPlan::UpgradeV7ToV8Concurrently
+    );
+    assert_eq!(
+        plan_durable_migration(false, false, Some(6), true),
+        DurableMigrationPlan::UpgradeV6ToV8Concurrently
+    );
+    assert_eq!(
+        plan_durable_migration(true, false, Some(8), true),
+        DurableMigrationPlan::UpgradeV6ToV8Concurrently
+    );
+    assert_eq!(
+        plan_durable_migration(false, false, Some(5), true),
+        DurableMigrationPlan::UpgradePreV6
+    );
+
+    for plan in [
+        DurableMigrationPlan::UpgradeV7ToV8Concurrently,
+        DurableMigrationPlan::UpgradeV6ToV8Concurrently,
+    ] {
+        let upgrade_sql = concurrent_upgrade_sql(plan).unwrap();
+        assert!(
+            upgrade_sql.starts_with(
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS durable_jobs_active_state_idx"
+            ),
+            "upgrade SQL must use CREATE INDEX CONCURRENTLY: {upgrade_sql}"
+        );
+        assert!(
+            !upgrade_sql.to_ascii_uppercase().contains("ALTER TABLE"),
+            "upgrade SQL must not re-execute v1..v6 ALTER TABLE statements: {upgrade_sql}"
+        );
+    }
+    assert!(concurrent_upgrade_sql(DurableMigrationPlan::BootstrapFresh).is_none());
+    assert!(concurrent_upgrade_sql(DurableMigrationPlan::UpToDate).is_none());
+
+    // Upgrade lock must poll with pg_try_advisory_lock (never blocking pg_advisory_lock
+    // inside SQL, which holds a snapshot and can deadlock CREATE INDEX CONCURRENTLY).
+    assert!(
+        DURABLE_SCHEMA_TRY_LOCK_SQL.contains("pg_try_advisory_lock"),
+        "upgrade lock SQL must use pg_try_advisory_lock: {DURABLE_SCHEMA_TRY_LOCK_SQL}"
+    );
+    assert!(
+        !DURABLE_SCHEMA_TRY_LOCK_SQL.contains("pg_advisory_lock("),
+        "upgrade lock SQL must not use blocking pg_advisory_lock: {DURABLE_SCHEMA_TRY_LOCK_SQL}"
+    );
+    assert!(
+        DURABLE_SCHEMA_UNLOCK_SQL.contains("pg_advisory_unlock"),
+        "upgrade unlock SQL must release session advisory lock: {DURABLE_SCHEMA_UNLOCK_SQL}"
+    );
+
+    // Invalid partial index from an aborted CONCURRENTLY build must be detected
+    // via pg_index.indisvalid and dropped concurrently before rebuilding.
+    assert!(
+        ACTIVE_STATE_INDEX_VALIDITY_SQL.contains("indisvalid")
+            && ACTIVE_STATE_INDEX_VALIDITY_SQL.contains("durable_jobs_active_state_idx"),
+        "validity query must inspect pg_index.indisvalid: {ACTIVE_STATE_INDEX_VALIDITY_SQL}"
+    );
+    assert!(
+        DROP_INVALID_ACTIVE_STATE_INDEX_CONCURRENTLY_SQL
+            .contains("DROP INDEX CONCURRENTLY IF EXISTS scenery.durable_jobs_active_state_idx"),
+        "invalid index cleanup must use DROP INDEX CONCURRENTLY: {DROP_INVALID_ACTIVE_STATE_INDEX_CONCURRENTLY_SQL}"
+    );
+    assert_eq!(
+        plan_active_state_index_action(Some(true)),
+        ActiveStateIndexAction::AlreadyValid
+    );
+    assert_eq!(
+        plan_active_state_index_action(Some(false)),
+        ActiveStateIndexAction::DropAndRebuild
+    );
+    assert_eq!(
+        plan_active_state_index_action(None),
+        ActiveStateIndexAction::Create
+    );
 }

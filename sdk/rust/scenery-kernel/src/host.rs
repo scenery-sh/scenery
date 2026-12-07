@@ -200,9 +200,51 @@ impl Fault {
     }
 }
 
+/// Trusted invocation origin tracked by the Host across ingress, internal
+/// binding calls, schedules, MCP tools, and durable enqueue/dispatch boundaries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CallOrigin {
+    /// Internal/background service invocation without an exposed public ingress.
+    #[default]
+    InternalService,
+    /// Exposed public HTTP route (authenticated or anonymous).
+    PublicHttp,
+    /// MCP tool call dispatched through an assistant run.
+    Mcp,
+    /// Runtime scheduler workload.
+    Scheduler,
+}
+
+impl CallOrigin {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::InternalService => "internal_service",
+            Self::PublicHttp => "public_http",
+            Self::Mcp => "mcp",
+            Self::Scheduler => "scheduler",
+        }
+    }
+
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "internal_service" => Some(Self::InternalService),
+            "public_http" => Some(Self::PublicHttp),
+            "mcp" => Some(Self::Mcp),
+            "scheduler" => Some(Self::Scheduler),
+            _ => None,
+        }
+    }
+
+    /// Returns true only for non-public internal service or scheduler workloads.
+    pub(crate) fn is_trusted_internal(self) -> bool {
+        matches!(self, Self::InternalService | Self::Scheduler)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Call {
     pub generation: Arc<Generation>,
+    pub origin: CallOrigin,
     pub principal: Option<Claims>,
     pub workload: Option<Value>,
     pub schedule_target: Option<String>,
@@ -252,6 +294,7 @@ impl Call {
             cancel: CancellationToken::new(),
             cancel_cause: Arc::new(std::sync::OnceLock::new()),
             generation,
+            origin: CallOrigin::InternalService,
             principal: None,
             workload: None,
             schedule_target: None,
@@ -409,6 +452,24 @@ impl Call {
             .unwrap_or_default()
     }
 
+    pub(crate) fn effective_origin(&self) -> CallOrigin {
+        if self.workload.is_some() {
+            return CallOrigin::Scheduler;
+        }
+        if self.origin != CallOrigin::InternalService {
+            return self.origin;
+        }
+        if self
+            .request
+            .as_deref()
+            .and_then(|req| req["api"]["exposed"].as_bool())
+            .unwrap_or(false)
+        {
+            return CallOrigin::PublicHttp;
+        }
+        CallOrigin::InternalService
+    }
+
     pub(crate) fn wire_deadline(&self) -> String {
         let remaining = self.deadline.saturating_duration_since(Instant::now());
         stamp(OffsetDateTime::now_utc() + remaining)
@@ -509,6 +570,9 @@ pub(crate) struct Host {
     pub development: bool,
     pub configuration: Value,
     pub telemetry: telemetry::Sink,
+    pub audit: crate::audit::AuditStore,
+    pub started_at: std::time::Instant,
+    pub worker_restarts: Arc<crate::telemetry_summary::WorkerRestartCounters>,
     pub engine: Engine,
     pub live_hub: crate::live_hub::LiveHub,
     pub authz_cache: crate::authz_cache::AuthzCache,
@@ -577,6 +641,9 @@ impl Host {
             assistants,
             generation,
             telemetry,
+            audit: crate::audit::AuditStore::new(),
+            started_at: std::time::Instant::now(),
+            worker_restarts: Arc::new(crate::telemetry_summary::WorkerRestartCounters::default()),
             engine: Engine::new(),
             live_hub: crate::live_hub::LiveHub::new(),
             authz_cache: crate::authz_cache::AuthzCache::new(),
@@ -631,6 +698,22 @@ impl Host {
     /// Returns true when the given service address is active in this replica.
     pub(crate) fn service_active(&self, address: &str) -> bool {
         self.active_services.contains(address)
+    }
+
+    pub(crate) fn with_worker_restarts(
+        mut self,
+        restarts: Arc<crate::telemetry_summary::WorkerRestartCounters>,
+    ) -> Self {
+        self.worker_restarts = restarts;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_scope(&self, id: String, scope: Arc<Scope>) {
+        self.capability_scopes
+            .lock()
+            .expect("scope mutex")
+            .insert(id, scope);
     }
 
     /// Records a sanitized runtime fault (such as a Postgres deadlock or lease
@@ -1080,6 +1163,9 @@ impl Host {
             tx.commit().await?;
             Ok::<_, anyhow::Error>(())
         }).await?;
+        // Ensure unified audit schema + auth-event sync trigger and backfill
+        // under its own shared advisory lock after auth bootstrap has committed.
+        self.audit.ensure_auth_sync_trigger().await?;
         Ok(())
     }
 
@@ -1360,27 +1446,78 @@ impl Host {
         input: Value,
         ttl_seconds: Option<u32>,
     ) -> Result<Value, Fault> {
-        if binding.delivery != "enqueue" {
-            return Err(Fault::forbidden());
-        }
         let operation = service
             .operations
             .get(&binding.operation)
             .ok_or_else(|| Fault::internal("operation is not declared"))?;
+        let audit_enabled = operation.audit;
+        if binding.delivery != "enqueue" {
+            let fault = Fault::forbidden();
+            if audit_enabled {
+                crate::audit::record_operation_audit_bounded(
+                    self,
+                    call,
+                    service,
+                    &binding.operation,
+                    &binding.address,
+                    "stage",
+                    &input,
+                    "denied",
+                    Some(fault.code),
+                )
+                .await;
+            }
+            return Err(fault);
+        }
         let input = values::normalize(&self.bundle.types, &operation.input, input)
             .map_err(|_| Fault::invalid())?;
-        Self::authorize(call, &binding.policy, &input)?;
-        if let Some(check) = &binding.policy.authz_check {
-            self.evaluate_authz_check(call, &binding.address, check, &input)
-                .await?;
+        let outcome = async {
+            Self::authorize(call, &binding.policy, &input)?;
+            if let Some(check) = &binding.policy.authz_check {
+                self.evaluate_authz_check(call, &binding.address, check, &input)
+                    .await?;
+            }
+            let mut child = call.descend(&binding.address, Some(&binding.policy))?;
+            child.caller.clone_from(&binding.address);
+            let plan = service
+                .durable
+                .get(&binding.execution)
+                .ok_or_else(|| Fault::internal("execution is not declared"))?;
+            let audit_ctx = audit_enabled.then(|| crate::durable::DurableAuditContext {
+                host: self,
+                service,
+                binding_address: &binding.address,
+                delivery: "stage",
+                audit_call: call,
+            });
+            self.engine
+                .stage(&child, plan, &input, ttl_seconds, audit_ctx.as_ref())
+                .await
         }
-        let mut child = call.descend(&binding.address, Some(&binding.policy))?;
-        child.caller.clone_from(&binding.address);
-        let plan = service
-            .durable
-            .get(&binding.execution)
-            .ok_or_else(|| Fault::internal("execution is not declared"))?;
-        self.engine.stage(&child, plan, &input, ttl_seconds).await
+        .await;
+        if audit_enabled && let Err(fault) = &outcome {
+            let (audit_outcome, detail) =
+                if matches!(fault.status, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED) {
+                    ("denied", Some(fault.code))
+                } else if fault.code == "deadline_exceeded" {
+                    ("timeout", Some(fault.code))
+                } else {
+                    ("failure", Some(fault.code))
+                };
+            crate::audit::record_operation_audit_bounded(
+                self,
+                call,
+                service,
+                &binding.operation,
+                &binding.address,
+                "stage",
+                &input,
+                audit_outcome,
+                detail,
+            )
+            .await;
+        }
+        outcome
     }
 
     pub(crate) async fn dispatch_with_binary(
@@ -1391,51 +1528,157 @@ impl Host {
         input: Value,
         binary: Option<(String, Vec<Bytes>, usize)>,
     ) -> Result<Outcome, Fault> {
+        self.dispatch_with_binary_and_audit_slot(call, service, binding, input, binary, None)
+            .await
+    }
+
+    /// Dispatches a binding invocation. When `deferred_audit` is `Some`, the
+    /// audit record payload is written synchronously into the slot instead of
+    /// awaiting the database inside the caller's request deadline, allowing
+    /// `gateway::ingress` to persist it safely after `bounded(...)` finishes.
+    pub(crate) async fn dispatch_with_binary_and_audit_slot(
+        &self,
+        call: &Call,
+        service: &Service,
+        binding: &Binding,
+        input: Value,
+        binary: Option<(String, Vec<Bytes>, usize)>,
+        deferred_audit: Option<&Arc<Mutex<crate::audit::PendingAuditState>>>,
+    ) -> Result<Outcome, Fault> {
         let operation = service
             .operations
             .get(&binding.operation)
             .ok_or_else(|| Fault::internal("operation is not declared"))?;
+        let audit_enabled = operation.audit;
         let input = values::normalize(&self.bundle.types, &operation.input, input)
             .map_err(|_| Fault::invalid())?;
-        Self::authorize(call, &binding.policy, &input)?;
-        if let Some(check) = &binding.policy.authz_check {
-            self.evaluate_authz_check(call, &binding.address, check, &input)
-                .await?;
+        if let Some(state) = deferred_audit {
+            state.lock().expect("pending audit mutex").input = input.clone();
         }
-        let mut child = call.descend(&binding.address, Some(&binding.policy))?;
-        child.caller.clone_from(&binding.address);
-        if binding.delivery == "enqueue"
+        let is_durable = binding.delivery == "enqueue"
             || binding.delivery == "wait"
-            || (binding.mcp && service.durable.contains_key(&binding.execution))
-        {
-            if binary.is_some() {
-                return Err(Fault::new(
-                    413,
-                    "transport.payload_too_large",
-                    "streamed binary request bodies are not supported for durable enqueue bindings",
-                ));
+            || (binding.mcp && service.durable.contains_key(&binding.execution));
+        let durable_delivery = if binding.delivery == "enqueue" {
+            "enqueue"
+        } else {
+            "wait"
+        };
+        // Share the execution_id slot directly with PendingAuditState so an
+        // HTTP `wait` canceled mid-observe still sees the enqueued job's ID.
+        let accepted_execution_id = deferred_audit
+            .map(|state| {
+                state
+                    .lock()
+                    .expect("pending audit mutex")
+                    .execution_id
+                    .clone()
+            })
+            .unwrap_or_else(|| Arc::new(Mutex::new(None)));
+        let outcome = async {
+            Self::authorize(call, &binding.policy, &input)?;
+            if let Some(check) = &binding.policy.authz_check {
+                self.evaluate_authz_check(call, &binding.address, check, &input)
+                    .await?;
             }
-            let plan = service
-                .durable
-                .get(&binding.execution)
-                .ok_or_else(|| Fault::internal("execution is not declared"))?;
-            let delivery = if binding.delivery == "enqueue" {
-                "enqueue"
-            } else {
-                "wait"
-            };
-            return self.engine.dispatch(&child, plan, delivery, &input).await;
+            let mut child = call.descend(&binding.address, Some(&binding.policy))?;
+            child.caller.clone_from(&binding.address);
+            if is_durable {
+                if binary.is_some() {
+                    return Err(Fault::new(
+                        413,
+                        "transport.payload_too_large",
+                        "streamed binary request bodies are not supported for durable enqueue bindings",
+                    ));
+                }
+                let plan = service
+                    .durable
+                    .get(&binding.execution)
+                    .ok_or_else(|| Fault::internal("execution is not declared"))?;
+                let audit_ctx = audit_enabled.then(|| crate::durable::DurableAuditContext {
+                    host: self,
+                    service,
+                    binding_address: &binding.address,
+                    delivery: durable_delivery,
+                    audit_call: call,
+                });
+                let result = self
+                    .engine
+                    .dispatch(
+                        &child,
+                        plan,
+                        durable_delivery,
+                        &input,
+                        audit_ctx.as_ref(),
+                        Some(accepted_execution_id.as_ref()),
+                    )
+                    .await;
+                if let Some(job_id) = accepted_execution_id
+                    .lock()
+                    .expect("accepted execution id lock")
+                    .clone()
+                    && let Some(state) = deferred_audit
+                {
+                    let mut guard = state.lock().expect("pending audit mutex");
+                    guard.call.execution_id = Some(job_id);
+                    if durable_delivery == "enqueue" && result.is_ok() {
+                        guard.armed = false;
+                    }
+                }
+                return result;
+            }
+            self.invoke_with_binary(
+                &child,
+                service,
+                &binding.operation,
+                Some(&binding.address),
+                "direct",
+                &input,
+                binary,
+            )
+            .await
         }
-        self.invoke_with_binary(
-            &child,
-            service,
-            &binding.operation,
-            Some(&binding.address),
-            "direct",
-            &input,
-            binary,
-        )
-        .await
+        .await;
+        if audit_enabled {
+            let pending =
+                classify_dispatch_audit_outcome(&outcome, call, is_durable, durable_delivery);
+            let accepted_id = accepted_execution_id
+                .lock()
+                .expect("accepted execution id lock")
+                .clone();
+            if let Some((audit_outcome, detail)) = pending {
+                if let Some(state) = deferred_audit {
+                    state.lock().expect("pending audit mutex").pending =
+                        Some(crate::audit::PendingAudit {
+                            input,
+                            outcome: audit_outcome,
+                            detail,
+                            execution_id: accepted_id,
+                        });
+                } else {
+                    let event = crate::audit::build_operation_audit_event(
+                        call,
+                        service,
+                        &binding.operation,
+                        &binding.address,
+                        &binding.delivery,
+                        &input,
+                        audit_outcome,
+                        detail.as_deref(),
+                        accepted_id.as_deref(),
+                        None,
+                    );
+                    crate::audit::record_operation_audit_event_bounded(
+                        self,
+                        &binding.operation,
+                        event,
+                    )
+                    .await;
+                }
+            } else if let Some(state) = deferred_audit {
+                state.lock().expect("pending audit mutex").armed = false;
+            }
+        }
+        outcome
     }
 
     pub(crate) async fn invoke(
@@ -1743,6 +1986,15 @@ impl Host {
             (Method::POST, "/host/v1/egress/fetch") => {
                 crate::egress::serve_fetch(self, scope, service, request.into_body()).await
             }
+            (Method::POST, "/host/v1/audit") => {
+                crate::audit::serve_record(self, scope, service, request.into_body()).await
+            }
+            (Method::GET, "/host/v1/audit") => {
+                crate::audit::serve_query(self, scope, request.uri().query()).await
+            }
+            (Method::GET, "/host/v1/telemetry/summary") => {
+                crate::telemetry_summary::serve_summary(self, scope, request.uri().query()).await
+            }
             (Method::POST, "/host/v1/binding/invoke" | "/host/v1/durable/enqueue") => {
                 let enqueue = path.ends_with("/enqueue");
                 let input = read(request.into_body(), MAX_METADATA)
@@ -1832,6 +2084,54 @@ impl Host {
 mod control;
 #[cfg(test)]
 use control::forward_invocation_authorization;
+
+/// Maps a binding dispatch result to its declarative audit outcome label.
+/// For durable `enqueue` and `wait`, job creation records `"accepted"`
+/// atomically in the same PostgreSQL transaction as `INSERT INTO durable_jobs`
+/// with the new job's `execution_id`, and terminal outcomes are recorded
+/// atomically by the durable runner — so only pre-enqueue rejections and wait
+/// timeouts are audited here.
+pub(crate) fn classify_dispatch_audit_outcome(
+    outcome: &Result<Outcome, Fault>,
+    call: &Call,
+    is_durable: bool,
+    durable_delivery: &str,
+) -> Option<(&'static str, Option<String>)> {
+    match outcome {
+        Ok(_) if is_durable => None,
+        Ok(out) if out.kind == "result" => Some(("success", Some(out.name.clone()))),
+        Ok(out) => Some(("error", Some(out.name.clone()))),
+        Err(fault)
+            if matches!(
+                fault.status,
+                StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED
+            ) =>
+        {
+            Some(("denied", Some(fault.code.to_owned())))
+        }
+        Err(fault)
+            if fault.code == "deadline_exceeded" || fault.code == "dispatch.wait_timeout" =>
+        {
+            let label = if call.cancel.is_cancelled()
+                && call.resolved_cancel_cause() == CancelCause::Cancel
+            {
+                "canceled"
+            } else {
+                "timeout"
+            };
+            Some((label, Some(fault.code.to_owned())))
+        }
+        Err(fault)
+            if is_durable
+                && durable_delivery == "wait"
+                && fault.code == "system.internal"
+                && fault.cause.as_deref() == Some("durable execution failed") =>
+        {
+            None
+        }
+        Err(fault) => Some(("failure", Some(fault.code.to_owned()))),
+    }
+}
 
 pub(crate) fn authorized(headers: &HeaderMap, expected: &str) -> bool {
     let mut supplied = headers.get_all("authorization").iter();

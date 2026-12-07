@@ -8,7 +8,7 @@ export const clientMetadata = /* @__PURE__ */ freezeMetadata({
     "library/binding/return_http"
   ],
   "compatibilityCatalog": "compatibility-core",
-  "contractRevision": "sha256:aac11d8cd78c8ecf0cbf2ba27580f5572793647664dcec6ca40ff8e0dfd42492",
+  "contractRevision": "sha256:81dc041d0ae7f84b2cee951e36d4c118870f856f025082c970817a0634497a5c",
   "gateways": [
     "http_gateway.public_api"
   ],

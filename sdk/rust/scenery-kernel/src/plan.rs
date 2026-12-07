@@ -379,6 +379,8 @@ impl Service {
 pub(crate) struct Operation {
     pub input: String,
     pub outcomes: BTreeMap<String, String>,
+    #[serde(default)]
+    pub audit: bool,
 }
 
 #[derive(Deserialize)]

@@ -333,7 +333,7 @@ async fn coordinated_run(
     }
 }
 
-async fn invoke(host: &Host, service: &Service, schedule: &Schedule) -> Result<(), Fault> {
+pub(crate) async fn invoke(host: &Host, service: &Service, schedule: &Schedule) -> Result<(), Fault> {
     let generation = host
         .generation()
         .ok_or_else(|| Fault::unavailable(scenery_wire::Delivery::NotSent))?;
@@ -355,21 +355,100 @@ async fn invoke(host: &Host, service: &Service, schedule: &Schedule) -> Result<(
     call.execution_id = Some(execution_id.clone());
     call.cron_idempotency_key = Some(execution_id);
     let operation = &service.operations[&schedule.operation];
+    let audit_enabled = operation.audit;
     let input = values::normalize(&host.bundle.types, &operation.input, schedule.input.clone())
         .map_err(Fault::internal)?;
     if schedule.policy.authz_check.is_some() {
+        if audit_enabled {
+            crate::audit::record_operation_audit_bounded(
+                host,
+                &call,
+                service,
+                &schedule.operation,
+                &schedule.address,
+                "schedule",
+                &input,
+                "denied",
+                Some("permission_denied"),
+            )
+            .await;
+        }
         return Err(Fault::forbidden());
     }
-    Host::authorize(&call, &schedule.policy, &input)?;
+    if let Err(fault) = Host::authorize(&call, &schedule.policy, &input) {
+        if audit_enabled {
+            crate::audit::record_operation_audit_bounded(
+                host,
+                &call,
+                service,
+                &schedule.operation,
+                &schedule.address,
+                "schedule",
+                &input,
+                "denied",
+                Some(fault.code),
+            )
+            .await;
+        }
+        return Err(fault);
+    }
     if let Some(plan) = service.durable.get(&schedule.execution) {
-        host.engine
-            .enqueue(&call, plan, &input)
+        let audit_ctx = audit_enabled.then(|| crate::durable::DurableAuditContext {
+            host,
+            service,
+            binding_address: &schedule.address,
+            delivery: "schedule",
+            audit_call: &call,
+        });
+        let enqueued = host
+            .engine
+            .enqueue(&call, plan, &input, audit_ctx.as_ref())
             .await
-            .map_err(Fault::internal)?;
+            .map_err(Fault::internal);
+        if audit_enabled && let Err(fault) = &enqueued {
+            crate::audit::record_operation_audit_bounded(
+                host,
+                &call,
+                service,
+                &schedule.operation,
+                &schedule.address,
+                "schedule",
+                &input,
+                "failure",
+                Some(fault.code),
+            )
+            .await;
+        }
+        enqueued?;
     } else {
         let outcome = host
             .invoke(&call, service, &schedule.operation, None, "direct", &input)
-            .await?;
+            .await;
+        if audit_enabled {
+            let (audit_outcome, detail) = match &outcome {
+                Ok(out) if out.is_streamed() => ("failure", Some("system.internal")),
+                Ok(out) if out.kind == "result" => ("success", Some(out.name.as_str())),
+                Ok(out) => ("error", Some(out.name.as_str())),
+                Err(fault) if fault.status == hyper::StatusCode::FORBIDDEN => {
+                    ("denied", Some(fault.code))
+                }
+                Err(fault) if fault.code == "deadline_exceeded" => ("timeout", Some(fault.code)),
+                Err(fault) => ("failure", Some(fault.code)),
+            };
+            crate::audit::record_operation_audit_bounded(
+                host,
+                &call,
+                service,
+                &schedule.operation,
+                &schedule.address,
+                "schedule",
+                &input,
+                audit_outcome,
+                detail,
+            )
+            .await;
+        }
+        let outcome = outcome?;
         if outcome.is_streamed() {
             return Err(Fault::internal("scheduled operation returned a stream"));
         }

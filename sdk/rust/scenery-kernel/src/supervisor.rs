@@ -108,6 +108,20 @@ impl WorkerSlot {
         !matches!(*self.state.lock().expect("worker slot"), SlotState::Cold)
     }
 
+    pub(crate) fn telemetry_state(&self) -> (&'static str, u32) {
+        match &*self.state.lock().expect("worker slot") {
+            SlotState::Cold => ("cold", 0),
+            SlotState::Starting(_) => ("starting", 0),
+            SlotState::Ready(worker) => {
+                let state = match worker.exited() {
+                    Ok(None) => "ready",
+                    _ => "exited",
+                };
+                (state, worker.pid())
+            }
+        }
+    }
+
     pub(crate) fn still_matches(&self, program: &Program) -> bool {
         let same_program = self.program.digest == program.digest
             && self.program.identity == program.identity
@@ -276,6 +290,7 @@ struct Supervisor {
     faults: VecDeque<WorkerFault>,
     fault_sequence: u64,
     lazy: bool,
+    restarts: Arc<crate::telemetry_summary::WorkerRestartCounters>,
 }
 
 impl Supervisor {
@@ -537,6 +552,7 @@ impl Supervisor {
             if !worker.record_fault() {
                 continue;
             }
+            self.restarts.record_restart(&worker.program.process);
             self.fault_sequence += 1;
             let fault = WorkerFault {
                 sequence: self.fault_sequence,
@@ -673,6 +689,7 @@ pub(crate) struct Control {
     listener: UnixListener,
     token: String,
     state: Arc<Mutex<Supervisor>>,
+    restarts: Arc<crate::telemetry_summary::WorkerRestartCounters>,
 }
 
 impl Control {
@@ -699,6 +716,7 @@ impl Control {
             .open(directory.join("supervisor.token"))?
             .write_all(token.as_bytes())?;
         let (publication, _) = watch::channel(None);
+        let restarts = Arc::new(crate::telemetry_summary::WorkerRestartCounters::default());
         let state = Supervisor {
             directory: directory.to_owned(),
             publication,
@@ -711,13 +729,19 @@ impl Control {
             faults: VecDeque::new(),
             fault_sequence: 0,
             lazy: false,
+            restarts: restarts.clone(),
         };
         Ok(Self {
             listener: UnixListener::bind(directory.join("supervisor.sock"))?,
             token: format!("Bearer {token}"),
             events,
             state: Arc::new(Mutex::new(state)),
+            restarts,
         })
+    }
+
+    pub(crate) fn restarts(&self) -> Arc<crate::telemetry_summary::WorkerRestartCounters> {
+        self.restarts.clone()
     }
 
     pub(crate) fn with_lazy(self, lazy: bool) -> Self {
@@ -1090,6 +1114,7 @@ mod tests {
             faults: VecDeque::new(),
             fault_sequence: 0,
             lazy: false,
+            restarts: Arc::new(crate::telemetry_summary::WorkerRestartCounters::default()),
         };
 
         supervisor.maintain();
