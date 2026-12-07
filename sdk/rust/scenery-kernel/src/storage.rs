@@ -224,6 +224,8 @@ pub(crate) struct DirectObjectRead {
     pub body: Option<crate::host::Body>,
 }
 
+const DIRECT_READ_LIMIT_ERROR: &str = "response stream exceeds body limit";
+
 pub(crate) fn evaluate_direct_read(
     meta: &serde_json::Value,
     max_bytes: u64,
@@ -232,7 +234,7 @@ pub(crate) fn evaluate_direct_read(
     let size = meta["size_bytes"].as_u64().unwrap_or(0);
     let etag = meta["etag"].as_str().unwrap_or_default();
     if max_bytes > 0 && size > max_bytes {
-        return Err(Fault::internal("response stream exceeds body limit"));
+        return Err(Fault::internal(DIRECT_READ_LIMIT_ERROR));
     }
     if let Some(if_none_match) = request_headers
         .get("if-none-match")
@@ -488,6 +490,99 @@ pub(crate) async fn serve_direct_object(
         header(reply.headers_mut(), "content-disposition", disp);
     }
     Ok(reply)
+}
+
+/// Reads the full bytes of a worker-returned `ObjectStream` reference for
+/// non-HTTP protocols such as MCP, enforcing store binding, tenant ownership,
+/// and a hard byte ceiling.
+pub(crate) async fn read_direct_object_bytes(
+    service: &Service,
+    call: &crate::host::Call,
+    object_ref: &scenery_wire::ObjectRef,
+    max_bytes: usize,
+) -> Result<bytes::Bytes, Fault> {
+    let configuration = config().map_err(Fault::internal)?;
+    read_direct_object_bytes_with_config(&configuration, service, call, object_ref, max_bytes).await
+}
+
+pub(crate) async fn read_direct_object_bytes_with_config(
+    configuration: &serde_json::Value,
+    service: &Service,
+    call: &crate::host::Call,
+    object_ref: &scenery_wire::ObjectRef,
+    max_bytes: usize,
+) -> Result<bytes::Bytes, Fault> {
+    let store_name = service
+        .stores
+        .get(object_ref.store.trim())
+        .ok_or_else(Fault::forbidden)?;
+    if object_ref.key.trim().is_empty() {
+        return Err(Fault::invalid());
+    }
+    let store = configuration["stores"]
+        .get(store_name)
+        .ok_or_else(Fault::forbidden)?;
+    let tenant = resolve_tenant(
+        store,
+        object_ref.tenant_id.as_deref(),
+        call.principal.as_ref(),
+    )?;
+
+    let empty_query = std::collections::BTreeMap::new();
+    let empty_headers = hyper::HeaderMap::new();
+    let selection = crate::local_storage::Selection {
+        config: configuration,
+        store,
+        name: store_name,
+        tenant,
+        key: Some(&object_ref.key),
+        recursive: false,
+        query: &empty_query,
+    };
+    let read_result = match store["kind"].as_str() {
+        Some("local") => {
+            crate::local_storage::read_direct(selection, max_bytes as u64, &empty_headers).await
+        }
+        Some("s3") => {
+            crate::s3_storage::read_direct(selection, max_bytes as u64, &empty_headers).await
+        }
+        _ => {
+            return Err(Fault::new(
+                503,
+                "unavailable",
+                "direct object streaming requires local or s3 storage",
+            ));
+        }
+    };
+    let read = match read_result {
+        Ok(read) => read,
+        Err(fault) if fault.cause.as_deref() == Some(DIRECT_READ_LIMIT_ERROR) => {
+            return Err(Fault::new(
+                429,
+                "resource_exhausted",
+                "tool result exceeds configured limit",
+            ));
+        }
+        Err(fault) => return Err(fault),
+    };
+    let Some(body) = read.body else {
+        return Ok(bytes::Bytes::new());
+    };
+    let collected = http_body_util::Limited::new(body, max_bytes)
+        .collect()
+        .await
+        .map_err(|err| {
+            if err.downcast_ref::<http_body_util::LengthLimitError>().is_some() {
+                Fault::new(
+                    429,
+                    "resource_exhausted",
+                    "tool result exceeds configured limit",
+                )
+            } else {
+                Fault::internal(err)
+            }
+        })?;
+    Ok(collected.to_bytes())
 }
 
 pub(crate) fn etag_matches(header_value: &str, etag: &str) -> bool {

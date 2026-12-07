@@ -571,16 +571,32 @@ async fn invoke(
     if outcome.events.is_some() {
         return Err(Fault::internal("MCP tool returned an event stream"));
     }
-    if let Some(stream) = outcome.stream.take() {
+    let projected_bytes = if let Some(stream) = outcome.stream.take() {
         let limit = cap.limits.max_result_bytes;
         if stream.length() > limit as u64 {
             return Err(result_limit());
         }
-        let bytes = Limited::new(stream, limit)
-            .collect()
-            .await
-            .map_err(Fault::internal)?
-            .to_bytes();
+        Some(
+            Limited::new(stream, limit)
+                .collect()
+                .await
+                .map_err(Fault::internal)?
+                .to_bytes(),
+        )
+    } else if let Some(obj_ref) = outcome.object.take() {
+        Some(
+            crate::storage::read_direct_object_bytes(
+                service,
+                &call,
+                &obj_ref,
+                cap.limits.max_result_bytes,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    if let Some(bytes) = projected_bytes {
         let body = service
             .bindings
             .iter()

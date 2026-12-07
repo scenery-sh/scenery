@@ -317,3 +317,85 @@ async fn finalize_staged_file_propagates_deferred_write_error_and_size_mismatch(
     assert!(finalize_staged_file(&mut rw, 8).await.is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn read_direct_object_bytes_reads_and_enforces_limit_and_binding() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let (mut config, store) = setup_local_store(&root)?;
+    config["stores"] = json!({"files": store});
+
+    let query = std::collections::BTreeMap::new();
+    let payload = Bytes::from_static(b"hello-mcp-object-stream");
+    let put_req = into_incoming(Method::PUT, payload.clone(), &[]).await?;
+    let put_reply = local_request(put_req, &config, &store, Some("docs/a.txt"), false, &query)
+        .await
+        .map_err(|f| anyhow::anyhow!("put failed: {}", f.code))?;
+    assert_eq!(put_reply.status(), StatusCode::CREATED);
+
+    let service: crate::plan::Service = serde_json::from_value(json!({
+        "Address": "drive/service/drive", "Module": "drive", "Name": "drive",
+        "Process": "worker-drive", "Runtime": "go",
+        "Operations": {}, "Clients": {}, "Bindings": [], "Durable": {}, "Schedules": [],
+        "Stores": {"storage": "files"},
+    }))?;
+    let generation = std::sync::Arc::new(crate::supervisor::Generation {
+        number: 1,
+        identity: crate::process::BuildIdentity {
+            contract_revision: "c".into(),
+            implementation_revision: "i".into(),
+            build_input_digest: "d".into(),
+            go_target: "w".into(),
+        },
+        workers: Default::default(),
+        retired: CancellationToken::new(),
+    });
+    let call = crate::host::Call::new(
+        generation,
+        &HeaderMap::new(),
+        "MCP",
+        "drive__download",
+        Duration::from_secs(5),
+    )?;
+    let obj_ref = scenery_wire::ObjectRef {
+        store: "storage".into(),
+        key: "docs/a.txt".into(),
+        tenant_id: None,
+        cache_control: None,
+        content_disposition: None,
+        content_type: None,
+    };
+
+    let bytes = crate::storage::read_direct_object_bytes_with_config(
+        &config, &service, &call, &obj_ref, 1024,
+    )
+    .await
+    .map_err(|f| anyhow::anyhow!("read failed: {}", f.code))?;
+    assert_eq!(bytes, payload);
+
+    // Enforces max_bytes ceiling as 429 resource_exhausted for MCP callers.
+    let Err(too_large) = crate::storage::read_direct_object_bytes_with_config(
+        &config, &service, &call, &obj_ref, 4,
+    )
+    .await
+    else {
+        panic!("oversized object must be rejected");
+    };
+    assert_eq!(too_large.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(too_large.code, "resource_exhausted");
+
+    // Rejects store aliases not bound to the calling service.
+    let unbound = scenery_wire::ObjectRef {
+        store: "other_store".into(),
+        ..obj_ref
+    };
+    let Err(forbidden) = crate::storage::read_direct_object_bytes_with_config(
+        &config, &service, &call, &unbound, 1024,
+    )
+    .await
+    else {
+        panic!("unbound store must be rejected");
+    };
+    assert_eq!(forbidden.status, StatusCode::FORBIDDEN);
+    Ok(())
+}
