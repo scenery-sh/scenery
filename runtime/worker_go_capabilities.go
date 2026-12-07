@@ -3,6 +3,7 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -113,6 +114,66 @@ func ReportDurableProgress(ctx context.Context, stage string, progress float64, 
 		Meta     json.RawMessage `json:"meta,omitempty"`
 	}{Stage: stage, Progress: progress, Meta: rawMeta})
 	return err
+}
+
+// SealSecret asks the Host to encrypt plaintext with its managed symmetric
+// sealing key, bound to the calling service, tenant, purpose, and optional AAD.
+func SealSecret(ctx context.Context, purpose, aad, tenantID string, plaintext []byte) ([]byte, error) {
+	data, err := callWorkerCapability(ctx, http.MethodPost, "crypto/seal", struct {
+		Purpose   string `json:"purpose"`
+		AAD       string `json:"aad,omitempty"`
+		TenantID  string `json:"tenant_id,omitempty"`
+		Plaintext string `json:"plaintext"`
+	}{
+		Purpose:   purpose,
+		AAD:       aad,
+		TenantID:  tenantID,
+		Plaintext: base64.StdEncoding.EncodeToString(plaintext),
+	})
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Ciphertext string `json:"ciphertext"`
+	}
+	if err := json.Unmarshal(data, &resp); err != nil || resp.Ciphertext == "" {
+		return nil, workerUnavailable(workerabi.Unknown, fmt.Errorf("invalid crypto seal response"))
+	}
+	ciphertext, err := base64.StdEncoding.DecodeString(resp.Ciphertext)
+	if err != nil {
+		return nil, workerUnavailable(workerabi.Unknown, fmt.Errorf("invalid crypto seal ciphertext"))
+	}
+	return ciphertext, nil
+}
+
+// OpenSecret asks the Host to authenticate and decrypt ciphertext previously
+// produced by SealSecret under the same service, tenant, purpose, and AAD.
+func OpenSecret(ctx context.Context, purpose, aad, tenantID string, ciphertext []byte) ([]byte, error) {
+	data, err := callWorkerCapability(ctx, http.MethodPost, "crypto/open", struct {
+		Purpose    string `json:"purpose"`
+		AAD        string `json:"aad,omitempty"`
+		TenantID   string `json:"tenant_id,omitempty"`
+		Ciphertext string `json:"ciphertext"`
+	}{
+		Purpose:    purpose,
+		AAD:        aad,
+		TenantID:   tenantID,
+		Ciphertext: base64.StdEncoding.EncodeToString(ciphertext),
+	})
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Plaintext string `json:"plaintext"`
+	}
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return nil, workerUnavailable(workerabi.Unknown, fmt.Errorf("invalid crypto open response"))
+	}
+	plaintext, err := base64.StdEncoding.DecodeString(resp.Plaintext)
+	if err != nil {
+		return nil, workerUnavailable(workerabi.Unknown, fmt.Errorf("invalid crypto open plaintext"))
+	}
+	return plaintext, nil
 }
 
 func currentWorkerInvocation(ctx context.Context, invocation any) bool {

@@ -72,6 +72,36 @@ pub(crate) async fn create(
     let tx = db.transaction().await.map_err(Fault::internal)?;
     let role = require_active_member(&tx, &claims.user, &claims.tenant).await?;
     authorize_requested_scopes(&scopes, &role, allowed_scopes)?;
+    let max_active = browser.host.api_key_max_active_per_tenant();
+    if max_active > 0 {
+        // Lock the tenant row for update so concurrent key creations cannot
+        // exceed max_active_per_tenant under READ COMMITTED isolation.
+        tx.execute(
+            "SELECT 1 FROM scenery.scenery_auth_tenants WHERE id = $1::text::uuid FOR UPDATE",
+            &[&claims.tenant],
+        )
+        .await
+        .map_err(Fault::internal)?;
+        let active_count: i64 = tx
+            .query_one(
+                "SELECT count(*)
+                 FROM scenery.scenery_auth_api_keys
+                 WHERE tenant_id = $1::text::uuid
+                   AND revoked_at IS NULL
+                   AND (expires_at IS NULL OR expires_at > now())",
+                &[&claims.tenant],
+            )
+            .await
+            .map_err(Fault::internal)?
+            .get(0);
+        if active_count >= i64::from(max_active) {
+            return Err(Fault::new(
+                409,
+                "resource_exhausted",
+                "organization has reached the active API key limit",
+            ));
+        }
+    }
     let row = tx
         .query_one(
             "INSERT INTO scenery.scenery_auth_api_keys
@@ -149,8 +179,11 @@ pub(crate) async fn revoke(
         .map_err(Fault::internal)?
         .ok_or_else(|| Fault::new(404, "not_found", "API key not found"))?;
     let creator: String = existing.get(0);
-    if creator != claims.user && role != "owner" {
-        return Err(denied("only the key creator or an organization owner can revoke this API key"));
+    let revoke_roles = browser.host.api_key_revoke_roles();
+    if !can_revoke_key(&claims.user, &creator, &role, revoke_roles) {
+        return Err(denied(
+            "insufficient permissions to revoke this API key",
+        ));
     }
     tx.execute(
         "UPDATE scenery.scenery_auth_api_keys
@@ -365,6 +398,16 @@ fn parse_expires_in_days(value: Option<&Value>) -> AuthResult<Option<i64>> {
     Ok(Some(days))
 }
 
+fn can_revoke_key(caller_user: &str, creator_user: &str, role: &str, revoke_roles: &[String]) -> bool {
+    if revoke_roles.is_empty() {
+        return creator_user == caller_user || role == "owner";
+    }
+    revoke_roles.iter().any(|allowed| match allowed.as_str() {
+        "creator" => creator_user == caller_user,
+        other => other == role,
+    })
+}
+
 fn sha256_hex(raw: &str) -> String {
     let digest = Sha256::digest(raw.as_bytes());
     let mut out = String::with_capacity(digest.len() * 2);
@@ -456,4 +499,17 @@ mod tests {
         );
     }
 
+    #[test]
+    fn revoke_roles_policy_defaults_to_creator_or_owner_and_supports_owner_only() {
+        // Default (empty) allows creator or owner, denies unrelated member.
+        assert!(can_revoke_key("u1", "u1", "member", &[]));
+        assert!(can_revoke_key("u2", "u1", "owner", &[]));
+        assert!(!can_revoke_key("u2", "u1", "member", &[]));
+
+        // Owner-only denies even the creator when they are only a member.
+        let owner_only = vec!["owner".to_string()];
+        assert!(!can_revoke_key("u1", "u1", "member", &owner_only));
+        assert!(can_revoke_key("u2", "u1", "owner", &owner_only));
+        assert!(can_revoke_key("u1", "u1", "owner", &owner_only));
+    }
 }

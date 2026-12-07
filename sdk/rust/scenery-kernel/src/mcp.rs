@@ -531,6 +531,24 @@ async fn invoke(
         return Err(Fault::forbidden());
     }
     Host::authorize(&call, &assistant_plan.policy, &Value::Null)?;
+    if let Some(rate_limit) = binding.policy.rate_limit.as_ref() {
+        match host
+            .rate_limiter
+            .check_mcp(&binding.policy, rate_limit, call.principal.as_ref())
+        {
+            crate::rate_limit::LimitOutcome::Allowed => {}
+            crate::rate_limit::LimitOutcome::Limited(retry_after) => {
+                return Err(Fault::rate_limited(retry_after));
+            }
+            crate::rate_limit::LimitOutcome::ClientIpUnavailable => {
+                return Err(Fault::new(
+                    400,
+                    "invalid_request",
+                    "rate limit key unavailable",
+                ));
+            }
+        }
+    }
     call.deadline = Deadline::now() + timeout;
     if cap.approval == Approval::Always
         && !host

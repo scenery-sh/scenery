@@ -68,7 +68,7 @@ var authoredFieldOverrides = map[authoredFieldKey]authoredFieldOverride{
 	{Revision: "scenery.binding.http.response-cookie", Name: "same_site"}:             {Default: "lax", DefaultSource: "http_profile", Constraints: enumConstraint("lax", "none", "strict")},
 	{Revision: "scenery.binding.http", Name: "guarantee"}:                             {Default: "framework_enforced", DefaultSource: "http_profile"},
 	{Revision: "scenery.operation.http", Name: "guarantee"}:                           {Default: "framework_enforced", DefaultSource: "http_profile"},
-	{Revision: "scenery.binding.http.rate-limit", Name: "key"}:                        {Default: "user", DefaultSource: "spec", Constraints: enumConstraint("user", "tenant", "api_key", "ip")},
+	{Revision: "scenery.binding.http.rate-limit", Name: "key"}:                        {Default: "user", DefaultSource: "spec", Constraints: enumConstraint("user", "tenant", "api_key", "ip", "global")},
 	{Revision: "scenery.operation.http", Name: "delivery"}:                            {Default: "call", DefaultSource: "spec", Constraints: enumConstraint("call", "enqueue", "stream", "stream_out", "wait")},
 	{Revision: "scenery.operation.http", Name: "exposure"}:                            {Constraints: enumConstraint("application", "internet", "local", "package", "private_network")},
 	{Revision: "scenery.service.http-defaults", Name: "exposure"}:                     {Constraints: enumConstraint("application", "internet", "local", "package", "private_network")},

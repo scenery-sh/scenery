@@ -388,7 +388,7 @@ func authoredAttributeType(revision, name string) (map[string]any, string) {
 		}
 	case "scenery.binding.http.rate-limit":
 		switch name {
-		case "per_minute", "burst":
+		case "per_minute", "per_hour", "burst":
 			return primitive("non_negative_int")
 		default:
 			return primitive("string")

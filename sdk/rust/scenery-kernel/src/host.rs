@@ -644,6 +644,24 @@ impl Host {
             .map(|auth| &auth.api_keys.allowed_scopes)
     }
 
+    pub(crate) fn api_key_max_active_per_tenant(&self) -> i32 {
+        self.bundle
+            .auth
+            .as_ref()
+            .filter(|auth| auth.enabled && auth.api_keys.enabled)
+            .map(|auth| auth.api_keys.max_active_per_tenant)
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn api_key_revoke_roles(&self) -> &[String] {
+        self.bundle
+            .auth
+            .as_ref()
+            .filter(|auth| auth.enabled && auth.api_keys.enabled)
+            .map(|auth| auth.api_keys.revoke_roles.as_slice())
+            .unwrap_or(&[])
+    }
+
     pub(crate) async fn authenticate_http_policy(
         &self,
         call: &mut Call,
@@ -1466,6 +1484,12 @@ impl Host {
             }
             (Method::POST, "/host/v1/durable/progress") => {
                 crate::durable::serve_progress(self, scope, service, request.into_body()).await
+            }
+            (Method::POST, "/host/v1/crypto/seal") => {
+                crate::crypto::serve_seal(self, scope, service, request.into_body()).await
+            }
+            (Method::POST, "/host/v1/crypto/open") => {
+                crate::crypto::serve_open(self, scope, service, request.into_body()).await
             }
             (Method::POST, "/host/v1/binding/invoke" | "/host/v1/durable/enqueue") => {
                 let enqueue = path.ends_with("/enqueue");

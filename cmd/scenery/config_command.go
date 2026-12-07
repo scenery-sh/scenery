@@ -172,7 +172,12 @@ func compileConfigCatalog(root string, cfg app.Config) (appconfig.Catalog, error
 }
 
 func configFrameworkOptions(cfg app.Config) appconfig.FrameworkOptions {
-	return appconfig.FrameworkOptions{StandardAuth: cfg.Auth.Enabled, GoogleOAuth: cfg.Auth.Enabled && cfg.Auth.GoogleOAuth.Enabled, Connections: cfg.Auth.Connections}
+	return appconfig.FrameworkOptions{
+		StandardAuth: cfg.Auth.Enabled,
+		GoogleOAuth:  cfg.Auth.Enabled && cfg.Auth.GoogleOAuth.Enabled,
+		Connections:  cfg.Auth.Connections,
+		Crypto:       cfg.Crypto.Enabled,
+	}
 }
 
 func (s *configSession) secretBackend() (appconfig.SecretBackend, error) {

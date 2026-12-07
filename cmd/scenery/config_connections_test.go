@@ -26,3 +26,23 @@ func TestDisabledStandardAuthDoesNotRequirePreparedConnectionInputs(t *testing.T
 		}
 	}
 }
+
+func TestCryptoSealKeysAreHostOnlyAndExcludedFromWorkers(t *testing.T) {
+	cfg := app.Config{Crypto: app.CryptoConfig{Enabled: true}}
+	catalog, err := appconfig.BuildCatalog(nil, configFrameworkOptions(cfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{appconfig.CryptoSealKey, appconfig.CryptoSealKeyPrevious} {
+		input, ok := catalog.Lookup(key)
+		if !ok {
+			t.Fatalf("missing %s", key)
+		}
+		if !consumes(input, hostConsumer) || !consumes(input, applicationConsumer) {
+			t.Fatalf("%s must be consumed by host and application consumers", key)
+		}
+		if consumes(input, "webhooks/service/webhooks") {
+			t.Fatalf("%s must never be projected to worker services", key)
+		}
+	}
+}

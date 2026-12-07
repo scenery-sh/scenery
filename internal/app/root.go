@@ -43,6 +43,7 @@ type Config struct {
 	Database         DatabaseConfig            `json:"database"`
 	Validation       ValidationConfig          `json:"validation"`
 	Auth             AuthConfig                `json:"auth"`
+	Crypto           CryptoConfig              `json:"crypto,omitempty"`
 	Observability    ObservabilityConfig       `json:"observability"`
 	Worktrees        WorktreesConfig           `json:"worktrees,omitempty"`
 	Assets           []AssetConfig             `json:"assets,omitempty"`
@@ -77,6 +78,7 @@ func (c Config) MarshalJSON() ([]byte, error) {
 		Database         DatabaseConfig            `json:"database"`
 		Validation       ValidationConfig          `json:"validation"`
 		Auth             AuthConfig                `json:"auth"`
+		Crypto           *CryptoConfig             `json:"crypto,omitempty"`
 		Observability    ObservabilityConfig       `json:"observability"`
 		Worktrees        *WorktreesConfig          `json:"worktrees,omitempty"`
 		Assets           []AssetConfig             `json:"assets,omitempty"`
@@ -94,6 +96,10 @@ func (c Config) MarshalJSON() ([]byte, error) {
 			storage.Stores = map[string]StorageStoreConfig{}
 		}
 		out.Storage = &storage
+	}
+	if c.Crypto.Enabled {
+		crypto := c.Crypto
+		out.Crypto = &crypto
 	}
 	if len(c.Worktrees.Presets) > 0 {
 		wt := c.Worktrees
@@ -418,9 +424,17 @@ type AuthEmailPasswordConfig struct {
 }
 
 type AuthAPIKeysConfig struct {
-	Enabled       bool                `json:"enabled"`
-	KeyPrefix     string              `json:"key_prefix,omitempty"`
-	AllowedScopes map[string][]string `json:"allowed_scopes,omitempty"`
+	Enabled            bool                `json:"enabled"`
+	KeyPrefix          string              `json:"key_prefix,omitempty"`
+	AllowedScopes      map[string][]string `json:"allowed_scopes,omitempty"`
+	MaxActivePerTenant int                 `json:"max_active_per_tenant,omitempty"`
+	RevokeRoles        []string            `json:"revoke_roles,omitempty"`
+}
+
+// CryptoConfig declares host-managed envelope encryption inputs
+// (crypto.seal_key and crypto.seal_key_previous) for scenery.sh/crypto.
+type CryptoConfig struct {
+	Enabled bool `json:"enabled,omitempty"`
 }
 
 type AuthDevBootstrap struct {
@@ -578,6 +592,19 @@ func validateAuthAPIKeysConfig(auth AuthConfig) error {
 				return fmt.Errorf("auth.api_keys.allowed_scopes.%s role %q must be \"member\" or \"owner\"", scope, role)
 			}
 		}
+	}
+	if cfg.MaxActivePerTenant < 0 || cfg.MaxActivePerTenant > 10000 {
+		return fmt.Errorf("auth.api_keys.max_active_per_tenant must be between 0 and 10000")
+	}
+	seenRevoke := map[string]bool{}
+	for _, role := range cfg.RevokeRoles {
+		if role != "owner" && role != "member" && role != "creator" {
+			return fmt.Errorf("auth.api_keys.revoke_roles entry %q must be \"owner\", \"member\", or \"creator\"", role)
+		}
+		if seenRevoke[role] {
+			return fmt.Errorf("auth.api_keys.revoke_roles contains duplicate role %q", role)
+		}
+		seenRevoke[role] = true
 	}
 	return nil
 }

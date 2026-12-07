@@ -182,9 +182,12 @@ type ContractAuthzCheck struct {
 }
 
 type ContractRateLimit struct {
-	PerMinute uint32
-	Burst     uint32
-	Key       string
+	Bucket        string `json:",omitempty"`
+	PerMinute     uint32 `json:",omitempty"`
+	Limit         uint32 `json:",omitempty"`
+	WindowSeconds uint32 `json:",omitempty"`
+	Burst         uint32
+	Key           string
 }
 
 type ContractAuthorizationRule struct {
@@ -340,9 +343,11 @@ type EmailPassword struct {
 }
 
 type APIKeys struct {
-	Enabled       bool
-	KeyPrefix     string              `json:",omitempty"`
-	AllowedScopes map[string][]string `json:",omitempty"`
+	Enabled            bool
+	KeyPrefix          string              `json:",omitempty"`
+	AllowedScopes      map[string][]string `json:",omitempty"`
+	MaxActivePerTenant int                 `json:",omitempty"`
+	RevokeRoles        []string            `json:",omitempty"`
 }
 
 type DevBootstrap struct {

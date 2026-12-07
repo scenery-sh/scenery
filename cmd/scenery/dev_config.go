@@ -201,6 +201,9 @@ const hostConsumer = "host"
 
 func consumes(input appconfig.Input, service string) bool {
 	for _, consumer := range input.Consumers {
+		if consumer.Service == appconfig.FrameworkConsumer+"/crypto" {
+			return service == applicationConsumer || service == hostConsumer
+		}
 		if service == applicationConsumer && consumer.Service != appconfig.FrameworkConsumer+"/assistants" {
 			return true
 		}

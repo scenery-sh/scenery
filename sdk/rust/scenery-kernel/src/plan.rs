@@ -118,6 +118,10 @@ pub(crate) struct ApiKeys {
     pub key_prefix: String,
     #[serde(rename = "AllowedScopes", default)]
     pub allowed_scopes: BTreeMap<String, Vec<String>>,
+    #[serde(rename = "MaxActivePerTenant", default)]
+    pub max_active_per_tenant: i32,
+    #[serde(rename = "RevokeRoles", default)]
+    pub revoke_roles: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Default)]
@@ -324,9 +328,43 @@ pub(crate) struct Policy {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub(crate) struct RateLimit {
+    #[serde(default)]
+    pub bucket: String,
+    #[serde(default)]
     pub per_minute: u32,
+    #[serde(default)]
+    pub limit: u32,
+    #[serde(default)]
+    pub window_seconds: u32,
     pub burst: u32,
     pub key: String,
+}
+
+impl RateLimit {
+    pub(crate) fn effective_limit(&self) -> u32 {
+        if self.limit > 0 {
+            self.limit
+        } else {
+            self.per_minute
+        }
+    }
+
+    pub(crate) fn effective_window_seconds(&self) -> u32 {
+        if self.window_seconds > 0 {
+            self.window_seconds
+        } else {
+            60
+        }
+    }
+
+    pub(crate) fn table_key<'a>(&'a self, binding_address: &'a str) -> std::borrow::Cow<'a, str> {
+        let bucket = self.bucket.trim();
+        if bucket.is_empty() {
+            std::borrow::Cow::Borrowed(binding_address)
+        } else {
+            std::borrow::Cow::Owned(format!("bucket:{bucket}"))
+        }
+    }
 }
 
 impl Policy {

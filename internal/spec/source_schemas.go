@@ -115,7 +115,8 @@ var (
 	// parent binding/server/assistant resources remain ordinary graph records.
 	mcpBindingSourceSchema = sourceSchema("scenery.binding.mcp", 0,
 		[]string{"name", "title", "description", "read_only", "destructive", "idempotent", "open_world", "allow_sensitive_output"},
-		[]string{"name", "read_only", "destructive", "idempotent", "open_world"}, nil)
+		[]string{"name", "read_only", "destructive", "idempotent", "open_world"},
+		map[string]authoredChildSchema{"rate_limit": singleton(httpRateLimitSourceSchema)})
 	mcpServerCapabilitySourceSchema = sourceSchema("scenery.mcp-server.capability", 1,
 		[]string{"binding", "name", "approval"}, []string{"binding", "name", "approval"}, nil)
 	assistantImplementationSourceSchema = sourceSchema("scenery.assistant.implementation", 0,
@@ -151,7 +152,7 @@ var (
 	httpResponseSourceSchema = sourceSchema("scenery.binding.http.response", 1,
 		[]string{"when", "status"}, []string{"when", "status"}, map[string]authoredChildSchema{"header": repeated(httpResponseHeaderSourceSchema), "cookie": repeated(httpResponseCookieSourceSchema), "body": singleton(httpResponseBodySourceSchema)})
 	httpRateLimitSourceSchema = sourceSchema("scenery.binding.http.rate-limit", 0,
-		[]string{"per_minute", "burst", "key"}, []string{"per_minute"}, nil)
+		[]string{"per_minute", "per_hour", "burst", "key", "bucket"}, nil, nil)
 	httpSourceSchema = sourceSchema("scenery.binding.http", 0,
 		[]string{"method", "path", "codec_profile", "guarantee", "request_limit", "response_limit", "timeouts", "auto_bind"}, []string{"method", "path"},
 		map[string]authoredChildSchema{

@@ -240,6 +240,9 @@ func (p workerPlanProjection) binding(service workerplan.WorkerServicePlan, bind
 		result.HTTP = &httpPlan
 	case "mcp":
 		result.MCP = true
+		if mcpSpec, ok := binding.Spec["mcp"].(map[string]any); ok {
+			result.Policy.RateLimit = projectRateLimit(mcpSpec, "user")
+		}
 	case "internal":
 		internal, _ := binding.Spec["internal"].(map[string]any)
 		result.Visibility = cp.StringValue(internal["visibility"])

@@ -348,3 +348,23 @@ func TestCatalogDeclaresExternalSQLSupplyOnlyForSQLApplications(t *testing.T) {
 		t.Fatalf("sql.database_url = %+v", input)
 	}
 }
+
+func TestCatalogDeclaresCryptoKeysOnlyWhenEnabled(t *testing.T) {
+	without, err := BuildCatalog(nil, FrameworkOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := without.Lookup(CryptoSealKey); ok {
+		t.Fatal("crypto.seal_key declared without Crypto option")
+	}
+	with, err := BuildCatalog(nil, FrameworkOptions{Crypto: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{CryptoSealKey, CryptoSealKeyPrevious} {
+		input, ok := with.Lookup(key)
+		if !ok || !input.Sensitive || !input.Optional || input.Type != SecretType || input.Owner != FrameworkConsumer+"/crypto" {
+			t.Fatalf("%s = %+v", key, input)
+		}
+	}
+}

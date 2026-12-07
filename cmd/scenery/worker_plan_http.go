@@ -367,29 +367,51 @@ func populateWorkerGatewayHTTPPolicy(policy *workerplan.ContractHTTPPolicy, gate
 			policy.SecurityHeaders = headers
 		}
 	}
-	if rl, ok := spec["rate_limit"].(map[string]any); ok {
-		perMinute := min(workerInt(rl["per_minute"]), 1_000_000)
-		if perMinute > 0 {
-			burst := min(workerInt(rl["burst"]), 1_000_000)
-			if burst <= 0 {
-				burst = perMinute
-			}
-			key := cp.StringValue(rl["key"])
-			if key == "" {
-				if policy.AuthorizationStrategy == "public" {
-					key = "ip"
-				} else {
-					key = "user"
-				}
-			}
-			policy.RateLimit = &workerplan.ContractRateLimit{
-				PerMinute: uint32(perMinute),
-				Burst:     uint32(burst),
-				Key:       key,
-			}
-		}
+	defaultKey := "user"
+	if policy.AuthorizationStrategy == "public" {
+		defaultKey = "ip"
 	}
+	policy.RateLimit = projectRateLimit(spec, defaultKey)
 	if policy.TransportStatuses == nil {
 		policy.TransportStatuses = make(map[string]int)
 	}
+}
+
+func projectRateLimit(spec map[string]any, defaultKey string) *workerplan.ContractRateLimit {
+	rl, ok := spec["rate_limit"].(map[string]any)
+	if !ok || rl == nil {
+		return nil
+	}
+	perMinute := min(workerInt(rl["per_minute"]), 1_000_000)
+	perHour := min(workerInt(rl["per_hour"]), 10_000_000)
+	var limit, windowSeconds uint32
+	switch {
+	case perMinute > 0:
+		limit = uint32(perMinute)
+		windowSeconds = 60
+	case perHour > 0:
+		limit = uint32(perHour)
+		windowSeconds = 3600
+	default:
+		return nil
+	}
+	burst := min(workerInt(rl["burst"]), 1_000_000)
+	if burst <= 0 {
+		burst = min(int64(limit), int64(1_000_000))
+	}
+	key := cp.StringValue(rl["key"])
+	if key == "" {
+		key = defaultKey
+	}
+	out := &workerplan.ContractRateLimit{
+		Bucket:        strings.TrimSpace(cp.StringValue(rl["bucket"])),
+		Limit:         limit,
+		WindowSeconds: windowSeconds,
+		Burst:         uint32(burst),
+		Key:           key,
+	}
+	if windowSeconds == 60 {
+		out.PerMinute = limit
+	}
+	return out
 }

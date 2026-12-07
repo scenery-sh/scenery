@@ -282,3 +282,165 @@ module "media_post" {
 		t.Fatalf("expected GET/HEAD diagnostic for media_cookie POST route, got %#v", res.Diagnostics)
 	}
 }
+
+func TestSharedRateLimitBucketsAcrossHTTPAndMCP(t *testing.T) {
+	t.Parallel()
+	pkgSCN := `
+package "ai_api" {
+  go_contract {
+    import_path = "example.test/demo/ai_api"
+  }
+}
+
+input "gateway" { type = resource_ref("http_gateway") }
+input "api_auth" { type = resource_ref("authentication") }
+input "authorization" { type = resource_ref("authorization") }
+input "http_pipeline" { type = resource_ref("pipeline") }
+
+service "ai_api" {
+  runtime = "go"
+  implementation { constructor = "NewService" }
+}
+
+record "empty_input" {}
+record "ok_result" {
+  field "ok" { type = bool }
+}
+
+operation "extract" {
+  input = record.empty_input
+  handler { method = "Extract" }
+  result "success" { type = record.ok_result }
+  http {
+    gateway        = var.gateway
+    authentication = var.api_auth
+    authorization  = var.authorization
+    pipeline       = var.http_pipeline
+    method         = "POST"
+    path           = "/v1/extract"
+    rate_limit {
+      bucket   = "ai_quota"
+      per_hour = 60
+      burst    = 5
+      key      = "tenant"
+    }
+  }
+}
+
+binding "extract_mcp" {
+  operation      = operation.extract
+  protocol       = "mcp"
+  delivery       = "call"
+  authentication = std.authentication.inherit
+  authorization  = var.authorization
+  pipeline       = var.http_pipeline
+  execution      = std.execution.direct
+  mcp {
+    name        = "extract"
+    read_only   = false
+    destructive = false
+    idempotent  = false
+    open_world  = false
+    rate_limit {
+      bucket   = "ai_quota"
+      per_hour = 60
+      burst    = 5
+      key      = "tenant"
+    }
+  }
+}
+
+operation "public_hook" {
+  input = record.empty_input
+  handler { method = "PublicHook" }
+  result "success" { type = record.ok_result }
+  http {
+    gateway        = var.gateway
+    authentication = std.authentication.none
+    authorization  = std.authorization.public
+    pipeline       = var.http_pipeline
+    method         = "POST"
+    path           = "/v1/hook"
+    rate_limit {
+      bucket   = "webhook_global"
+      per_hour = 1200
+      key      = "global"
+    }
+  }
+}
+`
+	appSCN := `
+workspace {
+  managed_generated_roots = ["generated"]
+}
+
+application "demo" {
+  go_contract {
+    import_path = "example.test/demo"
+  }
+}
+
+http_gateway "public" {
+  exposure        = "internet"
+  base_path       = "/"
+  cors            = std.cors.none
+  trusted_proxies = std.trusted_proxies.none
+  forwarded       = std.forwarded_headers.reject
+}
+
+authentication "api_auth" {
+  provider = std.provider.standard_auth
+  scheme   = "session"
+}
+
+authorization "authz" {
+  principal = string
+  rule "allow" {
+    allow = true
+  }
+}
+
+pipeline "http" {}
+
+module "ai_api" {
+  source = "./ai_api"
+  inputs = {
+    gateway       = http_gateway.public
+    api_auth      = authentication.api_auth
+    authorization = authorization.authz
+    http_pipeline = pipeline.http
+  }
+}
+`
+	root := writeM3Fixture(t, map[string]string{
+		"app.scn":            appSCN,
+		"ai_api/package.scn": pkgSCN,
+	})
+	res, err := Compile(root)
+	if err != nil {
+		t.Fatalf("Compile error: %v", err)
+	}
+	if !res.Valid() {
+		t.Fatalf("expected shared HTTP+MCP rate_limit bucket to compile, got %#v", res.Diagnostics)
+	}
+
+	// Conflicting shared bucket specs must fail compilation with SCN2115.
+	conflicting := strings.Replace(pkgSCN, "burst    = 5\n      key      = \"tenant\"\n    }\n  }\n}\n\noperation \"public_hook\"", "burst    = 10\n      key      = \"tenant\"\n    }\n  }\n}\n\noperation \"public_hook\"", 1)
+	badRoot := writeM3Fixture(t, map[string]string{
+		"app.scn":            appSCN,
+		"ai_api/package.scn": conflicting,
+	})
+	badRes, err := Compile(badRoot)
+	if err != nil {
+		t.Fatalf("Compile conflict error: %v", err)
+	}
+	foundConflict := false
+	for _, d := range badRes.Diagnostics {
+		if d.Code == "SCN2115" && strings.Contains(d.Message, "conflicts with") {
+			foundConflict = true
+		}
+	}
+	if !foundConflict {
+		t.Fatalf("expected SCN2115 conflict diagnostic, got %#v", badRes.Diagnostics)
+	}
+}

@@ -29,6 +29,8 @@ type Host interface {
 	ConnectionToken(context.Context, string, string, []string) (string, error)
 	CancelDurableJob(ctx context.Context, executionID string) (bool, error)
 	ReportDurableProgress(ctx context.Context, stage string, progress float64, meta any) error
+	SealSecret(ctx context.Context, purpose, aad, tenantID string, plaintext []byte) ([]byte, error)
+	OpenSecret(ctx context.Context, purpose, aad, tenantID string, ciphertext []byte) ([]byte, error)
 }
 
 // Auth is the authenticated principal of the current request.

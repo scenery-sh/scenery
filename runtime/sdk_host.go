@@ -72,3 +72,11 @@ func (sdkHost) CancelDurableJob(ctx context.Context, executionID string) (bool, 
 func (sdkHost) ReportDurableProgress(ctx context.Context, stage string, progress float64, meta any) error {
 	return ReportDurableProgress(ctx, stage, progress, meta)
 }
+
+func (sdkHost) SealSecret(ctx context.Context, purpose, aad, tenantID string, plaintext []byte) ([]byte, error) {
+	return SealSecret(ctx, purpose, aad, tenantID, plaintext)
+}
+
+func (sdkHost) OpenSecret(ctx context.Context, purpose, aad, tenantID string, ciphertext []byte) ([]byte, error) {
+	return OpenSecret(ctx, purpose, aad, tenantID, ciphertext)
+}

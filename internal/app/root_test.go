@@ -95,19 +95,26 @@ func TestDiscoverRootAuthAPIKeysValidation(t *testing.T) {
 			"api_keys": {
 				"enabled": true,
 				"key_prefix": "onlv_",
+				"max_active_per_tenant": 25,
+				"revoke_roles": ["owner"],
 				"allowed_scopes": {
 					"maps:read": ["member", "owner"],
 					"projects:write": ["owner"]
 				}
 			}
+		},
+		"crypto": {
+			"enabled": true
 		}
 	}`)
 	_, cfg, err := DiscoverRoot(valid)
 	if err != nil {
 		t.Fatalf("DiscoverRoot rejected valid auth.api_keys: %v", err)
 	}
-	if !cfg.Auth.APIKeys.Enabled || cfg.Auth.APIKeys.KeyPrefix != "onlv_" || len(cfg.Auth.APIKeys.AllowedScopes) != 2 {
-		t.Fatalf("APIKeys = %+v", cfg.Auth.APIKeys)
+	if !cfg.Auth.APIKeys.Enabled || cfg.Auth.APIKeys.KeyPrefix != "onlv_" || len(cfg.Auth.APIKeys.AllowedScopes) != 2 ||
+		cfg.Auth.APIKeys.MaxActivePerTenant != 25 || len(cfg.Auth.APIKeys.RevokeRoles) != 1 || cfg.Auth.APIKeys.RevokeRoles[0] != "owner" ||
+		!cfg.Crypto.Enabled {
+		t.Fatalf("APIKeys/Crypto = %+v / %+v", cfg.Auth.APIKeys, cfg.Crypto)
 	}
 
 	for _, tc := range []struct {
@@ -133,6 +140,18 @@ func TestDiscoverRootAuthAPIKeysValidation(t *testing.T) {
 		{
 			name: "empty scope roles rejected",
 			json: `{"name":"a","auth":{"enabled":true,"api_keys":{"enabled":true,"allowed_scopes":{"maps:read":[]}}}}`,
+		},
+		{
+			name: "negative max_active_per_tenant rejected",
+			json: `{"name":"a","auth":{"enabled":true,"api_keys":{"enabled":true,"max_active_per_tenant":-1}}}`,
+		},
+		{
+			name: "invalid revoke_roles entry rejected",
+			json: `{"name":"a","auth":{"enabled":true,"api_keys":{"enabled":true,"revoke_roles":["admin"]}}}`,
+		},
+		{
+			name: "duplicate revoke_roles entry rejected",
+			json: `{"name":"a","auth":{"enabled":true,"api_keys":{"enabled":true,"revoke_roles":["owner","owner"]}}}`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

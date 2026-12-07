@@ -38,9 +38,11 @@ func (bundle *workerBundle) projectConfig(result *compiler.Result, env *app.Reso
 			GoogleOAuth:   workerplan.GoogleOAuth{Enabled: cfg.Auth.GoogleOAuth.Enabled},
 			EmailPassword: workerplan.EmailPassword{Enabled: cfg.Auth.EmailPassword.Enabled},
 			APIKeys: workerplan.APIKeys{
-				Enabled:       cfg.Auth.APIKeys.Enabled,
-				KeyPrefix:     keyPrefix,
-				AllowedScopes: cfg.Auth.APIKeys.AllowedScopes,
+				Enabled:            cfg.Auth.APIKeys.Enabled,
+				KeyPrefix:          keyPrefix,
+				AllowedScopes:      cfg.Auth.APIKeys.AllowedScopes,
+				MaxActivePerTenant: cfg.Auth.APIKeys.MaxActivePerTenant,
+				RevokeRoles:        cfg.Auth.APIKeys.RevokeRoles,
 			},
 			Delivery: workerplan.AuthDelivery{
 				Mode:             strings.TrimSpace(cfg.Auth.Delivery.Mode),

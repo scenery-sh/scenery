@@ -27,6 +27,13 @@ const AssistantProviderKey = "assistant.openai_api_key"
 // environment's SQL requirements. Unset, Scenery manages the database.
 const SQLDatabaseURLKey = "sql.database_url"
 
+// CryptoSealKey and CryptoSealKeyPrevious are host-only symmetric sealing keys
+// backing scenery.sh/crypto. Workers never receive these secrets.
+const (
+	CryptoSealKey         = "crypto.seal_key"
+	CryptoSealKeyPrevious = "crypto.seal_key_previous"
+)
+
 // FrameworkConsumer identifies framework-owned consumers that every
 // application process hosts, such as standard authentication.
 const FrameworkConsumer = "framework"
@@ -88,6 +95,9 @@ type FrameworkOptions struct {
 	// SQL reports that the application has SQL requirements, whose supply
 	// an environment may configure as an external server.
 	SQL bool
+	// Crypto enables host-only envelope encryption keys (crypto.seal_key and
+	// crypto.seal_key_previous) for scenery.sh/crypto.
+	Crypto bool
 }
 
 // BuildCatalog derives the configuration catalog from a compiled manifest. It
@@ -239,6 +249,14 @@ func frameworkInputs(options FrameworkOptions) []Input {
 	if options.SQL {
 		sql := FrameworkConsumer + "/sql"
 		inputs = append(inputs, Input{Key: SQLDatabaseURLKey, Owner: sql, Type: SecretType, Sensitive: true, Optional: true, Consumers: []Consumer{{Service: sql}}})
+	}
+	if options.Crypto {
+		cryptoOwner := FrameworkConsumer + "/crypto"
+		cryptoConsumer := []Consumer{{Service: cryptoOwner}}
+		inputs = append(inputs,
+			Input{Key: CryptoSealKey, Owner: cryptoOwner, Type: SecretType, Sensitive: true, Optional: true, Consumers: cryptoConsumer},
+			Input{Key: CryptoSealKeyPrevious, Owner: cryptoOwner, Type: SecretType, Sensitive: true, Optional: true, Consumers: cryptoConsumer},
+		)
 	}
 	if !options.StandardAuth {
 		return inputs

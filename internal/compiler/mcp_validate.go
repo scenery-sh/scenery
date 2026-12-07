@@ -69,6 +69,7 @@ func validateMCPBinding(binding Resource, byAddress map[string]Resource) []Diagn
 	if readOnly && destructive {
 		diagnostics = append(diagnostics, mcpDiagnostic(mcpEffectMetadataCode, "MCP tool cannot be both read_only and destructive", binding, "/spec/mcp"))
 	}
+	diagnostics = append(diagnostics, validateBindingRateLimit(binding, "mcp", mcp, refOrString(binding.Spec["authentication"]))...)
 
 	operationAddress := resolveResourceRef(binding, refString(binding.Spec["operation"]), "operation")
 	operation, operationOK := byAddress[operationAddress]

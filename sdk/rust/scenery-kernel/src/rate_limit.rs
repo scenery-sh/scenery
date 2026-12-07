@@ -95,7 +95,7 @@ impl RateLimiter {
         }
     }
 
-    /// Consumes one token for `(policy.binding_address, subject)`.
+    /// Consumes one token for `(table_key, subject)`.
     pub(crate) fn check(
         &self,
         policy: &Policy,
@@ -105,14 +105,26 @@ impl RateLimiter {
         headers: &HeaderMap,
         development: bool,
     ) -> LimitOutcome {
-        let client_ip = resolve_client_ip(peer_ip, headers, policy, development);
-        self.check_at(
-            &policy.binding_address,
-            config,
-            principal,
-            client_ip,
-            Instant::now(),
-        )
+        let client_ip = if config.key == "global" {
+            None
+        } else {
+            resolve_client_ip(peer_ip, headers, policy, development)
+        };
+        let table_key = config.table_key(&policy.binding_address);
+        self.check_at(&table_key, config, principal, client_ip, Instant::now())
+    }
+
+    /// Consumes one token for an MCP tool invocation. When the binding shares
+    /// a named `bucket` with HTTP routes, both surfaces draw from the same
+    /// token bucket.
+    pub(crate) fn check_mcp(
+        &self,
+        policy: &Policy,
+        config: &RateLimit,
+        principal: Option<&Claims>,
+    ) -> LimitOutcome {
+        let table_key = config.table_key(&policy.binding_address);
+        self.check_at(&table_key, config, principal, None, Instant::now())
     }
 
     pub(crate) fn check_at(
@@ -123,7 +135,8 @@ impl RateLimiter {
         client_ip: Option<IpAddr>,
         now: Instant,
     ) -> LimitOutcome {
-        if config.per_minute == 0 {
+        let limit = config.effective_limit();
+        if limit == 0 {
             return LimitOutcome::Allowed;
         }
         let Some(subject) = subject_key(&config.key, principal, client_ip) else {
@@ -136,7 +149,7 @@ impl RateLimiter {
                 .or_insert_with(|| Arc::new(Mutex::new(RouteTable::new())))
                 .clone()
         };
-        let rate_per_sec = f64::from(config.per_minute) / 60.0;
+        let rate_per_sec = f64::from(limit) / f64::from(config.effective_window_seconds());
         let capacity = f64::from(config.burst.max(1));
 
         let mut table = table_arc.lock().expect("rate limiter route mutex");
@@ -205,6 +218,7 @@ fn subject_key(
                 }
             })
             .or_else(ip_key),
+        "global" => Some("global".to_owned()),
         "ip" => ip_key(),
         _ => ip_key(),
     }
@@ -367,7 +381,10 @@ mod tests {
 
     fn cfg(per_minute: u32, burst: u32, key: &str) -> RateLimit {
         RateLimit {
+            bucket: String::new(),
             per_minute,
+            limit: per_minute,
+            window_seconds: 60,
             burst,
             key: key.into(),
         }
@@ -513,5 +530,67 @@ mod tests {
             resolve_client_ip(None, &dev_headers, &reject_pol, false),
             None
         );
+    }
+
+    #[test]
+    fn shared_bucket_couples_http_and_mcp_with_hourly_and_global_keys() {
+        let limiter = RateLimiter::new(16);
+        let shared = RateLimit {
+            bucket: "ai_quota".into(),
+            per_minute: 0,
+            limit: 3600,
+            window_seconds: 3600,
+            burst: 2,
+            key: "tenant".into(),
+        };
+        let mut http_policy = policy("reject", &[]);
+        http_policy.binding_address = "svc/binding/extract_http".into();
+        let mut mcp_policy = policy("reject", &[]);
+        mcp_policy.binding_address = "svc/binding/extract_mcp".into();
+
+        let claims = Claims {
+            user: "u1".into(),
+            tenant: "t1".into(),
+            ..Claims::default()
+        };
+        let headers = HeaderMap::new();
+        assert_eq!(
+            limiter.check(
+                &http_policy,
+                &shared,
+                Some(&claims),
+                Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                &headers,
+                false
+            ),
+            LimitOutcome::Allowed
+        );
+        assert_eq!(
+            limiter.check_mcp(&mcp_policy, &shared, Some(&claims)),
+            LimitOutcome::Allowed
+        );
+        // Third call across either surface hits the shared bucket limit.
+        assert_eq!(
+            limiter.check_mcp(&mcp_policy, &shared, Some(&claims)),
+            LimitOutcome::Limited(1)
+        );
+
+        // Global key works without principal or client IP and shares across users.
+        let global_rule = RateLimit {
+            bucket: "webhook_ingest".into(),
+            per_minute: 0,
+            limit: 60,
+            window_seconds: 3600,
+            burst: 1,
+            key: "global".into(),
+        };
+        assert_eq!(
+            limiter.check(&http_policy, &global_rule, None, None, &headers, false),
+            LimitOutcome::Allowed
+        );
+        assert!(matches!(
+            limiter.check(&http_policy, &global_rule, Some(&claims), None, &headers, false),
+            LimitOutcome::Limited(wait) if wait >= 59
+        ));
     }
 }
