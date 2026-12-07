@@ -2009,6 +2009,12 @@ export async function matchResponse(
 ): Promise<unknown> {
   const cases = binding.responses.filter((candidate) => candidate.status === response.status);
   if (cases.length === 0) {
+    if (response.status === 503) {
+      throw new ClientError("unavailable", binding.address, "service is unavailable");
+    }
+    if (response.status === 504) {
+      throw new ClientError("timeout", binding.address, "request deadline exceeded");
+    }
     throw new ClientError("contract_violation", binding.address, `unexpected response ${response.status}`);
   }
 

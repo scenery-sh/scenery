@@ -64,3 +64,11 @@ func (sdkHost) TraceStorageOperation(ctx context.Context, store, operation strin
 func (sdkHost) TraceHTTPTransport(base http.RoundTripper) http.RoundTripper {
 	return traceHTTPTransport(base)
 }
+
+func (sdkHost) CancelDurableJob(ctx context.Context, executionID string) (bool, error) {
+	return CancelDurableJob(ctx, executionID)
+}
+
+func (sdkHost) ReportDurableProgress(ctx context.Context, stage string, progress float64, meta any) error {
+	return ReportDurableProgress(ctx, stage, progress, meta)
+}

@@ -62,7 +62,7 @@ func validateService(resource Resource) []Diagnostic {
 	}
 	for i := 0; i < len(group); i++ {
 		c := group[i]
-		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' && c != '-' {
 			diagnostics = append(diagnostics, resourceDiagnostic("SCN2012", "worker_group may contain only lowercase letters, digits, hyphens, and underscores", resource))
 			break
 		}

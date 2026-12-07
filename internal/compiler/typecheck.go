@@ -75,7 +75,10 @@ func validateUnion(resource Resource, resources map[string]Resource) []Diagnosti
 		record, ok := resources[address]
 		if !ok || record.Kind != "scenery.record" {
 			parts := strings.Split(reference, ".")
-			if !(len(parts) == 2 && parts[0] == "record") && !strings.Contains(reference, "/record/") && !(len(parts) == 4 && parts[0] == "module" && parts[2] == "record") {
+			isRecordRef := (len(parts) == 2 && parts[0] == "record") ||
+				strings.Contains(reference, "/record/") ||
+				(len(parts) == 4 && parts[0] == "module" && parts[2] == "record")
+			if !isRecordRef {
 				diagnostics = append(diagnostics, Diagnostic{Code: "SCN1210", Severity: "error", Message: "union variants must use record payloads", Address: resource.Address})
 			}
 			continue

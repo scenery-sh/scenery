@@ -74,12 +74,12 @@ var (
 	revisionInputSourceSchema = sourceSchema("scenery.source.workspace.revision-input", 1,
 		[]string{"paths", "optional"}, []string{"paths"}, nil)
 
-	authorizationRuleSourceSchema = sourceSchema("scenery.authorization.rule", 1, []string{"allow", "deny"}, nil, nil)
+	authorizationRuleSourceSchema  = sourceSchema("scenery.authorization.rule", 1, []string{"allow", "deny"}, nil, nil)
 	authorizationCheckSourceSchema = sourceSchema("scenery.authorization.check", 0,
 		[]string{"operation", "resource_key", "action", "cache_ttl", "invalidate_on"},
 		[]string{"operation", "resource_key"}, nil)
-	pipelineStepSourceSchema      = sourceSchema("scenery.pipeline.step", 1, []string{"use"}, []string{"use"}, nil)
-	goTargetTestSourceSchema      = sourceSchema("scenery.go-target.test", 0, []string{"additional_build_tags", "packages"}, nil, nil)
+	pipelineStepSourceSchema = sourceSchema("scenery.pipeline.step", 1, []string{"use"}, []string{"use"}, nil)
+	goTargetTestSourceSchema = sourceSchema("scenery.go-target.test", 0, []string{"additional_build_tags", "packages"}, nil, nil)
 
 	typescriptRetrySourceSchema = sourceSchema("scenery.typescript-client.retry", 0,
 		[]string{"policy", "maximum_attempts", "maximum_delay_milliseconds", "statuses"}, []string{"policy", "maximum_attempts"}, nil)

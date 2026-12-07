@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"fmt"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -14,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/stdlib"
 
 	"scenery.sh/internal/appsdk"
+	"scenery.sh/internal/envpolicy"
 )
 
 const (
@@ -30,19 +30,19 @@ const (
 // the Scenery Host's deployment-wide connection budget (or explicit overrides).
 func PoolLimitsFromEnv() (maxOpen, maxIdle int, maxIdleTime time.Duration) {
 	maxOpen = defaultMaxOpenConns
-	if raw := strings.TrimSpace(os.Getenv(MaxOpenConnsEnv)); raw != "" {
+	if raw := strings.TrimSpace(envpolicy.Get(MaxOpenConnsEnv)); raw != "" {
 		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
 			maxOpen = min(parsed, maxAllowedOpenConns)
 		}
 	}
 	maxIdle = min(defaultMaxIdleConns, maxOpen)
-	if raw := strings.TrimSpace(os.Getenv(MaxIdleConnsEnv)); raw != "" {
+	if raw := strings.TrimSpace(envpolicy.Get(MaxIdleConnsEnv)); raw != "" {
 		if parsed, err := strconv.Atoi(raw); err == nil && parsed >= 0 {
 			maxIdle = min(parsed, maxOpen)
 		}
 	}
 	maxIdleTime = 5 * time.Minute
-	if raw := strings.TrimSpace(os.Getenv(ConnMaxIdleSecsEnv)); raw != "" {
+	if raw := strings.TrimSpace(envpolicy.Get(ConnMaxIdleSecsEnv)); raw != "" {
 		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
 			maxIdleTime = time.Duration(parsed) * time.Second
 		}

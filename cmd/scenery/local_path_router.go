@@ -24,6 +24,7 @@ import (
 
 	localagent "scenery.sh/internal/agent"
 	"scenery.sh/internal/devdash"
+	"scenery.sh/internal/envpolicy"
 )
 
 var localPathRouterHTMLRootRefRE = regexp.MustCompile(`\b(src|href)="(/[^"]*)"`)
@@ -117,7 +118,7 @@ func localRouterAllowedHosts(port int, urls ...string) []string {
 			add(u.Hostname())
 		}
 	}
-	for raw := range strings.SplitSeq(os.Getenv("SCENERY_ROUTER_ALLOWED_HOSTS"), ",") {
+	for raw := range strings.SplitSeq(envpolicy.Get("SCENERY_ROUTER_ALLOWED_HOSTS"), ",") {
 		raw = strings.TrimSpace(raw)
 		if raw == "" {
 			continue
@@ -137,7 +138,7 @@ func isAllowedLoopbackHost(rawHost string, leasePort int, extraAllowed []string)
 	if rawHost == "" {
 		return false
 	}
-	host := rawHost
+	var host string
 	portStr := ""
 	if h, p, err := net.SplitHostPort(rawHost); err == nil {
 		host = h

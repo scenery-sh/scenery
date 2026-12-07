@@ -1909,6 +1909,126 @@
       "replacement": "",
       "sunset": "",
       "docs": []
+    },
+    {
+      "name": "SCENERY_DB_MAX_OPEN_CONNS",
+      "match": "exact",
+      "scope": "runtime",
+      "direction": "injected",
+      "category": "app.services.database",
+      "stability": "injected",
+      "secret": false,
+      "allowed_in": [
+        "code",
+        "docs",
+        "tests"
+      ],
+      "owner": "scenery runtime / database",
+      "rationale": "Per-pool maximum open PostgreSQL connections injected by the Scenery Host from the deployment-wide database.max_connections budget.",
+      "preferred_surface": "database.max_connections in .scenery.json",
+      "replacement": "",
+      "sunset": "",
+      "docs": []
+    },
+    {
+      "name": "SCENERY_DB_MAX_IDLE_CONNS",
+      "match": "exact",
+      "scope": "runtime",
+      "direction": "injected",
+      "category": "app.services.database",
+      "stability": "injected",
+      "secret": false,
+      "allowed_in": [
+        "code",
+        "docs",
+        "tests"
+      ],
+      "owner": "scenery runtime / database",
+      "rationale": "Per-pool maximum idle PostgreSQL connections injected by the Scenery Host from the deployment-wide database.max_connections budget.",
+      "preferred_surface": "database.max_connections in .scenery.json",
+      "replacement": "",
+      "sunset": "",
+      "docs": []
+    },
+    {
+      "name": "SCENERY_DB_CONN_MAX_IDLE_SECONDS",
+      "match": "exact",
+      "scope": "runtime",
+      "direction": "injected",
+      "category": "app.services.database",
+      "stability": "injected",
+      "secret": false,
+      "allowed_in": [
+        "code",
+        "docs",
+        "tests"
+      ],
+      "owner": "scenery runtime / database",
+      "rationale": "Optional per-pool PostgreSQL idle connection lifetime override in seconds for worker processes.",
+      "preferred_surface": "database.max_connections in .scenery.json",
+      "replacement": "",
+      "sunset": "",
+      "docs": []
+    },
+    {
+      "name": "SCENERY_DB_MAX_CONNECTIONS",
+      "match": "exact",
+      "scope": "runtime",
+      "direction": "operator_override",
+      "category": "app.services.database",
+      "stability": "stable",
+      "secret": false,
+      "allowed_in": [
+        "code",
+        "docs",
+        "tests"
+      ],
+      "owner": "scenery runtime / database",
+      "rationale": "Optional deployment-wide PostgreSQL max_connections budget override consumed by the Scenery Host to compute per-worker pool ceilings.",
+      "preferred_surface": "database.max_connections in .scenery.json",
+      "replacement": "",
+      "sunset": "",
+      "docs": []
+    },
+    {
+      "name": "SCENERY_ASSETS_DIR",
+      "match": "exact",
+      "scope": "runtime",
+      "direction": "injected",
+      "category": "app.services.assets",
+      "stability": "injected",
+      "secret": false,
+      "allowed_in": [
+        "code",
+        "docs",
+        "tests"
+      ],
+      "owner": "scenery runtime / build",
+      "rationale": "Directory containing bundled native assets injected into worker processes by the Scenery Host.",
+      "preferred_surface": "assets in .scenery.json",
+      "replacement": "",
+      "sunset": "",
+      "docs": []
+    },
+    {
+      "name": "SCENERY_ROUTER_ALLOWED_HOSTS",
+      "match": "exact",
+      "scope": "runtime",
+      "direction": "operator_override",
+      "category": "dev.router",
+      "stability": "stable",
+      "secret": false,
+      "allowed_in": [
+        "code",
+        "docs",
+        "tests"
+      ],
+      "owner": "scenery cli / local router",
+      "rationale": "Optional comma-separated extra hostnames allowed by the local development router DNS-rebinding Host/Origin guard (e.g. Tailscale Serve hostnames).",
+      "preferred_surface": "env.public_url in .scenery.json",
+      "replacement": "",
+      "sunset": "",
+      "docs": []
     }
   ]
 }

@@ -27,6 +27,8 @@ type Host interface {
 	FrameworkConfigSecret(key string) ([]byte, bool, error)
 	FrameworkConfigString(key string) (string, bool, error)
 	ConnectionToken(context.Context, string, string, []string) (string, error)
+	CancelDurableJob(ctx context.Context, executionID string) (bool, error)
+	ReportDurableProgress(ctx context.Context, stage string, progress float64, meta any) error
 }
 
 // Auth is the authenticated principal of the current request.
