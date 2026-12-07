@@ -39,9 +39,17 @@ func projectWorkerServices(manifest *graph.Manifest) ([]workerplan.WorkerService
 			return nil, fmt.Errorf("worker module %q declares services %s and %s; each service needs its own module", resource.Module, other, resource.Address)
 		}
 		moduleOwners[resource.Module] = resource.Address
-		digest := sha256.Sum256([]byte(resource.Address))
+		serviceRuntime := firstNonEmpty(cp.StringValue(resource.Spec["runtime"]), "go")
+		processID := ""
+		if group := strings.TrimSpace(cp.StringValue(resource.Spec["worker_group"])); group != "" && serviceRuntime == "go" {
+			groupDigest := sha256.Sum256([]byte("group/" + group))
+			processID = fmt.Sprintf("group-%x", groupDigest[:8])
+		} else {
+			digest := sha256.Sum256([]byte(resource.Address))
+			processID = fmt.Sprintf("worker-%x", digest[:8])
+		}
 		service := workerplan.WorkerServicePlan{
-			Address: resource.Address, Name: resource.Name, Module: resource.Module, Process: fmt.Sprintf("worker-%x", digest[:8]),
+			Address: resource.Address, Name: resource.Name, Module: resource.Module, Process: processID,
 			Operations: make(map[string]workerplan.WorkerOperationPlan), Clients: make(map[string]workerplan.WorkerClientPlan),
 			Durable: make(map[string]workerplan.WorkerDurablePlan), Stores: make(map[string]string),
 		}

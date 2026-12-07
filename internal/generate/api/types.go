@@ -16,7 +16,16 @@ type RuntimeIntegrationPlan struct {
 	Services         []ServiceProcessPlan
 }
 
-// ServiceProcessPlan identifies the generated adapter a service process
+// ServiceAdapterPlan identifies one generated Go service adapter linked into a
+// worker process (either a standalone service worker or a co-located worker_group).
+type ServiceAdapterPlan struct {
+	Address           string
+	ContractRevision  string
+	AdapterImport     string
+	RequiredAddresses []string
+}
+
+// ServiceProcessPlan identifies the generated adapter(s) a service process
 // registers and the exact contract resources that process must cover.
 type ServiceProcessPlan struct {
 	Address string
@@ -26,4 +35,7 @@ type ServiceProcessPlan struct {
 	ContractRevision  string
 	AdapterImport     string
 	RequiredAddresses []string
+	WorkerGroup       string               `json:",omitempty"`
+	HostedServices    []string             `json:",omitempty"`
+	Adapters          []ServiceAdapterPlan `json:",omitempty"`
 }

@@ -188,7 +188,19 @@ func refreshWorkerRebuildPlan(args []string) error {
 		dev.js[i].dependencies = slices.Clone(explicit.Commands[dev.js[i].program.Process])
 	}
 	hasGo := false
+	goByProcess := map[string]int{}
 	for _, service := range bundle.Host.Workers {
+		if service.Runtime == "go" {
+			hasGo = true
+			if idx, exists := goByProcess[service.Process]; exists {
+				if len(bundle.Programs[idx].Services) == 0 {
+					bundle.Programs[idx].Services = []string{bundle.Programs[idx].Service}
+				}
+				bundle.Programs[idx].Services = append(bundle.Programs[idx].Services, service.Address)
+				continue
+			}
+			goByProcess[service.Process] = len(bundle.Programs)
+		}
 		program := workerProgram{Service: service.Address, Process: service.Process, Runtime: service.Runtime}
 		for _, js := range dev.js {
 			if js.program.Service == service.Address {
@@ -203,7 +215,6 @@ func refreshWorkerRebuildPlan(args []string) error {
 			}
 		}
 		bundle.Programs = append(bundle.Programs, program)
-		hasGo = hasGo || service.Runtime == "go"
 	}
 	if hasGo {
 		dev.goWorkspace, err = build.PrepareForCompileWithContractSnapshotContext(ctx, root, cfg, nil, compiled)

@@ -52,11 +52,52 @@ func BuildRuntimeIntegrationPlan(result *Result) (RuntimeIntegrationPlan, error)
 		return RuntimeIntegrationPlan{}, err
 	}
 	resources := resourcesByAddress(&Manifest{Resources: result.Manifest.Resources})
+	grouped := map[string][]applicationAdapterPlan{}
+	var groupOrder []string
 	for _, adapter := range adapters {
+		group := strings.TrimSpace(stringValue(resources[adapter.Address].Spec["worker_group"]))
+		if group != "" {
+			if _, exists := grouped[group]; !exists {
+				groupOrder = append(groupOrder, group)
+			}
+			grouped[group] = append(grouped[group], adapter)
+			continue
+		}
 		plan.Services = append(plan.Services, generateapi.ServiceProcessPlan{
 			Address: adapter.Address, Name: strings.TrimSuffix(adapter.RelativeDir, "_adapter"),
 			ContractRevision: compiler.ServiceContractRevision(result.Manifest, resources[adapter.Address], adapter.Covered),
 			AdapterImport:    adapter.ImportPath, RequiredAddresses: append([]string(nil), adapter.Covered...),
+		})
+	}
+	sort.Strings(groupOrder)
+	for _, group := range groupOrder {
+		members := grouped[group]
+		sort.Slice(members, func(i, j int) bool { return members[i].Address < members[j].Address })
+		var hosted []string
+		var adaptersPlan []generateapi.ServiceAdapterPlan
+		coveredSet := map[string]bool{}
+		for _, member := range members {
+			rev := compiler.ServiceContractRevision(result.Manifest, resources[member.Address], member.Covered)
+			hosted = append(hosted, member.Address)
+			adaptersPlan = append(adaptersPlan, generateapi.ServiceAdapterPlan{
+				Address:           member.Address,
+				ContractRevision:  rev,
+				AdapterImport:     member.ImportPath,
+				RequiredAddresses: append([]string(nil), member.Covered...),
+			})
+			for _, addr := range member.Covered {
+				coveredSet[addr] = true
+			}
+		}
+		plan.Services = append(plan.Services, generateapi.ServiceProcessPlan{
+			Address:           "group/" + group,
+			Name:              "group_" + strings.ReplaceAll(group, "-", "_"),
+			ContractRevision:  result.Manifest.ContractRevision,
+			AdapterImport:     members[0].ImportPath,
+			RequiredAddresses: sortedBoolKeys(coveredSet),
+			WorkerGroup:       group,
+			HostedServices:    hosted,
+			Adapters:          adaptersPlan,
 		})
 	}
 	return plan, nil

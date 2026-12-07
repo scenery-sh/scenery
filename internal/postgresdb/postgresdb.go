@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"fmt"
 	"net/url"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -14,7 +16,39 @@ import (
 	"scenery.sh/internal/appsdk"
 )
 
-const DriverName = "pgx"
+const (
+	DriverName          = "pgx"
+	MaxOpenConnsEnv     = "SCENERY_DB_MAX_OPEN_CONNS"
+	MaxIdleConnsEnv     = "SCENERY_DB_MAX_IDLE_CONNS"
+	ConnMaxIdleSecsEnv  = "SCENERY_DB_CONN_MAX_IDLE_SECONDS"
+	defaultMaxOpenConns = 10
+	defaultMaxIdleConns = 2
+	maxAllowedOpenConns = 100
+)
+
+// PoolLimitsFromEnv resolves per-pool PostgreSQL connection limits supplied by
+// the Scenery Host's deployment-wide connection budget (or explicit overrides).
+func PoolLimitsFromEnv() (maxOpen, maxIdle int, maxIdleTime time.Duration) {
+	maxOpen = defaultMaxOpenConns
+	if raw := strings.TrimSpace(os.Getenv(MaxOpenConnsEnv)); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			maxOpen = min(parsed, maxAllowedOpenConns)
+		}
+	}
+	maxIdle = min(defaultMaxIdleConns, maxOpen)
+	if raw := strings.TrimSpace(os.Getenv(MaxIdleConnsEnv)); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed >= 0 {
+			maxIdle = min(parsed, maxOpen)
+		}
+	}
+	maxIdleTime = 5 * time.Minute
+	if raw := strings.TrimSpace(os.Getenv(ConnMaxIdleSecsEnv)); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			maxIdleTime = time.Duration(parsed) * time.Second
+		}
+	}
+	return maxOpen, maxIdle, maxIdleTime
+}
 
 func Open(ctx context.Context, rawURL string) (*sql.DB, error) {
 	if _, err := ParseURL(rawURL); err != nil {
@@ -24,10 +58,12 @@ func Open(ctx context.Context, rawURL string) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
+	maxOpen, maxIdle, maxIdleTime := PoolLimitsFromEnv()
 	db := stdlib.OpenDB(*config)
-	db.SetMaxOpenConns(10)
-	db.SetMaxIdleConns(2)
+	db.SetMaxOpenConns(maxOpen)
+	db.SetMaxIdleConns(maxIdle)
 	db.SetConnMaxLifetime(30 * time.Minute)
+	db.SetConnMaxIdleTime(maxIdleTime)
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
 		return nil, err

@@ -55,14 +55,28 @@ func RegisterWorkerEventOperation(address string, invoke func(context.Context, [
 
 // MainGoWorker runs the service on its private Worker ABI v1 listener.
 func MainGoWorker(cfg AppConfig, service string) (err error) {
+	return MainGoWorkerGroup(cfg, service, []string{service})
+}
+
+// MainGoWorkerGroup runs one or more co-located Go services on a single
+// private Worker ABI v1 listener while preserving per-invocation service
+// identity and Host capability scoping.
+func MainGoWorkerGroup(cfg AppConfig, identityService string, services []string) (err error) {
 	launch, err := workerabi.ReadLaunch(os.Args[1:])
 	if err != nil {
 		return err
 	}
 	bundle := CurrentLinkedContractBundle()
-	if launch.Identity.Service != service || launch.Identity.ContractRevision != bundle.ContractRevision ||
+	if launch.Identity.Service != identityService || launch.Identity.ContractRevision != bundle.ContractRevision ||
 		launch.Identity.ImplementationRevision != bundle.ImplementationRevision {
 		return fmt.Errorf("worker launch does not match linked service identity")
+	}
+	hosted := make(map[string]bool, len(services)+1)
+	hosted[identityService] = true
+	for _, svc := range services {
+		if svc != "" {
+			hosted[svc] = true
+		}
 	}
 	SetAppConfig(cfg)
 	stopReporting := startDevelopmentReporting(cfg)
@@ -87,7 +101,7 @@ func MainGoWorker(cfg AppConfig, service string) (err error) {
 
 	capabilities := workerabi.NewTransport(launch.HostSocket)
 	defer capabilities.CloseIdleConnections()
-	server := &http.Server{Protocols: workerabi.Protocols(), Handler: launch.Handler(func(ctx context.Context, invocation workerabi.Invocation) (workerabi.Result, error) {
+	server := &http.Server{Protocols: workerabi.Protocols(), Handler: launch.HandlerForServices(hosted, func(ctx context.Context, invocation workerabi.Invocation) (workerabi.Result, error) {
 		ctx = context.WithValue(ctx, workerCapabilitiesKey{}, &workerCapabilities{scope: invocation.Context.Scope, token: launch.Token, transport: capabilities})
 		return invokeGoWorker(ctx, invocation)
 	})}

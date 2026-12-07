@@ -11,6 +11,8 @@ func validateResourceSemantics(resources []Resource) []Diagnostic {
 	var diagnostics []Diagnostic
 	for _, resource := range resources {
 		switch resource.Kind {
+		case "scenery.service":
+			diagnostics = append(diagnostics, validateService(resource)...)
 		case "scenery.operation":
 			diagnostics = append(diagnostics, validateOperation(resource, byAddress)...)
 		case "scenery.execution":
@@ -41,6 +43,30 @@ func validateResourceSemantics(resources []Resource) []Diagnostic {
 	diagnostics = append(diagnostics, validateDomainEvents(resources, byAddress)...)
 	diagnostics = append(diagnostics, validateSchedulesSemantics(resources, byAddress)...)
 	diagnostics = append(diagnostics, validateMCPGraph(resources, byAddress)...)
+	return diagnostics
+}
+
+func validateService(resource Resource) []Diagnostic {
+	group := strings.TrimSpace(stringValue(resource.Spec["worker_group"]))
+	if group == "" {
+		return nil
+	}
+	var diagnostics []Diagnostic
+	runtime := strings.TrimSpace(stringValue(resource.Spec["runtime"]))
+	if runtime != "" && runtime != "go" {
+		diagnostics = append(diagnostics, resourceDiagnostic("SCN2012", "worker_group is supported only for Go runtime services", resource))
+	}
+	if len(group) > 48 || group[0] < 'a' || group[0] > 'z' {
+		diagnostics = append(diagnostics, resourceDiagnostic("SCN2012", "worker_group must start with a lowercase letter and be at most 48 characters", resource))
+		return diagnostics
+	}
+	for i := 0; i < len(group); i++ {
+		c := group[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+			diagnostics = append(diagnostics, resourceDiagnostic("SCN2012", "worker_group may contain only lowercase letters, digits, hyphens, and underscores", resource))
+			break
+		}
+	}
 	return diagnostics
 }
 

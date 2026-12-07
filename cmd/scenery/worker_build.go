@@ -54,17 +54,19 @@ func currentWorkerReportIdentity() workerReportIdentity {
 }
 
 type workerHostPlan struct {
-	Name            string
-	Observability   workerplan.ObservabilityConfig
-	SecurityHeaders map[string]string `json:",omitempty"`
-	Workers         []workerplan.WorkerServicePlan
-	Events          []workerplan.WorkerEventPlan `json:",omitempty"`
-	MCPServers    map[string]mcpcontract.Manifest `json:",omitempty"`
-	Assistants    []workerAssistantPlan           `json:",omitempty"`
+	Name                   string
+	Observability          workerplan.ObservabilityConfig
+	SecurityHeaders        map[string]string `json:",omitempty"`
+	DatabaseMaxConnections int               `json:",omitempty"`
+	Workers                []workerplan.WorkerServicePlan
+	Events                 []workerplan.WorkerEventPlan    `json:",omitempty"`
+	MCPServers             map[string]mcpcontract.Manifest `json:",omitempty"`
+	Assistants             []workerAssistantPlan           `json:",omitempty"`
 }
 
 type workerProgram struct {
 	Service    string                `json:"service"`
+	Services   []string              `json:"services,omitempty"`
 	Process    string                `json:"process"`
 	Binary     string                `json:"binary"`
 	Digest     string                `json:"digest"`
@@ -339,8 +341,12 @@ func (bundle *workerBundle) addGoWorkers(ctx context.Context, compiled *compiler
 	}
 	for _, process := range processes.Services {
 		identity := process.Identity
+		procID := goProcesses[process.Service]
+		if procID == "" && len(process.Services) > 0 {
+			procID = goProcesses[process.Services[0]]
+		}
 		bundle.Programs = append(bundle.Programs, workerProgram{
-			Service: process.Service, Process: goProcesses[process.Service], Binary: process.Binary, Digest: process.ArtifactDigest, Runtime: "go",
+			Service: process.Service, Services: append([]string(nil), process.Services...), Process: procID, Binary: process.Binary, Digest: process.ArtifactDigest, Runtime: "go",
 			Identity: workerProcessIdentity{
 				ContractRevision: identity.ContractRevision, ImplementationRevision: identity.ImplementationRevision,
 				BuildInputDigest: identity.BuildInputDigest, Target: identity.GoTarget,

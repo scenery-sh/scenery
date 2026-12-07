@@ -49,9 +49,17 @@ func ReadLaunch(args []string) (Launch, error) {
 	return launch, nil
 }
 
-// Handler serves an initialized worker. It rejects mismatches before calling
-// the operation adapter and keeps the request context alive through streaming.
+// Handler serves an initialized single-service worker. It rejects mismatches
+// before calling the operation adapter and keeps the request context alive
+// through streaming.
 func (launch Launch) Handler(invoke func(context.Context, Invocation) (Result, error)) http.Handler {
+	return launch.HandlerForServices(map[string]bool{launch.Identity.Service: true}, invoke)
+}
+
+// HandlerForServices serves an initialized worker hosting one or more declared
+// services (for co-located `worker_group` processes), rejecting invocations for
+// services not in the hosted allowlist.
+func (launch Launch) HandlerForServices(hosted map[string]bool, invoke func(context.Context, Invocation) (Result, error)) http.Handler {
 	var active sync.Map // map[string]context.CancelCauseFunc
 	return http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		auth := request.Header.Values("Authorization")
@@ -66,7 +74,7 @@ func (launch Launch) Handler(invoke func(context.Context, Invocation) (Result, e
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(launch.Identity)
 		case request.Method == http.MethodPost && request.URL.Path == InvokePath:
-			launch.serveInvocation(w, request, invoke, &active)
+			launch.serveInvocation(w, request, hosted, invoke, &active)
 		case request.Method == http.MethodPost && request.URL.Path == CancelPath:
 			launch.serveCancel(w, request, &active)
 		default:
@@ -154,7 +162,7 @@ func readStreamedInvocation(w http.ResponseWriter, request *http.Request) (Invoc
 	return invocation, nil
 }
 
-func (launch Launch) serveInvocation(w http.ResponseWriter, request *http.Request, invoke func(context.Context, Invocation) (Result, error), active *sync.Map) {
+func (launch Launch) serveInvocation(w http.ResponseWriter, request *http.Request, hosted map[string]bool, invoke func(context.Context, Invocation) (Result, error), active *sync.Map) {
 	var invocation Invocation
 	if strings.HasPrefix(strings.TrimSpace(request.Header.Get("Content-Type")), StreamMediaType) {
 		var err error
@@ -170,7 +178,7 @@ func (launch Launch) serveInvocation(w http.ResponseWriter, request *http.Reques
 			return
 		}
 	}
-	if invocation.Service != launch.Identity.Service || invocation.Context.ContractRevision != launch.Identity.ContractRevision {
+	if !hosted[invocation.Service] || invocation.Context.ContractRevision != launch.Identity.ContractRevision {
 		writeFault(w, http.StatusConflict)
 		return
 	}

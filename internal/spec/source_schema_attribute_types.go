@@ -266,7 +266,7 @@ func authoredAttributeType(revision, name string) (map[string]any, string) {
 		}
 		return primitive("string")
 	case "scenery.source.service":
-		if name == "runtime" {
+		if name == "runtime" || name == "worker_group" {
 			return primitive("string")
 		}
 	case "scenery.service.implementation":

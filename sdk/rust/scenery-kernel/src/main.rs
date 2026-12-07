@@ -296,13 +296,16 @@ async fn run(mut input: Input) -> Result<()> {
     let plan = if let Some(watcher) = &watcher {
         watcher.initial(revision.clone())
     } else {
+        let db_budget = input.bundle.db_pool_budget();
         LaunchPlan {
             contract_revision: revision.clone(),
             programs: input
                 .bundle
                 .programs
                 .iter()
-                .map(|program| program.program(&input.root, &input.snapshot))
+                .map(|program| {
+                    program.program_with_db_budget(&input.root, &input.snapshot, Some(db_budget))
+                })
                 .collect::<Result<_>>()?,
         }
     };

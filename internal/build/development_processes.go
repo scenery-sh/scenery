@@ -36,10 +36,12 @@ type DevelopmentProcessIdentity struct {
 	GoTarget               string
 }
 
-// DevelopmentProcess is the Worker ABI v1 executable of one native service.
+// DevelopmentProcess is the Worker ABI v1 executable of one native service
+// (or a co-located `worker_group` hosting multiple Go services).
 type DevelopmentProcess struct {
 	Name           string
 	Service        string
+	Services       []string
 	Package        string
 	Binary         string
 	ArtifactDigest string
@@ -206,7 +208,11 @@ func buildDevelopmentProcesses(ctx context.Context, result *Result, retained []s
 	}
 	serviceProcesses := make([]compiler.ServiceProcess, len(services))
 	for index, service := range services {
-		serviceProcesses[index] = compiler.ServiceProcess{Service: resources[service.Address], Covered: service.RequiredAddresses, ContractRevision: service.ContractRevision, InputDigest: digests[index]}
+		svcRes := resources[service.Address]
+		if svcRes.Address == "" {
+			svcRes = compiler.Resource{Address: service.Address}
+		}
+		serviceProcesses[index] = compiler.ServiceProcess{Service: svcRes, Covered: service.RequiredAddresses, ContractRevision: service.ContractRevision, InputDigest: digests[index]}
 	}
 	serviceRevisions, serviceDiagnostics := compiler.ServiceProcessImplementationRevisions(result.Contract, result.Target.Name, serviceProcesses)
 	for _, diagnostic := range append(diagnostics, serviceDiagnostics...) {
@@ -236,7 +242,7 @@ func buildDevelopmentProcesses(ctx context.Context, result *Result, retained []s
 	var pending []*DevelopmentProcess
 	processes := make([]*DevelopmentProcess, 0, len(names))
 	for index, name := range names {
-		process := &DevelopmentProcess{Name: name, Service: services[index].Address, Package: mains[index], Identity: DevelopmentProcessIdentity{
+		process := &DevelopmentProcess{Name: name, Service: services[index].Address, Services: append([]string(nil), services[index].HostedServices...), Package: mains[index], Identity: DevelopmentProcessIdentity{
 			ContractRevision: identities[index].ContractRevision, ImplementationRevision: identities[index].ImplementationRevision,
 			BuildInputDigest: digests[index], GoTarget: result.Target.Name,
 		}}

@@ -292,9 +292,10 @@ type SQLCGeneratorConfig struct {
 }
 
 type DatabaseConfig struct {
-	Apply      DatabaseApplyConfig       `json:"apply"`
-	Seed       DatabaseSeedConfig        `json:"seed"`
-	Migrations []DatabaseMigrationConfig `json:"migrations,omitempty"`
+	Apply          DatabaseApplyConfig       `json:"apply"`
+	Seed           DatabaseSeedConfig        `json:"seed"`
+	Migrations     []DatabaseMigrationConfig `json:"migrations,omitempty"`
+	MaxConnections int                       `json:"max_connections,omitempty"`
 }
 
 // DatabaseMigrationConfig selects app-authored ordered SQL for one compiled

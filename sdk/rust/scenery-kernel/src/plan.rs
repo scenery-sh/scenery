@@ -40,6 +40,8 @@ pub(crate) struct HostPlan {
     pub observability: Observability,
     #[serde(default)]
     pub security_headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub database_max_connections: usize,
     #[serde(rename = "MCPServers", default)]
     pub mcp_servers: BTreeMap<String, crate::mcp::Manifest>,
     #[serde(default)]
@@ -134,6 +136,8 @@ pub(crate) struct Bootstrap {
 #[derive(Deserialize)]
 pub(crate) struct Artifact {
     pub service: String,
+    #[serde(default)]
+    pub services: Vec<String>,
     pub process: String,
     pub binary: PathBuf,
     pub digest: String,
@@ -143,6 +147,16 @@ pub(crate) struct Artifact {
     pub databases: BTreeMap<String, String>,
     #[serde(default)]
     pub config_keys: Vec<String>,
+}
+
+impl Artifact {
+    pub(crate) fn covers_service(&self, address: &str) -> bool {
+        if !self.services.is_empty() {
+            self.services.iter().any(|s| s == address)
+        } else {
+            self.service == address
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -552,10 +566,6 @@ impl Bundle {
             self.version == 1 && !self.contract_revision.is_empty(),
             "invalid worker bundle"
         );
-        ensure!(
-            self.host.workers.len() == self.programs.len(),
-            "bundle does not cover every service"
-        );
         for manifest in self.host.mcp_servers.values() {
             manifest.verify(&self.host.workers)?;
         }
@@ -566,19 +576,35 @@ impl Bundle {
         crate::durable_lifecycle::verify_durable(&self.host.workers)?;
 
         let mut names = std::collections::BTreeSet::new();
+        let mut covered = std::collections::BTreeSet::new();
         for program in &self.programs {
             ensure!(
-                names.insert(&program.process)
-                    && self
-                        .host
-                        .workers
-                        .iter()
-                        .any(|service| service.address == program.service
-                            && service.process == program.process
-                            && service.runtime == program.runtime),
+                names.insert(&program.process),
+                "duplicate worker process in bundle"
+            );
+            let mut matched_any = false;
+            for service in &self.host.workers {
+                if service.process == program.process {
+                    ensure!(
+                        service.runtime == program.runtime && program.covers_service(&service.address),
+                        "worker artifact does not match a service declaration"
+                    );
+                    ensure!(
+                        covered.insert(service.address.as_str()),
+                        "service is covered by multiple worker artifacts"
+                    );
+                    matched_any = true;
+                }
+            }
+            ensure!(
+                matched_any,
                 "worker artifact does not match a service declaration"
             );
         }
+        ensure!(
+            covered.len() == self.host.workers.len(),
+            "bundle does not cover every service"
+        );
         Ok(())
     }
 }
@@ -618,12 +644,67 @@ pub(crate) fn bundle_path(root: &Path, relative: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Computes per-pool `(max_open_conns, max_idle_conns)` from a deployment-wide
+/// PostgreSQL connection budget so many worker processes cannot exceed
+/// PostgreSQL `max_connections` (e.g. default 100).
+pub(crate) fn compute_db_pool_budget(max_connections: usize, total_pools: usize) -> (usize, usize) {
+    let budget = if max_connections > 0 {
+        max_connections
+    } else {
+        80
+    };
+    let host_reserved = 16usize.min(budget / 2);
+    let worker_budget = budget.saturating_sub(host_reserved).max(4);
+    let pools = total_pools.max(1);
+    let max_open = (worker_budget / pools).clamp(2, 10);
+    let max_idle = (max_open / 2).clamp(1, 2);
+    (max_open, max_idle)
+}
+
+impl Bundle {
+    pub(crate) fn db_pool_budget(&self) -> (usize, usize) {
+        let configured = std::env::var("SCENERY_DB_MAX_CONNECTIONS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(self.host.database_max_connections);
+        let go_processes = self
+            .programs
+            .iter()
+            .filter(|p| p.runtime == "go")
+            .map(|p| p.databases.len().max(1))
+            .sum::<usize>();
+        compute_db_pool_budget(configured, go_processes.max(1))
+    }
+}
+
 impl Artifact {
-    pub fn program(&self, root: &Path, snapshot: &Value) -> Result<Program> {
+    pub fn program_with_db_budget(
+        &self,
+        root: &Path,
+        snapshot: &Value,
+        db_budget: Option<(usize, usize)>,
+    ) -> Result<Program> {
         let mut environment: Vec<_> = std::env::vars()
             .filter(|(key, _)| production_worker_env(key, &self.runtime))
             .map(|(key, value)| format!("{key}={value}"))
             .collect();
+        if self.runtime == "go"
+            && let Some((max_open, max_idle)) = db_budget
+        {
+            if !environment
+                .iter()
+                .any(|entry| entry.starts_with("SCENERY_DB_MAX_OPEN_CONNS="))
+            {
+                environment.push(format!("SCENERY_DB_MAX_OPEN_CONNS={max_open}"));
+            }
+            if !environment
+                .iter()
+                .any(|entry| entry.starts_with("SCENERY_DB_MAX_IDLE_CONNS="))
+            {
+                environment.push(format!("SCENERY_DB_MAX_IDLE_CONNS={max_idle}"));
+            }
+        }
         environment.sort_unstable();
         let configuration = project_snapshot(snapshot, &self.service, &self.config_keys);
         let startup = match self.runtime.as_str() {
@@ -848,6 +929,14 @@ fn production_worker_env(key: &str, runtime: &str) -> bool {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn db_pool_budget_scales_down_for_many_workers_and_keeps_defaults_for_few() {
+        assert_eq!(compute_db_pool_budget(80, 4), (10, 2));
+        assert_eq!(compute_db_pool_budget(80, 28), (2, 1));
+        assert_eq!(compute_db_pool_budget(120, 10), (10, 2));
+        assert_eq!(compute_db_pool_budget(40, 12), (2, 1));
+    }
 
     #[test]
     fn resolves_database_urls_from_scenery_database_json_without_database_url() {

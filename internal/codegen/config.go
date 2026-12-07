@@ -15,6 +15,9 @@ import (
 // listener. The host owns authentication; with standard authentication the
 // worker reads its records for CurrentUser and memberships.
 func generateWorkerMain(appName string, cfg appcfg.Config, service generateapi.ServiceProcessPlan, sql compiler.SQLRequirements) ([]byte, error) {
+	if len(service.Adapters) > 0 && service.WorkerGroup != "" {
+		return generateGroupedWorkerMain(appName, cfg, service, sql)
+	}
 	var buf strings.Builder
 	buf.WriteString("package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n")
 	if cfg.Auth.Enabled {
@@ -33,6 +36,41 @@ func generateWorkerMain(appName string, cfg appcfg.Config, service generateapi.S
 	buf.WriteString("\tif err == nil { err = contractRegistry.Seal() }\n")
 	buf.WriteString("\tif err != nil {\n\t\t_, _ = fmt.Fprintf(os.Stderr, \"scenery: %v\\n\", err)\n\t\tos.Exit(1)\n\t}\n")
 	fmt.Fprintf(&buf, "\tif err := sceneryruntime.MainGoWorker(%s, %q); err != nil {\n", appConfigLiteral(appName, cfg), service.Address)
+	buf.WriteString("\t\t_, _ = fmt.Fprintf(os.Stderr, \"scenery: %v\\n\", err)\n\t\tos.Exit(1)\n\t}\n}\n")
+	return format.Source([]byte(buf.String()))
+}
+
+// generateGroupedWorkerMain renders a single co-located Go Worker ABI v1
+// process hosting multiple services that share a `worker_group`. Services
+// inside one group share DB pools per unique URL while preserving per-service
+// capability scopes via Host-issued X-Worker-Scope tokens.
+func generateGroupedWorkerMain(appName string, cfg appcfg.Config, group generateapi.ServiceProcessPlan, sql compiler.SQLRequirements) ([]byte, error) {
+	var buf strings.Builder
+	buf.WriteString("package main\n\nimport (\n\t\"fmt\"\n\t\"maps\"\n\t\"os\"\n")
+	if cfg.Auth.Enabled {
+		buf.WriteString("\tsceneryauth \"scenery.sh/auth\"\n")
+	}
+	buf.WriteString("\tsceneryruntime \"scenery.sh/runtime\"\n")
+	for i, adapter := range group.Adapters {
+		fmt.Fprintf(&buf, "\tscenerycomposition%d %q\n", i, adapter.AdapterImport)
+	}
+	buf.WriteString(")\n\nfunc main() {\n")
+	renderSQLBindings(&buf, sql)
+	if cfg.Auth.Enabled {
+		buf.WriteString("\tsceneryauth.UseStandard()\n")
+	}
+	fmt.Fprintf(&buf, "\tif err := sceneryruntime.VerifyLinkedContractBundle(scenerycomposition0.ContractRevision); err != nil {\n\t\t_, _ = fmt.Fprintf(os.Stderr, \"scenery: %%v\\n\", err)\n\t\tos.Exit(1)\n\t}\n")
+	buf.WriteString("\trevisions := map[string]string{}\n")
+	for i := range group.Adapters {
+		fmt.Fprintf(&buf, "\tmaps.Copy(revisions, scenerycomposition%d.ContractRevisions)\n", i)
+	}
+	fmt.Fprintf(&buf, "\tcontractRegistry, err := sceneryruntime.NewContractRegistry(sceneryruntime.ContractRegistryOptions{ContractRevisions: revisions, RequiredAddresses: %#v, ProviderABIs: sceneryruntime.ContractProviderABIs()})\n", group.RequiredAddresses)
+	for i := range group.Adapters {
+		fmt.Fprintf(&buf, "\tif err == nil { err = scenerycomposition%d.Register(contractRegistry) }\n", i)
+	}
+	buf.WriteString("\tif err == nil { err = contractRegistry.Seal() }\n")
+	buf.WriteString("\tif err != nil {\n\t\t_, _ = fmt.Fprintf(os.Stderr, \"scenery: %v\\n\", err)\n\t\tos.Exit(1)\n\t}\n")
+	fmt.Fprintf(&buf, "\tif err := sceneryruntime.MainGoWorkerGroup(%s, %q, %#v); err != nil {\n", appConfigLiteral(appName, cfg), group.Address, group.HostedServices)
 	buf.WriteString("\t\t_, _ = fmt.Fprintf(os.Stderr, \"scenery: %v\\n\", err)\n\t\tos.Exit(1)\n\t}\n}\n")
 	return format.Source([]byte(buf.String()))
 }

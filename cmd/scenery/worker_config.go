@@ -23,6 +23,7 @@ func (bundle *workerBundle) projectConfig(result *compiler.Result, env *app.Reso
 	if err != nil {
 		return err
 	}
+	bundle.Host.DatabaseMaxConnections = cfg.Database.MaxConnections
 	bundle.Host.Observability = workerplan.ObservabilityConfig{
 		Logs:    workerplan.EndpointFilterConfig(cfg.Observability.Logs),
 		Tracing: workerplan.EndpointFilterConfig(cfg.Observability.Tracing),
@@ -66,7 +67,16 @@ func (bundle *workerBundle) projectConfig(result *compiler.Result, env *app.Reso
 		for index, program := range bundle.Programs {
 			selected := false
 			if program.Runtime == "go" {
-				selected = consumes(input, program.Service)
+				if len(program.Services) > 0 {
+					for _, svc := range program.Services {
+						if consumes(input, svc) {
+							selected = true
+							break
+						}
+					}
+				} else {
+					selected = consumes(input, program.Service)
+				}
 			} else {
 				for _, consumer := range input.Consumers {
 					selected = selected || consumer.Service == program.Service
