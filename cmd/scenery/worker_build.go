@@ -30,6 +30,7 @@ type workerBundle struct {
 	Types            contract.ManifestTypes   `json:"types"`
 	Programs         []workerProgram          `json:"programs"`
 	Frontend         *workerFrontend          `json:"frontend,omitempty"`
+	Assets           []workerAsset            `json:"assets,omitempty"`
 	Auth             *workerplan.StandardAuth `json:"auth,omitempty"`
 	HostConfigKeys   []string                 `json:"host_config_keys,omitempty"`
 	Reports          workerReportIdentity     `json:"reports"`
@@ -51,6 +52,100 @@ func currentWorkerReportIdentity() workerReportIdentity {
 		SchemaRevision:  newCLIPayloadIdentity(failureReportKind).SchemaRevision,
 		ProducerVersion: buildVersionResponse().Version,
 	}
+}
+
+type workerAsset struct {
+	Name   string `json:"name"`
+	Source string `json:"-"`
+	Target string `json:"target"`
+}
+
+func collectWorkerAssets(appRoot string, cfg app.Config) ([]workerAsset, error) {
+	if len(cfg.Assets) == 0 {
+		return nil, nil
+	}
+	var out []workerAsset
+	for _, asset := range cfg.Assets {
+		if !asset.Bundle {
+			continue
+		}
+		relSrc, ok := lexicalWorkspacePath(asset.Source)
+		if !ok {
+			return nil, preconditionErrorf("asset %q has invalid source path %q", asset.Name, asset.Source)
+		}
+		if rejectDBSeedSymlinkPath(appRoot, relSrc) != nil {
+			return nil, preconditionErrorf("asset %q source %q traverses a symlink", asset.Name, asset.Source)
+		}
+		absSrc := filepath.Join(appRoot, relSrc)
+		if _, err := os.Lstat(absSrc); err != nil {
+			if os.IsNotExist(err) && asset.Optional {
+				continue
+			}
+			return nil, preconditionErrorf("asset %q source %q is unavailable: %v", asset.Name, asset.Source, err)
+		}
+		target := strings.TrimSpace(asset.Target)
+		if target == "" {
+			target = filepath.ToSlash(relSrc)
+		}
+		relTarget, ok := lexicalWorkspacePath(target)
+		if !ok {
+			return nil, preconditionErrorf("asset %q has invalid target path %q", asset.Name, target)
+		}
+		out = append(out, workerAsset{
+			Name:   asset.Name,
+			Source: absSrc,
+			Target: filepath.ToSlash(filepath.Join("assets", relTarget)),
+		})
+	}
+	return out, nil
+}
+
+func copyWorkerAssets(assets []workerAsset, bundleRoot string) error {
+	for _, asset := range assets {
+		dest := filepath.Join(bundleRoot, filepath.FromSlash(asset.Target))
+		info, err := os.Lstat(asset.Source)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return preconditionErrorf("asset %q cannot be a symlink", asset.Name)
+		}
+		if info.IsDir() {
+			if err := os.MkdirAll(dest, 0o755); err != nil {
+				return err
+			}
+			if err := filepath.WalkDir(asset.Source, func(path string, d os.DirEntry, walkErr error) error {
+				if walkErr != nil {
+					return walkErr
+				}
+				if d.Type()&os.ModeSymlink != 0 {
+					return nil
+				}
+				rel, err := filepath.Rel(asset.Source, path)
+				if err != nil {
+					return err
+				}
+				targetPath := filepath.Join(dest, rel)
+				if d.IsDir() {
+					return os.MkdirAll(targetPath, 0o755)
+				}
+				if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
+					return err
+				}
+				return copyRegularFile(path, targetPath)
+			}); err != nil {
+				return err
+			}
+		} else if info.Mode().IsRegular() {
+			if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+				return err
+			}
+			if err := copyRegularFile(asset.Source, dest); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 type workerHostPlan struct {
@@ -271,6 +366,23 @@ func prepareWorkerBundle(ctx context.Context, result *compiler.Result, role stri
 	return bundle, selection, services, nil
 }
 
+func serviceSQLDatabases(resources map[string]graph.Resource, service graph.Resource) map[string]string {
+	dependencies, err := compiler.ServiceGoDependencies(resources, service)
+	if err != nil {
+		return nil
+	}
+	var databases map[string]string
+	for _, dep := range dependencies {
+		if dep.Resolver == "sql" {
+			if databases == nil {
+				databases = make(map[string]string)
+			}
+			databases[dep.Name] = dep.RuntimeName
+		}
+	}
+	return databases
+}
+
 func (bundle *workerBundle) addRustWorkers(result *compiler.Result, selection map[string]rustbuild.Service, artifacts map[rustbuild.Service]rustbuild.Artifact) {
 	resources := cp.ResourcesByAddress(result.Manifest)
 	for _, service := range bundle.Host.Workers {
@@ -280,6 +392,7 @@ func (bundle *workerBundle) addRustWorkers(result *compiler.Result, selection ma
 		}
 		bundle.Programs = append(bundle.Programs, workerProgram{
 			Service: service.Address, Process: service.Process, Binary: artifact.Path, Digest: artifact.Digest, Runtime: "rust",
+			Databases: serviceSQLDatabases(resources, resources[service.Address]),
 			Identity: workerProcessIdentity{
 				ContractRevision:       compiler.ServiceContractRevision(result.Manifest, resources[service.Address], nil),
 				ImplementationRevision: artifact.Digest, BuildInputDigest: artifact.Digest, Target: "rust",
@@ -444,6 +557,9 @@ func writeWorkerBundle(ctx context.Context, bundle workerBundle, destination str
 		}
 		frontend.Root = filepath.ToSlash(relative)
 		bundle.Frontend = &frontend
+	}
+	if err := copyWorkerAssets(bundle.Assets, staging); err != nil {
+		return err
 	}
 	for i, program := range bundle.Programs {
 		relative := filepath.ToSlash(filepath.Join("services", program.Process))

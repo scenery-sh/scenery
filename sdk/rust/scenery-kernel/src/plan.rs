@@ -16,6 +16,8 @@ pub(crate) struct Bundle {
     pub types: Types,
     pub programs: Vec<Artifact>,
     pub frontend: Option<Frontend>,
+    #[serde(default)]
+    pub assets: Vec<BundleAsset>,
     pub auth: Option<Auth>,
     #[serde(default)]
     pub host_config_keys: Vec<String>,
@@ -62,6 +64,12 @@ pub(crate) struct EndpointFilter {
     pub include_endpoints: Vec<String>,
     #[serde(default, deserialize_with = "nullable")]
     pub exclude_endpoints: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct BundleAsset {
+    pub name: String,
+    pub target: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -616,6 +624,17 @@ impl Bundle {
                 "worker artifact does not match a service declaration"
             );
         }
+        for asset in &self.assets {
+            ensure!(
+                !asset.name.trim().is_empty()
+                    && asset
+                        .target
+                        .components()
+                        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir)),
+                "bundle asset {} has invalid target path",
+                asset.name
+            );
+        }
         ensure!(
             covered.len() == self.host.workers.len(),
             "bundle does not cover every service"
@@ -720,13 +739,21 @@ impl Artifact {
                 environment.push(format!("SCENERY_DB_MAX_IDLE_CONNS={max_idle}"));
             }
         }
+        let assets_dir = root.join("assets");
+        if assets_dir.is_dir()
+            && !environment
+                .iter()
+                .any(|entry| entry.starts_with("SCENERY_ASSETS_DIR="))
+        {
+            environment.push(format!("SCENERY_ASSETS_DIR={}", assets_dir.display()));
+        }
         environment.sort_unstable();
         let configuration = project_snapshot(snapshot, &self.service, &self.config_keys);
         let startup = match self.runtime.as_str() {
             "go" => (!configuration.is_null())
                 .then(|| to_raw_value(&configuration))
                 .transpose()?,
-            "ts" | "js" | "python" => {
+            "ts" | "js" | "python" | "rust" => {
                 let databases = self
                     .databases
                     .iter()
@@ -736,7 +763,6 @@ impl Artifact {
                     &json!({"config": configuration, "databases": databases}),
                 )?)
             }
-            "rust" => None,
             _ => anyhow::bail!("unsupported worker runtime"),
         };
         Ok(Program {

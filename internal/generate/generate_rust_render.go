@@ -129,7 +129,9 @@ func (p rustContractProjection) renderService(source *strings.Builder, service R
 	if len(publishers) > 0 {
 		fmt.Fprintf(source, "    pub publishers: %sPublishers,\n", serviceName)
 	}
+	source.WriteString("    pub databases: std::collections::BTreeMap<String, String>,\n")
 	source.WriteString("}\n\n")
+	fmt.Fprintf(source, "impl %sConstructorInput {\n    pub fn database_url(&self, name: &str) -> Option<&str> {\n        self.databases.get(name).map(String::as_str)\n    }\n}\n\n", serviceName)
 	p.renderRustPublishers(source, serviceName, publishers)
 	for _, client := range clients {
 		name := client.operationName()
@@ -251,7 +253,10 @@ use std::sync::Arc;
 fn main() -> sdk::Result<()> {
     sdk::run(async {
         let launch = sdk::Launch::from_args()?;
-        let service = Arc::new(%s::%s(scenerycontract::%sConstructorInput::default())?);
+        let startup = sdk::read_startup_config()?;
+        let mut input = scenerycontract::%sConstructorInput::default();
+        input.databases = startup.databases;
+        let service = Arc::new(%s::%s(input)?);
 %s        let worker = Arc::clone(&service);
         let serving = sdk::serve(launch, move |invocation, context| {
             let service = Arc::clone(&worker);
@@ -262,7 +267,7 @@ fn main() -> sdk::Result<()> {
         %s
     })
 }
-`, strings.ReplaceAll(module.crate, "-", "_"), constructor, serviceName, start, rustIdent(service.Name), stop)
+`, serviceName, strings.ReplaceAll(module.crate, "-", "_"), constructor, start, rustIdent(service.Name), stop)
 }
 
 func specChild(resource Resource, key string) map[string]any {

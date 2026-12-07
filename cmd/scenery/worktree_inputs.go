@@ -95,6 +95,89 @@ func prepareWorktreeInputs(ctx context.Context, target, source string, cfg appcf
 			prepared = append(prepared, worktreePreparedInput{Path: filepath.ToSlash(relative), Method: method})
 		}
 	}
+	for _, asset := range cfg.Assets {
+		if !asset.WorktreeClone {
+			continue
+		}
+		relative, ok := lexicalWorkspacePath(asset.Source)
+		if !ok {
+			continue
+		}
+		if _, exists := seen[relative]; exists {
+			continue
+		}
+		seen[relative] = struct{}{}
+		origin := filepath.Join(source, relative)
+		info, err := os.Lstat(origin)
+		if err != nil || rejectDBSeedSymlinkPath(source, relative) != nil {
+			continue
+		}
+		if info.Mode().IsRegular() {
+			destination := filepath.Join(target, relative)
+			if _, err := os.Lstat(destination); err == nil {
+				continue
+			}
+			if !ignored(ctx, target, relative) || symlinkAncestor(target, relative) {
+				continue
+			}
+			if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
+				return nil, err
+			}
+			method := "clone"
+			if filemeta.Clone(origin, destination) != nil {
+				method = "copy"
+				if err := copyRegularFile(origin, destination); err != nil {
+					return nil, err
+				}
+			}
+			prepared = append(prepared, worktreePreparedInput{Path: filepath.ToSlash(relative), Method: method})
+			continue
+		}
+		if info.IsDir() {
+			if !ignored(ctx, target, relative) || symlinkAncestor(target, relative) {
+				continue
+			}
+			var walked []worktreePreparedInput
+			if err := filepath.WalkDir(origin, func(path string, d os.DirEntry, walkErr error) error {
+				if walkErr != nil {
+					return walkErr
+				}
+				if d.Type()&os.ModeSymlink != 0 {
+					return nil
+				}
+				if d.IsDir() {
+					return nil
+				}
+				relToOrigin, err := filepath.Rel(origin, path)
+				if err != nil {
+					return err
+				}
+				entryRel := filepath.Join(relative, relToOrigin)
+				dest := filepath.Join(target, entryRel)
+				if _, err := os.Lstat(dest); err == nil {
+					return nil
+				}
+				if symlinkAncestor(target, entryRel) {
+					return nil
+				}
+				if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+					return err
+				}
+				method := "clone"
+				if filemeta.Clone(path, dest) != nil {
+					method = "copy"
+					if err := copyRegularFile(path, dest); err != nil {
+						return err
+					}
+				}
+				walked = append(walked, worktreePreparedInput{Path: filepath.ToSlash(entryRel), Method: method})
+				return nil
+			}); err != nil {
+				return nil, err
+			}
+			prepared = append(prepared, walked...)
+		}
+	}
 	slices.SortFunc(prepared, func(a, b worktreePreparedInput) int { return strings.Compare(a.Path, b.Path) })
 	return prepared, nil
 }

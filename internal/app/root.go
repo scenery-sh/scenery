@@ -45,6 +45,19 @@ type Config struct {
 	Auth             AuthConfig                `json:"auth"`
 	Observability    ObservabilityConfig       `json:"observability"`
 	Worktrees        WorktreesConfig           `json:"worktrees,omitempty"`
+	Assets           []AssetConfig             `json:"assets,omitempty"`
+}
+
+// AssetConfig declares a workspace-relative native data file or directory
+// (e.g., ML models, weather packs, geospatial fixtures) packaged into bundles,
+// OCI images, and/or cloned into linked worktrees.
+type AssetConfig struct {
+	Name          string `json:"name"`
+	Source        string `json:"source"`
+	Target        string `json:"target,omitempty"`
+	WorktreeClone bool   `json:"worktree_clone,omitempty"`
+	Bundle        bool   `json:"bundle,omitempty"`
+	Optional      bool   `json:"optional,omitempty"`
 }
 
 // MarshalJSON omits optional object sections when they are not configured.
@@ -66,13 +79,14 @@ func (c Config) MarshalJSON() ([]byte, error) {
 		Auth             AuthConfig                `json:"auth"`
 		Observability    ObservabilityConfig       `json:"observability"`
 		Worktrees        *WorktreesConfig          `json:"worktrees,omitempty"`
+		Assets           []AssetConfig             `json:"assets,omitempty"`
 	}
 	out := configJSON{
 		FrameworkVersion: c.FrameworkVersion,
 		Name:             c.Name, ID: c.ID, Root: c.Root, Build: c.Build, Frontends: c.Frontends, Envs: c.Envs,
 		Watch: c.Watch, Generators: c.Generators,
 		Database: c.Database, Validation: c.Validation, Auth: c.Auth,
-		Observability: c.Observability,
+		Observability: c.Observability, Assets: c.Assets,
 	}
 	if !c.Storage.IsZero() {
 		storage := c.Storage
@@ -510,6 +524,12 @@ func (c Config) Validate() error {
 	if err := validateWorktreesConfig(c.Worktrees); err != nil {
 		return err
 	}
+	if err := validateAssetsConfig(c.Assets); err != nil {
+		return err
+	}
+	if c.Database.MaxConnections < 0 || c.Database.MaxConnections > 4096 {
+		return fmt.Errorf("database.max_connections must be between 0 and 4096")
+	}
 	if len(c.Database.Migrations) > 0 && strings.TrimSpace(c.Database.Apply.Command) != "" {
 		return fmt.Errorf("database.migrations and database.apply.command are mutually exclusive schema owners")
 	}
@@ -586,6 +606,46 @@ func validateAuthDeliveryConfig(auth AuthConfig) error {
 		}
 	default:
 		return fmt.Errorf("auth.delivery.mode %q must be \"webhook\" or \"copyable_link\"", cfg.Mode)
+	}
+	return nil
+}
+
+func validateAssetsConfig(assets []AssetConfig) error {
+	seenNames := map[string]bool{}
+	seenTargets := map[string]bool{}
+	for i, asset := range assets {
+		name := strings.TrimSpace(asset.Name)
+		if name == "" || name != asset.Name {
+			return fmt.Errorf("assets[%d].name must be a non-empty trimmed identifier", i)
+		}
+		if seenNames[name] {
+			return fmt.Errorf("assets contains duplicate name %q", name)
+		}
+		seenNames[name] = true
+		src := strings.TrimSpace(asset.Source)
+		if src == "" || filepath.IsAbs(src) {
+			return fmt.Errorf("assets.%s.source must be a workspace-relative path", name)
+		}
+		cleanSrc := filepath.Clean(filepath.FromSlash(src))
+		if cleanSrc == "." || cleanSrc == ".." || strings.HasPrefix(cleanSrc, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("assets.%s.source must stay within the workspace", name)
+		}
+		target := strings.TrimSpace(asset.Target)
+		if target == "" {
+			target = filepath.ToSlash(cleanSrc)
+		}
+		if filepath.IsAbs(target) {
+			return fmt.Errorf("assets.%s.target must be a relative path", name)
+		}
+		cleanTarget := filepath.Clean(filepath.FromSlash(target))
+		if cleanTarget == "." || cleanTarget == ".." || strings.HasPrefix(cleanTarget, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("assets.%s.target must stay within the assets directory", name)
+		}
+		slashTarget := filepath.ToSlash(cleanTarget)
+		if seenTargets[slashTarget] {
+			return fmt.Errorf("assets contains duplicate target path %q", slashTarget)
+		}
+		seenTargets[slashTarget] = true
 	}
 	return nil
 }

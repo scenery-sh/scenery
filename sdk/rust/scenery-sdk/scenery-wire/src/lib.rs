@@ -94,6 +94,17 @@ pub struct Identity {
     pub implementation_revision: String,
 }
 
+/// Private startup configuration delivered by the Scenery Host on
+/// `SCENERY_CONFIG_SNAPSHOT_FD` (including declared SQL database URLs scoped
+/// strictly to this Rust service).
+#[derive(Default, Deserialize)]
+pub struct StartupConfig {
+    #[serde(default)]
+    pub config: Option<ConfigSnapshot>,
+    #[serde(default)]
+    pub databases: BTreeMap<String, String>,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Launch {

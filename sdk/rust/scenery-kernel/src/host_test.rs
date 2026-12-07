@@ -309,6 +309,7 @@ fn operator_same_origin_check_rejects_foreign_origins_and_allows_matching() {
             types: Default::default(),
             programs: vec![],
             frontend: None,
+            assets: vec![],
             auth: None,
             host_config_keys: vec![],
             reports: crate::plan::ReportIdentity {

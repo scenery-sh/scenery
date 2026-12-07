@@ -160,6 +160,10 @@ func buildOCICommand(ctx context.Context, out io.Writer, compiled *compiler.Resu
 			return err
 		}
 	}
+	bundle.Assets, err = collectWorkerAssets(appRoot, cfg)
+	if err != nil {
+		return err
+	}
 	destination := request.Context
 	if destination == "" {
 		temporary, err := os.MkdirTemp("", "app-image-")
@@ -314,6 +318,7 @@ func (bundle *workerBundle) addOCIRustWorkers(result *compiler.Result, selection
 		bundle.Programs = append(bundle.Programs, workerProgram{
 			Service: service.Address, Process: service.Process, Binary: "services/" + service.Process,
 			Digest: worker.Placeholder, Runtime: "rust",
+			Databases: serviceSQLDatabases(resources, resources[service.Address]),
 			Identity: workerProcessIdentity{
 				ContractRevision:       compiler.ServiceContractRevision(result.Manifest, resources[service.Address], nil),
 				ImplementationRevision: worker.Placeholder, BuildInputDigest: worker.Placeholder, Target: "rust",
@@ -354,6 +359,9 @@ func writeOCIContext(bundle workerBundle, rustWorkers []ociRustWorker, pyWorkers
 		}
 		frontend.Root = filepath.ToSlash(relative)
 		bundle.Frontend = &frontend
+	}
+	if err := copyWorkerAssets(bundle.Assets, root); err != nil {
+		return err
 	}
 	bundle.Programs = slices.Clone(bundle.Programs)
 	for i, program := range bundle.Programs {

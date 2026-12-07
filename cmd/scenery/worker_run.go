@@ -195,7 +195,7 @@ func jsWorkerStartup(program workerProgram) (json.RawMessage, error) {
 		base, _ := envpolicy.Lookup(appDatabaseURLEnv)
 		endpoint, err := postgresdb.ResolveServiceEndpoint(schema, override, base)
 		if err != nil || endpoint.URL == "" {
-			return nil, fmt.Errorf("JavaScript worker %s database %s has no usable connection URL", program.Service, name)
+			return nil, fmt.Errorf("worker %s database %s has no usable connection URL", program.Service, name)
 		}
 		startup.Databases[name] = endpoint.URL
 	}

@@ -36,7 +36,7 @@ pub use storage::{StorageRead, StorageWriteOptions};
 pub use scenery_wire::{
     BindingFailure, ConfigSnapshot, ContractBytes, Decimal, DispatchReceipt, Duration, Error,
     EventReceipt, Float32, Float64, Identity, Int64, Invocation, InvocationContext, Launch, Result,
-    TelemetryRecord, Timestamp, UInt64, Unit, decode_outcome, encode_outcome, present, put_field,
+    StartupConfig, TelemetryRecord, Timestamp, UInt64, Unit, decode_outcome, encode_outcome, present, put_field,
     record_object, serde, serde_json, take_field, take_optional_field, unknown_fields,
 };
 pub use tokio::time::sleep;
@@ -429,6 +429,44 @@ fn unavailable_failure(delivery: Delivery, message: impl Into<String>) -> Bindin
         code: Some("unavailable".into()),
         message: message.into(),
         meta: Some(serde_json::json!({ "delivery": delivery })),
+    }
+}
+
+/// Reads and consumes the private Host startup snapshot from
+/// `SCENERY_CONFIG_SNAPSHOT_FD` when present. Returns an empty default when
+/// running standalone outside a Host supervisor.
+pub fn read_startup_config() -> Result<StartupConfig> {
+    let Ok(raw_fd) = std::env::var("SCENERY_CONFIG_SNAPSHOT_FD") else {
+        return Ok(StartupConfig::default());
+    };
+    let trimmed = raw_fd.trim();
+    if trimmed.is_empty() {
+        return Ok(StartupConfig::default());
+    }
+    let fd: i32 = trimmed
+        .parse()
+        .map_err(|_| Error::from("invalid SCENERY_CONFIG_SNAPSHOT_FD"))?;
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        use std::os::fd::FromRawFd;
+        if fd < 3 {
+            return Err(Error::from("invalid SCENERY_CONFIG_SNAPSHOT_FD"));
+        }
+        // SAFETY: The Scenery Host duplicates the private startup snapshot file
+        // onto this inherited descriptor solely for startup initialization.
+        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        if bytes.is_empty() {
+            return Ok(StartupConfig::default());
+        }
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = fd;
+        Ok(StartupConfig::default())
     }
 }
 

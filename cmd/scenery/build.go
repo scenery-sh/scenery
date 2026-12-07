@@ -121,6 +121,10 @@ func buildCommand(out io.Writer, args []string) error {
 			return err
 		}
 	}
+	bundle.Assets, err = collectWorkerAssets(appRoot, cfg)
+	if err != nil {
+		return err
+	}
 	if outputPath == "" {
 		outputPath = filepath.Join(appRoot, "dist", "bundle")
 	}
