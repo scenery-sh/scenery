@@ -693,6 +693,9 @@ func ociContextExists(destination string) (bool, error) {
 // compiles the Host, every Rust worker, and every Python worker for the
 // target platform and seals their digests into the manifest; the runtime
 // stage holds the bundle and runs the Host as an unprivileged user on port 4000.
+// The exec-form ENTRYPOINT runs scenery-kernel directly so container CMD args
+// (such as --role worker --services billing) and environment variables
+// (SCENERY_ROLE, SCENERY_SERVICES) are forwarded cleanly on the same image.
 func renderOCIDockerfile(platform ociPlatform, hostToolchain string, rustWorkers []ociRustWorker, pyWorkers []ociPythonWorker, ociAssets ...ociAssetBuild) string {
 	var file strings.Builder
 	write := func(format string, args ...any) { fmt.Fprintf(&file, format, args...) }

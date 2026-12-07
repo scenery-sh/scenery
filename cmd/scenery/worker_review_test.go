@@ -117,6 +117,8 @@ func TestWorkerProcessEnvStripsHostAndNonGoSecrets(t *testing.T) {
 	base := []string{
 		"PATH=/usr/bin",
 		"SCENERY_ROLE=api",
+		"SCENERY_SERVICES=billing",
+		"SCENERY_REPLICA_COUNT=3",
 		"DATABASE_URL=postgres://user:pass@localhost/db",
 		"SCENERY_DATABASE_JSON={}",
 		"SCENERY_ASSISTANT_RUNTIME_CONFIG=/tmp/a.json",
@@ -131,7 +133,7 @@ func TestWorkerProcessEnvStripsHostAndNonGoSecrets(t *testing.T) {
 	}
 	goEnv := strings.Join(workerProcessEnv(base, "go"), "\n")
 	for _, forbidden := range []string{
-		"SCENERY_ROLE=", "SCENERY_ASSISTANT_RUNTIME_CONFIG=", "SCENERY_ASSISTANT_TOKEN_KEY=", "SCENERY_ASSISTANT_TOKEN_KEY_FILE=",
+		"SCENERY_ROLE=", "SCENERY_SERVICES=", "SCENERY_REPLICA_COUNT=", "SCENERY_ASSISTANT_RUNTIME_CONFIG=", "SCENERY_ASSISTANT_TOKEN_KEY=", "SCENERY_ASSISTANT_TOKEN_KEY_FILE=",
 		"SCENERY_ASSISTANT_CONTROL_ADDR=", "SCENERY_ASSISTANT_CONTROL_TOKEN=", "SCENERY_MCP_BRIDGE_SECRET=", "SCENERY_MCP_URL=",
 	} {
 		if strings.Contains(goEnv, forbidden) {

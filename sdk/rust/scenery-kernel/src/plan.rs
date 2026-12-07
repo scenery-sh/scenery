@@ -1,10 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json, value::to_raw_value};
 
+use crate::config::Role;
 use crate::process::{BuildIdentity, Program};
 use crate::values::Types;
 
@@ -360,6 +361,17 @@ pub(crate) struct EgressPolicy {
     pub max_redirects: Option<u8>,
     #[serde(default)]
     pub timeout_nanos: u64,
+}
+
+impl Service {
+    /// Returns true when a `--services` selector matches this service by
+    /// address, short name, module name, or worker process name.
+    pub(crate) fn matches_selector(&self, selector: &str) -> bool {
+        self.address == selector
+            || self.name == selector
+            || self.module == selector
+            || self.process == selector
+    }
 }
 
 #[derive(Deserialize)]
@@ -900,40 +912,151 @@ pub(crate) fn bundle_path(root: &Path, relative: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Computes per-pool `(max_open_conns, max_idle_conns)` from a deployment-wide
-/// PostgreSQL connection budget so worker pools cannot exceed PostgreSQL
-/// `max_connections`. Rejects an explicit `max_connections` budget that is too
-/// small to give every pool at least 1 connection.
+/// Fixed host PostgreSQL connections beyond the session and event-tx pools:
+/// durable shared client, LiveHub LISTEN, assistant command LISTEN, and
+/// readiness/maintenance probe.
+pub(crate) const HOST_CONTROL_CONNECTIONS: usize = 4;
+const MIN_HOST_SESSIONS: usize = 1;
+const MIN_HOST_TX_CONNECTIONS: usize = 1;
+pub(crate) const MIN_HOST_CONNECTIONS: usize =
+    HOST_CONTROL_CONNECTIONS + MIN_HOST_SESSIONS + MIN_HOST_TX_CONNECTIONS;
+
+/// Per-replica PostgreSQL connection limits derived from `database.max_connections`
+/// and `--replicas` so `replicas * (host_max_conns() + total_pools * worker_max_open)`
+/// can never exceed `database.max_connections`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DbPoolBudget {
+    pub worker_max_open: usize,
+    pub worker_max_idle: usize,
+    pub host_sessions_max: usize,
+    pub host_tx_max: usize,
+}
+
+impl DbPoolBudget {
+    /// Maximum PostgreSQL connections this host process itself may open:
+    /// session pool + event transaction pool + fixed control/LISTEN/probe connections.
+    #[cfg(test)]
+    pub(crate) const fn host_max_conns(&self) -> usize {
+        self.host_sessions_max + self.host_tx_max + HOST_CONTROL_CONNECTIONS
+    }
+
+    pub(crate) const fn worker_limits(&self) -> (usize, usize) {
+        (self.worker_max_open, self.worker_max_idle)
+    }
+}
+
+/// Computes per-replica worker and host PostgreSQL connection limits from a
+/// deployment-wide connection budget so `replicas * (host_max_conns + sum(worker_pools))`
+/// never exceeds PostgreSQL `max_connections`. Rejects budgets that cannot
+/// satisfy the minimum required host + worker connections per replica.
+#[cfg(test)]
 pub(crate) fn compute_db_pool_budget(
     max_connections: usize,
     total_pools: usize,
-) -> Result<(usize, usize)> {
-    if total_pools == 0 {
-        return Ok((10, 2));
-    }
+) -> Result<DbPoolBudget> {
+    compute_db_pool_budget_with_replicas(max_connections, total_pools, 1)
+}
+
+pub(crate) fn compute_db_pool_budget_with_replicas(
+    max_connections: usize,
+    total_pools: usize,
+    replicas: usize,
+) -> Result<DbPoolBudget> {
+    let replicas = replicas.max(1);
     let explicit = max_connections > 0;
-    let budget = if explicit { max_connections } else { 80 };
-    let host_max = crate::database::SESSIONS + crate::events::MAX_TX_CONNECTIONS;
-    let host_reserved = host_max.min(budget / 2);
-    let worker_budget = budget.saturating_sub(host_reserved);
-    let pools = total_pools;
-    if explicit && worker_budget < pools {
-        anyhow::bail!(
-            "database.max_connections ({budget}) leaves {worker_budget} worker connections for {pools} pools; increase max_connections or co-locate services with worker_group"
-        );
+    let total_budget = if explicit { max_connections } else { 80 };
+    let replica_budget = total_budget / replicas;
+    let default_host_pools = crate::database::SESSIONS + crate::events::MAX_TX_CONNECTIONS;
+    let default_host_max = default_host_pools + HOST_CONTROL_CONNECTIONS;
+    let min_required = MIN_HOST_CONNECTIONS + total_pools;
+
+    if replica_budget < min_required {
+        if explicit || replicas > 1 {
+            anyhow::bail!(
+                "database.max_connections ({total_budget}) across {replicas} replica(s) gives {replica_budget} connections per replica, below the minimum {min_required} ({MIN_HOST_CONNECTIONS} host + {total_pools} worker pools); increase database.max_connections, lower --replicas, or co-locate services with worker_group"
+            );
+        }
+        return Ok(DbPoolBudget {
+            worker_max_open: if total_pools == 0 { 10 } else { 1 },
+            worker_max_idle: if total_pools == 0 { 2 } else { 0 },
+            host_sessions_max: MIN_HOST_SESSIONS,
+            host_tx_max: MIN_HOST_TX_CONNECTIONS,
+        });
     }
-    let max_open = (worker_budget / pools).clamp(1, 10);
-    let max_idle = (max_open / 2).min(2).clamp(0, max_open);
-    Ok((max_open, max_idle))
+
+    // Reserve full host pool ceilings when they fit alongside at least 1
+    // connection per worker pool; otherwise scale host session and event-tx
+    // pools proportionally so the actual host + worker ceiling fits strictly
+    // inside `replica_budget`.
+    let (host_sessions_max, host_tx_max) = if replica_budget >= default_host_max + total_pools {
+        (crate::database::SESSIONS, crate::events::MAX_TX_CONNECTIONS)
+    } else {
+        let available_host_pools = replica_budget - HOST_CONTROL_CONNECTIONS - total_pools;
+        let max_sessions = crate::database::SESSIONS.min(available_host_pools - MIN_HOST_TX_CONNECTIONS);
+        let sessions = ((available_host_pools * crate::database::SESSIONS) / default_host_pools)
+            .clamp(MIN_HOST_SESSIONS, max_sessions);
+        let tx = (available_host_pools - sessions)
+            .clamp(MIN_HOST_TX_CONNECTIONS, crate::events::MAX_TX_CONNECTIONS);
+        (sessions, tx)
+    };
+
+    let host_reserved = HOST_CONTROL_CONNECTIONS + host_sessions_max + host_tx_max;
+    let worker_budget = replica_budget.saturating_sub(host_reserved);
+    let (worker_max_open, worker_max_idle) = match worker_budget.checked_div(total_pools) {
+        None => (10, 2),
+        Some(per_pool) => {
+            let max_open = per_pool.clamp(1, 10);
+            let max_idle = (max_open / 2).min(2).clamp(0, max_open);
+            (max_open, max_idle)
+        }
+    };
+    Ok(DbPoolBudget {
+        worker_max_open,
+        worker_max_idle,
+        host_sessions_max,
+        host_tx_max,
+    })
+}
+
+/// Service partition resolved for a replica from its `role` and optional `--services`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedServices {
+    /// Services whose ingress routes (for `all`/`ingress`) or durable/schedule
+    /// queues (for `all`/`worker`) are claimed by this replica.
+    pub claimed_services: BTreeSet<String>,
+    /// Services whose worker processes must run locally in this replica to
+    /// execute claimed work, direct sync client calls, and `authz_check`s.
+    pub local_process_services: BTreeSet<String>,
+}
+
+fn is_durable_delivery(service: &Service, binding: &Binding) -> bool {
+    binding.delivery == "enqueue"
+        || binding.delivery == "wait"
+        || (binding.mcp && service.durable.contains_key(&binding.execution))
 }
 
 impl Bundle {
-    pub(crate) fn db_pool_budget(&self) -> Result<(usize, usize)> {
+    pub(crate) fn db_pool_budget(&self) -> Result<DbPoolBudget> {
+        self.db_pool_budget_for_replicas(1)
+    }
+
+    /// Computes per-replica database limits against the full bundle's pool count
+    /// (divided across `replicas`) so splitting roles or filtering `--services`
+    /// never inflates per-service `max_open_conns` above the `all`-role value.
+    pub(crate) fn db_pool_budget_for_replicas(&self, replicas: usize) -> Result<DbPoolBudget> {
         let configured = std::env::var("SCENERY_DB_MAX_CONNECTIONS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|&v| v > 0)
             .unwrap_or(self.host.database_max_connections);
+        self.db_pool_budget_with(configured, replicas)
+    }
+
+    pub(crate) fn db_pool_budget_with(
+        &self,
+        max_connections: usize,
+        replicas: usize,
+    ) -> Result<DbPoolBudget> {
         let standard_auth_pool = usize::from(self.auth.is_some());
         let go_pools = self
             .programs
@@ -947,7 +1070,165 @@ impl Bundle {
                 unique.len() + standard_auth_pool
             })
             .sum::<usize>();
-        compute_db_pool_budget(configured, go_pools)
+        compute_db_pool_budget_with_replicas(max_connections, go_pools, replicas)
+    }
+
+    /// Resolves both `claimed_services` (which ingress routes or durable/schedule
+    /// queues this replica claims) and `local_process_services` (which worker
+    /// processes must run locally for direct sync calls and `authz_check`s).
+    /// Fails fast if any `--services` selector does not match a declared service.
+    pub(crate) fn resolve_services(
+        &self,
+        role: Role,
+        requested: Option<&BTreeSet<String>>,
+    ) -> Result<ResolvedServices> {
+        let claimed_services = if let Some(selectors) = requested {
+            let mut matched_services = BTreeSet::new();
+            for selector in selectors {
+                let mut matched = false;
+                for service in &self.host.workers {
+                    if service.matches_selector(selector) {
+                        matched_services.insert(service.address.clone());
+                        matched = true;
+                    }
+                }
+                ensure!(
+                    matched,
+                    "unknown service {selector:?} in --services; declared services: {}",
+                    self.host
+                        .workers
+                        .iter()
+                        .map(|s| s.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            matched_services
+        } else {
+            match role {
+                Role::All | Role::Ingress => self
+                    .host
+                    .workers
+                    .iter()
+                    .map(|service| service.address.clone())
+                    .collect(),
+                Role::Worker => self
+                    .host
+                    .workers
+                    .iter()
+                    .filter(|service| !service.durable.is_empty() || !service.schedules.is_empty())
+                    .map(|service| service.address.clone())
+                    .collect(),
+            }
+        };
+
+        let mut local_process_services = BTreeSet::new();
+        match role {
+            Role::Ingress => {
+                for service in &self.host.workers {
+                    if !claimed_services.contains(&service.address) {
+                        continue;
+                    }
+                    let has_direct_http = service
+                        .bindings
+                        .iter()
+                        .any(|binding| binding.http.is_some() && !is_durable_delivery(service, binding));
+                    let has_direct_mcp = service
+                        .bindings
+                        .iter()
+                        .any(|binding| binding.mcp && !service.durable.contains_key(&binding.execution));
+                    if has_direct_http || has_direct_mcp {
+                        local_process_services.insert(service.address.clone());
+                    }
+                    // Ingress evaluates `authz_check` on exposed HTTP/MCP bindings
+                    // before both direct calls and durable enqueues/waits, so
+                    // check services for ingress-exposed bindings must run locally.
+                    for binding in &service.bindings {
+                        if (binding.http.is_some() || binding.mcp)
+                            && let Some(check) = &binding.policy.authz_check
+                        {
+                            local_process_services.insert(check.service.clone());
+                        }
+                    }
+                }
+                self.expand_local_dependencies(&mut local_process_services);
+            }
+            Role::Worker | Role::All => {
+                local_process_services.clone_from(&claimed_services);
+                self.expand_local_dependencies(&mut local_process_services);
+            }
+        }
+
+        Ok(ResolvedServices {
+            claimed_services,
+            local_process_services,
+        })
+    }
+
+    /// Selects the worker artifacts that must be spawned locally for this replica.
+    pub(crate) fn select_programs(&self, resolved: &ResolvedServices) -> Vec<&Artifact> {
+        self.programs
+            .iter()
+            .filter(|artifact| {
+                resolved
+                    .local_process_services
+                    .iter()
+                    .any(|service| artifact.covers_service(service))
+            })
+            .collect()
+    }
+
+    /// Transitively adds every service required to execute locally for the
+    /// selected set: direct/sync internal clients (excluding `enqueue` and
+    /// `delivery = wait` durable bindings, which execute via PostgreSQL) plus
+    /// every `authz_check` target service.
+    fn expand_local_dependencies(&self, selected: &mut BTreeSet<String>) {
+        let mut binding_targets: BTreeMap<&str, (&Service, &Binding)> = BTreeMap::new();
+        for service in &self.host.workers {
+            for binding in &service.bindings {
+                binding_targets.insert(binding.address.as_str(), (service, binding));
+            }
+        }
+        let mut queue: Vec<String> = selected.iter().cloned().collect();
+        while let Some(address) = queue.pop() {
+            let Some(service) = self.host.workers.iter().find(|s| s.address == address) else {
+                continue;
+            };
+            for binding in &service.bindings {
+                if let Some(check) = &binding.policy.authz_check
+                    && selected.insert(check.service.clone())
+                {
+                    queue.push(check.service.clone());
+                }
+            }
+            for schedule in &service.schedules {
+                if let Some(check) = &schedule.policy.authz_check
+                    && selected.insert(check.service.clone())
+                {
+                    queue.push(check.service.clone());
+                }
+            }
+            for client in service.clients.values() {
+                let Some(&(target_service, target_binding)) =
+                    binding_targets.get(client.binding.as_str())
+                else {
+                    continue;
+                };
+                // `authz_check` on a target binding runs locally on the caller's
+                // replica even when the target binding itself enqueues or waits.
+                if let Some(check) = &target_binding.policy.authz_check
+                    && selected.insert(check.service.clone())
+                {
+                    queue.push(check.service.clone());
+                }
+                if client.enqueue || is_durable_delivery(target_service, target_binding) {
+                    continue;
+                }
+                if selected.insert(target_service.address.clone()) {
+                    queue.push(target_service.address.clone());
+                }
+            }
+        }
     }
 }
 
@@ -958,25 +1239,25 @@ impl Artifact {
         snapshot: &Value,
         db_budget: Option<(usize, usize)>,
     ) -> Result<Program> {
-        let mut environment: Vec<_> = std::env::vars()
+        self.program_with_db_budget_env(root, snapshot, db_budget, std::env::vars())
+    }
+
+    fn program_with_db_budget_env(
+        &self,
+        root: &Path,
+        snapshot: &Value,
+        db_budget: Option<(usize, usize)>,
+        host_env: impl IntoIterator<Item = (String, String)>,
+    ) -> Result<Program> {
+        let mut environment: Vec<_> = host_env
+            .into_iter()
             .filter(|(key, _)| production_worker_env(key, &self.runtime))
             .map(|(key, value)| format!("{key}={value}"))
             .collect();
         if self.runtime == "go"
             && let Some((max_open, max_idle)) = db_budget
         {
-            if !environment
-                .iter()
-                .any(|entry| entry.starts_with("SCENERY_DB_MAX_OPEN_CONNS="))
-            {
-                environment.push(format!("SCENERY_DB_MAX_OPEN_CONNS={max_open}"));
-            }
-            if !environment
-                .iter()
-                .any(|entry| entry.starts_with("SCENERY_DB_MAX_IDLE_CONNS="))
-            {
-                environment.push(format!("SCENERY_DB_MAX_IDLE_CONNS={max_idle}"));
-            }
+            apply_go_db_budget_env(&mut environment, max_open, max_idle);
         }
         let assets_dir = root.join("assets");
         if assets_dir.is_dir()
@@ -1080,33 +1361,55 @@ fn decode_database_registry(raw: &str) -> Result<Option<DatabaseRegistry>> {
     Ok(Some(registry))
 }
 
+/// Resolves whether a host/durable PostgreSQL endpoint is configured using the
+/// exact same lookup logic as `resolve_app_database_url()`.
+/// Returns `Ok(true)` when a host database URL is present, `Ok(false)` when no
+/// host database is configured (including service-only `SCENERY_DATABASE_JSON`),
+/// and `Err(...)` when `SCENERY_DATABASE_JSON` is malformed.
+pub(crate) fn host_database_configured() -> Result<bool> {
+    host_database_configured_from(|key| std::env::var(key).ok())
+}
+
+pub(crate) fn host_database_configured_from(
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<bool> {
+    Ok(resolve_optional_app_database_url_from(lookup)?.is_some())
+}
+
 pub(crate) fn resolve_app_database_url() -> Result<String> {
     resolve_app_database_url_from(|key| std::env::var(key).ok())
 }
 
-fn resolve_app_database_url_from(lookup: impl Fn(&str) -> Option<String>) -> Result<String> {
+pub(crate) fn resolve_optional_app_database_url_from(
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<Option<String>> {
     if let Some(url) = lookup("DATABASE_URL")
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
     {
-        return Ok(url);
+        return Ok(Some(url));
     }
     if let Some(raw) = lookup("SCENERY_DATABASE_JSON")
         && let Some(registry) = decode_database_registry(&raw)?
     {
         let url = registry.url.trim();
         if !url.is_empty() {
-            return Ok(url.to_owned());
+            return Ok(Some(url.to_owned()));
         }
         if let Some(entry) = registry
             .schemas
             .iter()
             .find(|entry| entry.service.trim() == "scenery" || entry.schema.trim() == "scenery")
         {
-            return Ok(entry.url.trim().to_owned());
+            return Ok(Some(entry.url.trim().to_owned()));
         }
     }
-    anyhow::bail!("database is unavailable")
+    Ok(None)
+}
+
+fn resolve_app_database_url_from(lookup: impl Fn(&str) -> Option<String>) -> Result<String> {
+    resolve_optional_app_database_url_from(lookup)?
+        .ok_or_else(|| anyhow::anyhow!("database is unavailable"))
 }
 
 fn service_database(schema: &str) -> Result<String> {
@@ -1164,6 +1467,37 @@ fn resolve_service_database_url_from(
     Ok(url.into())
 }
 
+/// Applies the verified per-pool Go database limits to a child worker's
+/// environment. Any inherited `SCENERY_DB_MAX_OPEN_CONNS` (validated `>= 1`) or
+/// `SCENERY_DB_MAX_IDLE_CONNS` override can only tighten the budget, never
+/// exceed it.
+fn apply_go_db_budget_env(environment: &mut Vec<String>, max_open: usize, max_idle: usize) {
+    let budget_open = max_open.max(1);
+    let inherited_open = environment
+        .iter()
+        .find_map(|entry| entry.strip_prefix("SCENERY_DB_MAX_OPEN_CONNS="))
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|&value| value >= 1);
+    let effective_open = inherited_open.map_or(budget_open, |value| value.min(budget_open));
+    set_env_entry(
+        environment,
+        "SCENERY_DB_MAX_OPEN_CONNS",
+        &effective_open.to_string(),
+    );
+
+    let budget_idle = max_idle.min(effective_open);
+    let inherited_idle = environment
+        .iter()
+        .find_map(|entry| entry.strip_prefix("SCENERY_DB_MAX_IDLE_CONNS="))
+        .and_then(|raw| raw.trim().parse::<usize>().ok());
+    let effective_idle = inherited_idle.map_or(budget_idle, |value| value.min(budget_idle));
+    set_env_entry(
+        environment,
+        "SCENERY_DB_MAX_IDLE_CONNS",
+        &effective_idle.to_string(),
+    );
+}
+
 fn set_env_entry(environment: &mut Vec<String>, key: &str, value: &str) {
     let prefix = format!("{key}=");
     environment.retain(|entry| !entry.starts_with(&prefix));
@@ -1174,6 +1508,8 @@ fn production_worker_env(key: &str, runtime: &str) -> bool {
     if matches!(
         key,
         "SCENERY_ROLE"
+            | "SCENERY_SERVICES"
+            | "SCENERY_REPLICA_COUNT"
             | "SCENERY_LISTEN_NETWORK"
             | "SCENERY_LISTEN_ADDR"
             | "SCENERY_PROCESS_LINK"
@@ -1246,12 +1582,95 @@ mod tests {
 
     #[test]
     fn db_pool_budget_scales_down_for_many_workers_and_keeps_defaults_for_few() {
-        assert_eq!(compute_db_pool_budget(80, 4).unwrap(), (10, 2));
-        assert_eq!(compute_db_pool_budget(80, 28).unwrap(), (2, 1));
-        assert_eq!(compute_db_pool_budget(120, 10).unwrap(), (10, 2));
-        // Host reserves 10 (sessions) + 8 (event tx) = 18; budget 40 leaves 22 worker connections.
-        assert_eq!(compute_db_pool_budget(40, 22).unwrap(), (1, 0));
-        assert!(compute_db_pool_budget(40, 23).is_err());
+        assert_eq!(compute_db_pool_budget(80, 4).unwrap().worker_limits(), (10, 2));
+        assert_eq!(compute_db_pool_budget(80, 28).unwrap().worker_limits(), (2, 1));
+        // Host reserves 10 (sessions) + 8 (event tx) + 4 (control/LISTEN/probe) = 22.
+        // Budget 120 leaves 98 worker connections across 10 pools -> (9, 2); 130 leaves 108 -> (10, 2).
+        assert_eq!(compute_db_pool_budget(120, 10).unwrap().worker_limits(), (9, 2));
+        assert_eq!(compute_db_pool_budget(130, 10).unwrap().worker_limits(), (10, 2));
+        // Tight budget (40, 20 pools) scales down host session/tx pools proportionally so total <= 40.
+        let tight = compute_db_pool_budget(40, 20).unwrap();
+        assert_eq!(tight.worker_limits(), (1, 0));
+        assert!(tight.host_max_conns() + 20 * tight.worker_max_open <= 40);
+        // 40 connections cannot fit MIN_HOST_CONNECTIONS (6) + 35 worker pools -> startup error.
+        assert!(compute_db_pool_budget(40, 35).is_err());
+        // Zero worker pools still rejects budgets smaller than MIN_HOST_CONNECTIONS.
+        assert!(compute_db_pool_budget_with_replicas(10, 0, 2).is_err());
+        // Replica divisor scales down per-replica budget so multi-replica pools stay within max_connections.
+        assert_eq!(
+            compute_db_pool_budget_with_replicas(80, 8, 1)
+                .unwrap()
+                .worker_limits(),
+            (7, 2)
+        );
+        assert_eq!(
+            compute_db_pool_budget_with_replicas(80, 8, 2)
+                .unwrap()
+                .worker_limits(),
+            (2, 1)
+        );
+        // 40 / 2 = 20 per replica, min required = 6 + 15 = 21 -> startup error.
+        assert!(compute_db_pool_budget_with_replicas(40, 15, 2).is_err());
+        // Exhaustive invariant check across replicas, pools, and connection ceilings:
+        // replicas * (host_max_conns + total_pools * worker_max_open) <= max_connections ALWAYS.
+        for max_conns in [12, 20, 30, 40, 60, 80, 100, 120, 200] {
+            for replicas in [1, 2, 3, 4, 8] {
+                for pools in [0, 1, 4, 8, 10, 16, 24] {
+                    match compute_db_pool_budget_with_replicas(max_conns, pools, replicas) {
+                        Ok(budget) => {
+                            let worker_total = pools * budget.worker_max_open;
+                            let per_replica = budget.host_max_conns() + worker_total;
+                            assert!(
+                                replicas * per_replica <= max_conns,
+                                "exceeded max_connections={max_conns} for replicas={replicas} pools={pools}: {budget:?}"
+                            );
+                            assert!(budget.host_sessions_max >= MIN_HOST_SESSIONS);
+                            assert!(budget.host_tx_max >= MIN_HOST_TX_CONNECTIONS);
+                            if pools > 0 {
+                                assert!(budget.worker_max_open >= 1);
+                            }
+                        }
+                        Err(_) => {
+                            assert!(
+                                max_conns / replicas < MIN_HOST_CONNECTIONS + pools,
+                                "unexpected rejection for max_conns={max_conns} replicas={replicas} pools={pools}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn role_splitting_never_inflates_per_service_db_pool_budget() {
+        let bundle: Bundle = serde_json::from_value(json!({
+            "version": 1,
+            "contract_revision": "c1",
+            "types": {},
+            "reports": {"schema_revision": "sha256:r", "producer_version": "test"},
+            "programs": (0..10).map(|i| json!({
+                "service": format!("app/service/s{i}"),
+                "process": format!("s{i}"),
+                "binary": format!("services/s{i}"),
+                "digest": format!("sha256:s{i}"),
+                "runtime": "go",
+                "databases": {"db": format!("s{i}")},
+                "identity": {"contract_revision": "c1", "implementation_revision": "i1", "build_input_digest": "b1", "go_target": "production"}
+            })).collect::<Vec<_>>(),
+            "host": {"Name": "app", "Workers": [], "DatabaseMaxConnections": 80}
+        }))
+        .unwrap();
+        let all_budget = bundle.db_pool_budget_with(80, 1).unwrap();
+        // 80 total - 22 host reserved = 58 worker connections across 10 pools -> max 5 per pool.
+        assert_eq!(all_budget.worker_limits(), (5, 2));
+        assert!(all_budget.host_max_conns() + 10 * all_budget.worker_max_open <= 80);
+        // With 2 replicas: 40 per replica - 22 host reserved = 18 across 10 pools -> max 1 per pool,
+        // so 2 * (22 + 10) = 64 <= 80 and per-service max_open never inflates above `all`.
+        let split_budget = bundle.db_pool_budget_with(80, 2).unwrap();
+        assert!(split_budget.worker_max_open <= all_budget.worker_max_open);
+        assert_eq!(split_budget.worker_limits(), (1, 0));
+        assert!(2 * (split_budget.host_max_conns() + 10 * split_budget.worker_max_open) <= 80);
     }
 
     #[test]
@@ -1284,12 +1703,54 @@ mod tests {
             r#"{"url":"postgres://db/app","schemas":[{"service":"orders","schema":"orders","url":""}]}"#.to_owned(),
         )]);
         assert!(resolve_app_database_url_from(|key| incomplete.get(key).cloned()).is_err());
+        assert!(host_database_configured_from(|key| incomplete.get(key).cloned()).is_err());
+
+        // Service-only SCENERY_DATABASE_JSON (no top-level url and no `scenery` schema)
+        // must report host database as absent (Ok(false)) while still resolving service DBs.
+        let service_only = HashMap::from([(
+            "SCENERY_DATABASE_JSON",
+            json!({
+                "schemas": [
+                    {"service": "orders", "schema": "orders", "url": "postgres://user:pass@127.0.0.1:5432/orders?sslmode=disable"}
+                ]
+            })
+            .to_string(),
+        )]);
+        let service_only_lookup = |key: &str| service_only.get(key).cloned();
+        assert!(!host_database_configured_from(service_only_lookup).unwrap());
+        assert!(resolve_app_database_url_from(service_only_lookup).is_err());
+        assert_eq!(
+            resolve_service_database_url_from("orders", service_only_lookup).unwrap(),
+            "postgres://user:pass@127.0.0.1:5432/orders?sslmode=disable"
+        );
+
+        // Explicit `scenery` schema entry counts as a configured host DB.
+        let host_schema_only = HashMap::from([(
+            "SCENERY_DATABASE_JSON",
+            json!({
+                "schemas": [
+                    {"service": "scenery", "schema": "scenery", "url": "postgres://user:pass@127.0.0.1:5432/scenery?sslmode=disable"}
+                ]
+            })
+            .to_string(),
+        )]);
+        assert!(host_database_configured_from(|key| host_schema_only.get(key).cloned()).unwrap());
+
+        // Malformed SCENERY_DATABASE_JSON returns Err instead of silently falling back.
+        let malformed = HashMap::from([("SCENERY_DATABASE_JSON", "{not-json".to_owned())]);
+        assert!(host_database_configured_from(|key| malformed.get(key).cloned()).is_err());
+
+        // Empty env reports absent (Ok(false)).
+        let empty: HashMap<&str, String> = HashMap::new();
+        assert!(!host_database_configured_from(|key| empty.get(key).cloned()).unwrap());
     }
 
     #[test]
     fn production_worker_env_strips_host_only_and_non_go_secrets() {
         for forbidden in [
             "SCENERY_ROLE",
+            "SCENERY_SERVICES",
+            "SCENERY_REPLICA_COUNT",
             "SCENERY_LISTEN_NETWORK",
             "SCENERY_LISTEN_ADDR",
             "SCENERY_PROCESS_LINK",
@@ -1462,5 +1923,554 @@ mod tests {
             "production must stamp SCENERY_CLOUD: {:?}",
             program.environment
         );
+    }
+
+    #[test]
+    fn inherited_db_max_open_conns_is_clamped_to_verified_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let bin = root.join("worker");
+        std::fs::write(&bin, b"fake-worker").unwrap();
+        let artifact = Artifact {
+            service: "app/service/api".into(),
+            services: vec![],
+            process: "worker-api".into(),
+            binary: PathBuf::from("worker"),
+            digest: "sha256:test".into(),
+            runtime: "go".into(),
+            identity: BuildIdentity {
+                contract_revision: "c".into(),
+                implementation_revision: "i".into(),
+                build_input_digest: "b".into(),
+                go_target: "production".into(),
+            },
+            databases: BTreeMap::new(),
+            config_keys: vec![],
+        };
+        let snapshot = json!({"environment": "production"});
+        let env_value = |env: &[String], key: &str| {
+            let prefix = format!("{key}=");
+            env.iter()
+                .find_map(|entry| entry.strip_prefix(&prefix))
+                .map(str::to_owned)
+        };
+
+        // Inherited SCENERY_DB_MAX_OPEN_CONNS=10 is clamped down to budget 4.
+        let clamped = artifact
+            .program_with_db_budget_env(
+                &root,
+                &snapshot,
+                Some((4, 2)),
+                [
+                    ("SCENERY_DB_MAX_OPEN_CONNS".to_owned(), "10".to_owned()),
+                    ("SCENERY_DB_MAX_IDLE_CONNS".to_owned(), "8".to_owned()),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            env_value(&clamped.environment, "SCENERY_DB_MAX_OPEN_CONNS").as_deref(),
+            Some("4")
+        );
+        assert_eq!(
+            env_value(&clamped.environment, "SCENERY_DB_MAX_IDLE_CONNS").as_deref(),
+            Some("2")
+        );
+
+        // Tighter override SCENERY_DB_MAX_OPEN_CONNS=2 (< 4) is preserved.
+        let tightened = artifact
+            .program_with_db_budget_env(
+                &root,
+                &snapshot,
+                Some((4, 2)),
+                [
+                    ("SCENERY_DB_MAX_OPEN_CONNS".to_owned(), "2".to_owned()),
+                    ("SCENERY_DB_MAX_IDLE_CONNS".to_owned(), "1".to_owned()),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            env_value(&tightened.environment, "SCENERY_DB_MAX_OPEN_CONNS").as_deref(),
+            Some("2")
+        );
+        assert_eq!(
+            env_value(&tightened.environment, "SCENERY_DB_MAX_IDLE_CONNS").as_deref(),
+            Some("1")
+        );
+
+        // Invalid or zero overrides cannot bypass the budget and fall back to budget ceiling.
+        for bad in ["0", "-2", "not-a-number", ""] {
+            let fallback = artifact
+                .program_with_db_budget_env(
+                    &root,
+                    &snapshot,
+                    Some((4, 2)),
+                    [("SCENERY_DB_MAX_OPEN_CONNS".to_owned(), bad.to_owned())],
+                )
+                .unwrap();
+            assert_eq!(
+                env_value(&fallback.environment, "SCENERY_DB_MAX_OPEN_CONNS").as_deref(),
+                Some("4"),
+                "invalid override {bad:?} must fall back to verified budget"
+            );
+        }
+    }
+
+    #[test]
+    fn role_and_services_filter_active_services_and_spawned_programs() {
+        let bundle: Bundle = serde_json::from_value(json!({
+            "version": 1,
+            "contract_revision": "c1",
+            "types": {},
+            "reports": {"schema_revision": "sha256:r", "producer_version": "test"},
+            "programs": [
+                {
+                    "service": "app/service/api",
+                    "process": "api",
+                    "binary": "services/api",
+                    "digest": "sha256:api",
+                    "runtime": "go",
+                    "identity": {"contract_revision": "c1", "implementation_revision": "i1", "build_input_digest": "b1", "go_target": "production"}
+                },
+                {
+                    "service": "app/service/helper",
+                    "process": "helper",
+                    "binary": "services/helper",
+                    "digest": "sha256:helper",
+                    "runtime": "go",
+                    "identity": {"contract_revision": "c1", "implementation_revision": "i2", "build_input_digest": "b2", "go_target": "production"}
+                },
+                {
+                    "service": "app/service/jobs",
+                    "process": "jobs",
+                    "binary": "services/jobs",
+                    "digest": "sha256:jobs",
+                    "runtime": "python",
+                    "identity": {"contract_revision": "c1", "implementation_revision": "i3", "build_input_digest": "b3", "go_target": "python"}
+                }
+            ],
+            "host": {
+                "Name": "app",
+                "Workers": [
+                    {
+                        "Address": "app/service/api",
+                        "Module": "api",
+                        "Name": "api",
+                        "Process": "api",
+                        "Runtime": "go",
+                        "Operations": {},
+                        "Clients": {
+                            "helper": {"Binding": "helper/rpc/lookup", "Enqueue": false},
+                            "jobs": {"Binding": "jobs/async/run", "Enqueue": true}
+                        },
+                        "Bindings": [{
+                            "Address": "api/http/get",
+                            "Operation": "api/op/get",
+                            "Visibility": "public",
+                            "Delivery": "call",
+                            "Execution": "",
+                            "Policy": {
+                                "BindingAddress": "api/http/get",
+                                "AuthorizationStrategy": "public",
+                                "AuthorizationRules": [],
+                                "TotalInvocationTimeoutNanos": 0,
+                                "MaxRequestHeaderBytes": 0,
+                                "CORS": "none",
+                                "AllowedOrigins": [],
+                                "TransportStatuses": {}
+                            },
+                            "HTTP": {
+                                "Path": "/items",
+                                "Method": "GET",
+                                "Access": "public",
+                                "Request": {"Mappings": [], "ContextMappings": []},
+                                "Responses": {}
+                            }
+                        }],
+                        "Durable": {},
+                        "Schedules": [],
+                        "Stores": {}
+                    },
+                    {
+                        "Address": "app/service/helper",
+                        "Module": "helper",
+                        "Name": "helper",
+                        "Process": "helper",
+                        "Runtime": "go",
+                        "Operations": {},
+                        "Clients": {},
+                        "Bindings": [{
+                            "Address": "helper/rpc/lookup",
+                            "Operation": "helper/op/lookup",
+                            "Visibility": "internal",
+                            "Delivery": "call",
+                            "Execution": "",
+                            "Policy": {
+                                "BindingAddress": "helper/rpc/lookup",
+                                "AuthorizationStrategy": "public",
+                                "AuthorizationRules": [],
+                                "TotalInvocationTimeoutNanos": 0,
+                                "MaxRequestHeaderBytes": 0,
+                                "CORS": "none",
+                                "AllowedOrigins": [],
+                                "TransportStatuses": {}
+                            },
+                            "HTTP": null
+                        }],
+                        "Durable": {},
+                        "Schedules": [],
+                        "Stores": {}
+                    },
+                    {
+                        "Address": "app/service/jobs",
+                        "Module": "jobs",
+                        "Name": "jobs",
+                        "Process": "jobs",
+                        "Runtime": "python",
+                        "Operations": {},
+                        "Clients": {},
+                        "Bindings": [{
+                            "Address": "jobs/async/run",
+                            "Operation": "jobs/op/run",
+                            "Visibility": "public",
+                            "Delivery": "enqueue",
+                            "Execution": "jobs/exec/run",
+                            "Policy": {
+                                "BindingAddress": "jobs/async/run",
+                                "AuthorizationStrategy": "public",
+                                "AuthorizationRules": [],
+                                "TotalInvocationTimeoutNanos": 0,
+                                "MaxRequestHeaderBytes": 0,
+                                "CORS": "none",
+                                "AllowedOrigins": [],
+                                "TransportStatuses": {}
+                            },
+                            "HTTP": {
+                                "Path": "/jobs",
+                                "Method": "POST",
+                                "Access": "public",
+                                "Request": {"Mappings": [], "ContextMappings": []},
+                                "Responses": {}
+                            }
+                        }],
+                        "Durable": {
+                            "jobs/exec/run": {
+                                "Operation": "jobs/op/run",
+                                "Registration": {
+                                    "Address": "jobs/exec/run",
+                                    "EngineAddress": "jobs/engine",
+                                    "ExternalName": "jobs.run",
+                                    "Service": "jobs",
+                                    "Revision": 1,
+                                    "DefaultTimeout": 60000000000u64,
+                                    "DefaultLease": 30000000000u64,
+                                    "MaxAttempts": 3,
+                                    "RetryInitial": 1000000000,
+                                    "RetryMax": 60000000000i64,
+                                    "RetryBackoff": 2.0,
+                                    "RetryJitter": 0.1,
+                                    "SuccessRetention": 0,
+                                    "FailureRetention": 0,
+                                    "MaxConcurrency": 2,
+                                    "DeduplicationRetention": 0,
+                                    "DeduplicationConflict": "return_existing"
+                                },
+                                "Dedupe": [],
+                                "Concurrency": []
+                            }
+                        },
+                        "Schedules": [],
+                        "Stores": {}
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+
+        // Ingress without --services routes all HTTP endpoints (including enqueue)
+        // but only spawns api + its sync dependency helper, not the durable-only jobs worker.
+        let ingress = bundle.resolve_services(Role::Ingress, None).unwrap();
+        assert_eq!(ingress.claimed_services.len(), 3);
+        let ingress_procs: Vec<&str> = bundle
+            .select_programs(&ingress)
+            .into_iter()
+            .map(|p| p.process.as_str())
+            .collect();
+        assert_eq!(ingress_procs, vec!["api", "helper"]);
+
+        // Worker without --services spawns only durable/background services.
+        let worker = bundle.resolve_services(Role::Worker, None).unwrap();
+        assert_eq!(
+            worker.claimed_services,
+            BTreeSet::from(["app/service/jobs".to_owned()])
+        );
+        let worker_procs: Vec<&str> = bundle
+            .select_programs(&worker)
+            .into_iter()
+            .map(|p| p.process.as_str())
+            .collect();
+        assert_eq!(worker_procs, vec!["jobs"]);
+
+        // Explicit --services keeps claimed_services strictly scoped while spawning
+        // transitive sync dependencies locally.
+        let explicit = BTreeSet::from(["api".to_owned()]);
+        let filtered = bundle
+            .resolve_services(Role::Ingress, Some(&explicit))
+            .unwrap();
+        assert_eq!(
+            filtered.claimed_services,
+            BTreeSet::from(["app/service/api".to_owned()])
+        );
+        assert_eq!(
+            filtered.local_process_services,
+            BTreeSet::from(["app/service/api".to_owned(), "app/service/helper".to_owned()])
+        );
+        let filtered_procs: Vec<&str> = bundle
+            .select_programs(&filtered)
+            .into_iter()
+            .map(|p| p.process.as_str())
+            .collect();
+        assert_eq!(filtered_procs, vec!["api", "helper"]);
+
+        let unknown = BTreeSet::from(["nonexistent".to_owned()]);
+        assert!(bundle.resolve_services(Role::Worker, Some(&unknown)).is_err());
+    }
+
+    #[test]
+    fn service_dependency_resolution_handles_sync_authz_check_and_wait_delivery() {
+        let base_policy = |addr: &str, authz_service: Option<&str>| {
+            let mut policy = json!({
+                "BindingAddress": addr,
+                "AuthorizationStrategy": "public",
+                "AuthorizationRules": [],
+                "TotalInvocationTimeoutNanos": 0,
+                "MaxRequestHeaderBytes": 0,
+                "CORS": "none",
+                "AllowedOrigins": [],
+                "TransportStatuses": {}
+            });
+            if let Some(svc) = authz_service {
+                policy["AuthzCheck"] = json!({
+                    "Service": svc,
+                    "Operation": "authz/op/check",
+                    "ResourceKey": "id",
+                    "Action": "read"
+                });
+            }
+            policy
+        };
+        let durable_reg = |name: &str| {
+            json!({
+                "Operation": format!("{name}/op/run"),
+                "Registration": {
+                    "Address": format!("{name}/exec/run"),
+                    "EngineAddress": format!("{name}/engine"),
+                    "ExternalName": format!("{name}.run"),
+                    "Service": name,
+                    "Revision": 1,
+                    "DefaultTimeout": 60000000000u64,
+                    "DefaultLease": 30000000000u64,
+                    "MaxAttempts": 3,
+                    "RetryInitial": 1000000000,
+                    "RetryMax": 60000000000i64,
+                    "RetryBackoff": 2.0,
+                    "RetryJitter": 0.1,
+                    "SuccessRetention": 0,
+                    "FailureRetention": 0,
+                    "MaxConcurrency": 1,
+                    "DeduplicationRetention": 0,
+                    "DeduplicationConflict": "return_existing"
+                },
+                "Dedupe": [],
+                "Concurrency": []
+            })
+        };
+        let artifact = |name: &str, runtime: &str| {
+            json!({
+                "service": format!("app/service/{name}"),
+                "process": name,
+                "binary": format!("services/{name}"),
+                "digest": format!("sha256:{name}"),
+                "runtime": runtime,
+                "identity": {"contract_revision": "c1", "implementation_revision": "i1", "build_input_digest": "b1", "go_target": runtime}
+            })
+        };
+        let bundle: Bundle = serde_json::from_value(json!({
+            "version": 1,
+            "contract_revision": "c1",
+            "types": {},
+            "reports": {"schema_revision": "sha256:r", "producer_version": "test"},
+            "programs": [
+                artifact("api", "go"),
+                artifact("jobs", "python"),
+                artifact("helper", "go"),
+                artifact("authz", "go"),
+                artifact("waiter", "python")
+            ],
+            "host": {
+                "Name": "app",
+                "Workers": [
+                    {
+                        "Address": "app/service/api",
+                        "Module": "api",
+                        "Name": "api",
+                        "Process": "api",
+                        "Runtime": "go",
+                        "Operations": {},
+                        "Clients": {
+                            // Calls waiter with Enqueue=false, but waiter/rpc/wait has Delivery="wait"!
+                            "waiter": {"Binding": "waiter/rpc/wait", "Enqueue": false}
+                        },
+                        "Bindings": [{
+                            "Address": "api/http/get",
+                            "Operation": "api/op/get",
+                            "Visibility": "public",
+                            "Delivery": "call",
+                            "Execution": "",
+                            "Policy": base_policy("api/http/get", None),
+                            "HTTP": {
+                                "Path": "/api/items",
+                                "Method": "GET",
+                                "Access": "public",
+                                "Request": {"Mappings": [], "ContextMappings": []},
+                                "Responses": {}
+                            }
+                        }],
+                        "Durable": {},
+                        "Schedules": [],
+                        "Stores": {}
+                    },
+                    {
+                        "Address": "app/service/jobs",
+                        "Module": "jobs",
+                        "Name": "jobs",
+                        "Process": "jobs",
+                        "Runtime": "python",
+                        "Operations": {},
+                        "Clients": {
+                            "helper": {"Binding": "helper/rpc/lookup", "Enqueue": false}
+                        },
+                        "Bindings": [],
+                        "Durable": {"jobs/exec/run": durable_reg("jobs")},
+                        "Schedules": [],
+                        "Stores": {}
+                    },
+                    {
+                        // Helper also has its own durable task AND its binding has an authz_check!
+                        "Address": "app/service/helper",
+                        "Module": "helper",
+                        "Name": "helper",
+                        "Process": "helper",
+                        "Runtime": "go",
+                        "Operations": {},
+                        "Clients": {},
+                        "Bindings": [{
+                            "Address": "helper/rpc/lookup",
+                            "Operation": "helper/op/lookup",
+                            "Visibility": "internal",
+                            "Delivery": "call",
+                            "Execution": "",
+                            "Policy": base_policy("helper/rpc/lookup", Some("app/service/authz")),
+                            "HTTP": null
+                        }],
+                        "Durable": {"helper/exec/run": durable_reg("helper")},
+                        "Schedules": [],
+                        "Stores": {}
+                    },
+                    {
+                        "Address": "app/service/authz",
+                        "Module": "authz",
+                        "Name": "authz",
+                        "Process": "authz",
+                        "Runtime": "go",
+                        "Operations": {},
+                        "Clients": {},
+                        "Bindings": [],
+                        "Durable": {},
+                        "Schedules": [],
+                        "Stores": {}
+                    },
+                    {
+                        // Durable-only service invoked via delivery="wait" from api.
+                        "Address": "app/service/waiter",
+                        "Module": "waiter",
+                        "Name": "waiter",
+                        "Process": "waiter",
+                        "Runtime": "python",
+                        "Operations": {},
+                        "Clients": {},
+                        "Bindings": [{
+                            "Address": "waiter/rpc/wait",
+                            "Operation": "waiter/op/run",
+                            "Visibility": "internal",
+                            "Delivery": "wait",
+                            "Execution": "waiter/exec/run",
+                            "Policy": base_policy("waiter/rpc/wait", None),
+                            "HTTP": null
+                        }],
+                        "Durable": {"waiter/exec/run": durable_reg("waiter")},
+                        "Schedules": [],
+                        "Stores": {}
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+
+        // Case 1: worker --services jobs claims ONLY jobs' durable queue,
+        // while spawning jobs + sync dep helper + helper's authz_check service authz.
+        let worker_filtered = bundle
+            .resolve_services(Role::Worker, Some(&BTreeSet::from(["jobs".to_owned()])))
+            .unwrap();
+        assert_eq!(
+            worker_filtered.claimed_services,
+            BTreeSet::from(["app/service/jobs".to_owned()])
+        );
+        assert_eq!(
+            worker_filtered.local_process_services,
+            BTreeSet::from([
+                "app/service/jobs".to_owned(),
+                "app/service/helper".to_owned(),
+                "app/service/authz".to_owned(),
+            ])
+        );
+        let worker_filtered_procs: Vec<&str> = bundle
+            .select_programs(&worker_filtered)
+            .into_iter()
+            .map(|p| p.process.as_str())
+            .collect();
+        assert_eq!(worker_filtered_procs, vec!["jobs", "helper", "authz"]);
+
+        // Case 2: default worker (no --services) claims durable services and includes
+        // authz_check targets in local_process_services without claiming authz as durable.
+        let worker_default = bundle.resolve_services(Role::Worker, None).unwrap();
+        assert_eq!(
+            worker_default.claimed_services,
+            BTreeSet::from([
+                "app/service/jobs".to_owned(),
+                "app/service/helper".to_owned(),
+                "app/service/waiter".to_owned(),
+            ])
+        );
+        assert!(
+            worker_default
+                .local_process_services
+                .contains("app/service/authz")
+        );
+        assert!(!worker_default.claimed_services.contains("app/service/authz"));
+
+        // Case 3: default ingress does NOT pull durable-only `waiter` into local_process_services
+        // even though `api` has an internal client calling `waiter/rpc/wait` (`delivery = "wait"`).
+        let ingress_default = bundle.resolve_services(Role::Ingress, None).unwrap();
+        assert!(
+            !ingress_default
+                .local_process_services
+                .contains("app/service/waiter")
+        );
+        let ingress_procs: Vec<&str> = bundle
+            .select_programs(&ingress_default)
+            .into_iter()
+            .map(|p| p.process.as_str())
+            .collect();
+        assert_eq!(ingress_procs, vec!["api"]);
     }
 }

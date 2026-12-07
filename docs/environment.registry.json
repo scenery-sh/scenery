@@ -1227,8 +1227,48 @@
         "tests"
       ],
       "owner": "scenery runtime",
-      "rationale": "Retired process role variable explicitly stripped from worker environments by scenery-kernel and the development supervisor.",
-      "preferred_surface": "scenery-kernel runs HTTP ingress, durable execution, and schedules together; do not set SCENERY_ROLE",
+      "rationale": "Runtime role fallback (`all`, `ingress`, or `worker`) for scenery-kernel when `--role` is omitted; stripped from child worker environments.",
+      "preferred_surface": "--role CLI flag on scenery-kernel",
+      "replacement": "",
+      "sunset": "",
+      "docs": []
+    },
+    {
+      "name": "SCENERY_SERVICES",
+      "match": "exact",
+      "scope": "runtime",
+      "direction": "injected",
+      "category": "app.identity",
+      "stability": "injected",
+      "secret": false,
+      "allowed_in": [
+        "code",
+        "docs",
+        "tests"
+      ],
+      "owner": "scenery runtime",
+      "rationale": "Comma-separated service filter fallback for scenery-kernel when `--services` is omitted; stripped from child worker environments.",
+      "preferred_surface": "--services CLI flag on scenery-kernel",
+      "replacement": "",
+      "sunset": "",
+      "docs": []
+    },
+    {
+      "name": "SCENERY_REPLICA_COUNT",
+      "match": "exact",
+      "scope": "runtime",
+      "direction": "injected",
+      "category": "app.identity",
+      "stability": "injected",
+      "secret": false,
+      "allowed_in": [
+        "code",
+        "docs",
+        "tests"
+      ],
+      "owner": "scenery runtime",
+      "rationale": "Optional replica count divisor fallback for per-replica PostgreSQL connection pool budgeting when `--replicas` is omitted; stripped from child worker environments.",
+      "preferred_surface": "--replicas CLI flag on scenery-kernel",
       "replacement": "",
       "sunset": "",
       "docs": []

@@ -132,15 +132,16 @@ async fn exercise() -> anyhow::Result<()> {
         (stop.clone(), assistants),
         rx,
     )?);
-    let issue = |user: &str| {
+    let issue = |user: &str, tenant: &str| {
         host.auth.issue(auth::Claims {
             user: user.into(),
-            tenant: "tenant-one".into(),
+            tenant: tenant.into(),
             ..Default::default()
         })
     };
-    let access = issue("user-one")?;
-    let stranger = issue("user-two")?;
+    let access = issue("user-one", "tenant-one")?;
+    let same_user_other_tenant = issue("user-one", "tenant-two")?;
+    let stranger = issue("user-two", "tenant-one")?;
 
     let fake_state = Arc::new(Mutex::new(Value::Null));
     let fake = fake_helper(control_listener, fake_state.clone());
@@ -175,6 +176,13 @@ async fn exercise() -> anyhow::Result<()> {
         .send()
         .await?;
     assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+    // Same user_id switched to a different active tenant must never access another tenant's conversation.
+    let cross_tenant_events = http
+        .get(format!("{base}{events}"))
+        .bearer_auth(&same_user_other_tenant)
+        .send()
+        .await?;
+    assert_eq!(cross_tenant_events.status(), StatusCode::NOT_FOUND);
     let oversized = http
         .post(format!("{base}{PUBLIC_ROUTE}"))
         .bearer_auth(&access)
@@ -318,6 +326,14 @@ async fn exercise() -> anyhow::Result<()> {
     let conversation = create["conversation_id"].as_str().unwrap();
     let id = approval["data"]["approval_id"].as_str().unwrap();
     let approve = format!("{base}{PUBLIC_ROUTE}/{conversation}/approvals/{id}");
+    // Same user_id in a different active tenant must never resolve this approval.
+    let cross_tenant_approve = http
+        .post(&approve)
+        .bearer_auth(&same_user_other_tenant)
+        .json(&json!({"decision":"approve"}))
+        .send()
+        .await?;
+    assert_eq!(cross_tenant_approve.status(), StatusCode::NOT_FOUND);
     http.post(approve)
         .bearer_auth(&access)
         .json(&json!({"decision":"approve"}))

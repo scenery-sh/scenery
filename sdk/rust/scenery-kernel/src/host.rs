@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::convert::Infallible;
 use std::fmt::Display;
 use std::sync::{Arc, Mutex};
@@ -95,6 +95,16 @@ impl Fault {
 
     pub(crate) fn rate_limited(retry_after: u64) -> Self {
         let mut fault = Self::new(429, "admission.rate_limited", "rate limit exceeded");
+        fault.retry_after = Some(retry_after.max(1));
+        fault
+    }
+
+    pub(crate) fn service_unavailable(retry_after: u64) -> Self {
+        let mut fault = Self::new(
+            503,
+            "service_unavailable",
+            "rate limit backend is temporarily unavailable",
+        );
         fault.retry_after = Some(retry_after.max(1));
         fault
     }
@@ -392,6 +402,13 @@ impl Call {
             .map(|identity| identity.user.as_str())
     }
 
+    pub(crate) fn tenant_id(&self) -> &str {
+        self.principal
+            .as_ref()
+            .map(|identity| identity.tenant.as_str())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn wire_deadline(&self) -> String {
         let remaining = self.deadline.saturating_duration_since(Instant::now());
         stamp(OffsetDateTime::now_utc() + remaining)
@@ -485,6 +502,8 @@ pub(crate) enum Mode {
 
 pub(crate) struct Host {
     pub bundle: Bundle,
+    pub role: crate::config::Role,
+    pub active_services: BTreeSet<String>,
     pub auth: Authentication,
     pub assistants: crate::assistant::Gateway,
     pub development: bool,
@@ -496,6 +515,7 @@ pub(crate) struct Host {
     pub egress: crate::egress::EgressEngine,
     pub origins: gateway::Origins,
     pub sessions: crate::database::Pool,
+    pub db_readiness: crate::gateway::ReadinessProbe,
     pub rate_limiter: crate::rate_limit::RateLimiter,
     pub body_budget: crate::http_codec::BodyBudget,
     pub api_key_auth_permits: Arc<tokio::sync::Semaphore>,
@@ -541,8 +561,16 @@ impl Host {
             export,
             &bundle.reports,
         )?;
+        let active_services: BTreeSet<String> = bundle
+            .host
+            .workers
+            .iter()
+            .map(|service| service.address.clone())
+            .collect();
         Ok(Self {
             bundle,
+            role: crate::config::Role::All,
+            active_services,
             configuration,
             development,
             auth,
@@ -554,6 +582,7 @@ impl Host {
             authz_cache: crate::authz_cache::AuthzCache::new(),
             egress: crate::egress::EgressEngine::from_env()?,
             sessions: crate::database::Pool::new(),
+            db_readiness: crate::gateway::ReadinessProbe::new(),
             rate_limiter: crate::rate_limit::RateLimiter::default(),
             body_budget: crate::http_codec::BodyBudget::from_env(),
             api_key_auth_permits: Arc::new(tokio::sync::Semaphore::new(4)),
@@ -578,6 +607,30 @@ impl Host {
     ) -> Self {
         self.event_target = target;
         self
+    }
+
+    pub(crate) fn with_role(
+        mut self,
+        role: crate::config::Role,
+        active_services: BTreeSet<String>,
+    ) -> Self {
+        self.role = role;
+        self.active_services = active_services;
+        self
+    }
+
+    /// Applies per-replica PostgreSQL pool ceilings computed from
+    /// `database.max_connections` and `--replicas` so the host's own session
+    /// and event-tx pools never exceed the deployment connection budget.
+    pub(crate) fn with_db_pool_limits(mut self, sessions_max: usize, tx_max: usize) -> Self {
+        self.sessions = crate::database::Pool::with_capacity(sessions_max);
+        self.engine = Engine::with_tx_capacity(tx_max);
+        self
+    }
+
+    /// Returns true when the given service address is active in this replica.
+    pub(crate) fn service_active(&self, address: &str) -> bool {
+        self.active_services.contains(address)
     }
 
     /// Records a sanitized runtime fault (such as a Postgres deadlock or lease

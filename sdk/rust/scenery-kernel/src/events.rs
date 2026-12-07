@@ -38,9 +38,9 @@ pub(crate) struct TxClient {
 }
 
 impl TxPool {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
         Self {
-            permits: Arc::new(Semaphore::new(MAX_TX_CONNECTIONS)),
+            permits: Arc::new(Semaphore::new(capacity.max(1))),
             idle: Arc::new(StdMutex::new(Vec::new())),
         }
     }

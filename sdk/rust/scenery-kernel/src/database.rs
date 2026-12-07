@@ -13,22 +13,29 @@ use tokio_postgres::Client;
 pub(crate) const SESSIONS: usize = 10;
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 
-type Idle = Arc<Mutex<Vec<(Client, JoinHandle<()>)>>>;
+type Idle<C = Client> = Arc<Mutex<Vec<(C, JoinHandle<()>)>>>;
+
+pub(crate) trait PoolClient {
+    fn is_closed(&self) -> bool;
+}
+
+impl PoolClient for Client {
+    fn is_closed(&self) -> bool {
+        Client::is_closed(self)
+    }
+}
 
 /// Hands out at most `SESSIONS` database sessions at a time and keeps the
 /// idle ones open, so an unauthenticated request can neither open a backend
 /// of its own nor exhaust the database's connection limit.
-pub(crate) struct Pool {
+pub(crate) struct Pool<C: PoolClient = Client> {
     permits: Arc<Semaphore>,
-    idle: Idle,
+    idle: Idle<C>,
 }
 
-impl Pool {
+impl Pool<Client> {
     pub(crate) fn new() -> Self {
-        Self {
-            permits: Arc::new(Semaphore::new(SESSIONS)),
-            idle: Idle::default(),
-        }
+        Self::with_capacity(SESSIONS)
     }
 
     /// Waits briefly for a free session. Saturation is an error for the
@@ -55,6 +62,15 @@ impl Pool {
             _permit: permit,
         })
     }
+}
+
+impl<C: PoolClient> Pool<C> {
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(capacity.max(1))),
+            idle: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
 
     #[cfg(test)]
     fn idle(&self) -> usize {
@@ -64,20 +80,36 @@ impl Pool {
 
 /// One checked-out session. Dropping it returns the session to the pool,
 /// unless it still holds state that only closing the session releases.
-pub(crate) struct Session {
-    session: Option<(Client, JoinHandle<()>)>,
-    idle: Idle,
+pub(crate) struct Session<C: PoolClient = Client> {
+    session: Option<(C, JoinHandle<()>)>,
+    idle: Idle<C>,
     reusable: bool,
     _permit: OwnedSemaphorePermit,
 }
 
-impl Session {
-    /// Marks session-level state, such as an advisory lock. A request that
-    /// is dropped while holding it closes the session to release it.
+impl<C: PoolClient> Session<C> {
+    /// Marks session-level state, such as an advisory lock or in-flight
+    /// transaction. A request that is dropped while holding it closes the
+    /// session instead of returning it to the idle pool.
     pub(crate) fn hold_session_state(&mut self) {
         self.reusable = false;
     }
 
+    /// Marks the session non-reusable so dropping it closes and aborts the
+    /// underlying connection instead of returning a busy/timed-out connection
+    /// to the idle pool.
+    pub(crate) fn discard(&mut self) {
+        self.reusable = false;
+    }
+
+    /// Marks the session clean again after a transaction or timed query
+    /// completes cleanly.
+    pub(crate) fn mark_reusable(&mut self) {
+        self.reusable = true;
+    }
+}
+
+impl Session<Client> {
     /// Releases every session-level lock so the session can be reused. A
     /// session that fails to release them is closed instead.
     pub(crate) async fn release_session_state(&mut self) -> Result<()> {
@@ -89,21 +121,21 @@ impl Session {
     }
 }
 
-impl Deref for Session {
-    type Target = Client;
+impl<C: PoolClient> Deref for Session<C> {
+    type Target = C;
 
-    fn deref(&self) -> &Client {
+    fn deref(&self) -> &C {
         &self.session.as_ref().expect("session is checked out").0
     }
 }
 
-impl DerefMut for Session {
-    fn deref_mut(&mut self) -> &mut Client {
+impl<C: PoolClient> DerefMut for Session<C> {
+    fn deref_mut(&mut self) -> &mut C {
         &mut self.session.as_mut().expect("session is checked out").0
     }
 }
 
-impl Drop for Session {
+impl<C: PoolClient> Drop for Session<C> {
     fn drop(&mut self) {
         let Some((client, driver)) = self.session.take() else {
             return;
@@ -123,6 +155,87 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FakeClient;
+
+    impl PoolClient for FakeClient {
+        fn is_closed(&self) -> bool {
+            false
+        }
+    }
+
+    struct AbortGuard(Arc<AtomicBool>);
+
+    impl Drop for AbortGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    #[tokio::test]
+    async fn discard_prevents_returning_session_to_pool_and_aborts_driver() {
+        let pool: Pool<FakeClient> = Pool::with_capacity(2);
+
+        // Normal reusable session returns to the idle pool on drop.
+        let reusable_aborted = Arc::new(AtomicBool::new(false));
+        let guard = AbortGuard(reusable_aborted.clone());
+        let reusable_driver = tokio::spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
+        let permit = pool.permits.clone().acquire_owned().await.unwrap();
+        let reusable = Session {
+            session: Some((FakeClient, reusable_driver)),
+            idle: pool.idle.clone(),
+            reusable: true,
+            _permit: permit,
+        };
+        drop(reusable);
+        assert_eq!(pool.idle(), 1);
+        assert!(!reusable_aborted.load(Ordering::Acquire));
+
+        // Discarded session (e.g. after a query timeout) must NOT return to
+        // the idle pool and must abort its background connection driver.
+        let discarded_aborted = Arc::new(AtomicBool::new(false));
+        let guard = AbortGuard(discarded_aborted.clone());
+        let discarded_driver = tokio::spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
+        let permit = pool.permits.clone().acquire_owned().await.unwrap();
+        let mut timed_out_session = Session {
+            session: Some((FakeClient, discarded_driver)),
+            idle: pool.idle.clone(),
+            reusable: true,
+            _permit: permit,
+        };
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(5),
+            std::future::pending::<()>(),
+        )
+        .await;
+        assert!(timed_out.is_err());
+        timed_out_session.discard();
+        drop(timed_out_session);
+        // Yield so the aborted driver task runs its drop guard.
+        for _ in 0..10 {
+            if discarded_aborted.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(pool.idle(), 1, "discarded session must not be returned to idle pool");
+        assert!(
+            discarded_aborted.load(Ordering::Acquire),
+            "discarded session must abort its connection driver"
+        );
+
+        // Clean up the pooled reusable driver so no background task leaks.
+        for (_, driver) in pool.idle.lock().expect("session pool").drain(..) {
+            driver.abort();
+        }
+    }
 
     /// Runs against `DATABASE_URL`, like the browser authentication probe.
     #[tokio::test]

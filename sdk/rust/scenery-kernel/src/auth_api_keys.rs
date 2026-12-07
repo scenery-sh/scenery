@@ -373,6 +373,7 @@ pub(crate) fn enforce_profile_rate_limit(
         crate::rate_limit::LimitOutcome::ClientIpUnavailable => Err(Fault::internal(
             "API key rate limit subject could not be resolved",
         )),
+        crate::rate_limit::LimitOutcome::Unavailable => Err(Fault::service_unavailable(1)),
     }
 }
 

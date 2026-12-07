@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use tokio::time::Instant as Deadline;
 
-use crate::assistant::{Descriptor, RunKey};
+use crate::assistant::Descriptor;
 use crate::host::{Call, Fault, Host, Reply, empty, header, json_reply};
 use crate::{process, transport, values};
 
@@ -497,13 +497,24 @@ async fn invoke(
     if !input.is_object() {
         return Err(Fault::invalid());
     }
-    let run_key = RunKey::new(
-        &assertion.assistant_address,
-        &assertion.principal,
-        &assertion.conversation_digest,
-        &assertion.run_id,
-    );
-    let run = host.assistants.run(&run_key).ok_or_else(Fault::forbidden)?;
+    let (run_key, run) = host
+        .assistants
+        .run_for_mcp(
+            host,
+            &assertion.assistant_address,
+            &assertion.principal,
+            &assertion.conversation_digest,
+            &assertion.run_id,
+        )
+        .await
+        .map_err(|error| match error {
+            crate::assistant::McpRunError::NotFound => Fault::forbidden(),
+            crate::assistant::McpRunError::GenerationMismatch => Fault::new(
+                409,
+                "generation_mismatch",
+                "assistant run belongs to a retired host generation",
+            ),
+        })?;
     let (service, binding) = host
         .binding(&cap.origin.address)
         .ok_or_else(|| Fault::internal("missing tool binding"))?;
@@ -520,6 +531,9 @@ async fn invoke(
         .map_err(Fault::internal)?;
     call.principal = run.principal;
     host.refresh_principal_session(&mut call).await?;
+    if call.tenant_id() != run_key.tenant {
+        return Err(Fault::forbidden());
+    }
     let assistant_plan = host
         .bundle
         .host
@@ -534,7 +548,8 @@ async fn invoke(
     if let Some(rate_limit) = binding.policy.rate_limit.as_ref() {
         match host
             .rate_limiter
-            .check_mcp(&binding.policy, rate_limit, call.principal.as_ref())
+            .check_mcp_shared(host, &binding.policy, rate_limit, call.principal.as_ref())
+            .await
         {
             crate::rate_limit::LimitOutcome::Allowed => {}
             crate::rate_limit::LimitOutcome::Limited(retry_after) => {
@@ -547,13 +562,17 @@ async fn invoke(
                     "rate limit key unavailable",
                 ));
             }
+            crate::rate_limit::LimitOutcome::Unavailable => {
+                return Err(Fault::service_unavailable(1));
+            }
         }
     }
     call.deadline = Deadline::now() + timeout;
     if cap.approval == Approval::Always
         && !host
             .assistants
-            .consume_approval(&run_key, &cap.name, &input)
+            .consume_approval_for(host, &run_key, &cap.name, &input)
+            .await
     {
         return Err(Fault::forbidden());
     }

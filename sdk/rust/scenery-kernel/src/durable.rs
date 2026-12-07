@@ -28,29 +28,187 @@ use crate::process::{DRAIN_TIMEOUT, random_hex};
 use crate::{transport, values};
 
 const SCHEMA: &str = include_str!("durable_schema.sql");
-const SCHEMA_VERSION: i32 = 6;
-const SCHEMA_NAME: &str = "staged_transactional_enqueue";
-const SCHEMA_CHECKSUM: &str = "durable-postgres-v6";
+const SCHEMA_V6_VERSION: i32 = 6;
+const SCHEMA_V6_NAME: &str = "staged_durable_dispatch";
+const SCHEMA_V6_CHECKSUM: &str = "durable-postgres-v6";
+const SCHEMA_VERSION: i32 = 7;
+const SCHEMA_NAME: &str = "multi_replica_state";
+const SCHEMA_LOCK_TIMEOUT_SQL: &str = "SET LOCAL lock_timeout = '5s'";
 const DEFAULT_STAGE_TTL_SECS: u32 = 60;
 const MAX_STAGE_TTL_SECS: u32 = 300;
+
+/// Incremental schema v7 DDL applied on top of a verified v6 database without
+/// re-executing v1..v6 DDL or acquiring exclusive locks on live durable tables.
+/// Every statement is strictly idempotent (`IF NOT EXISTS`) so repeated runs
+/// and upgrades from earlier v7 drafts converge cleanly.
+pub(crate) const DURABLE_SCHEMA_V7_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS scenery.live_events (
+  seq BIGSERIAL PRIMARY KEY,
+  origin TEXT NOT NULL,
+  payload JSONB NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS live_events_created_at_idx
+ON scenery.live_events(created_at);
+
+CREATE INDEX IF NOT EXISTS live_events_created_at_seq_idx
+ON scenery.live_events(created_at, seq);
+
+CREATE TABLE IF NOT EXISTS scenery.assistant_conversations (
+  conversation_digest TEXT PRIMARY KEY,
+  assistant_address TEXT NOT NULL DEFAULT '',
+  principal_id TEXT NOT NULL DEFAULT '',
+  tenant_id TEXT NOT NULL DEFAULT '',
+  owner_replica TEXT NOT NULL DEFAULT '',
+  continuation_token TEXT NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS assistant_conversations_updated_idx
+ON scenery.assistant_conversations(updated_at);
+
+CREATE TABLE IF NOT EXISTS scenery.assistant_runs (
+  assistant_address TEXT NOT NULL,
+  principal_id TEXT NOT NULL,
+  tenant_id TEXT NOT NULL DEFAULT '',
+  conversation_digest TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  owner_replica TEXT NOT NULL DEFAULT '',
+  generation_digest TEXT NOT NULL DEFAULT '',
+  principal_json JSONB,
+  traceparent TEXT,
+  started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  last_active_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (assistant_address, principal_id, tenant_id, conversation_digest, run_id)
+);
+
+ALTER TABLE scenery.assistant_runs
+  ADD COLUMN IF NOT EXISTS generation_digest TEXT NOT NULL DEFAULT '';
+
+CREATE INDEX IF NOT EXISTS assistant_runs_last_active_idx
+ON scenery.assistant_runs(last_active_at);
+
+CREATE INDEX IF NOT EXISTS assistant_runs_lookup_idx
+ON scenery.assistant_runs(assistant_address, principal_id, conversation_digest, run_id);
+
+CREATE TABLE IF NOT EXISTS scenery.assistant_approvals (
+  assistant_address TEXT NOT NULL,
+  principal_id TEXT NOT NULL,
+  tenant_id TEXT NOT NULL DEFAULT '',
+  conversation_digest TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  approval_id TEXT NOT NULL,
+  token TEXT NOT NULL,
+  capability TEXT NOT NULL,
+  input_json JSONB,
+  local_tool BOOLEAN NOT NULL DEFAULT false,
+  decision TEXT NOT NULL CHECK (decision IN ('pending', 'resolving_approve', 'resolving_deny', 'approved', 'consumed', 'denied')),
+  delivery_claimed_at TIMESTAMPTZ,
+  delivered_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (assistant_address, principal_id, tenant_id, conversation_digest, run_id, approval_id),
+  FOREIGN KEY (assistant_address, principal_id, tenant_id, conversation_digest, run_id)
+    REFERENCES scenery.assistant_runs(assistant_address, principal_id, tenant_id, conversation_digest, run_id)
+    ON DELETE CASCADE
+);
+
+ALTER TABLE scenery.assistant_approvals
+  ADD COLUMN IF NOT EXISTS delivery_claimed_at TIMESTAMPTZ;
+
+CREATE INDEX IF NOT EXISTS assistant_approvals_run_decision_idx
+ON scenery.assistant_approvals(assistant_address, principal_id, tenant_id, conversation_digest, run_id, decision);
+
+CREATE TABLE IF NOT EXISTS scenery.assistant_commands (
+  id TEXT PRIMARY KEY,
+  target_replica TEXT NOT NULL,
+  assistant_address TEXT NOT NULL,
+  command_type TEXT NOT NULL CHECK (command_type IN ('approval.resolve', 'run.cancel')),
+  payload_json JSONB NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'running', 'completed', 'failed')),
+  error_code TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  completed_at TIMESTAMPTZ
+);
+
+ALTER TABLE scenery.assistant_commands
+  ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
+
+ALTER TABLE scenery.assistant_commands
+  DROP CONSTRAINT IF EXISTS assistant_commands_status_check,
+  ADD CONSTRAINT assistant_commands_status_check
+    CHECK (status IN ('pending', 'running', 'completed', 'failed'));
+
+CREATE INDEX IF NOT EXISTS assistant_commands_target_pending_idx
+ON scenery.assistant_commands(target_replica, created_at)
+WHERE status = 'pending';
+
+CREATE INDEX IF NOT EXISTS assistant_commands_created_at_idx
+ON scenery.assistant_commands(created_at);
+
+CREATE TABLE IF NOT EXISTS scenery.rate_limit_buckets (
+  route_key TEXT NOT NULL,
+  subject_key TEXT NOT NULL,
+  tokens DOUBLE PRECISION NOT NULL,
+  last_refill TIMESTAMPTZ NOT NULL,
+  full_at TIMESTAMPTZ NOT NULL,
+  last_allowed BOOLEAN NOT NULL DEFAULT true,
+  retry_after_secs BIGINT NOT NULL DEFAULT 0,
+  PRIMARY KEY (route_key, subject_key)
+);
+
+CREATE INDEX IF NOT EXISTS rate_limit_buckets_full_at_idx
+ON scenery.rate_limit_buckets(full_at);
+
+CREATE INDEX IF NOT EXISTS rate_limit_buckets_route_full_at_idx
+ON scenery.rate_limit_buckets(route_key, full_at);
+"#;
+
+/// Deterministic SHA-256 checksum for `DURABLE_SCHEMA_V7_SQL`.
+pub(crate) fn durable_schema_v7_checksum() -> String {
+    let digest = Sha256::digest(DURABLE_SCHEMA_V7_SQL.as_bytes());
+    format!("durable-postgres-v7:{}", crate::process::hex(&digest))
+}
 
 type ActiveCancelMap = std::sync::Mutex<std::collections::HashMap<(String, String), Call>>;
 
 pub(crate) struct Engine {
     client: std::sync::Mutex<Option<Arc<Client>>>,
+    connect_gate: tokio::sync::Mutex<()>,
     pub(crate) tx_pool: crate::events::TxPool,
     wake: Notify,
     active_cancels: Arc<ActiveCancelMap>,
+    schema_installed: tokio::sync::OnceCell<()>,
 }
 
 impl Engine {
     pub(crate) fn new() -> Self {
+        Self::with_tx_capacity(crate::events::MAX_TX_CONNECTIONS)
+    }
+
+    pub(crate) fn with_tx_capacity(tx_capacity: usize) -> Self {
         Self {
             client: std::sync::Mutex::new(None),
-            tx_pool: crate::events::TxPool::new(),
+            connect_gate: tokio::sync::Mutex::new(()),
+            tx_pool: crate::events::TxPool::with_capacity(tx_capacity),
             wake: Notify::new(),
             active_cancels: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            schema_installed: tokio::sync::OnceCell::new(),
         }
+    }
+
+    /// Ensures the shared `scenery.*` schema tables are installed once per host
+    /// process when PostgreSQL is configured.
+    pub(crate) async fn ensure_schema(&self) -> Result<()> {
+        self.schema_installed
+            .get_or_try_init(|| async {
+                let (mut client, _driver) = connect().await?;
+                install_schema(&mut client).await
+            })
+            .await?;
+        Ok(())
     }
 
     pub(crate) fn cancel_active_attempt(&self, service: &str, job_id: &str) {
@@ -66,6 +224,15 @@ impl Engine {
     }
 
     pub(crate) async fn connection(&self) -> Result<Arc<Client>> {
+        {
+            let pool = self.client.lock().expect("durable client cache");
+            if let Some(client) = pool.as_ref().filter(|client| !client.is_closed()) {
+                return Ok(client.clone());
+            }
+        }
+        // Serialize reconnects so concurrent callers with an empty cache do
+        // not open a connection storm against PostgreSQL.
+        let _guard = self.connect_gate.lock().await;
         {
             let pool = self.client.lock().expect("durable client cache");
             if let Some(client) = pool.as_ref().filter(|client| !client.is_closed()) {
@@ -107,13 +274,18 @@ impl Engine {
         // Reconciliation needs a transaction of its own, which the shared
         // pipelined connection cannot provide.
         let (mut client, _driver) = connect().await?;
-        reconcile(&mut client, &registrations).await
+        reconcile(&mut client, &registrations).await?;
+        let _ = self.schema_installed.set(());
+        Ok(())
     }
 
     pub(crate) async fn run(host: Arc<Host>, stopping: CancellationToken) {
         let mut tasks = JoinSet::new();
         let mut retention_services = BTreeSet::new();
         for service in &host.bundle.host.workers {
+            if !host.service_active(&service.address) {
+                continue;
+            }
             for plan in service.durable.values() {
                 retention_services.insert(plan.registration.service.clone());
             }
@@ -139,6 +311,9 @@ impl Engine {
             });
         }
         for (index, service) in host.bundle.host.workers.iter().enumerate() {
+            if !host.service_active(&service.address) {
+                continue;
+            }
             for (address, plan) in &service.durable {
                 for _ in 0..plan.registration.max_concurrency.max(1) {
                     let host = host.clone();
@@ -579,7 +754,7 @@ impl Job {
     }
 }
 
-pub(crate) async fn connect() -> Result<(Client, tokio::task::JoinHandle<()>)> {
+fn build_pg_config() -> Result<tokio_postgres::Config> {
     let address = crate::plan::resolve_app_database_url()?;
     let mut url = url::Url::parse(&address).context("invalid database URL")?;
     let parameters: Vec<_> = url
@@ -608,6 +783,11 @@ pub(crate) async fn connect() -> Result<(Client, tokio::task::JoinHandle<()>)> {
     if config.get_connect_timeout().is_none() {
         config.connect_timeout(Duration::from_secs(5));
     }
+    Ok(config)
+}
+
+pub(crate) async fn connect() -> Result<(Client, tokio::task::JoinHandle<()>)> {
+    let config = build_pg_config()?;
     if config.get_ssl_mode() == tokio_postgres::config::SslMode::Disable {
         let (client, connection) = config
             .connect(NoTls)
@@ -635,6 +815,112 @@ pub(crate) async fn connect() -> Result<(Client, tokio::task::JoinHandle<()>)> {
         }
     });
     Ok((client, driver))
+}
+
+/// Non-blocking coalescing wakeup signal driven by PostgreSQL `LISTEN`/`NOTIFY`.
+/// The connection driver calls `signal()` without awaiting channel capacity, so
+/// burst notifications can never deadlock SQL queries issued on the same client.
+#[derive(Clone)]
+pub(crate) struct NotificationWakeup {
+    notify: Arc<Notify>,
+    closed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl NotificationWakeup {
+    pub(crate) fn new() -> Self {
+        Self {
+            notify: Arc::new(Notify::new()),
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    /// Signals a wakeup without blocking; rapid notifications coalesce into one permit.
+    pub(crate) fn signal(&self) {
+        self.notify.notify_one();
+    }
+
+    /// Marks the listener connection closed and wakes any waiter.
+    pub(crate) fn close(&self) {
+        self.closed.store(true, std::sync::atomic::Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    /// Waits for the next notification wakeup. Returns `false` once the
+    /// underlying PostgreSQL connection has closed.
+    pub(crate) async fn notified(&self) -> bool {
+        let fut = self.notify.notified();
+        tokio::pin!(fut);
+        fut.as_mut().enable();
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        fut.await;
+        !self.closed.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+struct WakeupCloseGuard(NotificationWakeup);
+
+impl Drop for WakeupCloseGuard {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// Connects to PostgreSQL and drives asynchronous `NOTIFY` frames into a
+/// non-blocking coalescing `NotificationWakeup` until the connection closes.
+pub(crate) async fn connect_with_notifications() -> Result<(
+    Client,
+    NotificationWakeup,
+    tokio::task::JoinHandle<()>,
+)> {
+    use futures_util::future::poll_fn;
+    use tokio_postgres::AsyncMessage;
+
+    let config = build_pg_config()?;
+    let wakeup = NotificationWakeup::new();
+    let driver_wakeup = wakeup.clone();
+    if config.get_ssl_mode() == tokio_postgres::config::SslMode::Disable {
+        let (client, mut connection) = config
+            .connect(NoTls)
+            .await
+            .context("connect application database listener")?;
+        let driver = tokio::spawn(async move {
+            let _close = WakeupCloseGuard(driver_wakeup.clone());
+            while let Some(message) = poll_fn(|cx| connection.poll_message(cx)).await {
+                match message {
+                    Ok(AsyncMessage::Notification(_)) => driver_wakeup.signal(),
+                    Ok(_) => {}
+                    Err(error) => {
+                        eprintln!("application database listener connection closed: {error}");
+                        break;
+                    }
+                }
+            }
+        });
+        return Ok((client, wakeup, driver));
+    }
+    let tls = tokio_postgres_rustls::MakeRustlsConnect::with_native_certs()
+        .map(|(connector, _)| connector)
+        .unwrap_or_else(|_| tokio_postgres_rustls::MakeRustlsConnect::with_webpki_roots());
+    let (client, mut connection) = config
+        .connect(tls)
+        .await
+        .context("connect application database listener")?;
+    let driver = tokio::spawn(async move {
+        let _close = WakeupCloseGuard(driver_wakeup.clone());
+        while let Some(message) = poll_fn(|cx| connection.poll_message(cx)).await {
+            match message {
+                Ok(AsyncMessage::Notification(_)) => driver_wakeup.signal(),
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!("application database listener connection closed: {error}");
+                    break;
+                }
+            }
+        }
+    });
+    Ok((client, wakeup, driver))
 }
 
 fn ms(nanoseconds: i64) -> i64 {
@@ -882,12 +1168,17 @@ pub(crate) async fn stage_job(
     Ok((job, true, expires_at))
 }
 
-/// Installs the durable and schedule tables. Once the current schema version is
-/// recorded in `scenery.durable_schema_migrations`, startup skips DDL so live
-/// consumers and schedulers never contend with `ALTER TABLE` or index locks.
+/// Installs the durable, schedule, and multi-replica tables.
+/// - Once v7 is recorded in `scenery.durable_schema_migrations`, startup skips DDL.
+/// - Upgrading a verified v6 database executes ONLY `DURABLE_SCHEMA_V7_SQL`
+///   with a bounded `lock_timeout` so live `durable_jobs` tables are never locked.
+/// - Fresh (v0) or older (< v6) databases execute the base schema followed by v7.
 pub(crate) async fn install_schema(client: &mut Client) -> Result<()> {
     let tx = client
         .transaction()
+        .await
+        .context("initialize durable schema")?;
+    tx.batch_execute(SCHEMA_LOCK_TIMEOUT_SQL)
         .await
         .context("initialize durable schema")?;
     tx.execute(
@@ -904,6 +1195,8 @@ pub(crate) async fn install_schema(client: &mut Client) -> Result<()> {
         .await
         .context("initialize durable schema")?
         .get(0);
+    let v7_checksum = durable_schema_v7_checksum();
+    let mut verified_v6 = false;
     if ledger_exists {
         let installed: bool = tx
             .query_one(
@@ -911,7 +1204,7 @@ pub(crate) async fn install_schema(client: &mut Client) -> Result<()> {
                     SELECT 1 FROM scenery.durable_schema_migrations
                     WHERE version = $1 AND checksum = $2
                 )",
-                &[&SCHEMA_VERSION, &SCHEMA_CHECKSUM],
+                &[&SCHEMA_VERSION, &v7_checksum],
             )
             .await
             .context("initialize durable schema")?
@@ -920,14 +1213,41 @@ pub(crate) async fn install_schema(client: &mut Client) -> Result<()> {
             tx.commit().await.context("initialize durable schema")?;
             return Ok(());
         }
+        verified_v6 = tx
+            .query_one(
+                "SELECT EXISTS (
+                    SELECT 1 FROM scenery.durable_schema_migrations
+                    WHERE version = $1 AND checksum = $2
+                )",
+                &[&SCHEMA_V6_VERSION, &SCHEMA_V6_CHECKSUM],
+            )
+            .await
+            .context("initialize durable schema")?
+            .get(0);
     }
-    tx.batch_execute(SCHEMA)
+    if !verified_v6 {
+        tx.batch_execute(SCHEMA)
+            .await
+            .context("initialize durable schema")?;
+        tx.execute(
+            "INSERT INTO scenery.durable_schema_migrations(version,name,checksum)
+             VALUES($1,$2,$3) ON CONFLICT(version) DO NOTHING",
+            &[&SCHEMA_V6_VERSION, &SCHEMA_V6_NAME, &SCHEMA_V6_CHECKSUM],
+        )
         .await
         .context("initialize durable schema")?;
+    }
+    tx.batch_execute(DURABLE_SCHEMA_V7_SQL)
+        .await
+        .context("initialize durable schema v7")?;
     tx.execute(
         "INSERT INTO scenery.durable_schema_migrations(version,name,checksum)
-         VALUES($1,$2,$3) ON CONFLICT(version) DO NOTHING",
-        &[&SCHEMA_VERSION, &SCHEMA_NAME, &SCHEMA_CHECKSUM],
+         VALUES($1,$2,$3)
+         ON CONFLICT(version) DO UPDATE
+           SET name = excluded.name,
+               checksum = excluded.checksum,
+               applied_at = now()",
+        &[&SCHEMA_VERSION, &SCHEMA_NAME, &v7_checksum],
     )
     .await
     .context("initialize durable schema")?;
