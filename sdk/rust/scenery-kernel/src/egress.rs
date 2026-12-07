@@ -32,19 +32,17 @@ use std::time::Duration;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use futures_util::StreamExt;
-use http_body_util::BodyExt;
-use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
+use hyper::body::Incoming;
 use hyper::{Method, Response, StatusCode};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::task::{Context as TaskContext, Poll};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::host::{Body, Fault, Host, Reply, Scope, header};
+use crate::host::{Fault, Host, Reply, Scope, body as reply_body, header};
 use crate::plan::{EgressPolicy, Service};
 use crate::transport;
 use crate::values;
@@ -634,31 +632,17 @@ pub(crate) struct FetchResponse {
     pub final_url: String,
 }
 
-/// Response body wrapper that keeps the egress concurrency permit alive until
-/// the serialized JSON bytes are transmitted or the response is dropped.
-struct PermitBody {
-    data: Option<Bytes>,
+/// Backing owner for response `Bytes` that keeps the egress concurrency permit
+/// alive across Hyper/h2 send queues until the last `Bytes` slice is actually
+/// flushed and dropped.
+struct PermitBytes {
+    data: Vec<u8>,
     _permit: OwnedSemaphorePermit,
 }
 
-impl HttpBody for PermitBody {
-    type Data = Bytes;
-    type Error = std::io::Error;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        _cx: &mut TaskContext<'_>,
-    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        Poll::Ready(self.data.take().map(|bytes| Ok(Frame::data(bytes))))
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.data.is_none()
-    }
-
-    fn size_hint(&self) -> SizeHint {
-        let len = self.data.as_ref().map_or(0, Bytes::len) as u64;
-        SizeHint::with_exact(len)
+impl AsRef<[u8]> for PermitBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
     }
 }
 
@@ -667,13 +651,11 @@ fn json_reply_with_permit(
     value: &serde_json::Value,
     permit: OwnedSemaphorePermit,
 ) -> Reply {
-    let encoded = Bytes::from(values::encode(value));
-    let body: Body = PermitBody {
-        data: Some(encoded),
+    let owned = Bytes::from_owner(PermitBytes {
+        data: values::encode(value).into_bytes(),
         _permit: permit,
-    }
-    .boxed_unsync();
-    let mut reply = Response::new(body);
+    });
+    let mut reply = Response::new(reply_body(owned));
     *reply.status_mut() = status;
     header(reply.headers_mut(), "content-type", "application/json");
     reply
@@ -2981,26 +2963,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn permit_body_holds_semaphore_until_response_dropped() {
+    async fn permit_bytes_holds_semaphore_until_all_bytes_slices_dropped() {
+        use http_body_util::BodyExt;
+
         let sem = Arc::new(Semaphore::new(1));
         let permit = sem.clone().try_acquire_owned().expect("acquire permit");
         let reply = json_reply_with_permit(StatusCode::OK, &json!({"ok": true}), permit);
-        assert_eq!(
-            sem.available_permits(),
-            0,
-            "permit must stay held while response body is buffered"
-        );
-        let bytes = reply
+        assert_eq!(sem.available_permits(), 0);
+        // Simulate Hyper/h2 taking ownership of the Bytes frame into its send
+        // queue after the HTTP body stream itself has completed.
+        let queued_frame = reply
             .into_body()
             .collect()
             .await
-            .expect("read body")
+            .expect("collect frame")
             .to_bytes();
-        assert_eq!(bytes.as_ref(), br#"{"ok":true}"#);
+        assert_eq!(queued_frame.as_ref(), br#"{"ok":true}"#);
+        assert_eq!(
+            sem.available_permits(),
+            0,
+            "permit must stay held while Bytes frame remains queued in h2"
+        );
+        drop(queued_frame);
         assert_eq!(
             sem.available_permits(),
             1,
-            "permit must release once response body is consumed and dropped"
+            "permit must release once queued Bytes frame is dropped"
         );
     }
 }

@@ -225,6 +225,19 @@ func TestNewTransportBlocksDefaultClientRedirectAndRejectsHostMismatch(t *testin
 	if calls != 0 {
 		t.Fatalf("expected Fetch not to be called on req.Host mismatch, got %d calls", calls)
 	}
+
+	// Opaque URLs ignore URL.Host in URL.String() and must be rejected.
+	opaqueReq, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://start.example.com/data", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opaqueReq.URL.Opaque = "//evil.example.com/data"
+	if _, err := safeClient.Do(opaqueReq); errs.Code(err) != errs.InvalidArgument {
+		t.Fatalf("opaque URL code = %v, want invalid_argument", errs.Code(err))
+	}
+	if calls != 0 {
+		t.Fatalf("expected Fetch not to be called on opaque URL, got %d calls", calls)
+	}
 }
 
 func TestRoundTripStripsSetCookieOnCrossOriginRedirectOnly(t *testing.T) {

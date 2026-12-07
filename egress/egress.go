@@ -205,11 +205,14 @@ func (t *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req == nil || req.URL == nil {
 		return nil, errs.B().Code(errs.InvalidArgument).Msg("egress request URL is required").Err()
 	}
-	// Reject explicit req.Host overrides that differ from req.URL.Host: Go's
-	// net/http.Client uses req.Host when interacting with CookieJar, while the
-	// Host dispatches to req.URL, which could otherwise leak or store cookies
-	// under the wrong origin.
-	if req.Host != "" && !strings.EqualFold(strings.TrimSpace(req.Host), req.URL.Host) {
+	if req.URL.Opaque != "" {
+		return nil, errs.B().Code(errs.InvalidArgument).Msg("egress request URL must not use opaque form").Err()
+	}
+	// Require exact match when req.Host is set: Go's net/http.Client uses
+	// req.Host when interacting with CookieJar, while the Host dispatches to
+	// req.URL. Using ASCII/exact equality avoids Unicode case-fold mismatches
+	// across distinct IDNA domains.
+	if req.Host != "" && req.Host != req.URL.Host {
 		return nil, errs.B().Code(errs.InvalidArgument).Msg("egress request Host must match URL host").Err()
 	}
 	var body []byte
