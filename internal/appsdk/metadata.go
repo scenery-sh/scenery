@@ -37,8 +37,31 @@ func DefaultEnvironment() shared.Environment {
 }
 
 func defaultEnvironment() shared.Environment {
-	if strings.EqualFold(strings.TrimSpace(envpolicy.Get("SCENERY_RUNTIME_ENV")), "test") {
-		return shared.Environment{Name: "test", Type: shared.EnvTest, Cloud: shared.CloudLocal}
+	mode := strings.ToLower(strings.TrimSpace(envpolicy.Get("SCENERY_RUNTIME_MODE")))
+	name := strings.TrimSpace(envpolicy.Get("SCENERY_RUNTIME_ENV"))
+	cloud := strings.ToLower(strings.TrimSpace(envpolicy.Get("SCENERY_CLOUD")))
+
+	if mode == "production" || (mode == "" && strings.EqualFold(name, "production")) {
+		envName := name
+		if envName == "" {
+			envName = "production"
+		}
+		cloudProvider := shared.CloudProduction
+		if cloud != "" && cloud != string(shared.CloudLocal) {
+			cloudProvider = shared.CloudProvider(cloud)
+		}
+		return shared.Environment{Name: envName, Type: shared.EnvProduction, Cloud: cloudProvider}
 	}
-	return shared.Environment{Name: "local", Type: shared.EnvDevelopment, Cloud: shared.CloudLocal}
+	if mode == "test" || strings.EqualFold(name, "test") {
+		envName := name
+		if envName == "" {
+			envName = "test"
+		}
+		return shared.Environment{Name: envName, Type: shared.EnvTest, Cloud: shared.CloudLocal}
+	}
+	envName := name
+	if envName == "" {
+		envName = "local"
+	}
+	return shared.Environment{Name: envName, Type: shared.EnvDevelopment, Cloud: shared.CloudLocal}
 }

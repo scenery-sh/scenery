@@ -55,3 +55,24 @@ func TestCurrentAuditIdentityFailsClosedWithoutAuth(t *testing.T) {
 		t.Fatalf("CurrentAuditIdentity() error = %v (code %q), want unauthenticated", err, errs.Code(err))
 	}
 }
+
+func TestRequireOrgOwnerChecksLiveRole(t *testing.T) {
+	if _, err := RequireOrgOwner(t.Context()); errs.Code(err) != errs.Unauthenticated {
+		t.Fatalf("unauthenticated error = %v, want unauthenticated", err)
+	}
+	member := &AuthData{UserID: "u1", TenantID: "t1", OrgRole: "member"}
+	if member.IsOrgOwner() {
+		t.Fatal("member reported IsOrgOwner() = true")
+	}
+	if _, err := RequireOrgOwner(WithContext(t.Context(), UID(member.UserID), member)); errs.Code(err) != errs.PermissionDenied {
+		t.Fatalf("member error = %v, want permission_denied", err)
+	}
+	owner := &AuthData{UserID: "u1", TenantID: "t1", OrgRole: "owner"}
+	if !owner.IsOrgOwner() {
+		t.Fatal("owner reported IsOrgOwner() = false")
+	}
+	got, err := RequireOrgOwner(WithContext(t.Context(), UID(owner.UserID), owner))
+	if err != nil || got != owner {
+		t.Fatalf("owner RequireOrgOwner() = %#v, %v, want owner", got, err)
+	}
+}

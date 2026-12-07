@@ -13,7 +13,10 @@ type Environment = shared.Environment
 type Request = shared.Request
 type Span = appsdk.Span
 
-const CloudLocal = shared.CloudLocal
+const (
+	CloudLocal      = shared.CloudLocal
+	CloudProduction = shared.CloudProduction
+)
 
 func Meta() *AppMetadata {
 	return appsdk.Metadata()

@@ -321,6 +321,7 @@ impl Call {
             principal["impersonating"] = json!(false);
             principal["superadmin"] = json!(false);
             principal["operator_mode"] = json!(false);
+            principal["org_role"] = json!("");
             principal["auth_method"] = json!("");
             principal["api_key_id"] = json!("");
             principal["scopes"] = json!([]);
@@ -337,6 +338,7 @@ impl Call {
                 "impersonating": false,
                 "superadmin": false,
                 "operator_mode": false,
+                "org_role": "",
                 "auth_method": "",
                 "api_key_id": "",
                 "scopes": [],
@@ -352,6 +354,7 @@ impl Call {
         principal["impersonating"] = json!(!claims.actor.is_empty());
         principal["superadmin"] = json!(claims.superadmin);
         principal["operator_mode"] = json!(claims.operator_mode);
+        principal["org_role"] = json!(claims.org_role);
         principal["auth_method"] = json!(claims.auth_method);
         principal["api_key_id"] = json!(claims.api_key_id);
         principal["scopes"] = json!(claims.scopes);
@@ -720,15 +723,16 @@ impl Host {
         }
         self.ensure_auth_schema().await.map_err(Fault::internal)?;
         let connection = self.sessions.acquire().await.map_err(|_| unavailable())?;
-        if !claims
+        let Some(org_role) = claims
             .check_root_media_session(&connection)
             .await
             .map_err(Fault::internal)?
-        {
+        else {
             return Err(invalid());
-        }
+        };
         claims.superadmin = false;
         claims.operator_mode = false;
+        claims.org_role = org_role;
         claims.auth_method = "media_cookie".into();
         call.principal = Some(claims);
         Ok(())
@@ -815,6 +819,7 @@ impl Host {
         };
         claims.superadmin = false;
         claims.operator_mode = false;
+        claims.org_role.clear();
         if claims.session.is_empty() {
             return Ok(());
         }
@@ -838,6 +843,7 @@ impl Host {
         };
         claims.superadmin = state.superadmin;
         claims.operator_mode = state.operator_mode;
+        claims.org_role = state.org_role;
         Ok(())
     }
 
@@ -894,6 +900,7 @@ impl Host {
             };
             claims.superadmin = state.superadmin;
             claims.operator_mode = state.operator_mode;
+            claims.org_role = state.org_role;
         }
         claims.auth_method = "session".into();
         call.principal = Some(claims);
@@ -943,6 +950,18 @@ impl Host {
                     .principal
                     .as_ref()
                     .is_some_and(|p| p.superadmin && p.operator_mode);
+            return if allowed {
+                Ok(())
+            } else {
+                Err(Fault::forbidden())
+            };
+        }
+        if policy.authorization_strategy == "org_owner" {
+            let allowed = call.workload.is_none()
+                && call
+                    .principal
+                    .as_ref()
+                    .is_some_and(|p| p.org_role == "owner");
             return if allowed {
                 Ok(())
             } else {

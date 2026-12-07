@@ -412,10 +412,11 @@ pub(crate) async fn issue_media_access(
     if claims.operator_mode || !claims.actor.is_empty() || !claims.impersonation_id.is_empty() {
         return Err(denied("media access cookie requires a standard non-elevated session"));
     }
-    if !claims
+    if claims
         .check_root_media_session(db)
         .await
         .map_err(Fault::internal)?
+        .is_none()
     {
         return Err(denied("active standard workspace membership is required"));
     }

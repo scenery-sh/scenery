@@ -249,6 +249,7 @@ pub(crate) async fn authenticate_api_key(host: &Host, raw_key: &str) -> Result<C
         nbf: None,
         superadmin: false,
         operator_mode: false,
+        org_role: member_role,
         auth_method: "api_key".into(),
         api_key_id: key_id,
         scopes: effective_scopes,

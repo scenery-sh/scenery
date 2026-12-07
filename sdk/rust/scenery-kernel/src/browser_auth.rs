@@ -379,6 +379,7 @@ impl<'a> Browser<'a> {
         };
         claims.superadmin = state.superadmin;
         claims.operator_mode = state.operator_mode;
+        claims.org_role = state.org_role;
         claims.auth_method = "session".into();
         Ok(claims)
     }

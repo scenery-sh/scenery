@@ -185,6 +185,24 @@ func TestShutdownServicesRunsInReverseInitializerOrder(t *testing.T) {
 	}
 }
 
+func TestDefaultEnvironmentProductionNeverReportsCloudLocal(t *testing.T) {
+	t.Setenv("SCENERY_RUNTIME_MODE", "production")
+	t.Setenv("SCENERY_RUNTIME_ENV", "staging")
+	t.Setenv("SCENERY_CLOUD", "local")
+	env := appsdk.DefaultEnvironment()
+	if env.Name != "staging" || env.Type != shared.EnvProduction {
+		t.Fatalf("production env = %+v, want staging/production", env)
+	}
+	if env.Cloud == shared.CloudLocal || env.IsLocal() || !env.IsProduction() {
+		t.Fatalf("production env must fail closed against local gates: %+v", env)
+	}
+
+	t.Setenv("SCENERY_CLOUD", "aws")
+	env = appsdk.DefaultEnvironment()
+	if env.Cloud != shared.CloudAWS {
+		t.Fatalf("SCENERY_CLOUD=aws -> %q, want %q", env.Cloud, shared.CloudAWS)
+	}
+}
 func TestSetAppConfigUsesTestEnvironment(t *testing.T) {
 	restore := replaceGlobalRegistryForTest()
 	defer restore()

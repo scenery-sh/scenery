@@ -33,6 +33,8 @@ pub(crate) struct Claims {
     pub superadmin: bool,
     #[serde(skip)]
     pub operator_mode: bool,
+    #[serde(skip)]
+    pub org_role: String,
     // Authoritative authentication method and API-key attributes populated by
     // the host authenticator, never serialized into or trusted from JWT claims.
     #[serde(skip)]
@@ -43,10 +45,11 @@ pub(crate) struct Claims {
     pub scopes: Vec<String>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SessionState {
     pub superadmin: bool,
     pub operator_mode: bool,
+    pub org_role: String,
 }
 
 pub(crate) struct Authentication {
@@ -233,6 +236,7 @@ impl Authentication {
             nbf: None,
             superadmin: false,
             operator_mode: false,
+            org_role: String::new(),
             auth_method: "media_cookie".into(),
             api_key_id: String::new(),
             scopes: Vec::new(),
@@ -290,23 +294,25 @@ impl Claims {
             "UserID": self.user, "TenantID": self.tenant, "SessionID": self.session,
             "ActorUserID": self.actor, "ImpersonationID": self.impersonation_id,
             "Superadmin": self.superadmin, "OperatorMode": self.operator_mode,
+            "OrgRole": self.org_role,
             "AuthMethod": self.auth_method, "APIKeyID": self.api_key_id, "Scopes": self.scopes,
         })
     }
 
     /// Validates that the referenced session is a live standard root session
     /// (never operator mode or impersonation) and that the user, organization
-    /// membership, and tenant are all currently active.
+    /// membership, and tenant are all currently active, returning the live
+    /// organization role when valid.
     pub(crate) async fn check_root_media_session(
         &self,
         client: &tokio_postgres::Client,
-    ) -> Result<bool> {
+    ) -> Result<Option<String>> {
         if !self.actor.is_empty() || !self.impersonation_id.is_empty() || self.operator_mode {
-            return Ok(false);
+            return Ok(None);
         }
         let row = client
             .query_opt(
-                "SELECT 1
+                "SELECT m.role
                  FROM scenery.scenery_auth_refresh_sessions AS s
                  JOIN scenery.scenery_auth_users AS u ON s.user_id = u.id
                  JOIN scenery.scenery_auth_organization_memberships AS m
@@ -327,7 +333,7 @@ impl Claims {
                 &[&self.session, &self.user, &self.tenant],
             )
             .await?;
-        Ok(row.is_some())
+        Ok(row.map(|row| row.get(0)))
     }
 
     /// Validates that the session, subject, active tenant membership, and any
@@ -375,10 +381,15 @@ impl Claims {
                              AND root.id IS NOT NULL AND root.user_id = s.actor_user_id
                              AND root.actor_user_id IS NULL AND root.operator_mode_until IS NULL
                              AND root.revoked_at IS NULL AND root.expires_at > now())
-                    END AS operator_mode
+                    END AS operator_mode,
+                    COALESCE(CASE WHEN t.id IS NOT NULL THEN m.role ELSE '' END, '') AS org_role
                 FROM scenery.scenery_auth_refresh_sessions AS s
                 JOIN scenery.scenery_auth_users AS u ON s.user_id = u.id
                 LEFT JOIN scenery.scenery_auth_users AS a ON s.actor_user_id = a.id
+                LEFT JOIN scenery.scenery_auth_organization_memberships AS m
+                    ON m.user_id = s.user_id AND m.tenant_id = s.active_tenant_id AND m.disabled_at IS NULL
+                LEFT JOIN scenery.scenery_auth_tenants AS t
+                    ON t.id = m.tenant_id AND t.deleted_at IS NULL
                 LEFT JOIN scenery.scenery_auth_refresh_sessions AS src
                     ON s.source_session_id = src.id
                 LEFT JOIN scenery.scenery_auth_refresh_sessions AS root
@@ -390,14 +401,7 @@ impl Claims {
                   AND s.revoked_at IS NULL AND s.expires_at > now() AND u.disabled_at IS NULL
                   AND (
                     NOT $6::boolean
-                    OR EXISTS (
-                        SELECT 1 FROM scenery.scenery_auth_organization_memberships AS m
-                        JOIN scenery.scenery_auth_tenants AS t ON t.id = m.tenant_id
-                        WHERE m.user_id = s.user_id
-                          AND m.tenant_id = s.active_tenant_id
-                          AND m.disabled_at IS NULL
-                          AND t.deleted_at IS NULL
-                    )
+                    OR (m.user_id IS NOT NULL AND t.id IS NOT NULL)
                   )
                   AND (
                     (s.actor_user_id IS NULL AND s.operator_mode_until IS NULL)
@@ -419,14 +423,8 @@ impl Claims {
                         AND a.is_superadmin
                         AND a.email_verified_at IS NOT NULL
                         AND NOT u.is_superadmin
-                        AND EXISTS (
-                            SELECT 1 FROM scenery.scenery_auth_organization_memberships AS m
-                            JOIN scenery.scenery_auth_tenants AS t ON t.id = m.tenant_id
-                            WHERE m.user_id = s.user_id
-                              AND m.tenant_id = s.active_tenant_id
-                              AND m.disabled_at IS NULL
-                              AND t.deleted_at IS NULL
-                        )
+                        AND m.user_id IS NOT NULL
+                        AND t.id IS NOT NULL
                         AND s.source_session_id IS NOT NULL
                         AND src.id IS NOT NULL
                         AND src.user_id = s.actor_user_id
@@ -459,6 +457,7 @@ impl Claims {
         Ok(row.map(|row| SessionState {
             superadmin: row.get(0),
             operator_mode: row.get(1),
+            org_role: row.get(2),
         }))
     }
 }

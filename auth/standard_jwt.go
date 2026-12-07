@@ -20,6 +20,7 @@ type AuthData struct {
 	ImpersonationID string
 	Superadmin      bool
 	OperatorMode    bool
+	OrgRole         string   `json:",omitempty"`
 	AuthMethod      string   `json:",omitempty"`
 	APIKeyID        string   `json:",omitempty"`
 	Scopes          []string `json:",omitempty"`
@@ -45,6 +46,12 @@ func (d *AuthData) Impersonating() bool {
 // active, unexpired operator-mode session.
 func (d *AuthData) IsOperator() bool {
 	return d != nil && d.Superadmin && d.OperatorMode
+}
+
+// IsOrgOwner reports whether the caller holds the live organization owner role
+// in their active tenant.
+func (d *AuthData) IsOrgOwner() bool {
+	return d != nil && d.OrgRole == "owner"
 }
 
 // IsAPIKey reports whether the caller authenticated with a first-class API key.

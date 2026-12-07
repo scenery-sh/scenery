@@ -765,6 +765,34 @@ impl Artifact {
         {
             environment.push(format!("SCENERY_ASSETS_DIR={}", assets_dir.display()));
         }
+        // Production hosts authoritatively stamp runtime mode, environment name,
+        // and non-local cloud so local-only worker gates fail closed in deployment.
+        let runtime_env = snapshot["environment"]
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                environment.iter().find_map(|entry| {
+                    entry
+                        .strip_prefix("SCENERY_RUNTIME_ENV=")
+                        .or_else(|| entry.strip_prefix("SCENERY_ENV="))
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_owned)
+                })
+            })
+            .unwrap_or_else(|| "production".to_owned());
+        set_env_entry(&mut environment, "SCENERY_RUNTIME_MODE", "production");
+        set_env_entry(&mut environment, "SCENERY_RUNTIME_ENV", &runtime_env);
+        let cloud = environment
+            .iter()
+            .find_map(|entry| entry.strip_prefix("SCENERY_CLOUD="))
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("local"))
+            .unwrap_or("production")
+            .to_owned();
+        set_env_entry(&mut environment, "SCENERY_CLOUD", &cloud);
         environment.sort_unstable();
         let configuration = project_snapshot(snapshot, &self.service, &self.config_keys);
         let startup = match self.runtime.as_str() {
@@ -913,6 +941,12 @@ fn resolve_service_database_url_from(
         .extend_pairs(query)
         .append_pair("search_path", &path);
     Ok(url.into())
+}
+
+fn set_env_entry(environment: &mut Vec<String>, key: &str, value: &str) {
+    let prefix = format!("{key}=");
+    environment.retain(|entry| !entry.starts_with(&prefix));
+    environment.push(format!("{prefix}{value}"));
 }
 
 fn production_worker_env(key: &str, runtime: &str) -> bool {
@@ -1147,5 +1181,65 @@ mod tests {
         plan["contract_revision"] = json!("");
         let bundle: Bundle = serde_json::from_value(plan).unwrap();
         assert!(bundle.verify().is_err());
+    }
+
+    #[test]
+    fn production_program_stamps_non_local_runtime_mode_and_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let bin = root.join("worker");
+        std::fs::write(&bin, b"fake-worker").unwrap();
+        let artifact = Artifact {
+            service: "app/service/api".into(),
+            services: vec![],
+            process: "worker-api".into(),
+            binary: PathBuf::from("worker"),
+            digest: "sha256:test".into(),
+            runtime: "go".into(),
+            identity: BuildIdentity {
+                contract_revision: "c".into(),
+                implementation_revision: "i".into(),
+                build_input_digest: "b".into(),
+                go_target: "production".into(),
+            },
+            databases: BTreeMap::new(),
+            config_keys: vec![],
+        };
+        let snapshot = json!({"environment": "staging"});
+        let program = artifact
+            .program_with_db_budget(&root, &snapshot, None)
+            .unwrap();
+        assert!(
+            program
+                .environment
+                .iter()
+                .any(|e| e == "SCENERY_RUNTIME_MODE=production"),
+            "env = {:?}",
+            program.environment
+        );
+        assert!(
+            program
+                .environment
+                .iter()
+                .any(|e| e == "SCENERY_RUNTIME_ENV=staging"),
+            "env = {:?}",
+            program.environment
+        );
+        assert!(
+            !program
+                .environment
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case("SCENERY_CLOUD=local")),
+            "production must never report local cloud: {:?}",
+            program.environment
+        );
+        assert!(
+            program
+                .environment
+                .iter()
+                .any(|e| e.starts_with("SCENERY_CLOUD=")),
+            "production must stamp SCENERY_CLOUD: {:?}",
+            program.environment
+        );
     }
 }

@@ -551,6 +551,7 @@ func (s *devSupervisor) hostEnvironment(contract *compiler.Result, environment *
 		"SCENERY_APP_ROOT="+s.root,
 		"SCENERY_ENV="+s.env.Name,
 		"SCENERY_RUNTIME_ENV="+s.env.Name,
+		"SCENERY_RUNTIME_MODE=development",
 	)
 	env = append(env, s.sessionIdentityEnv()...)
 	// Worker failure reports reach the host's own report listener.

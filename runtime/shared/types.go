@@ -12,6 +12,16 @@ type Environment struct {
 	Cloud CloudProvider
 }
 
+// IsProduction reports whether the runtime is executing in production mode.
+func (e Environment) IsProduction() bool {
+	return e.Type == EnvProduction
+}
+
+// IsLocal reports whether the runtime is a local development or test runtime.
+func (e Environment) IsLocal() bool {
+	return e.Cloud == CloudLocal && e.Type != EnvProduction
+}
+
 type AppMetadata struct {
 	AppID        string
 	BaseAppID    string
@@ -34,10 +44,11 @@ const (
 type CloudProvider string
 
 const (
-	CloudAWS   CloudProvider = "aws"
-	CloudGCP   CloudProvider = "gcp"
-	CloudAzure CloudProvider = "azure"
-	CloudLocal CloudProvider = "local"
+	CloudAWS        CloudProvider = "aws"
+	CloudGCP        CloudProvider = "gcp"
+	CloudAzure      CloudProvider = "azure"
+	CloudLocal      CloudProvider = "local"
+	CloudProduction CloudProvider = "production"
 )
 
 type RequestType string

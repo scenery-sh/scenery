@@ -290,6 +290,88 @@ fn operator_authorization_and_snake_case_principal_expressions() {
 }
 
 #[test]
+fn org_owner_authorization_and_org_role_expression_require_live_owner_role() {
+    let generation = Arc::new(Generation {
+        number: 1,
+        identity: crate::process::BuildIdentity {
+            contract_revision: "contract".into(),
+            implementation_revision: "implementation".into(),
+            build_input_digest: "inputs".into(),
+            go_target: "test".into(),
+        },
+        workers: Default::default(),
+        retired: CancellationToken::new(),
+    });
+    let owner_policy: Policy = serde_json::from_value(json!({
+        "BindingAddress": "teams/binding/create",
+        "AuthorizationStrategy": "org_owner",
+        "AuthorizationRules": [],
+        "TotalInvocationTimeoutNanos": 0,
+        "MaxRequestHeaderBytes": 0,
+        "CORS": "none",
+        "AllowedOrigins": [],
+        "TransportStatuses": {},
+    }))
+    .unwrap();
+    let rule_policy: Policy = serde_json::from_value(json!({
+        "BindingAddress": "teams/binding/custom_owner",
+        "AuthorizationStrategy": "deny_unless_allowed",
+        "AuthorizationRules": [
+            {"Effect": "allow", "Expression": "principal.org_role == \"owner\""}
+        ],
+        "TotalInvocationTimeoutNanos": 0,
+        "MaxRequestHeaderBytes": 0,
+        "CORS": "none",
+        "AllowedOrigins": [],
+        "TransportStatuses": {},
+    }))
+    .unwrap();
+
+    let mut call = Call::new(
+        generation.clone(),
+        &HeaderMap::new(),
+        "POST",
+        "/teams",
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert!(Host::authorize(&call, &owner_policy, &json!({})).is_err());
+    assert!(Host::authorize(&call, &rule_policy, &json!({})).is_err());
+
+    call.principal = Some(Claims {
+        user: "u1".into(),
+        tenant: "t1".into(),
+        session: "s1".into(),
+        org_role: "member".into(),
+        ..Claims::default()
+    });
+    assert!(Host::authorize(&call, &owner_policy, &json!({})).is_err());
+    assert!(Host::authorize(&call, &rule_policy, &json!({})).is_err());
+
+    call.principal = Some(Claims {
+        user: "u1".into(),
+        tenant: "t1".into(),
+        session: "s1".into(),
+        org_role: "owner".into(),
+        ..Claims::default()
+    });
+    assert!(Host::authorize(&call, &owner_policy, &json!({})).is_ok());
+    assert!(Host::authorize(&call, &rule_policy, &json!({})).is_ok());
+
+    let mut workload_call = Call::new(
+        generation,
+        &HeaderMap::new(),
+        "SCHEDULE",
+        "/",
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    workload_call.workload = Some(json!({"tenant_id": "t1"}));
+    assert!(Host::authorize(&workload_call, &owner_policy, &json!({})).is_err());
+    assert!(Host::authorize(&workload_call, &rule_policy, &json!({})).is_err());
+}
+
+#[test]
 fn operator_same_origin_check_rejects_foreign_origins_and_allows_matching() {
     let (_sender, receiver) = tokio::sync::watch::channel(None);
     let host = Host::new(

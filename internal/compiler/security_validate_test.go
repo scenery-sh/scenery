@@ -98,6 +98,20 @@ func TestAuthorizationValidatesOperatorProfileAndPrincipalFields(t *testing.T) {
 			"operation": map[string]any{"$ref": "operation.inspect"}, "protocol": "http",
 			"authentication": map[string]any{"$ref": "app/authentication/standard"}, "authorization": map[string]any{"$ref": "std.authorization.operator"},
 		}},
+		{Address: "house/binding/builtin_org_owner", Module: "house", Kind: "scenery.binding", Name: "builtin_org_owner", Spec: map[string]any{
+			"operation": map[string]any{"$ref": "operation.inspect"}, "protocol": "http",
+			"authentication": map[string]any{"$ref": "app/authentication/standard"}, "authorization": map[string]any{"$ref": "std.authorization.org_owner"},
+		}},
+		{Address: "app/authorization/custom_owner", Module: "app", Kind: "scenery.authorization", Name: "custom_owner", Spec: map[string]any{
+			"principal": map[string]any{"$ref": "std.type.authenticated_principal"}, "strategy": "deny_unless_allowed",
+			"rule": []any{
+				map[string]any{"name": "owner", "allow": map[string]any{"$expression": `principal.org_role == "owner"`}},
+			},
+		}},
+		{Address: "house/binding/custom_owner", Module: "house", Kind: "scenery.binding", Name: "custom_owner", Spec: map[string]any{
+			"operation": map[string]any{"$ref": "operation.inspect"}, "protocol": "http",
+			"authentication": map[string]any{"$ref": "app/authentication/standard"}, "authorization": map[string]any{"$ref": "app/authorization/custom_owner"},
+		}},
 	}
 	if diagnostics := validateSecurityResources(resources); hasErrors(diagnostics) {
 		t.Fatalf("valid operator bindings diagnostics = %#v", diagnostics)

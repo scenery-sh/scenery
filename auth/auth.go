@@ -104,6 +104,20 @@ func RequireOperator(ctx context.Context) (*AuthData, error) {
 	return data, nil
 }
 
+// RequireOrgOwner asserts that the current request holds the live organization
+// owner role in its active tenant. Services use this as a defense-in-depth
+// check alongside std.authorization.org_owner in .scn.
+func RequireOrgOwner(ctx context.Context) (*AuthData, error) {
+	data, ok := currentAuthDataFromContext(ctx)
+	if !ok || data == nil {
+		return nil, unauthenticated("authentication required")
+	}
+	if !data.IsOrgOwner() {
+		return nil, permissionDenied("organization owner role is required")
+	}
+	return data, nil
+}
+
 func WithContext(ctx context.Context, uid UID, data any) context.Context {
 	if ctx == nil {
 		ctx = context.Background()

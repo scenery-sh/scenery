@@ -121,9 +121,26 @@ async fn serve_test(directory: PathBuf, launch: TestLaunch, listen: String) -> R
         true,
     ));
 
+    let mut programs = launch.programs;
+    for program in &mut programs {
+        if !program
+            .environment
+            .iter()
+            .any(|entry| entry.starts_with("SCENERY_RUNTIME_MODE="))
+        {
+            program.environment.push("SCENERY_RUNTIME_MODE=test".into());
+        }
+        if !program
+            .environment
+            .iter()
+            .any(|entry| entry.starts_with("SCENERY_RUNTIME_ENV="))
+        {
+            program.environment.push("SCENERY_RUNTIME_ENV=test".into());
+        }
+    }
     let plan = LaunchPlan {
         contract_revision: revision,
-        programs: launch.programs,
+        programs,
     };
     tokio::select! {
         result = control.publish_initial(plan) => result?,

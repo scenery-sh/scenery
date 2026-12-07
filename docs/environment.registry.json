@@ -755,6 +755,26 @@
       "docs": []
     },
     {
+      "name": "SCENERY_CLOUD",
+      "match": "exact",
+      "scope": "runtime",
+      "direction": "injected_user_input",
+      "category": "app.identity",
+      "stability": "stable",
+      "secret": false,
+      "allowed_in": [
+        "code",
+        "docs",
+        "tests"
+      ],
+      "owner": "scenery runtime",
+      "rationale": "Cloud provider identifier exposed through scenery.Meta().Environment.Cloud; production hosts never propagate local",
+      "preferred_surface": ".scenery.json, explicit CLI flags, or scenery.toolchain.json for stable non-secret configuration",
+      "replacement": "",
+      "sunset": "",
+      "docs": []
+    },
+    {
       "name": "SCENERY_DEV_EAGER_WORKERS",
       "match": "exact",
       "scope": "runtime",
@@ -1268,6 +1288,26 @@
       ],
       "owner": "scenery runtime",
       "rationale": "Runtime environment name used by scenery internals",
+      "preferred_surface": ".scenery.json, explicit CLI flags, or scenery.toolchain.json for stable non-secret configuration",
+      "replacement": "",
+      "sunset": "",
+      "docs": []
+    },
+    {
+      "name": "SCENERY_RUNTIME_MODE",
+      "match": "exact",
+      "scope": "runtime",
+      "direction": "injected",
+      "category": "app.identity",
+      "stability": "injected",
+      "secret": false,
+      "allowed_in": [
+        "code",
+        "docs",
+        "tests"
+      ],
+      "owner": "scenery runtime",
+      "rationale": "Authoritative Host-injected runtime mode (development, test, or production) propagated to worker processes",
       "preferred_surface": ".scenery.json, explicit CLI flags, or scenery.toolchain.json for stable non-secret configuration",
       "replacement": "",
       "sunset": "",
