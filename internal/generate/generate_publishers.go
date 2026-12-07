@@ -20,10 +20,10 @@ func serviceEventPublishers(resources map[string]Resource, service Resource) []e
 	return publishers
 }
 
-func (publisher eventPublisher) goPayload(module string) any {
+func (publisher eventPublisher) goPayload(module string, resources ...map[string]Resource) any {
 	payload := publisher.Event.Spec["payload"]
 	if publisher.Event.Module != module {
-		return qualifyProjectedGoType(payload, publisher.Event.Module)
+		return qualifyProjectedGoType(payload, publisher.Event.Module, resources...)
 	}
 	return payload
 }

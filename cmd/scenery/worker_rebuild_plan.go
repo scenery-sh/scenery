@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -15,6 +16,7 @@ import (
 	cp "scenery.sh/internal/clientprojection"
 	"scenery.sh/internal/compiler"
 	"scenery.sh/internal/envpolicy"
+	"scenery.sh/internal/postgresdb"
 	"scenery.sh/internal/pythonbuild"
 	"scenery.sh/internal/rustbuild"
 	"scenery.sh/internal/workerplan"
@@ -275,4 +277,56 @@ func refreshWorkerRebuildPlan(args []string) error {
 		return err
 	}
 	return writePrivateWorkerJSON(args[3], plan)
+}
+
+// checkWorkerPendingMigrations reports pending schema migrations while a live
+// worker generation is serving so dev reloads do not publish code against an
+// unmigrated schema.
+func checkWorkerPendingMigrations(ctx context.Context, root string, cfg app.Config, requirements compiler.SQLRequirements) (returnErr error) {
+	if (len(cfg.Database.Migrations) == 0 && !cfg.Database.MigrationsAutoDiscover) || len(requirements) == 0 {
+		return nil
+	}
+	migrations, err := discoverDBMigrationPlans(root, cfg, requirements)
+	if err != nil || len(migrations) == 0 {
+		return err
+	}
+	connections := newDBSetupConnections()
+	defer func() { returnErr = errors.Join(returnErr, connections.Close()) }()
+	results, err := runDBMigrationPlansWithDatabase(
+		ctx,
+		cfg.AppID(),
+		requirements,
+		migrations,
+		envpolicy.Environ(),
+		postgresdb.SchemaMigrationOptions{StatusOnly: true},
+		connections,
+	)
+	if err != nil {
+		return err
+	}
+	for _, result := range results {
+		if result.Status != "current" {
+			return &pendingMigrationError{Service: result.Service}
+		}
+	}
+	return nil
+}
+
+func checkWorkerMigrationsCommand(args []string) error {
+	if len(args) != 3 {
+		return fmt.Errorf("invalid migration check request")
+	}
+	root, cfg, err := app.DiscoverRoot(args[0])
+	if err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(args[2])
+	if err != nil {
+		return err
+	}
+	var requirements compiler.SQLRequirements
+	if err := json.Unmarshal(raw, &requirements); err != nil {
+		return err
+	}
+	return checkWorkerPendingMigrations(context.Background(), root, cfg, requirements)
 }

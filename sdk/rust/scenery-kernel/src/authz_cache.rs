@@ -12,6 +12,7 @@ pub(crate) struct AuthzCacheKey {
     pub operation: String,
     pub tenant_id: String,
     pub principal_id: String,
+    pub session_id: String,
     pub auth_method: String,
     pub actor_uid: String,
     pub impersonation_id: String,
@@ -56,6 +57,9 @@ struct CacheState {
 #[derive(Clone)]
 pub(crate) struct AuthzCache {
     inner: Arc<Mutex<CacheState>>,
+    /// Single-flight gate for throttled cross-replica DB invalidation sync:
+    /// stores `(last_local_sync, last_db_clock_micros)`.
+    pub(crate) sync_gate: Arc<tokio::sync::Mutex<Option<(Instant, i64)>>>,
 }
 
 impl AuthzCache {
@@ -73,7 +77,25 @@ impl AuthzCache {
                 global_event_gen: HashMap::new(),
                 member_gen: HashMap::new(),
             })),
+            sync_gate: Arc::new(tokio::sync::Mutex::new(None)),
         }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.inner.lock().expect("authz cache lock").entries.is_empty()
+    }
+
+    pub(crate) fn clear(&self) {
+        let mut state = self.inner.lock().expect("authz cache lock");
+        let generation = Self::bump_gen(&mut state);
+        state.epoch_gen = generation;
+        state.entries.clear();
+        state.by_seq.clear();
+        state.by_event.clear();
+        state.by_global_event.clear();
+        state.event_gen.clear();
+        state.global_event_gen.clear();
+        state.member_gen.clear();
     }
 
     pub(crate) fn generation_for(
@@ -292,6 +314,7 @@ mod tests {
             operation: "projects/operation/check_access".into(),
             tenant_id: tenant.into(),
             principal_id: user.into(),
+            session_id: "sess-1".into(),
             auth_method: "session".into(),
             actor_uid: String::new(),
             impersonation_id: String::new(),

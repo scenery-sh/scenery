@@ -329,7 +329,7 @@ func (p jsProjection) name(resource Resource) string {
 }
 
 func (p jsProjection) typeExpression(value any, module string) string {
-	return p.renderExpression(qualifyProjectedGoExpression(typeExpression(value), module))
+	return p.renderExpression(qualifyProjectedGoExpression(typeExpression(value), module, p.types))
 }
 
 func (p jsProjection) renderExpression(expression string) string {

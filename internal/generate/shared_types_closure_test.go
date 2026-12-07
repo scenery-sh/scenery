@@ -47,4 +47,11 @@ func TestGoContractClosureEmbedsAppSharedTypes(t *testing.T) {
 	if err := resolver.Err(); err != nil {
 		t.Fatalf("unexpected resolver error: %v", err)
 	}
+
+	// Cross-module client projection must resolve app-root fallback before rewriting to module/<kind>/<name>.
+	byAddr := resourcesByAddress(&Manifest{Resources: all})
+	qualified := qualifyProjectedGoTypes(op, byAddr)
+	if ref := refString(qualified["input"]); ref != "app/record/pagination" {
+		t.Fatalf("expected app/record/pagination, got %q", ref)
+	}
 }

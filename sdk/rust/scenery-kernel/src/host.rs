@@ -1016,6 +1016,7 @@ impl Host {
             operation: check.operation.clone(),
             tenant_id: principal.tenant.clone(),
             principal_id: principal.user.clone(),
+            session_id: principal.session.clone(),
             auth_method: principal.auth_method.clone(),
             actor_uid: principal.actor.clone(),
             impersonation_id: principal.impersonation_id.clone(),
@@ -1026,6 +1027,7 @@ impl Host {
             resource_id: resource_id.to_owned(),
             action: check.action.clone(),
         };
+        self.sync_authz_cache_from_db().await;
         if let Some(allowed) = self.authz_cache.get(&cache_key) {
             return if allowed {
                 Ok(())
@@ -1077,14 +1079,103 @@ impl Host {
             if !allowed {
                 return Err(Fault::forbidden());
             }
-            if fresh || attempt == 1 {
-                // If a relevant invalidation raced on attempt 0, re-evaluate once
-                // against fresh state. On attempt 1, return the fresh decision
-                // uncached rather than spuriously rejecting an allowed request.
+            if fresh {
                 return Ok(());
+            }
+            // A relevant revocation/event for this tenant/user/policy raced with
+            // this check; retry once against fresh state, and fail closed if
+            // another relevant invalidation races on the second attempt.
+            if attempt == 1 {
+                return Err(Fault::forbidden());
             }
         }
         Err(Fault::forbidden())
+    }
+
+    /// Synchronizes cross-replica authorization invalidations (domain events and
+    /// organization membership/role changes) from PostgreSQL at most once per
+    /// second while the local cache holds entries. Fails safe by clearing the
+    /// cache if PostgreSQL cannot be queried.
+    async fn sync_authz_cache_from_db(&self) {
+        if self.authz_cache.is_empty() || crate::plan::resolve_app_database_url().is_err() {
+            return;
+        }
+        let mut gate = self.authz_cache.sync_gate.lock().await;
+        let now = std::time::Instant::now();
+        if let Some((last_local, _)) = *gate
+            && now.duration_since(last_local) < Duration::from_secs(1)
+        {
+            return;
+        }
+        let prev_db_us = gate.map(|(_, db_us)| db_us);
+        let Ok(conn) = self.sessions.acquire().await else {
+            self.authz_cache.clear();
+            *gate = None;
+            return;
+        };
+        let Ok(row) = conn
+            .query_one(
+                "SELECT (EXTRACT(EPOCH FROM clock_timestamp()) * 1000000)::bigint",
+                &[],
+            )
+            .await
+        else {
+            self.authz_cache.clear();
+            *gate = None;
+            return;
+        };
+        let db_now_us: i64 = row.get(0);
+        // Overlap by 1s to cover transactions committed out-of-order relative to clock_timestamp().
+        let since_us = prev_db_us
+            .unwrap_or(db_now_us.saturating_sub(300_000_000))
+            .saturating_sub(1_000_000);
+        if !self.bundle.host.events.is_empty() {
+            match conn
+                .query(
+                    "SELECT DISTINCT event_name FROM scenery.domain_events
+                     WHERE created_at >= to_timestamp($1::double precision / 1000000.0)",
+                    &[&since_us],
+                )
+                .await
+            {
+                Ok(rows) => {
+                    for row in rows {
+                        let name: String = row.get(0);
+                        self.authz_cache.invalidate_event_all_tenants(&name);
+                    }
+                }
+                Err(_) => {
+                    self.authz_cache.clear();
+                    *gate = None;
+                    return;
+                }
+            }
+        }
+        if self.bundle.auth.is_some() {
+            match conn
+                .query(
+                    "SELECT DISTINCT tenant_id::text, user_id::text
+                     FROM scenery.scenery_auth_organization_memberships
+                     WHERE updated_at >= to_timestamp($1::double precision / 1000000.0)",
+                    &[&since_us],
+                )
+                .await
+            {
+                Ok(rows) => {
+                    for row in rows {
+                        let tenant_id: String = row.get(0);
+                        let user_id: String = row.get(1);
+                        self.authz_cache.invalidate_member(&user_id, &tenant_id);
+                    }
+                }
+                Err(_) => {
+                    self.authz_cache.clear();
+                    *gate = None;
+                    return;
+                }
+            }
+        }
+        *gate = Some((now, db_now_us));
     }
 
     pub(crate) async fn dispatch(

@@ -184,7 +184,7 @@ func (p rustContractProjection) typeName(resource Resource) string {
 }
 
 func (p rustContractProjection) rustType(value any, module string) string {
-	expression := qualifyProjectedGoExpression(typeExpression(value), module)
+	expression := qualifyProjectedGoExpression(typeExpression(value), module, p.types)
 	return p.rustExpression(expression)
 }
 

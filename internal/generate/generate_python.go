@@ -650,7 +650,7 @@ func (p pythonProjection) name(resource Resource) string {
 }
 
 func (p pythonProjection) typeExpression(value any, module string) string {
-	return p.renderExpression(qualifyProjectedGoExpression(typeExpression(value), module))
+	return p.renderExpression(qualifyProjectedGoExpression(typeExpression(value), module, p.types))
 }
 
 func (p pythonProjection) renderExpression(expression string) string {

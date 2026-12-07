@@ -19,7 +19,7 @@ use crate::process::{hex, random_hex};
 use crate::{transport, values};
 
 const MAX_EVENT_DEPTH: u32 = 16;
-const MAX_TX_CONNECTIONS: usize = 8;
+pub(crate) const MAX_TX_CONNECTIONS: usize = 8;
 
 /// Bounded pool of dedicated PostgreSQL connections for multi-statement event
 /// transactions. A connection returns to the pool only after a clean commit.

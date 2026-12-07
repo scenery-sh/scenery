@@ -360,7 +360,7 @@ func writeOCIContext(bundle workerBundle, rustWorkers []ociRustWorker, pyWorkers
 		frontend.Root = filepath.ToSlash(relative)
 		bundle.Frontend = &frontend
 	}
-	if err := copyWorkerAssets(bundle.Assets, root); err != nil {
+	if err := copyWorkerAssets(bundle.Assets, root, destination); err != nil {
 		return err
 	}
 	bundle.Programs = slices.Clone(bundle.Programs)

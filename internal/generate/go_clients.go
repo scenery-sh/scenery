@@ -154,7 +154,7 @@ func moduleGoClients(idx *resourceIndex, targetService Resource) (map[string][]g
 			})
 			if projected {
 				rawOp := operation
-				rawOp.Spec = qualifyProjectedGoTypes(rawOp)
+				rawOp.Spec = qualifyProjectedGoTypes(rawOp, idx.byAddress)
 				rawProjectedOps = append(rawProjectedOps, rawOp)
 			}
 		}
@@ -327,7 +327,7 @@ func projectedGoClientOperations(resources []Resource, idx *resourceIndex) ([]Re
 			}
 			op := client.Operation
 			op.Name = client.operationName()
-			op.Spec = qualifyProjectedGoTypes(op)
+			op.Spec = qualifyProjectedGoTypes(op, idx.byAddress)
 			operations = append(operations, op)
 		}
 	}
@@ -335,17 +335,22 @@ func projectedGoClientOperations(resources []Resource, idx *resourceIndex) ([]Re
 }
 
 // Projected declarations retain their authored type owner when emitted into
-// the caller's package. The canonical graph uses relative refs for local types.
-func qualifyProjectedGoTypes(resource Resource) map[string]any {
+// the caller's package. The canonical graph uses relative refs for local types
+// and app-root fallback for shared types.
+func qualifyProjectedGoTypes(resource Resource, resources ...map[string]Resource) map[string]any {
+	var byAddress map[string]Resource
+	if len(resources) > 0 {
+		byAddress = resources[0]
+	}
 	spec := maps.Clone(resource.Spec)
 	if resource.Kind == "scenery.operation" {
-		spec["input"] = qualifyProjectedGoType(spec["input"], resource.Module)
+		spec["input"] = qualifyProjectedGoType(spec["input"], resource.Module, byAddress)
 	}
 	for _, kind := range []string{"field", "variant", "result", "error"} {
 		switch children := spec[kind].(type) {
 		case map[string]any:
 			child := maps.Clone(children)
-			child["type"] = qualifyProjectedGoType(child["type"], resource.Module)
+			child["type"] = qualifyProjectedGoType(child["type"], resource.Module, byAddress)
 			spec[kind] = child
 		case []any:
 			projected := make([]any, 0, len(children))
@@ -353,7 +358,7 @@ func qualifyProjectedGoTypes(resource Resource) map[string]any {
 				child, ok := value.(map[string]any)
 				if ok {
 					child = maps.Clone(child)
-					child["type"] = qualifyProjectedGoType(child["type"], resource.Module)
+					child["type"] = qualifyProjectedGoType(child["type"], resource.Module, byAddress)
 					value = child
 				}
 				projected = append(projected, value)
@@ -364,15 +369,19 @@ func qualifyProjectedGoTypes(resource Resource) map[string]any {
 	return spec
 }
 
-func qualifyProjectedGoType(value any, module string) any {
+func qualifyProjectedGoType(value any, module string, resources ...map[string]Resource) any {
+	var byAddress map[string]Resource
+	if len(resources) > 0 {
+		byAddress = resources[0]
+	}
 	switch value := value.(type) {
 	case string:
-		return qualifyProjectedGoExpression(value, module)
+		return qualifyProjectedGoExpression(value, module, byAddress)
 	case map[string]any:
 		for _, key := range []string{"$ref", "$expression"} {
 			if expression, ok := value[key].(string); ok {
 				result := maps.Clone(value)
-				result[key] = qualifyProjectedGoExpression(expression, module)
+				result[key] = qualifyProjectedGoExpression(expression, module, byAddress)
 				return result
 			}
 		}
@@ -380,18 +389,33 @@ func qualifyProjectedGoType(value any, module string) any {
 	return value
 }
 
-func qualifyProjectedGoExpression(expression, module string) string {
+func qualifyProjectedGoExpression(expression, module string, resources ...map[string]Resource) string {
+	var byAddress map[string]Resource
+	if len(resources) > 0 {
+		byAddress = resources[0]
+	}
 	expression = strings.TrimSpace(expression)
 	if open := strings.IndexByte(expression, '('); open >= 0 && strings.HasSuffix(expression, ")") {
 		arguments := splitTypeArguments(expression[open+1 : len(expression)-1])
 		for index, argument := range arguments {
-			arguments[index] = qualifyProjectedGoExpression(argument, module)
+			arguments[index] = qualifyProjectedGoExpression(argument, module, byAddress)
 		}
 		return expression[:open] + "(" + strings.Join(arguments, ", ") + ")"
 	}
+	if parts := strings.Split(expression, "."); len(parts) == 4 && parts[0] == "module" && (parts[2] == "record" || parts[2] == "enum" || parts[2] == "union") {
+		return resourceAddress(parts[1], parts[2], parts[3])
+	}
 	kind, name, found := strings.Cut(expression, ".")
 	if found && (kind == "record" || kind == "enum" || kind == "union") {
-		return resourceAddress(module, kind, name)
+		local := resourceAddress(module, kind, name)
+		if byAddress != nil {
+			if _, ok := byAddress[local]; !ok {
+				if _, ok := byAddress[resourceAddress("app", kind, name)]; ok {
+					return resourceAddress("app", kind, name)
+				}
+			}
+		}
+		return local
 	}
 	return expression
 }

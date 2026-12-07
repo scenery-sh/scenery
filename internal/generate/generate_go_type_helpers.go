@@ -224,7 +224,7 @@ func goContractTypeClosure(module string, local, all, clientOperations []Resourc
 			if event.Module != module && !seenEvents[event.Address] {
 				seenEvents[event.Address] = true
 				collectABITypeReferences(event.Spec["payload"], event.Module, byAddress, clientTypes)
-				event.Spec = map[string]any{"payload": publisher.goPayload(module)}
+				event.Spec = map[string]any{"payload": publisher.goPayload(module, byAddress)}
 				remoteEvents = append(remoteEvents, event)
 			}
 		}
@@ -298,7 +298,7 @@ func goContractTypeClosure(module string, local, all, clientOperations []Resourc
 				}
 			}
 			reserveGeneratedTypeResource(used, resource)
-			resource.Spec = qualifyProjectedGoTypes(resource)
+			resource.Spec = qualifyProjectedGoTypes(resource, byAddress)
 		}
 		result = append(result, resource)
 	}

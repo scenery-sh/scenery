@@ -10,7 +10,7 @@ use tokio::task::JoinHandle;
 use tokio_postgres::Client;
 
 /// The Go runtime's ceiling for the same routes (`SetMaxOpenConns(10)`).
-const SESSIONS: usize = 10;
+pub(crate) const SESSIONS: usize = 10;
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 
 type Idle = Arc<Mutex<Vec<(Client, JoinHandle<()>)>>>;

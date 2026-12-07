@@ -692,7 +692,8 @@ pub(crate) fn compute_db_pool_budget(
     }
     let explicit = max_connections > 0;
     let budget = if explicit { max_connections } else { 80 };
-    let host_reserved = 16usize.min(budget / 2);
+    let host_max = crate::database::SESSIONS + crate::events::MAX_TX_CONNECTIONS;
+    let host_reserved = host_max.min(budget / 2);
     let worker_budget = budget.saturating_sub(host_reserved);
     let pools = total_pools;
     if explicit && worker_budget < pools {
@@ -993,8 +994,9 @@ mod tests {
         assert_eq!(compute_db_pool_budget(80, 4).unwrap(), (10, 2));
         assert_eq!(compute_db_pool_budget(80, 28).unwrap(), (2, 1));
         assert_eq!(compute_db_pool_budget(120, 10).unwrap(), (10, 2));
-        assert_eq!(compute_db_pool_budget(40, 24).unwrap(), (1, 0));
-        assert!(compute_db_pool_budget(40, 25).is_err());
+        // Host reserves 10 (sessions) + 8 (event tx) = 18; budget 40 leaves 22 worker connections.
+        assert_eq!(compute_db_pool_budget(40, 22).unwrap(), (1, 0));
+        assert!(compute_db_pool_budget(40, 23).is_err());
     }
 
     #[test]

@@ -30,7 +30,8 @@ var cliStderr io.Writer = os.Stderr
 func main() {
 	if len(os.Args) > 1 {
 		internal := map[string]func([]string) error{
-			"worker-refresh-plan": refreshWorkerRebuildPlan,
+			"worker-refresh-plan":     refreshWorkerRebuildPlan,
+			"worker-check-migrations": checkWorkerMigrationsCommand,
 		}
 		if command := internal[os.Args[1]]; command != nil {
 			if err := command(os.Args[2:]); err != nil {
