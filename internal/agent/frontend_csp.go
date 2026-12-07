@@ -555,7 +555,7 @@ func injectHTMLNonce(htmlText, nonce string, injectStyles, isXHTML bool) string 
 		}
 
 		i = tagEnd + 1
-		if isHTMLRawText && !(selfClosing && foreignDepth > 0) {
+		if isHTMLRawText && (!selfClosing || foreignDepth <= 0) {
 			i = skipUntilHTMLCloseTag(htmlText, i, tagName)
 		}
 	}

@@ -1,0 +1,42 @@
+{
+  "artifact_kind": "go_application_adapters",
+  "content_digest": "sha256:da07233944ee9e350b263dabf95599819794c9b9728a6649a4754370b164cef6",
+  "contract_revision": "sha256:666e84ce3e8bc1add785f56dd1fa2372be3aff054265883b2cf7c16ee9940024",
+  "covered": [
+    "app/assistant/support",
+    "house/binding/process_scene_http",
+    "house/binding/process_scene_internal",
+    "house/binding/process_scene_mcp",
+    "house/execution/process_scene_direct",
+    "house/operation/process_scene",
+    "house/service/house"
+  ],
+  "files": [
+    "assets/assets.gen.go",
+    "composition/composition.gen.go",
+    "house_house_adapter/adapter.gen.go"
+  ],
+  "generator": "scenery.generate.go-application",
+  "http_surface_revisions": {
+    "app/http_gateway/public_api": "sha256:a99aefc20dfbddad543b7d2da5b933c8a68293405d92a86ea8301e098add700b"
+  },
+  "implementation_revision": null,
+  "kind": "scenery.generated",
+  "openapi_revisions": {
+    "app/http_gateway/public_api": "sha256:96c222f40a0115941cc9b8b7357a7b1cfdfb90e23834a11437d215813a41810d"
+  },
+  "package_contract_abi_revisions": {
+    "example.test/nativeapp/house/scenerycontract": "sha256:30b6dca1ccaf32fe8e655caeb1210a425722cfa2503d2737add4144199186d4b"
+  },
+  "producer": {
+    "version": "dev",
+    "toolchain": {
+      "go_version": "go1.27.0"
+    }
+  },
+  "provider_capability_abis": {},
+  "runtime_abi": "scenery.go-runtime/v1",
+  "runtime_abi_range": "scenery.go-runtime/v1",
+  "schema_revision": "sha256:e5ec71660dc6740e8fa94a5e0c924f604c696225e4b1799d2908a9b3a5419f3d",
+  "spec_revision": "sha256:fe1c5b930fed06494c21f4a386fbc470d4192dfd6c49571d466820473ffa6ed0"
+}
