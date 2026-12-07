@@ -211,7 +211,8 @@ async fn dispatch(
         browser.require_same_origin()?;
     }
     let user = if route.authenticated() {
-        browser.principal(route.bearer_only()).await?
+        let require_membership = !matches!(route, Route::Me | Route::Switch | Route::Accept | Route::Logout);
+        browser.principal(route.bearer_only(), require_membership).await?
     } else {
         Claims::default()
     };
@@ -339,7 +340,7 @@ impl<'a> Browser<'a> {
             .map_err(|_| Fault::new(503, "unavailable", "service is unavailable"))
     }
 
-    async fn principal(&self, bearer_only: bool) -> AuthResult<Claims> {
+    async fn principal(&self, bearer_only: bool, require_membership: bool) -> AuthResult<Claims> {
         let mut claims = if bearer_only {
             self.host.auth.bearer_credentials(self.headers, false)
         } else {
@@ -365,7 +366,11 @@ impl<'a> Browser<'a> {
             .connection()
             .await
             .map_err(Fault::internal)?;
-        let Some(state) = claims.check_session(&conn).await.map_err(Fault::internal)? else {
+        let Some(state) = claims
+            .check_session_with_membership(&conn, require_membership)
+            .await
+            .map_err(Fault::internal)?
+        else {
             return Err(unauthorized("invalid or missing authentication"));
         };
         claims.superadmin = state.superadmin;

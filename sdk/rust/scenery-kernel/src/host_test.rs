@@ -301,6 +301,7 @@ fn operator_same_origin_check_rejects_foreign_origins_and_allows_matching() {
                 workers: vec![],
                 events: vec![],
                 observability: Default::default(),
+                security_headers: Default::default(),
                 mcp_servers: Default::default(),
                 assistants: vec![],
             },

@@ -105,6 +105,7 @@ async fn invite(
     let role = text(input, "role");
     let role = checked_role(if role.is_empty() { "member" } else { role })?;
     require_owner(tx, &claims.user, tenant).await?;
+    crate::auth_delivery::ensure_configured(browser.host, "auth.invite")?;
     let mut claims = claims.clone();
     claims.tenant = tenant.into();
     let token = issue_once(
@@ -125,9 +126,28 @@ async fn invite(
         &json!({"email":normalized,"role":role}),
     )
     .await?;
+    let outcome = crate::auth_delivery::deliver(
+        browser.host,
+        crate::auth_delivery::DeliveryEvent {
+            kind: "auth.invite",
+            email: address,
+            token: &token,
+            tenant_id: Some(tenant),
+            role: Some(role),
+            redirect_path: None,
+            expires_in_secs: 7 * 86400,
+        },
+    )
+    .await?;
     let mut result = json!({"ok":true,"email":address});
-    if browser.host.development {
-        result["dev_invite_token"] = json!(token);
+    match outcome {
+        crate::auth_delivery::DeliveryOutcome::DevInline => {
+            result["dev_invite_token"] = json!(token);
+        }
+        crate::auth_delivery::DeliveryOutcome::CopyableLink => {
+            result["invite_token"] = json!(token);
+        }
+        crate::auth_delivery::DeliveryOutcome::Delivered => {}
     }
     Ok(ok(&result))
 }

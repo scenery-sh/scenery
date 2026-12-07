@@ -41,6 +41,11 @@ func (bundle *workerBundle) projectConfig(result *compiler.Result, env *app.Reso
 				KeyPrefix:     keyPrefix,
 				AllowedScopes: cfg.Auth.APIKeys.AllowedScopes,
 			},
+			Delivery: workerplan.AuthDelivery{
+				Mode:             strings.TrimSpace(cfg.Auth.Delivery.Mode),
+				WebhookURL:       strings.TrimSpace(cfg.Auth.Delivery.WebhookURL),
+				WebhookSecretEnv: strings.TrimSpace(cfg.Auth.Delivery.WebhookSecretEnv),
+			},
 			Connections: cfg.Auth.Connections,
 			DevBootstrap: workerplan.DevBootstrap{
 				Enabled: env != nil && env.DevBootstrap, DefaultUserEmail: cfg.Auth.DevBootstrap.DefaultUserEmail,

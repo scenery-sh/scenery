@@ -54,10 +54,11 @@ func currentWorkerReportIdentity() workerReportIdentity {
 }
 
 type workerHostPlan struct {
-	Name          string
-	Observability workerplan.ObservabilityConfig
-	Workers       []workerplan.WorkerServicePlan
-	Events        []workerplan.WorkerEventPlan    `json:",omitempty"`
+	Name            string
+	Observability   workerplan.ObservabilityConfig
+	SecurityHeaders map[string]string `json:",omitempty"`
+	Workers         []workerplan.WorkerServicePlan
+	Events          []workerplan.WorkerEventPlan `json:",omitempty"`
 	MCPServers    map[string]mcpcontract.Manifest `json:",omitempty"`
 	Assistants    []workerAssistantPlan           `json:",omitempty"`
 }
@@ -239,9 +240,24 @@ func prepareWorkerBundle(ctx context.Context, result *compiler.Result, role stri
 	if err != nil {
 		return workerBundle{}, nil, nil, err
 	}
+	var gatewaySecurityHeaders map[string]string
+	for _, res := range result.Manifest.Resources {
+		if res.Kind == "scenery.http-gateway" {
+			if rawHeaders, ok := res.Spec["security_headers"].(map[string]any); ok && len(rawHeaders) > 0 {
+				if gatewaySecurityHeaders == nil {
+					gatewaySecurityHeaders = make(map[string]string, len(rawHeaders))
+				}
+				for k, v := range rawHeaders {
+					if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+						gatewaySecurityHeaders[strings.ToLower(strings.TrimSpace(k))] = strings.TrimSpace(s)
+					}
+				}
+			}
+		}
+	}
 	bundle := workerBundle{
 		Version: 1, ContractRevision: result.Manifest.ContractRevision,
-		Host:  workerHostPlan{Name: result.Manifest.Application.Name, Workers: plan, Events: events},
+		Host:  workerHostPlan{Name: result.Manifest.Application.Name, SecurityHeaders: gatewaySecurityHeaders, Workers: plan, Events: events},
 		Types: types,
 		// An application without native services still has a program list.
 		Programs: []workerProgram{},

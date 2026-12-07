@@ -330,12 +330,25 @@ impl Claims {
         Ok(row.is_some())
     }
 
-    /// Validates that the session, subject, and any parent source sessions
-    /// (normal browser session -> operator session -> impersonation session)
-    /// are live, and returns live privilege flags from DB.
+    /// Validates that the session, subject, active tenant membership, and any
+    /// parent source sessions are live, and returns live privilege flags from DB.
     pub(crate) async fn check_session(
         &self,
         client: &tokio_postgres::Client,
+    ) -> Result<Option<SessionState>> {
+        self.check_session_with_membership(client, true).await
+    }
+
+    /// Validates that the session, subject, and any parent source sessions
+    /// (normal browser session -> operator session -> impersonation session)
+    /// are live, and returns live privilege flags from DB. When
+    /// `require_active_membership` is true, an active non-disabled organization
+    /// membership in `active_tenant_id` (on a non-deleted tenant) is also
+    /// required so disabling a member revokes access immediately.
+    pub(crate) async fn check_session_with_membership(
+        &self,
+        client: &tokio_postgres::Client,
+        require_active_membership: bool,
     ) -> Result<Option<SessionState>> {
         let row = client
             .query_opt(
@@ -376,6 +389,17 @@ impl Claims {
                   AND COALESCE(s.impersonation_id::text, '') = $5
                   AND s.revoked_at IS NULL AND s.expires_at > now() AND u.disabled_at IS NULL
                   AND (
+                    NOT $6::boolean
+                    OR EXISTS (
+                        SELECT 1 FROM scenery.scenery_auth_organization_memberships AS m
+                        JOIN scenery.scenery_auth_tenants AS t ON t.id = m.tenant_id
+                        WHERE m.user_id = s.user_id
+                          AND m.tenant_id = s.active_tenant_id
+                          AND m.disabled_at IS NULL
+                          AND t.deleted_at IS NULL
+                    )
+                  )
+                  AND (
                     (s.actor_user_id IS NULL AND s.operator_mode_until IS NULL)
                     OR (
                         s.actor_user_id IS NULL
@@ -397,9 +421,11 @@ impl Claims {
                         AND NOT u.is_superadmin
                         AND EXISTS (
                             SELECT 1 FROM scenery.scenery_auth_organization_memberships AS m
+                            JOIN scenery.scenery_auth_tenants AS t ON t.id = m.tenant_id
                             WHERE m.user_id = s.user_id
                               AND m.tenant_id = s.active_tenant_id
                               AND m.disabled_at IS NULL
+                              AND t.deleted_at IS NULL
                         )
                         AND s.source_session_id IS NOT NULL
                         AND src.id IS NOT NULL
@@ -426,6 +452,7 @@ impl Claims {
                     &self.tenant,
                     &self.actor,
                     &self.impersonation_id,
+                    &require_active_membership,
                 ],
             )
             .await?;
@@ -604,6 +631,7 @@ mod tests {
             google_o_auth: crate::plan::GoogleOAuth { enabled: false },
             email_password: crate::plan::EmailPassword { enabled: false },
             api_keys: crate::plan::ApiKeys::default(),
+            delivery: crate::plan::AuthDelivery::default(),
             dev_bootstrap: crate::plan::Bootstrap {
                 enabled: false,
                 default_user_email: String::new(),

@@ -44,6 +44,7 @@ type Config struct {
 	Validation       ValidationConfig          `json:"validation"`
 	Auth             AuthConfig                `json:"auth"`
 	Observability    ObservabilityConfig       `json:"observability"`
+	Worktrees        WorktreesConfig           `json:"worktrees,omitempty"`
 }
 
 // MarshalJSON omits optional object sections when they are not configured.
@@ -64,6 +65,7 @@ func (c Config) MarshalJSON() ([]byte, error) {
 		Validation       ValidationConfig          `json:"validation"`
 		Auth             AuthConfig                `json:"auth"`
 		Observability    ObservabilityConfig       `json:"observability"`
+		Worktrees        *WorktreesConfig          `json:"worktrees,omitempty"`
 	}
 	out := configJSON{
 		FrameworkVersion: c.FrameworkVersion,
@@ -78,6 +80,10 @@ func (c Config) MarshalJSON() ([]byte, error) {
 			storage.Stores = map[string]StorageStoreConfig{}
 		}
 		out.Storage = &storage
+	}
+	if len(c.Worktrees.Presets) > 0 {
+		wt := c.Worktrees
+		out.Worktrees = &wt
 	}
 	return json.Marshal(out)
 }
@@ -359,8 +365,32 @@ type AuthConfig struct {
 	GoogleOAuth           AuthGoogleConfig               `json:"google_oauth"`
 	EmailPassword         AuthEmailPasswordConfig        `json:"email_password"`
 	APIKeys               AuthAPIKeysConfig              `json:"api_keys"`
+	Delivery              AuthDeliveryConfig             `json:"delivery,omitempty"`
 	Connections           []connectionapi.ProviderConfig `json:"connections,omitempty"`
 	DevBootstrap          AuthDevBootstrap               `json:"dev_bootstrap"`
+}
+
+// AuthDeliveryConfig configures how standard auth delivers invite and email
+// verification tokens outside development.
+type AuthDeliveryConfig struct {
+	Mode             string `json:"mode,omitempty"`
+	WebhookURL       string `json:"webhook_url,omitempty"`
+	WebhookSecretEnv string `json:"webhook_secret_env,omitempty"`
+}
+
+type WorktreesConfig struct {
+	Presets map[string]WorktreePresetConfig `json:"presets,omitempty"`
+}
+
+// WorktreePresetConfig defines a named development fixture applied by
+// `scenery worktree create <name> --preset <preset>`.
+type WorktreePresetConfig struct {
+	Snapshot     string `json:"snapshot,omitempty"`
+	ExpectSHA256 string `json:"expect_sha256,omitempty"`
+	DB           bool   `json:"db,omitempty"`
+	Storage      bool   `json:"storage,omitempty"`
+	PrepareDB    bool   `json:"prepare_db,omitempty"`
+	Mode         string `json:"mode,omitempty"`
 }
 
 type AuthGoogleConfig struct {
@@ -472,6 +502,12 @@ func (c Config) Validate() error {
 	if err := validateAuthAPIKeysConfig(c.Auth); err != nil {
 		return err
 	}
+	if err := validateAuthDeliveryConfig(c.Auth); err != nil {
+		return err
+	}
+	if err := validateWorktreesConfig(c.Worktrees); err != nil {
+		return err
+	}
 	if len(c.Database.Migrations) > 0 && strings.TrimSpace(c.Database.Apply.Command) != "" {
 		return fmt.Errorf("database.migrations and database.apply.command are mutually exclusive schema owners")
 	}
@@ -519,6 +555,59 @@ func validateAuthAPIKeysConfig(auth AuthConfig) error {
 			if role != "member" && role != "owner" {
 				return fmt.Errorf("auth.api_keys.allowed_scopes.%s role %q must be \"member\" or \"owner\"", scope, role)
 			}
+		}
+	}
+	return nil
+}
+
+func validateAuthDeliveryConfig(auth AuthConfig) error {
+	cfg := auth.Delivery
+	mode := strings.TrimSpace(cfg.Mode)
+	if mode == "" && strings.TrimSpace(cfg.WebhookURL) == "" && strings.TrimSpace(cfg.WebhookSecretEnv) == "" {
+		return nil
+	}
+	if !auth.Enabled {
+		return errors.New("auth.delivery requires auth.enabled = true")
+	}
+	switch mode {
+	case "copyable_link":
+		if strings.TrimSpace(cfg.WebhookURL) != "" {
+			return errors.New("auth.delivery.webhook_url is only valid when auth.delivery.mode = \"webhook\"")
+		}
+	case "webhook":
+		rawURL := strings.TrimSpace(cfg.WebhookURL)
+		if rawURL == "" {
+			return errors.New("auth.delivery.webhook_url is required when auth.delivery.mode = \"webhook\"")
+		}
+		if !strings.HasPrefix(rawURL, "https://") && !strings.HasPrefix(rawURL, "http://") {
+			return fmt.Errorf("auth.delivery.webhook_url %q must use https:// or http://", rawURL)
+		}
+	default:
+		return fmt.Errorf("auth.delivery.mode %q must be \"webhook\" or \"copyable_link\"", cfg.Mode)
+	}
+	return nil
+}
+
+func validateWorktreesConfig(cfg WorktreesConfig) error {
+	for name, preset := range cfg.Presets {
+		trimmed := strings.TrimSpace(name)
+		if trimmed == "" || trimmed != name {
+			return fmt.Errorf("worktrees.presets contains invalid preset name %q", name)
+		}
+		snap := strings.TrimSpace(preset.Snapshot)
+		if snap == "" && !preset.PrepareDB {
+			return fmt.Errorf("worktrees.presets.%s must set snapshot or prepare_db = true", name)
+		}
+		if snap != "" {
+			if filepath.IsAbs(snap) || strings.HasPrefix(filepath.Clean(snap), "..") {
+				return fmt.Errorf("worktrees.presets.%s.snapshot %q must be an app-root-relative path", name, snap)
+			}
+			if !preset.DB && !preset.Storage {
+				return fmt.Errorf("worktrees.presets.%s with snapshot must enable db and/or storage", name)
+			}
+		}
+		if mode := strings.TrimSpace(preset.Mode); mode != "" && mode != "overwrite" && mode != "merge" {
+			return fmt.Errorf("worktrees.presets.%s.mode %q must be \"overwrite\" or \"merge\"", name, mode)
 		}
 	}
 	return nil

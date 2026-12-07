@@ -38,6 +38,8 @@ pub(crate) struct HostPlan {
     pub events: Vec<crate::events::Event>,
     #[serde(default)]
     pub observability: Observability,
+    #[serde(default)]
+    pub security_headers: BTreeMap<String, String>,
     #[serde(rename = "MCPServers", default)]
     pub mcp_servers: BTreeMap<String, crate::mcp::Manifest>,
     #[serde(default)]
@@ -79,6 +81,8 @@ pub(crate) struct Auth {
     pub email_password: EmailPassword,
     #[serde(rename = "APIKeys", default)]
     pub api_keys: ApiKeys,
+    #[serde(default)]
+    pub delivery: AuthDelivery,
     pub dev_bootstrap: Bootstrap,
     #[serde(deserialize_with = "nullable")]
     pub connections: Vec<crate::connections::Provider>,
@@ -104,6 +108,17 @@ pub(crate) struct ApiKeys {
     pub key_prefix: String,
     #[serde(rename = "AllowedScopes", default)]
     pub allowed_scopes: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Default)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct AuthDelivery {
+    #[serde(default)]
+    pub mode: String,
+    #[serde(rename = "WebhookURL", default)]
+    pub webhook_url: String,
+    #[serde(default)]
+    pub webhook_secret_env: String,
 }
 
 #[derive(Deserialize)]
@@ -258,6 +273,8 @@ pub(crate) struct Policy {
     pub auth_scheme: String,
     #[serde(default)]
     pub rate_limit: Option<RateLimit>,
+    #[serde(default)]
+    pub security_headers: BTreeMap<String, String>,
     pub total_invocation_timeout_nanos: u64,
     #[serde(default)]
     pub read_timeout_nanos: u64,

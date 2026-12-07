@@ -202,6 +202,7 @@ pub(crate) async fn ingress(
                 &request_authority,
                 cors_origin.as_ref(),
             );
+            apply_security_headers(response.headers_mut(), &host.bundle.host.security_headers);
             return attest(response, &generation, None);
         }
         let mut response = if preflight {
@@ -221,6 +222,7 @@ pub(crate) async fn ingress(
             None,
             cors_origin.as_ref(),
         );
+        apply_security_headers(response.headers_mut(), &host.bundle.host.security_headers);
         return attest(response, &generation, None);
     }
     let select_route =
@@ -287,10 +289,16 @@ pub(crate) async fn ingress(
                 cors_origin.as_ref(),
             );
         }
+        if !plan.policy.security_headers.is_empty() {
+            apply_security_headers(response.headers_mut(), &plan.policy.security_headers);
+        } else {
+            apply_security_headers(response.headers_mut(), &host.bundle.host.security_headers);
+        }
         return attest(response, &generation, None);
     }
     let Some(selected) = select_route(match_method) else {
-        let response = crate::frontend::serve(host.bundle.frontend.as_ref(), request).await;
+        let mut response = crate::frontend::serve(host.bundle.frontend.as_ref(), request).await;
+        apply_security_headers(response.headers_mut(), &host.bundle.host.security_headers);
         return attest(response, &generation, None);
     };
     let policy = &selected.binding.policy;
@@ -389,6 +397,11 @@ pub(crate) async fn ingress(
         }
     }
     header(response.headers_mut(), "x-trace-id", &call.trace_id);
+    if !policy.security_headers.is_empty() {
+        apply_security_headers(response.headers_mut(), &policy.security_headers);
+    } else if !host.bundle.host.security_headers.is_empty() {
+        apply_security_headers(response.headers_mut(), &host.bundle.host.security_headers);
+    }
     host.telemetry.http_span(
         &call,
         selected.service,
@@ -398,6 +411,20 @@ pub(crate) async fn ingress(
         &error,
     );
     attest(response, &generation, worker)
+}
+
+fn apply_security_headers(
+    headers: &mut HeaderMap,
+    security_headers: &BTreeMap<String, String>,
+) {
+    for (name, value) in security_headers {
+        if let Ok(header_name) = hyper::header::HeaderName::from_bytes(name.as_bytes())
+            && !headers.contains_key(&header_name)
+            && let Ok(header_value) = HeaderValue::from_str(value)
+        {
+            headers.insert(header_name, header_value);
+        }
+    }
 }
 
 /// Describes the admitted request to workers, as the invocation metadata

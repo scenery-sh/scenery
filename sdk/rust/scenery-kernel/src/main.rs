@@ -6,6 +6,7 @@ mod assistant_token;
 
 mod auth;
 mod auth_api_keys;
+mod auth_delivery;
 mod auth_google;
 mod auth_organizations;
 mod auth_sessions;

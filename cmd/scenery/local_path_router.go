@@ -96,6 +96,91 @@ func (p localDialRetryPolicy) waitForRetry(ctx context.Context) bool {
 	}
 }
 
+// localRouterAllowedHosts collects explicit non-loopback hostnames permitted on
+// the loopback router (from configured base/redirect URLs and SCENERY_ROUTER_ALLOWED_HOSTS).
+func localRouterAllowedHosts(port int, urls ...string) []string {
+	seen := make(map[string]struct{})
+	var extra []string
+	add := func(host string) {
+		host = strings.ToLower(strings.TrimSpace(host))
+		if host == "" {
+			return
+		}
+		if _, ok := seen[host]; ok {
+			return
+		}
+		seen[host] = struct{}{}
+		extra = append(extra, host)
+	}
+	for _, raw := range urls {
+		if u, err := url.Parse(strings.TrimSpace(raw)); err == nil && u.Hostname() != "" {
+			add(u.Hostname())
+		}
+	}
+	for raw := range strings.SplitSeq(os.Getenv("SCENERY_ROUTER_ALLOWED_HOSTS"), ",") {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		if h, _, err := net.SplitHostPort(raw); err == nil {
+			add(h)
+		} else {
+			add(strings.Trim(raw, "[]"))
+		}
+	}
+	_ = port
+	return extra
+}
+
+func isAllowedLoopbackHost(rawHost string, leasePort int, extraAllowed []string) bool {
+	rawHost = strings.TrimSpace(rawHost)
+	if rawHost == "" {
+		return false
+	}
+	host := rawHost
+	portStr := ""
+	if h, p, err := net.SplitHostPort(rawHost); err == nil {
+		host = h
+		portStr = p
+	} else {
+		host = strings.Trim(rawHost, "[]")
+	}
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == "" {
+		return false
+	}
+	isLoopback := host == "localhost" || host == "127.0.0.1" || host == "::1"
+	if isLoopback {
+		if portStr != "" && leasePort > 0 && portStr != strconv.Itoa(leasePort) {
+			return false
+		}
+		return true
+	}
+	for _, allowed := range extraAllowed {
+		if strings.HasPrefix(allowed, "*.") {
+			suffix := allowed[1:]
+			if len(host) > len(suffix) && strings.HasSuffix(host, suffix) {
+				return true
+			}
+			continue
+		}
+		if host == allowed {
+			return true
+		}
+	}
+	return false
+}
+
+func localPathRouterValidateHost(next http.Handler, leasePort int, extraAllowed []string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if !isAllowedLoopbackHost(req.Host, leasePort, extraAllowed) {
+			http.Error(w, "scenery: host header is not allowed on loopback router", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, req)
+	})
+}
+
 func startLocalPathRouter(ctx context.Context, opts localPathRouterOptions) (func(), error) {
 	session := opts.Session
 	lease := opts.PortLease
@@ -213,6 +298,8 @@ func startLocalPathRouter(ctx context.Context, opts localPathRouterOptions) (fun
 		})
 	}
 	handler = localPathRouterRedirect(handler, opts.RedirectURL)
+	allowedHosts := localRouterAllowedHosts(lease.Port, baseURL, opts.RedirectURL)
+	handler = localPathRouterValidateHost(handler, lease.Port, allowedHosts)
 	server := &http.Server{Handler: handler}
 	done := make(chan error, 1)
 	go func() {

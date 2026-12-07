@@ -81,6 +81,8 @@ func authoredAttributeType(revision, name string) (map[string]any, string) {
 			return map[string]any{"resource_ref": "std.forwarded_headers"}, "exact"
 		case "request_limit", "response_limit", "timeouts":
 			return object("scenery.http-effective-policy")
+		case "security_headers":
+			return object("string_map")
 		default:
 			return primitive("string")
 		}

@@ -30,6 +30,7 @@ pub(crate) async fn signup(browser: &Browser<'_>, input: &Value) -> AuthResult<R
     if !(10..=1024).contains(&password.len()) {
         return Err(invalid("password must contain between 10 and 1024 bytes"));
     }
+    crate::auth_delivery::ensure_configured(browser.host, "auth.email_verification")?;
     // The session goes back to the pool while this request waits for a
     // hashing slot: a signup flood must not pin every database session.
     {
@@ -72,20 +73,34 @@ pub(crate) async fn signup(browser: &Browser<'_>, input: &Value) -> AuthResult<R
         user,
         ..Claims::default()
     };
+    let redirect = safe_redirect(text(input, "redirect_path"));
     let token = issue_once(
         &tx,
         "email_verification",
         &claims,
         address,
         &normalized,
-        json!({"redirect_path":safe_redirect(text(input,"redirect_path"))}),
+        json!({"redirect_path":redirect}),
         86400,
     )
     .await?;
     audit(&tx, browser, "signup_email", &claims, &json!({})).await?;
+    let outcome = crate::auth_delivery::deliver(
+        browser.host,
+        crate::auth_delivery::DeliveryEvent {
+            kind: "auth.email_verification",
+            email: address,
+            token: &token,
+            tenant_id: None,
+            role: None,
+            redirect_path: Some(redirect),
+            expires_in_secs: 86400,
+        },
+    )
+    .await?;
     tx.commit().await.map_err(Fault::internal)?;
     let mut reply = json!({"requires_email_verification":true, "email":address});
-    if browser.host.development {
+    if outcome == crate::auth_delivery::DeliveryOutcome::DevInline {
         reply["dev_verification_token"] = json!(token);
     }
     Ok(ok(&reply))

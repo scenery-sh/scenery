@@ -25,6 +25,11 @@ func validateHTTPResources(resources []Resource) []Diagnostic {
 	}
 	var routeEntries []routeEntry
 	var diagnostics []Diagnostic
+	for _, res := range resources {
+		if res.Kind == "scenery.http-gateway" {
+			diagnostics = append(diagnostics, validateHTTPSecurityHeaders(res)...)
+		}
+	}
 	for _, binding := range resources {
 		if binding.Kind != "scenery.binding" || binding.Spec["protocol"] != "http" {
 			continue
@@ -101,6 +106,42 @@ func validateHTTPResources(resources []Resource) []Diagnostic {
 			}
 			routes[key] = binding.Address
 			routeEntries = append(routeEntries, routeEntry{gateway: gatewayRef, method: canonicalMethod, shape: routeShape, address: binding.Address, pathTail: usesTail})
+		}
+	}
+	return diagnostics
+}
+
+func validateHTTPSecurityHeaders(gateway Resource) []Diagnostic {
+	raw, exists := gateway.Spec["security_headers"]
+	if !exists || raw == nil {
+		return nil
+	}
+	headers, ok := raw.(map[string]any)
+	if !ok {
+		return []Diagnostic{{Code: "SCN2119", Severity: "error", Message: "HTTP gateway security_headers must be a string map", Address: gateway.Address}}
+	}
+	allowed := map[string]bool{
+		"content-security-policy":             true,
+		"content-security-policy-report-only": true,
+		"strict-transport-security":           true,
+		"x-frame-options":                     true,
+		"x-content-type-options":              true,
+		"referrer-policy":                     true,
+		"permissions-policy":                  true,
+		"cross-origin-opener-policy":          true,
+		"cross-origin-embedder-policy":        true,
+		"cross-origin-resource-policy":        true,
+	}
+	var diagnostics []Diagnostic
+	for k, v := range headers {
+		canonical := strings.ToLower(strings.TrimSpace(k))
+		if !allowed[canonical] {
+			diagnostics = append(diagnostics, Diagnostic{Code: "SCN2119", Severity: "error", Message: fmt.Sprintf("unsupported HTTP gateway security header %q", k), Address: gateway.Address})
+			continue
+		}
+		str, ok := v.(string)
+		if !ok || strings.TrimSpace(str) == "" || strings.ContainsAny(str, "\r\n\x00") {
+			diagnostics = append(diagnostics, Diagnostic{Code: "SCN2119", Severity: "error", Message: fmt.Sprintf("HTTP gateway security header %q must be a non-empty single-line string", k), Address: gateway.Address})
 		}
 	}
 	return diagnostics

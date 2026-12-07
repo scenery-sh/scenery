@@ -164,6 +164,7 @@ type ContractHTTPPolicy struct {
 	AuthorizationRules          []ContractAuthorizationRule
 	AuthScheme                  string             `json:",omitempty"`
 	RateLimit                   *ContractRateLimit `json:",omitempty"`
+	SecurityHeaders             map[string]string  `json:",omitempty"`
 	PipelineSteps               []string
 	FrameworkGuarantee          string
 	TransportStatuses           map[string]int
@@ -306,9 +307,16 @@ type StandardAuth struct {
 	GoogleOAuth   GoogleOAuth
 	EmailPassword EmailPassword
 	APIKeys       APIKeys
+	Delivery      AuthDelivery `json:",omitempty"`
 	Connections   []connectionapi.ProviderConfig
 	DevBootstrap  DevBootstrap
 	BootstrapSQL  string `json:"bootstrap_sql,omitempty"`
+}
+
+type AuthDelivery struct {
+	Mode             string `json:",omitempty"`
+	WebhookURL       string `json:",omitempty"`
+	WebhookSecretEnv string `json:",omitempty"`
 }
 
 type GoogleOAuth struct {

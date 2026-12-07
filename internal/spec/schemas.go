@@ -40,7 +40,7 @@ var resourceSchemas = map[string]resourceSchema{
 	"scenery.go-module":        {RevisionDomain: "implementation", Required: []string{"root", "import_path"}, Attributes: []string{"root", "import_path"}},
 	"scenery.go-toolchain":     {RevisionDomain: "implementation", Required: []string{"version"}, Attributes: []string{"version", "experiments"}},
 	"scenery.go-target":        {RevisionDomain: "implementation", Required: []string{"role", "toolchain", "module", "packages"}, Attributes: []string{"role", "platform", "toolchain", "module", "packages", "cgo", "extends", "inherits", "build_tags", "go_flags", "environment", "goos", "goarch", "architecture_features", "native_input", "native_inputs", "verify_by_default"}},
-	"scenery.http-gateway":     {"contract", []string{"exposure", "base_path", "cors", "trusted_proxies", "forwarded"}, []string{"exposure", "base_path", "cors", "trusted_proxies", "forwarded", "request_limit", "response_limit", "timeouts"}, nil},
+	"scenery.http-gateway":     {"contract", []string{"exposure", "base_path", "cors", "trusted_proxies", "forwarded"}, []string{"exposure", "base_path", "cors", "trusted_proxies", "forwarded", "request_limit", "response_limit", "timeouts", "security_headers"}, nil},
 	"scenery.authentication":   {"contract", []string{"provider", "scheme"}, []string{"provider", "scheme", "config"}, nil},
 	"scenery.authorization":    {"contract", []string{"principal"}, []string{"principal", "strategy"}, nil},
 	"scenery.pipeline":         {"contract", nil, nil, nil},

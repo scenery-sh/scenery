@@ -26,6 +26,7 @@ type worktreeOptions struct {
 	AppRoot          string
 	From             string
 	PrepareDB        bool
+	Preset           string
 	JSON             bool
 	Yes              bool
 	ExpectedRevision string
@@ -49,6 +50,7 @@ type worktreeCreateResult struct {
 	// Inputs lists the declared Git-ignored inputs the new checkout received.
 	Inputs   []worktreePreparedInput   `json:"inputs,omitempty"`
 	Database *worktreePreparedDatabase `json:"database,omitempty"`
+	Preset   string                    `json:"preset,omitempty"`
 	Message  string                    `json:"message,omitempty"`
 }
 
@@ -100,6 +102,7 @@ func parseWorktreeArgs(args []string) (worktreeOptions, error) {
 	flags.StringVar(&opts.AppRoot, "app-root", "", "")
 	flags.StringVar(&opts.From, "from", "", "")
 	flags.BoolVar(&opts.PrepareDB, "prepare-db", false, "")
+	flags.StringVar(&opts.Preset, "preset", "", "")
 	flags.BoolVar(&opts.Yes, "yes", false, "")
 	flags.StringVar(&opts.ExpectedRevision, "expect-revision", "", "")
 	registerJSONOutput(flags, &opts.JSON)
@@ -139,16 +142,25 @@ func parseWorktreeArgs(args []string) (worktreeOptions, error) {
 	if opts.Command != "upgrade" && (opts.Yes || opts.ExpectedRevision != "") {
 		return worktreeOptions{}, usageErrorf("--yes and --expect-revision belong only to scenery worktree upgrade")
 	}
-	if opts.Command != "create" && opts.PrepareDB {
-		return worktreeOptions{}, usageErrorf("--prepare-db belongs only to scenery worktree create")
+	if opts.Command != "create" && (opts.PrepareDB || strings.TrimSpace(opts.Preset) != "") {
+		return worktreeOptions{}, usageErrorf("--prepare-db and --preset belong only to scenery worktree create")
 	}
 	return opts, nil
 }
 
 func runWorktreeCreateWithGit(ctx context.Context, stdout io.Writer, opts worktreeOptions, runGit func(context.Context, ...string) error) error {
-	appRoot, _, err := discoverConfiguredApp(opts.AppRoot)
+	appRoot, sourceCfg, err := discoverConfiguredApp(opts.AppRoot)
 	if err != nil {
 		return err
+	}
+	presetName := strings.TrimSpace(opts.Preset)
+	var selectedPreset *appcfg.WorktreePresetConfig
+	if presetName != "" {
+		preset, ok := sourceCfg.Worktrees.Presets[presetName]
+		if !ok {
+			return usageErrorf("unknown worktree preset %q", presetName)
+		}
+		selectedPreset = &preset
 	}
 	name := sanitizeWorktreeName(opts.Name)
 	if name == "" {
@@ -179,10 +191,18 @@ func runWorktreeCreateWithGit(ctx context.Context, stdout io.Writer, opts worktr
 			if result.Inputs, err = prepareWorktreeInputs(ctx, created, appRoot, cfg, gitIgnores); err != nil {
 				return err
 			}
-			if opts.PrepareDB {
+			if opts.PrepareDB || (selectedPreset != nil && selectedPreset.PrepareDB) {
 				if result.Database, err = prepareWorktreeDatabase(ctx, created, cfg); err != nil {
 					return err
 				}
+			}
+			if selectedPreset != nil && strings.TrimSpace(selectedPreset.Snapshot) != "" {
+				if err := applyWorktreePresetSnapshot(ctx, created, *selectedPreset); err != nil {
+					return err
+				}
+				result.Preset = presetName
+			} else if selectedPreset != nil {
+				result.Preset = presetName
 			}
 		}
 	}
@@ -196,8 +216,35 @@ func runWorktreeCreateWithGit(ctx context.Context, stdout io.Writer, opts worktr
 	if result.Database != nil {
 		_, _ = fmt.Fprintf(stdout, "database %s cloned from %s in %dms\n", result.Database.Name, result.Database.Template, result.Database.CloneMS)
 	}
+	if result.Preset != "" {
+		_, _ = fmt.Fprintf(stdout, "applied preset %s\n", result.Preset)
+	}
 	_, _ = fmt.Fprintf(stdout, "next: %s\n", result.NextCommand)
 	return nil
+}
+
+// applyWorktreePresetSnapshot loads a declared preset snapshot archive into a
+// newly created worktree using Scenery's verified snapshot loader.
+func applyWorktreePresetSnapshot(ctx context.Context, worktreeRoot string, preset appcfg.WorktreePresetConfig) error {
+	snapshotPath := filepath.Join(worktreeRoot, filepath.FromSlash(strings.TrimSpace(preset.Snapshot)))
+	if _, err := os.Stat(snapshotPath); err != nil {
+		return preconditionErrorf("preset snapshot %q is missing in worktree %s: %v", preset.Snapshot, worktreeRoot, err)
+	}
+	mode := strings.TrimSpace(preset.Mode)
+	if mode == "" {
+		mode = "overwrite"
+	}
+	args := []string{"--app-root", worktreeRoot, "--input", snapshotPath, "--mode", mode, "--yes"}
+	if preset.DB {
+		args = append(args, "--db")
+	}
+	if preset.Storage {
+		args = append(args, "--storage")
+	}
+	if sha := strings.TrimSpace(preset.ExpectSHA256); sha != "" {
+		args = append(args, "--expect-sha256", sha)
+	}
+	return runSnapshotLoad(ctx, io.Discard, args)
 }
 
 func runWorktreeListWithGit(ctx context.Context, stdout io.Writer, opts worktreeOptions, listWorktrees func(context.Context, string) ([]worktreeRecord, error)) error {

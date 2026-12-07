@@ -30,6 +30,10 @@ func dashboardCheckOrigin(req *http.Request) bool {
 	if req == nil {
 		return false
 	}
+	extraAllowed := localRouterAllowedHosts(0)
+	if !isAllowedLoopbackHost(req.Host, 0, extraAllowed) {
+		return false
+	}
 	origin := strings.TrimSpace(req.Header.Get("Origin"))
 	if origin == "" {
 		return true
@@ -39,6 +43,9 @@ func dashboardCheckOrigin(req *http.Request) bool {
 		return false
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	if !isAllowedLoopbackHost(u.Host, 0, extraAllowed) {
 		return false
 	}
 	return strings.EqualFold(u.Host, req.Host)
