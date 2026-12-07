@@ -66,6 +66,8 @@ service "hooks" {
 		cases := []string{
 			`egress { allowed_hosts = ["*"] }`,
 			`egress { allowed_hosts = ["*.com"] }`,
+			`egress { allowed_hosts = ["intranet"] }`,
+			`egress { allowed_hosts = ["api.example.com.."] }`,
 			`egress { allowed_hosts = ["https://api.example.com"] }`,
 			`egress { allowed_hosts = ["api.example.com/path"] }`,
 			`egress { allowed_hosts = ["api.example.com:8080"] }`,

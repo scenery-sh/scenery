@@ -157,8 +157,20 @@ type roundTripper struct {
 	cfg transportConfig
 }
 
+// NoClientRedirect disables redirect following in net/http.Client so that
+// redirect limits, SSRF validation, and cross-origin header stripping remain
+// enforced centrally by the Scenery Host.
+func NoClientRedirect(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
 // NewTransport returns an http.RoundTripper that routes all outbound HTTP
 // requests through the Host's SSRF-safe egress capability.
+//
+// Prefer NewClient for standard net/http usage. Callers that plug NewTransport
+// into a custom *http.Client MUST set CheckRedirect: NoClientRedirect so
+// net/http.Client does not follow 3xx responses (for example when
+// WithMaxRedirects(0) is configured) and bypass Host redirect limits.
 func NewTransport(opts ...TransportOption) http.RoundTripper {
 	var cfg transportConfig
 	for _, opt := range opts {
@@ -169,15 +181,14 @@ func NewTransport(opts ...TransportOption) http.RoundTripper {
 	return &roundTripper{cfg: cfg}
 }
 
-// NewClient returns an *http.Client backed by NewTransport. Client-side
-// redirect following is disabled because the Host validates and follows
-// redirects centrally under the service's egress policy.
+// NewClient returns an *http.Client backed by NewTransport with
+// CheckRedirect set to NoClientRedirect. Client-side redirect following is
+// disabled because the Host validates and follows redirects centrally under
+// the service's egress policy.
 func NewClient(opts ...TransportOption) *http.Client {
 	return &http.Client{
-		Transport: NewTransport(opts...),
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+		Transport:     NewTransport(opts...),
+		CheckRedirect: NoClientRedirect,
 	}
 }
 
@@ -211,9 +222,17 @@ func (t *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 
-	headers := resp.Headers
-	if headers == nil {
-		headers = make(http.Header)
+	headers := make(http.Header)
+	if resp.Headers != nil {
+		headers = resp.Headers.Clone()
+	}
+	// net/http.Client applies Set-Cookie from RoundTrip responses against the
+	// initial req.URL in client.Jar, even if resp.Request.URL was updated to
+	// FinalURL. Strip Set-Cookie whenever the Host followed a cross-origin
+	// redirect so a target origin's cookies cannot be assigned to the initial
+	// origin. Callers needing raw Set-Cookie headers can use Fetch directly.
+	if originChanged(req.URL, resp.FinalURL) {
+		deleteHeaderFold(headers, "Set-Cookie")
 	}
 	outReq := req.Clone(req.Context())
 	if resp.FinalURL != "" {
@@ -237,6 +256,46 @@ func (t *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 		ContentLength: int64(len(resp.Body)),
 		Request:       outReq,
 	}, nil
+}
+
+type urlOrigin struct {
+	scheme string
+	host   string
+	port   string
+}
+
+func originChanged(initial *url.URL, finalURL string) bool {
+	if initial == nil || strings.TrimSpace(finalURL) == "" {
+		return false
+	}
+	parsed, err := url.Parse(finalURL)
+	if err != nil {
+		return true
+	}
+	return canonicalOrigin(initial) != canonicalOrigin(parsed)
+}
+
+func canonicalOrigin(u *url.URL) urlOrigin {
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	port := u.Port()
+	if port == "" {
+		switch scheme {
+		case "http":
+			port = "80"
+		case "https":
+			port = "443"
+		}
+	}
+	return urlOrigin{scheme: scheme, host: host, port: port}
+}
+
+func deleteHeaderFold(headers http.Header, name string) {
+	for key := range headers {
+		if strings.EqualFold(key, name) {
+			delete(headers, key)
+		}
+	}
 }
 
 // TestHandler stubs Fetch in unit tests running outside the Scenery Host.

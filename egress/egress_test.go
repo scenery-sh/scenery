@@ -5,6 +5,8 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -160,5 +162,114 @@ func TestNewClientRoundTripperAdapter(t *testing.T) {
 	}
 	if _, err := client.Do(bigReq); errs.Code(err) != errs.InvalidArgument {
 		t.Fatalf("oversized RoundTripper body code = %v, want invalid_argument", errs.Code(err))
+	}
+}
+
+func TestNewTransportWithNoClientRedirectDoesNotFollow3xx(t *testing.T) {
+	calls := 0
+	ctx := egress.WithTestHandler(context.Background(), func(_ context.Context, _ egress.Request) (egress.Response, error) {
+		calls++
+		return egress.Response{
+			StatusCode: http.StatusTemporaryRedirect,
+			Headers:    http.Header{"Location": {"https://other.example.com/target"}},
+			FinalURL:   "https://start.example.com/",
+		}, nil
+	})
+	client := &http.Client{
+		Transport:     egress.NewTransport(egress.WithMaxRedirects(0)),
+		CheckRedirect: egress.NoClientRedirect,
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://start.example.com/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("client.Do failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if calls != 1 || resp.StatusCode != http.StatusTemporaryRedirect {
+		t.Fatalf("expected 1 call and 307 status, got calls=%d status=%d", calls, resp.StatusCode)
+	}
+}
+
+func TestRoundTripStripsSetCookieOnCrossOriginRedirectOnly(t *testing.T) {
+	startURL, err := url.Parse("https://start.example.com/login")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Cross-origin redirect: Set-Cookie must be stripped from RoundTrip response
+	// so http.Client.Jar never stores the target origin's cookie under startURL.
+	crossOriginCtx := egress.WithTestHandler(context.Background(), func(_ context.Context, _ egress.Request) (egress.Response, error) {
+		return egress.Response{
+			StatusCode: http.StatusOK,
+			Headers: http.Header{
+				"Set-Cookie": {"sid=target-secret; Path=/"},
+				"X-Target":   {"kept"},
+			},
+			Body:     []byte("ok"),
+			FinalURL: "https://other.example.com/done",
+		}, nil
+	})
+
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := egress.NewClient()
+	client.Jar = jar
+
+	req, err := http.NewRequestWithContext(crossOriginCtx, http.MethodGet, startURL.String(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("cross-origin client.Do failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if got := resp.Header.Values("Set-Cookie"); len(got) != 0 {
+		t.Fatalf("expected Set-Cookie stripped on cross-origin redirect, got %v", got)
+	}
+	if resp.Header.Get("X-Target") != "kept" {
+		t.Fatalf("expected non-cookie header preserved, got %+v", resp.Header)
+	}
+	if cookies := jar.Cookies(startURL); len(cookies) != 0 {
+		t.Fatalf("expected no cookies stored for initial origin, got %v", cookies)
+	}
+
+	// Fetch directly MUST preserve Set-Cookie verbatim even on cross-origin redirect.
+	fetchResp, err := egress.Fetch(crossOriginCtx, egress.Request{URL: startURL.String()})
+	if err != nil {
+		t.Fatalf("egress.Fetch failed: %v", err)
+	}
+	if got := fetchResp.Headers.Values("Set-Cookie"); len(got) != 1 || got[0] != "sid=target-secret; Path=/" {
+		t.Fatalf("expected Fetch to preserve Set-Cookie verbatim, got %v", got)
+	}
+
+	// Same-origin redirect (including explicit default :443 port): Set-Cookie preserved.
+	sameOriginCtx := egress.WithTestHandler(context.Background(), func(_ context.Context, _ egress.Request) (egress.Response, error) {
+		return egress.Response{
+			StatusCode: http.StatusOK,
+			Headers:    http.Header{"Set-Cookie": {"session=same-origin; Path=/"}},
+			Body:       []byte("ok"),
+			FinalURL:   "https://START.EXAMPLE.COM:443/dashboard",
+		}, nil
+	})
+	sameReq, err := http.NewRequestWithContext(sameOriginCtx, http.MethodGet, startURL.String(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sameResp, err := client.Do(sameReq)
+	if err != nil {
+		t.Fatalf("same-origin client.Do failed: %v", err)
+	}
+	_ = sameResp.Body.Close()
+	if got := sameResp.Header.Values("Set-Cookie"); len(got) != 1 {
+		t.Fatalf("expected Set-Cookie preserved on same-origin redirect, got %v", got)
+	}
+	if cookies := jar.Cookies(startURL); len(cookies) != 1 || cookies[0].Name != "session" || cookies[0].Value != "same-origin" {
+		t.Fatalf("expected same-origin cookie stored in jar, got %v", cookies)
 	}
 }

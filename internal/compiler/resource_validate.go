@@ -144,6 +144,9 @@ func validEgressHostPattern(raw string) bool {
 		return false
 	}
 	labels := strings.Split(host, ".")
+	if len(labels) < 2 {
+		return false
+	}
 	for _, label := range labels {
 		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
 			return false

@@ -5,14 +5,20 @@
 //! - Scheme allowlist (`https` by default; `http` only when `allow_http = true`).
 //! - Optional `allowed_hosts` match (exact hostnames or `*.domain` wildcards).
 //! - Exhaustive IPv4/IPv6 public-address validation (blocking RFC 1918, loopback,
-//!   link-local/metadata, CGNAT, NAT64, IPv4-mapped private, documentation,
-//!   multicast, and all non-global IPv6 ranges).
-//! - Single-lookup DNS resolution pinned directly into the HTTP connector to
-//!   eliminate DNS rebinding while preserving TLS SNI and the `Host` header.
-//! - Manual bounded redirects with per-hop revalidation and cross-origin
-//!   stripping of `Authorization`, `Cookie`, and `Proxy-Authorization`.
-//! - Connect timeout, overall deadline, request body ceiling, and streaming
-//!   response body cap before buffering into memory.
+//!   link-local/metadata, Azure WireServer, CGNAT, NAT64, IPv4-mapped private,
+//!   documentation, multicast, all non-global IPv6 ranges including `2001::/23`,
+//!   plus optional operator-configured `SCENERY_EGRESS_BLOCKED_CIDRS`).
+//! - Single-lookup FQDN DNS resolution (appending a trailing root dot to block
+//!   `resolv.conf` search/ndots expansion) pinned directly into the HTTP
+//!   connector under a bounded DNS lookup semaphore, while preserving canonical
+//!   authority for `allowed_hosts`, HTTP `Host`, and TLS SNI.
+//! - Manual bounded redirects with per-hop revalidation, cross-origin stripping
+//!   of all headers except safe read headers (`Accept`, `Accept-Language`,
+//!   `User-Agent`), and blocking cross-origin redirects that preserve a request
+//!   body (`307`/`308`).
+//! - Bounded request concurrency held across request-body decoding, upstream
+//!   execution, and response serialization, plus connect timeout, overall
+//!   deadline, request body ceiling, and streaming response body cap.
 
 use std::collections::BTreeMap;
 use std::error::Error as StdError;
@@ -30,7 +36,7 @@ use hyper::{Method, StatusCode};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -54,10 +60,102 @@ const MAX_REQUEST_HEADER_BYTES: usize = 64 << 10;
 const MAX_RESPONSE_HEADERS: usize = 256;
 const MAX_RESPONSE_HEADER_BYTES: usize = 64 << 10;
 const MAX_CONCURRENT_REQUESTS: usize = 64;
+const MAX_CONCURRENT_DNS_LOOKUPS: usize = 32;
+const BLOCKED_CIDRS_ENV: &str = "SCENERY_EGRESS_BLOCKED_CIDRS";
+
+/// Parsed IPv4 or IPv6 CIDR block used for optional deployment-level egress
+/// denylists (`SCENERY_EGRESS_BLOCKED_CIDRS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IpCidr {
+    V4 { network: [u8; 4], prefix: u32 },
+    V6 { network: [u16; 8], prefix: u32 },
+}
+
+impl IpCidr {
+    pub(crate) fn contains(self, ip: IpAddr) -> bool {
+        match (self, normalize_ip(ip)) {
+            (IpCidr::V4 { network, prefix }, IpAddr::V4(v4)) => ipv4_in_cidr(v4, network, prefix),
+            (IpCidr::V6 { network, prefix }, IpAddr::V6(v6)) => ipv6_in_cidr(v6, network, prefix),
+            _ => false,
+        }
+    }
+}
+
+/// Parses a comma-separated list of IPv4/IPv6 CIDRs (or bare IP addresses,
+/// treated as `/32` or `/128`) for `SCENERY_EGRESS_BLOCKED_CIDRS`.
+pub(crate) fn parse_blocked_cidrs(raw: &str) -> anyhow::Result<Vec<IpCidr>> {
+    let mut out = Vec::new();
+    for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let (addr_str, prefix_opt) = match entry.split_once('/') {
+            Some((addr, prefix)) => (addr.trim(), Some(prefix.trim())),
+            None => (entry, None),
+        };
+        let ip: IpAddr = addr_str.parse().map_err(|_| {
+            anyhow::anyhow!("invalid CIDR address {entry:?} in {BLOCKED_CIDRS_ENV}")
+        })?;
+        match ip {
+            IpAddr::V4(v4) => {
+                let prefix = match prefix_opt {
+                    Some(raw_prefix) => raw_prefix.parse::<u32>().map_err(|_| {
+                        anyhow::anyhow!("invalid IPv4 CIDR prefix {entry:?} in {BLOCKED_CIDRS_ENV}")
+                    })?,
+                    None => 32,
+                };
+                anyhow::ensure!(
+                    prefix <= 32,
+                    "IPv4 CIDR prefix out of range in {entry:?} ({BLOCKED_CIDRS_ENV})"
+                );
+                out.push(IpCidr::V4 {
+                    network: v4.octets(),
+                    prefix,
+                });
+            }
+            IpAddr::V6(v6) => {
+                let prefix = match prefix_opt {
+                    Some(raw_prefix) => raw_prefix.parse::<u32>().map_err(|_| {
+                        anyhow::anyhow!("invalid IPv6 CIDR prefix {entry:?} in {BLOCKED_CIDRS_ENV}")
+                    })?,
+                    None => 128,
+                };
+                anyhow::ensure!(
+                    prefix <= 128,
+                    "IPv6 CIDR prefix out of range in {entry:?} ({BLOCKED_CIDRS_ENV})"
+                );
+                // Normalize IPv4-mapped IPv6 CIDRs (::ffff:a.b.c.d/96..128) to IPv4 so
+                // they match both plain IPv4 and IPv4-mapped IPv6 addresses consistently.
+                if let Some(v4) = v6.to_ipv4_mapped()
+                    && prefix >= 96
+                {
+                    out.push(IpCidr::V4 {
+                        network: v4.octets(),
+                        prefix: prefix - 96,
+                    });
+                } else {
+                    out.push(IpCidr::V6 {
+                        network: v6.segments(),
+                        prefix,
+                    });
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Converts a non-IP hostname to an absolute FQDN by appending a trailing root
+/// dot so `getaddrinfo` skips `resolv.conf` `search` and `ndots` expansion.
+fn to_dns_fqdn(host: &str) -> String {
+    if host.parse::<IpAddr>().is_ok() || host.ends_with('.') {
+        host.to_owned()
+    } else {
+        format!("{host}.")
+    }
+}
 
 /// Pluggable DNS lookup seam used by `SafeDnsResolver`. Production uses
-/// `tokio::net::lookup_host`; unit tests inject deterministic resolvers to
-/// verify DNS-rebinding immunity and multi-record validation without network I/O.
+/// `spawn_blocking` around `ToSocketAddrs` with an absolute FQDN; unit tests
+/// inject deterministic resolvers to verify DNS-rebinding immunity, FQDN
+/// normalization, and bounded DNS concurrency without network I/O.
 pub(crate) trait DnsLookup: Send + Sync {
     fn lookup<'a>(
         &'a self,
@@ -72,9 +170,14 @@ impl DnsLookup for SystemDnsLookup {
         &'a self,
         host: &'a str,
     ) -> Pin<Box<dyn Future<Output = std::io::Result<Vec<IpAddr>>> + Send + 'a>> {
+        let fqdn = to_dns_fqdn(host);
         Box::pin(async move {
-            let addrs = tokio::net::lookup_host((host, 0)).await?;
-            Ok(addrs.map(|addr| addr.ip()).collect())
+            tokio::task::spawn_blocking(move || {
+                std::net::ToSocketAddrs::to_socket_addrs(&(fqdn.as_str(), 0u16))
+                    .map(|addrs| addrs.map(|addr| addr.ip()).collect())
+            })
+            .await
+            .map_err(std::io::Error::other)?
         })
     }
 }
@@ -91,6 +194,17 @@ impl fmt::Display for EgressBlockedError {
 impl StdError for EgressBlockedError {}
 
 #[derive(Debug)]
+struct DnsConcurrencyError;
+
+impl fmt::Display for DnsConcurrencyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("egress DNS lookup concurrency limit reached")
+    }
+}
+
+impl StdError for DnsConcurrencyError {}
+
+#[derive(Debug)]
 struct NoDnsRecordsError;
 
 impl fmt::Display for NoDnsRecordsError {
@@ -103,20 +217,36 @@ impl StdError for NoDnsRecordsError {}
 
 struct SafeDnsResolver {
     lookup: Arc<dyn DnsLookup>,
+    dns_permits: Arc<Semaphore>,
+    extra_blocked_cidrs: Arc<[IpCidr]>,
     #[cfg(test)]
     allow_test_ips: Vec<IpAddr>,
 }
 
 impl reqwest::dns::Resolve for SafeDnsResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let host = name.as_str().to_owned();
+        // Append trailing root dot only for DNS resolution so resolv.conf
+        // search/ndots cannot rewrite the hostname, while reqwest keeps the
+        // canonical authority without trailing dot for Host and TLS SNI.
+        let query_host = to_dns_fqdn(name.as_str());
         let lookup = self.lookup.clone();
+        let dns_permits = self.dns_permits.clone();
+        let extra_blocked_cidrs = self.extra_blocked_cidrs.clone();
         #[cfg(test)]
         let allow_test_ips = self.allow_test_ips.clone();
         Box::pin(async move {
-            let ips = lookup
-                .lookup(&host)
+            let dns_permit = dns_permits
+                .try_acquire_owned()
+                .map_err(|_| Box::new(DnsConcurrencyError) as Box<dyn StdError + Send + Sync>)?;
+            // Move the DNS permit into a detached task so it stays held until
+            // getaddrinfo actually finishes even if the outer request times out.
+            let lookup_task = tokio::spawn(async move {
+                let _dns_permit = dns_permit;
+                lookup.lookup(&query_host).await
+            });
+            let ips = lookup_task
                 .await
+                .map_err(|err| Box::new(err) as Box<dyn StdError + Send + Sync>)?
                 .map_err(|err| Box::new(err) as Box<dyn StdError + Send + Sync>)?;
             if ips.is_empty() {
                 return Err(Box::new(NoDnsRecordsError) as Box<dyn StdError + Send + Sync>);
@@ -124,10 +254,12 @@ impl reqwest::dns::Resolve for SafeDnsResolver {
             let mut validated = Vec::with_capacity(ips.len());
             for ip in ips {
                 let normalized = normalize_ip(ip);
-                #[cfg(test)]
-                let allowed = allow_test_ips.contains(&normalized) || is_public_ip(normalized);
-                #[cfg(not(test))]
-                let allowed = is_public_ip(normalized);
+                let allowed = is_ip_allowed_with_policy(
+                    normalized,
+                    &extra_blocked_cidrs,
+                    #[cfg(test)]
+                    &allow_test_ips,
+                );
                 if !allowed {
                     return Err(Box::new(EgressBlockedError) as Box<dyn StdError + Send + Sync>);
                 }
@@ -138,6 +270,25 @@ impl reqwest::dns::Resolve for SafeDnsResolver {
     }
 }
 
+fn is_ip_allowed_with_policy(
+    ip: IpAddr,
+    extra_blocked_cidrs: &[IpCidr],
+    #[cfg(test)] allow_test_ips: &[IpAddr],
+) -> bool {
+    let normalized = normalize_ip(ip);
+    if extra_blocked_cidrs
+        .iter()
+        .any(|cidr| cidr.contains(normalized))
+    {
+        return false;
+    }
+    #[cfg(test)]
+    if allow_test_ips.contains(&normalized) {
+        return true;
+    }
+    is_public_ip(normalized)
+}
+
 /// Host-owned outbound HTTP egress engine. Holds a lazily initialized
 /// `reqwest::Client` configured with `SafeDnsResolver`, no ambient proxies, no
 /// automatic redirects, and no cross-request idle connection pooling.
@@ -146,6 +297,8 @@ pub(crate) struct EgressEngine {
     lookup: Arc<dyn DnsLookup>,
     connect_timeout: Duration,
     permits: Arc<Semaphore>,
+    dns_permits: Arc<Semaphore>,
+    extra_blocked_cidrs: Arc<[IpCidr]>,
     #[cfg(test)]
     allow_test_ips: Vec<IpAddr>,
 }
@@ -158,11 +311,28 @@ impl Default for EgressEngine {
 
 impl EgressEngine {
     pub(crate) fn new() -> Self {
+        Self::with_blocked_cidrs(Vec::new())
+    }
+
+    pub(crate) fn from_env() -> anyhow::Result<Self> {
+        let extra = match std::env::var(BLOCKED_CIDRS_ENV) {
+            Ok(raw) => parse_blocked_cidrs(&raw)?,
+            Err(std::env::VarError::NotPresent) => Vec::new(),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                anyhow::bail!("{BLOCKED_CIDRS_ENV} must be valid UTF-8");
+            }
+        };
+        Ok(Self::with_blocked_cidrs(extra))
+    }
+
+    pub(crate) fn with_blocked_cidrs(extra_blocked_cidrs: Vec<IpCidr>) -> Self {
         Self {
             client: OnceLock::new(),
             lookup: Arc::new(SystemDnsLookup),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             permits: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+            dns_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_DNS_LOOKUPS)),
+            extra_blocked_cidrs: Arc::from(extra_blocked_cidrs),
             #[cfg(test)]
             allow_test_ips: Vec::new(),
         }
@@ -179,8 +349,23 @@ impl EgressEngine {
             lookup,
             connect_timeout,
             permits: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+            dns_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_DNS_LOOKUPS)),
+            extra_blocked_cidrs: Arc::from(Vec::new()),
             allow_test_ips,
         }
+    }
+
+    #[cfg(test)]
+    fn with_test_limits(
+        mut self,
+        max_concurrent_requests: usize,
+        max_concurrent_dns: usize,
+        extra_blocked_cidrs: Vec<IpCidr>,
+    ) -> Self {
+        self.permits = Arc::new(Semaphore::new(max_concurrent_requests));
+        self.dns_permits = Arc::new(Semaphore::new(max_concurrent_dns));
+        self.extra_blocked_cidrs = Arc::from(extra_blocked_cidrs);
+        self
     }
 
     fn client(&self) -> Result<&reqwest::Client, Fault> {
@@ -189,6 +374,8 @@ impl EgressEngine {
         }
         let resolver = Arc::new(SafeDnsResolver {
             lookup: self.lookup.clone(),
+            dns_permits: self.dns_permits.clone(),
+            extra_blocked_cidrs: self.extra_blocked_cidrs.clone(),
             #[cfg(test)]
             allow_test_ips: self.allow_test_ips.clone(),
         });
@@ -204,19 +391,48 @@ impl EgressEngine {
     }
 
     fn is_ip_allowed(&self, ip: IpAddr) -> bool {
-        let normalized = normalize_ip(ip);
-        #[cfg(test)]
-        if self.allow_test_ips.contains(&normalized) {
-            return true;
-        }
-        is_public_ip(normalized)
+        is_ip_allowed_with_policy(
+            ip,
+            &self.extra_blocked_cidrs,
+            #[cfg(test)]
+            &self.allow_test_ips,
+        )
+    }
+
+    /// Acquires a bounded concurrency permit immediately without queueing
+    /// unbounded waiters in memory. Callers should hold the returned permit
+    /// across request body decoding, execution, and response serialization.
+    pub(crate) fn try_acquire_permit(&self) -> Result<OwnedSemaphorePermit, Fault> {
+        self.permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| concurrency_limited_fault())
     }
 
     /// Executes an outbound HTTP request under `policy`, bounded by `deadline`
     /// and `cancel`. Returns `(response, final_host)` on success or
     /// `Box<(fault, last_host)>` on error so callers can emit sanitized telemetry.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn execute(
         &self,
+        policy: &EgressPolicy,
+        req: FetchRequest,
+        call_deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<(FetchResponse, String), Box<(Fault, String)>> {
+        let permit = self
+            .try_acquire_permit()
+            .map_err(|f| Box::new((f, String::new())))?;
+        self.execute_with_permit(&permit, policy, req, call_deadline, cancel)
+            .await
+    }
+
+    /// Executes an outbound HTTP request while reusing a caller-owned
+    /// concurrency permit that also spans envelope decoding and response
+    /// serialization.
+    pub(crate) async fn execute_with_permit(
+        &self,
+        _permit: &OwnedSemaphorePermit,
         policy: &EgressPolicy,
         req: FetchRequest,
         call_deadline: Instant,
@@ -243,17 +459,6 @@ impl EgressEngine {
 
         let mut current_url = parse_and_validate_url(&req.url, policy, self)?;
         let mut last_host = normalized_url_host(&current_url);
-
-        let _permit = tokio::select! {
-            () = cancel.cancelled() => return Err(Box::new((timeout_fault(), last_host))),
-            acquired = tokio::time::timeout_at(deadline, self.permits.acquire()) => {
-                match acquired {
-                    Ok(Ok(permit)) => permit,
-                    Ok(Err(err)) => return Err(Box::new((Fault::internal(err), last_host))),
-                    Err(_) => return Err(Box::new((timeout_fault(), last_host))),
-                }
-            }
-        };
 
         let client = self
             .client()
@@ -337,14 +542,7 @@ impl EgressEngine {
                 })?;
                 let validated_next = parse_and_validate_url(next_url.as_str(), policy, self)?;
 
-                // Strip credentials whenever a redirect crosses scheme, host, or port.
-                if current_url.origin() != validated_next.origin() {
-                    headers.remove(reqwest::header::AUTHORIZATION);
-                    headers.remove(reqwest::header::COOKIE);
-                    headers.remove(reqwest::header::PROXY_AUTHORIZATION);
-                }
-
-                // Follow RFC 9110 redirect method/body semantics.
+                // Follow RFC 9110 redirect method/body semantics before cross-origin checks.
                 let switch_to_get = status == reqwest::StatusCode::SEE_OTHER
                     || (matches!(
                         status,
@@ -358,6 +556,26 @@ impl EgressEngine {
                     headers.remove(reqwest::header::CONTENT_LANGUAGE);
                     headers.remove(reqwest::header::CONTENT_LOCATION);
                     headers.remove(reqwest::header::CONTENT_LENGTH);
+                }
+
+                // On cross-origin redirects, refuse forwarding a preserved request body
+                // (e.g. 307/308 with body) and strip all custom/auth headers, keeping
+                // only safe read headers.
+                if current_url.origin() != validated_next.origin() {
+                    if !body.is_empty() {
+                        return Err(Box::new((redirect_blocked_fault(), last_host)));
+                    }
+                    let mut filtered = HeaderMap::new();
+                    for name in [
+                        reqwest::header::ACCEPT,
+                        reqwest::header::ACCEPT_LANGUAGE,
+                        reqwest::header::USER_AGENT,
+                    ] {
+                        for value in headers.get_all(&name) {
+                            filtered.append(name.clone(), value.clone());
+                        }
+                    }
+                    headers = filtered;
                 }
 
                 // Drop the redirect response body without buffering it.
@@ -422,11 +640,16 @@ pub(crate) async fn serve_fetch(
             "capability_not_granted",
         ));
     };
+    // Acquire the bounded concurrency permit before buffering the request
+    // envelope and keep it alive through execution and response serialization.
+    let _permit = host.egress.try_acquire_permit()?;
+
     let raw = transport::read(body, MAX_CAPABILITY_ENVELOPE_BYTES)
         .await
         .map_err(|_| Fault::new(400, "invalid_argument", "invalid egress fetch request"))?;
     let req: FetchRequest = serde_json::from_slice(&raw)
         .map_err(|_| Fault::new(400, "invalid_argument", "invalid egress fetch request"))?;
+    drop(raw);
     let method_label = if req.method.trim().is_empty() {
         "GET".to_owned()
     } else {
@@ -436,7 +659,7 @@ pub(crate) async fn serve_fetch(
     let started = Instant::now();
     let result = host
         .egress
-        .execute(policy, req, scope.call.deadline, scope.cancel.clone())
+        .execute_with_permit(&_permit, policy, req, scope.call.deadline, scope.cancel.clone())
         .await;
     let duration = started.elapsed();
 
@@ -516,21 +739,22 @@ pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
 
 pub(crate) fn is_public_ipv4(ip: Ipv4Addr) -> bool {
     const BLOCKED_V4: &[([u8; 4], u32)] = &[
-        ([0, 0, 0, 0], 8),       // Unspecified / "this network" (RFC 1122)
-        ([10, 0, 0, 0], 8),      // RFC 1918 private
-        ([100, 64, 0, 0], 10),   // CGNAT / Shared Address Space (RFC 6598)
-        ([127, 0, 0, 0], 8),     // Loopback (RFC 1122)
-        ([169, 254, 0, 0], 16),  // Link-local / cloud metadata (RFC 3927)
-        ([172, 16, 0, 0], 12),   // RFC 1918 private
-        ([192, 0, 0, 0], 24),    // IETF protocol assignments (RFC 6890)
-        ([192, 0, 2, 0], 24),    // TEST-NET-1 (RFC 5737)
-        ([192, 88, 99, 0], 24),  // 6to4 Relay Anycast (deprecated, RFC 7526)
-        ([192, 168, 0, 0], 16),  // RFC 1918 private
-        ([198, 18, 0, 0], 15),   // Benchmarking (RFC 2544)
-        ([198, 51, 100, 0], 24), // TEST-NET-2 (RFC 5737)
-        ([203, 0, 113, 0], 24),  // TEST-NET-3 (RFC 5737)
-        ([224, 0, 0, 0], 4),     // Multicast (RFC 5771)
-        ([240, 0, 0, 0], 4),     // Reserved + limited broadcast 255.255.255.255
+        ([0, 0, 0, 0], 8),         // Unspecified / "this network" (RFC 1122)
+        ([10, 0, 0, 0], 8),        // RFC 1918 private
+        ([100, 64, 0, 0], 10),     // CGNAT / Shared Address Space (RFC 6598)
+        ([127, 0, 0, 0], 8),       // Loopback (RFC 1122)
+        ([168, 63, 129, 16], 32),  // Azure WireServer internal platform endpoint
+        ([169, 254, 0, 0], 16),    // Link-local / cloud metadata (RFC 3927)
+        ([172, 16, 0, 0], 12),     // RFC 1918 private
+        ([192, 0, 0, 0], 24),      // IETF protocol assignments (RFC 6890)
+        ([192, 0, 2, 0], 24),      // TEST-NET-1 (RFC 5737)
+        ([192, 88, 99, 0], 24),    // 6to4 Relay Anycast (deprecated, RFC 7526)
+        ([192, 168, 0, 0], 16),    // RFC 1918 private
+        ([198, 18, 0, 0], 15),     // Benchmarking (RFC 2544)
+        ([198, 51, 100, 0], 24),   // TEST-NET-2 (RFC 5737)
+        ([203, 0, 113, 0], 24),    // TEST-NET-3 (RFC 5737)
+        ([224, 0, 0, 0], 4),       // Multicast (RFC 5771)
+        ([240, 0, 0, 0], 4),       // Reserved + limited broadcast 255.255.255.255
     ];
     !BLOCKED_V4
         .iter()
@@ -549,17 +773,15 @@ pub(crate) fn is_public_ipv6(ip: Ipv6Addr) -> bool {
         return false;
     }
     // Only allow IANA Global Unicast (2000::/3). This rejects ::/128, ::1/128,
-    // ::/96, 100::/64 (discard), fc00::/7 (ULA), fe80::/10 (link-local),
-    // fec0::/10 (site-local), ff00::/8 (multicast), and all other non-global ranges.
+    // ::/96, 100::/64 (discard), 5f00::/16 (SRv6), fc00::/7 (ULA), fe80::/10
+    // (link-local), fec0::/10 (site-local), ff00::/8 (multicast), and all
+    // other non-global ranges.
     if !ipv6_in_cidr(ip, [0x2000, 0, 0, 0, 0, 0, 0, 0], 3) {
         return false;
     }
     // Block special-purpose / non-public prefixes carved out of 2000::/3.
     const BLOCKED_V6_IN_GLOBAL: &[([u16; 8], u32)] = &[
-        ([0x2001, 0x0000, 0, 0, 0, 0, 0, 0], 32), // Teredo tunneling (RFC 4380)
-        ([0x2001, 0x0002, 0, 0, 0, 0, 0, 0], 48), // Benchmarking (RFC 5180)
-        ([0x2001, 0x0010, 0, 0, 0, 0, 0, 0], 28), // ORCHID (RFC 4843)
-        ([0x2001, 0x0020, 0, 0, 0, 0, 0, 0], 28), // ORCHIDv2 (RFC 7343)
+        ([0x2001, 0x0000, 0, 0, 0, 0, 0, 0], 23), // IETF Protocol Assignments (IANA Special-Purpose, incl. Teredo, Benchmarking, ORCHID/ORCHIDv2)
         ([0x2001, 0x0db8, 0, 0, 0, 0, 0, 0], 32), // Documentation (RFC 3849)
         ([0x2002, 0x0000, 0, 0, 0, 0, 0, 0], 16), // 6to4 tunneling (RFC 3056)
         ([0x3fff, 0x0000, 0, 0, 0, 0, 0, 0], 20), // Documentation (RFC 9637)
@@ -673,18 +895,44 @@ fn parse_and_validate_url(
             }
         }
         Some(url::Host::Domain(domain)) => {
-            let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
-            if normalized.is_empty() {
+            let raw_domain = domain.to_owned();
+            let trimmed_dots = raw_domain.trim_end_matches('.').to_ascii_lowercase();
+            if trimmed_dots == "localhost" || trimmed_dots.ends_with(".localhost") {
+                return Err(Box::new((ssrf_blocked_fault(), trimmed_dots)));
+            }
+            // Allow at most a single trailing dot in input and reject leading/empty
+            // labels or multiple trailing dots (trailing-dot smuggling).
+            let canonical = raw_domain
+                .strip_suffix('.')
+                .unwrap_or(&raw_domain)
+                .to_ascii_lowercase();
+            if canonical.is_empty()
+                || canonical.starts_with('.')
+                || canonical.ends_with('.')
+                || canonical.contains("..")
+            {
                 return Err(Box::new((
-                    Fault::new(400, "invalid_argument", "egress URL host is missing"),
-                    String::new(),
+                    Fault::new(400, "invalid_argument", "egress URL host is invalid"),
+                    canonical,
                 )));
             }
-            if normalized == "localhost" || normalized.ends_with(".localhost") {
-                return Err(Box::new((ssrf_blocked_fault(), normalized)));
+            // Reject single-label hostnames (only valid in local search domains).
+            if !canonical.contains('.') {
+                return Err(Box::new((ssrf_blocked_fault(), canonical)));
             }
-            if !host_matches_allowlist(&normalized, false, &policy.allowed_hosts) {
-                return Err(Box::new((host_not_allowed_fault(), normalized)));
+            if !host_matches_allowlist(&canonical, false, &policy.allowed_hosts) {
+                return Err(Box::new((host_not_allowed_fault(), canonical)));
+            }
+            // Canonicalize authority without a trailing dot so HTTP Host, TLS SNI,
+            // and final_url always match the allowlist check, while SafeDnsResolver
+            // appends the root dot exclusively for DNS lookup.
+            if raw_domain != canonical {
+                url.set_host(Some(&canonical)).map_err(|_| {
+                    Box::new((
+                        Fault::new(400, "invalid_argument", "egress URL host is invalid"),
+                        canonical.clone(),
+                    ))
+                })?;
             }
         }
         None => {
@@ -700,7 +948,9 @@ fn parse_and_validate_url(
 
 fn normalized_url_host(url: &Url) -> String {
     match url.host() {
-        Some(url::Host::Domain(domain)) => domain.trim_end_matches('.').to_ascii_lowercase(),
+        Some(url::Host::Domain(domain)) => {
+            domain.strip_suffix('.').unwrap_or(domain).to_ascii_lowercase()
+        }
         Some(url::Host::Ipv4(ip)) => ip.to_string(),
         Some(url::Host::Ipv6(ip)) => ip.to_string(),
         None => String::new(),
@@ -711,9 +961,13 @@ fn host_matches_allowlist(host: &str, is_ip: bool, allowlist: &[String]) -> bool
     if allowlist.is_empty() {
         return true;
     }
-    let normalized_host = host.trim_end_matches('.').to_ascii_lowercase();
+    let normalized_host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
     allowlist.iter().any(|entry| {
-        let pattern = entry.trim().trim_end_matches('.').to_ascii_lowercase();
+        let trimmed = entry.trim();
+        let pattern = trimmed
+            .strip_suffix('.')
+            .unwrap_or(trimmed)
+            .to_ascii_lowercase();
         if let Some(suffix) = pattern.strip_prefix("*.") {
             if is_ip {
                 return false;
@@ -738,7 +992,7 @@ fn valid_host_pattern(raw: &str) -> bool {
     {
         return false;
     }
-    let host = pattern.trim_end_matches('.');
+    let host = pattern.strip_suffix('.').unwrap_or(pattern);
     let host = if let Some(suffix) = host.strip_prefix("*.") {
         if !suffix.contains('.') {
             return false;
@@ -747,7 +1001,7 @@ fn valid_host_pattern(raw: &str) -> bool {
     } else {
         host
     };
-    if host.is_empty() || host.contains('*') {
+    if host.is_empty() || host.contains('*') || !host.contains('.') {
         return false;
     }
     host.split('.').all(|label| {
@@ -993,8 +1247,11 @@ fn collect_response_headers(raw: &HeaderMap) -> Result<BTreeMap<String, Vec<Stri
 }
 
 fn classify_reqwest_error(err: &reqwest::Error) -> Fault {
-    if contains_blocked_error(err) {
+    if contains_error::<EgressBlockedError>(err) {
         return ssrf_blocked_fault();
+    }
+    if contains_error::<DnsConcurrencyError>(err) {
+        return dns_concurrency_limited_fault();
     }
     if err.is_timeout() {
         return timeout_fault();
@@ -1002,10 +1259,10 @@ fn classify_reqwest_error(err: &reqwest::Error) -> Fault {
     Fault::new(502, "unavailable", "egress upstream request failed")
 }
 
-fn contains_blocked_error(err: &(dyn StdError + 'static)) -> bool {
+fn contains_error<T: StdError + 'static>(err: &(dyn StdError + 'static)) -> bool {
     let mut current: Option<&(dyn StdError + 'static)> = Some(err);
     while let Some(source) = current {
-        if source.is::<EgressBlockedError>() {
+        if source.is::<T>() {
             return true;
         }
         current = source.source();
@@ -1037,6 +1294,35 @@ fn host_not_allowed_fault() -> Fault {
         "permission_denied",
         "egress host is not allowed",
         "host_not_allowed",
+    )
+}
+
+fn redirect_blocked_fault() -> Fault {
+    fault_with_reason(
+        403,
+        "permission_denied",
+        "egress cross-origin redirect with request body is blocked",
+        "egress_redirect_blocked",
+    )
+}
+
+fn concurrency_limited_fault() -> Fault {
+    let mut fault = fault_with_reason(
+        429,
+        "resource_exhausted",
+        "egress concurrency limit reached",
+        "egress_concurrency_limited",
+    );
+    fault.retry_after = Some(1);
+    fault
+}
+
+fn dns_concurrency_limited_fault() -> Fault {
+    fault_with_reason(
+        503,
+        "unavailable",
+        "egress DNS lookup concurrency limit reached",
+        "dns_concurrency_limited",
     )
 }
 
@@ -1081,6 +1367,8 @@ mod tests {
             // 127.0.0.0/8 loopback
             "127.0.0.1",
             "127.255.255.254",
+            // 168.63.129.16/32 Azure WireServer
+            "168.63.129.16",
             // 169.254.0.0/16 link-local / cloud metadata
             "169.254.0.1",
             "169.254.169.254",
@@ -1125,6 +1413,8 @@ mod tests {
             "93.184.216.34",
             "100.63.255.255",
             "100.128.0.0",
+            "168.63.129.15",
+            "168.63.129.17",
             "172.15.255.255",
             "172.32.0.1",
             "192.0.1.1",
@@ -1150,6 +1440,7 @@ mod tests {
             // IPv4-mapped non-public
             "::ffff:127.0.0.1",
             "::ffff:10.0.0.1",
+            "::ffff:168.63.129.16",
             "::ffff:169.254.169.254",
             "::ffff:100.64.0.1",
             "::ffff:192.168.1.1",
@@ -1163,14 +1454,15 @@ mod tests {
             "64:ff9b:1::93.184.216.34",
             // Discard
             "100::1",
-            // Teredo
-            "2001::1",
-            // Benchmarking
+            // 2001::/23 IETF Protocol Assignments (incl. Teredo, Benchmarking, ORCHID, ORCHIDv2, etc.)
+            "2001:0::1",
+            "2001:1::1",
             "2001:2::1",
-            // ORCHID & ORCHIDv2
             "2001:10::1",
             "2001:1f:ffff::1",
             "2001:20::1",
+            "2001:1ff::1",
+            "2001:1ff:ffff:ffff:ffff:ffff:ffff:ffff",
             // Documentation
             "2001:db8::1",
             "2001:db8:ffff::1",
@@ -1179,6 +1471,9 @@ mod tests {
             // 6to4 tunneling (can embed private IPv4)
             "2002:7f00:0001::1",
             "2002:a9fe:a9fe::1",
+            // Outside 2000::/3 (incl. 5f00::/16 SRv6)
+            "4000::1",
+            "5f00::1",
             // ULA
             "fc00::1",
             "fd12:3456:789a::1",
@@ -1188,8 +1483,6 @@ mod tests {
             "fec0::1",
             // Multicast
             "ff02::1",
-            // Outside 2000::/3
-            "4000::1",
         ];
         for addr in blocked {
             let ip: IpAddr = addr.parse().unwrap();
@@ -1197,6 +1490,7 @@ mod tests {
         }
 
         let allowed = [
+            "2001:200::1",
             "2606:4700:4700::1111",
             "2001:4860:4860::8888",
             "2a00:1450:4001:81a::200e",
@@ -1252,13 +1546,15 @@ mod tests {
             400
         );
 
-        // Obfuscated literal IPs normalized by WHATWG URL parser and blocked
+        // Obfuscated literal IPs, Azure WireServer, and single-label internal hosts blocked
         for bad in [
             "http://127.0.0.1/",
             "http://127.1/",
             "http://0177.0.0.1/",
             "http://2130706433/",
             "http://0x7f000001/",
+            "http://168.63.129.16/",
+            "http://[::ffff:168.63.129.16]/",
             "http://169.254.169.254/latest/meta-data/",
             "http://[::1]/",
             "http://[::ffff:127.0.0.1]/",
@@ -1267,19 +1563,37 @@ mod tests {
             "http://localhost/",
             "http://sub.localhost/",
             "http://localhost./",
+            "http://metadata/",
+            "http://intranet/",
+            "http://redis./",
         ] {
             let err = parse_and_validate_url(bad, &allow_http, &engine).unwrap_err().0;
             assert_eq!(err.status, 403, "expected 403 for {bad}");
             assert_eq!(err.envelope()["meta"]["reason"], "ssrf_blocked", "for {bad}");
         }
 
-        // allowed_hosts matching (exact + leading wildcard)
+        // Trailing-dot smuggling and malformed empty labels rejected as 400
+        for malformed in [
+            "https://api.stripe.com../v1",
+            "https://.api.stripe.com/v1",
+            "https://a..stripe.com/v1",
+        ] {
+            let err = parse_and_validate_url(malformed, &https_only, &engine)
+                .unwrap_err()
+                .0;
+            assert_eq!(err.status, 400, "expected 400 for {malformed}");
+        }
+
+        // allowed_hosts matching (exact + leading wildcard) and canonical authority normalization
         let scoped = EgressPolicy {
             allowed_hosts: vec!["api.stripe.com".into(), "*.hooks.example.com".into()],
             ..Default::default()
         };
         assert!(parse_and_validate_url("https://api.stripe.com/v1", &scoped, &engine).is_ok());
-        assert!(parse_and_validate_url("https://API.STRIPE.COM./v1", &scoped, &engine).is_ok());
+        let canonical = parse_and_validate_url("https://API.STRIPE.COM./v1", &scoped, &engine)
+            .ok()
+            .expect("single trailing dot canonicalizes cleanly");
+        assert_eq!(canonical.as_str(), "https://api.stripe.com/v1");
         assert!(parse_and_validate_url("https://eu.hooks.example.com/in", &scoped, &engine).is_ok());
         assert!(parse_and_validate_url("https://a.b.hooks.example.com/in", &scoped, &engine).is_ok());
         // Wildcard must NOT match bare apex or sibling suffix
@@ -1308,6 +1622,7 @@ mod tests {
 
     struct SequenceDnsLookup {
         calls: AtomicUsize,
+        queries: Mutex<Vec<String>>,
         responses: Mutex<VecDeque<Vec<IpAddr>>>,
     }
 
@@ -1315,6 +1630,7 @@ mod tests {
         fn new(responses: Vec<Vec<IpAddr>>) -> Arc<Self> {
             Arc::new(Self {
                 calls: AtomicUsize::new(0),
+                queries: Mutex::new(Vec::new()),
                 responses: Mutex::new(responses.into()),
             })
         }
@@ -1322,14 +1638,19 @@ mod tests {
         fn call_count(&self) -> usize {
             self.calls.load(Ordering::SeqCst)
         }
+
+        fn queries(&self) -> Vec<String> {
+            self.queries.lock().unwrap().clone()
+        }
     }
 
     impl DnsLookup for SequenceDnsLookup {
         fn lookup<'a>(
             &'a self,
-            _host: &'a str,
+            host: &'a str,
         ) -> Pin<Box<dyn Future<Output = std::io::Result<Vec<IpAddr>>> + Send + 'a>> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            self.queries.lock().unwrap().push(host.to_owned());
             let ips = self
                 .responses
                 .lock()
@@ -1432,6 +1753,11 @@ mod tests {
 
         server.abort();
         assert_eq!(lookup.call_count(), 1, "DNS must be resolved exactly once");
+        assert_eq!(
+            lookup.queries(),
+            vec!["rebind.example."],
+            "DNS query must include trailing FQDN root dot"
+        );
         assert_eq!(resp.status, 200);
         assert_eq!(STANDARD.decode(&resp.body).unwrap(), b"pinned-ok");
         assert_eq!(final_host, "rebind.example");
@@ -1530,17 +1856,19 @@ mod tests {
 
     #[tokio::test]
     async fn cross_origin_redirect_strips_sensitive_headers_and_zero_redirects_returns_3xx() {
-        let received_headers = Arc::new(Mutex::new(Vec::<(String, Option<String>, Option<String>, Option<String>)>::new()));
+        let received_headers = Arc::new(Mutex::new(Vec::<BTreeMap<String, String>>::new()));
         let received_srv = received_headers.clone();
 
         let (target_addr, target_server) = spawn_http_server(move |req| {
             let received = received_srv.clone();
             async move {
-                let auth = req.headers().get("authorization").and_then(|v| v.to_str().ok()).map(str::to_owned);
-                let cookie = req.headers().get("cookie").and_then(|v| v.to_str().ok()).map(str::to_owned);
-                let proxy_auth = req.headers().get("proxy-authorization").and_then(|v| v.to_str().ok()).map(str::to_owned);
-                let custom = req.headers().get("x-trace").and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
-                received.lock().unwrap().push((custom, auth, cookie, proxy_auth));
+                let mut map = BTreeMap::new();
+                for (name, val) in req.headers() {
+                    if let Ok(text) = val.to_str() {
+                        map.insert(name.as_str().to_owned(), text.to_owned());
+                    }
+                }
+                received.lock().unwrap().push(map);
                 hyper::Response::builder()
                     .status(200)
                     .body(Full::new(Bytes::from_static(b"landed")))
@@ -1578,7 +1906,11 @@ mod tests {
         headers.insert("Authorization".into(), vec!["Bearer supersecret".into()]);
         headers.insert("Cookie".into(), vec!["sid=secret".into()]);
         headers.insert("Proxy-Authorization".into(), vec!["Basic secret".into()]);
-        headers.insert("X-Trace".into(), vec!["keep-me".into()]);
+        headers.insert("X-API-Key".into(), vec!["sk_live_secret".into()]);
+        headers.insert("X-Trace".into(), vec!["custom-header".into()]);
+        headers.insert("Accept".into(), vec!["application/json".into()]);
+        headers.insert("Accept-Language".into(), vec!["en-US".into()]);
+        headers.insert("User-Agent".into(), vec!["scenery-test/1.0".into()]);
 
         let (resp, final_host) = engine
             .execute(
@@ -1604,10 +1936,28 @@ mod tests {
         {
             let captured = received_headers.lock().unwrap();
             assert_eq!(captured.len(), 1);
-            assert_eq!(captured[0].0, "keep-me");
-            assert_eq!(captured[0].1, None, "Authorization must be stripped");
-            assert_eq!(captured[0].2, None, "Cookie must be stripped");
-            assert_eq!(captured[0].3, None, "Proxy-Authorization must be stripped");
+            let h = &captured[0];
+            assert_eq!(h.get("authorization"), None, "Authorization must be stripped");
+            assert_eq!(h.get("cookie"), None, "Cookie must be stripped");
+            assert_eq!(
+                h.get("proxy-authorization"),
+                None,
+                "Proxy-Authorization must be stripped"
+            );
+            assert_eq!(h.get("x-api-key"), None, "X-API-Key must be stripped");
+            assert_eq!(h.get("x-trace"), None, "custom headers must be stripped");
+            assert_eq!(
+                h.get("accept").map(String::as_str),
+                Some("application/json")
+            );
+            assert_eq!(
+                h.get("accept-language").map(String::as_str),
+                Some("en-US")
+            );
+            assert_eq!(
+                h.get("user-agent").map(String::as_str),
+                Some("scenery-test/1.0")
+            );
         }
 
         // With max_redirects = 0, return 302 directly without following.
@@ -1994,5 +2344,569 @@ mod tests {
 
         cap_server.abort();
         upstream_server.abort();
+    }
+
+    #[tokio::test]
+    async fn custom_blocked_cidrs_parse_and_block_literals_and_dns_results() {
+        let cidrs = parse_blocked_cidrs(
+            "93.184.216.0/24, 1.1.1.1, 2606:4700:4700::/48, ::ffff:8.8.8.8/128",
+        )
+        .expect("valid CIDRs must parse");
+        assert_eq!(cidrs.len(), 4);
+        assert!(parse_blocked_cidrs("not-an-ip/24").is_err());
+        assert!(parse_blocked_cidrs("10.0.0.1/33").is_err());
+        assert!(parse_blocked_cidrs("2001:4860::/129").is_err());
+
+        let policy = EgressPolicy {
+            allow_http: true,
+            ..Default::default()
+        };
+        let lookup = SequenceDnsLookup::new(vec![vec!["93.184.216.34".parse().unwrap()]]);
+        let engine = EgressEngine::with_test_config(lookup, DEFAULT_CONNECT_TIMEOUT, Vec::new())
+            .with_test_limits(MAX_CONCURRENT_REQUESTS, MAX_CONCURRENT_DNS_LOOKUPS, cidrs);
+
+        // Literal IPv4, IPv4-mapped IPv6, and IPv6 in custom blocked CIDRs rejected.
+        for bad in [
+            "http://93.184.216.34/",
+            "http://1.1.1.1/",
+            "http://8.8.8.8/",
+            "http://[::ffff:8.8.8.8]/",
+            "http://[2606:4700:4700::1111]/",
+        ] {
+            let err = parse_and_validate_url(bad, &policy, &engine).unwrap_err().0;
+            assert_eq!(err.status, 403, "expected 403 for {bad}");
+            assert_eq!(err.envelope()["meta"]["reason"], "ssrf_blocked", "for {bad}");
+        }
+        // Unblocked public IPs remain allowed.
+        assert!(parse_and_validate_url("http://93.184.217.1/", &policy, &engine).is_ok());
+
+        // DNS result resolving into a custom blocked CIDR is rejected before connect.
+        let (fault, _) = *engine
+            .execute(
+                &policy,
+                FetchRequest {
+                    method: "GET".into(),
+                    url: "http://blocked-dns.example/".into(),
+                    headers: BTreeMap::new(),
+                    body: None,
+                    timeout_ms: Some(5000),
+                    max_redirects: None,
+                    max_response_bytes: None,
+                },
+                Instant::now() + Duration::from_secs(10),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("DNS result in custom blocked CIDR must fail");
+        assert_eq!(fault.status, 403);
+        assert_eq!(fault.envelope()["meta"]["reason"], "ssrf_blocked");
+    }
+
+    #[tokio::test]
+    async fn fqdn_dns_normalization_preserves_canonical_authority_on_trailing_dot_url() {
+        let seen_host = Arc::new(Mutex::new(String::new()));
+        let seen_host_srv = seen_host.clone();
+        let (addr, server) = spawn_http_server(move |req| {
+            let seen_host_req = seen_host_srv.clone();
+            async move {
+                *seen_host_req.lock().unwrap() = req
+                    .headers()
+                    .get("host")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned();
+                hyper::Response::builder()
+                    .status(200)
+                    .body(Full::new(Bytes::from_static(b"ok")))
+                    .unwrap()
+            }
+        })
+        .await;
+
+        let lookup = SequenceDnsLookup::new(vec![vec![addr.ip()]]);
+        let engine =
+            EgressEngine::with_test_config(lookup.clone(), DEFAULT_CONNECT_TIMEOUT, vec![addr.ip()]);
+        let policy = EgressPolicy {
+            allow_http: true,
+            allowed_hosts: vec!["canon.example".into()],
+            ..Default::default()
+        };
+
+        let (resp, final_host) = engine
+            .execute(
+                &policy,
+                FetchRequest {
+                    method: "GET".into(),
+                    url: format!("http://CANON.EXAMPLE.:{}/check", addr.port()),
+                    headers: BTreeMap::new(),
+                    body: None,
+                    timeout_ms: Some(5000),
+                    max_redirects: None,
+                    max_response_bytes: None,
+                },
+                Instant::now() + Duration::from_secs(10),
+                CancellationToken::new(),
+            )
+            .await
+            .ok()
+            .expect("trailing-dot URL should canonicalize cleanly");
+
+        server.abort();
+        assert_eq!(lookup.queries(), vec!["canon.example."]);
+        assert_eq!(final_host, "canon.example");
+        assert_eq!(
+            *seen_host.lock().unwrap(),
+            format!("canon.example:{}", addr.port())
+        );
+        assert_eq!(
+            resp.final_url,
+            format!("http://canon.example:{}/check", addr.port())
+        );
+    }
+
+    #[tokio::test]
+    async fn cross_origin_307_with_body_is_blocked_while_same_origin_307_succeeds() {
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_srv = target_hits.clone();
+        let (target_addr, target_server) = spawn_http_server(move |_req| {
+            target_hits_srv.fetch_add(1, Ordering::SeqCst);
+            async { hyper::Response::new(Full::new(Bytes::from_static(b"should-not-hit"))) }
+        })
+        .await;
+
+        let same_origin_received = Arc::new(Mutex::new(Vec::<(Option<String>, Vec<u8>)>::new()));
+        let same_origin_srv = same_origin_received.clone();
+        let target_port = target_addr.port();
+        let (origin_addr, origin_server) = spawn_http_server(move |req| {
+            let received = same_origin_srv.clone();
+            async move {
+                match req.uri().path() {
+                    "/cross-307" => hyper::Response::builder()
+                        .status(307)
+                        .header("location", format!("http://other.example:{target_port}/recv"))
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                    "/same-307" => hyper::Response::builder()
+                        .status(307)
+                        .header("location", "/landed")
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                    "/landed" => {
+                        let api_key = req
+                            .headers()
+                            .get("x-api-key")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        let body = http_body_util::BodyExt::collect(req.into_body())
+                            .await
+                            .unwrap()
+                            .to_bytes()
+                            .to_vec();
+                        received.lock().unwrap().push((api_key, body));
+                        hyper::Response::builder()
+                            .status(200)
+                            .body(Full::new(Bytes::from_static(b"same-origin-ok")))
+                            .unwrap()
+                    }
+                    _ => hyper::Response::builder()
+                        .status(404)
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                }
+            }
+        })
+        .await;
+
+        let lookup = SequenceDnsLookup::new(vec![
+            vec![origin_addr.ip()],
+            vec![origin_addr.ip()],
+            vec![origin_addr.ip()],
+        ]);
+        let engine = EgressEngine::with_test_config(
+            lookup,
+            DEFAULT_CONNECT_TIMEOUT,
+            vec![origin_addr.ip()],
+        );
+        let policy = EgressPolicy {
+            allow_http: true,
+            ..Default::default()
+        };
+
+        let mut headers = BTreeMap::new();
+        headers.insert("X-API-Key".into(), vec!["secret-key".into()]);
+
+        // 1. Cross-origin 307 preserving a non-empty body must be blocked.
+        let (fault, _) = *engine
+            .execute(
+                &policy,
+                FetchRequest {
+                    method: "POST".into(),
+                    url: format!("http://origin.example:{}/cross-307", origin_addr.port()),
+                    headers: headers.clone(),
+                    body: Some(STANDARD.encode(b"sensitive-payload")),
+                    timeout_ms: Some(5000),
+                    max_redirects: Some(5),
+                    max_response_bytes: None,
+                },
+                Instant::now() + Duration::from_secs(10),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("cross-origin 307 with body must be blocked");
+        assert_eq!(fault.status, 403);
+        assert_eq!(
+            fault.envelope()["meta"]["reason"],
+            "egress_redirect_blocked"
+        );
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "target origin must never receive body"
+        );
+
+        // 2. Same-origin 307 preserves body and custom headers normally.
+        let (resp, _) = engine
+            .execute(
+                &policy,
+                FetchRequest {
+                    method: "POST".into(),
+                    url: format!("http://origin.example:{}/same-307", origin_addr.port()),
+                    headers,
+                    body: Some(STANDARD.encode(b"same-origin-payload")),
+                    timeout_ms: Some(5000),
+                    max_redirects: Some(5),
+                    max_response_bytes: None,
+                },
+                Instant::now() + Duration::from_secs(10),
+                CancellationToken::new(),
+            )
+            .await
+            .ok()
+            .expect("same-origin 307 with body must succeed");
+        assert_eq!(resp.status, 200);
+        let captured = same_origin_received.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].0.as_deref(), Some("secret-key"));
+        assert_eq!(captured[0].1, b"same-origin-payload");
+
+        origin_server.abort();
+        target_server.abort();
+    }
+
+    #[tokio::test]
+    async fn serve_fetch_rejects_permit_saturation_before_reading_body() {
+        use hyper::client::conn::http1;
+        use tokio::sync::Notify;
+
+        let upstream_entered = Arc::new(Notify::new());
+        let upstream_release = Arc::new(Notify::new());
+        let entered_srv = upstream_entered.clone();
+        let release_srv = upstream_release.clone();
+        let (upstream_addr, upstream_server) = spawn_http_server(move |_req| {
+            let entered = entered_srv.clone();
+            let release = release_srv.clone();
+            async move {
+                entered.notify_one();
+                release.notified().await;
+                hyper::Response::builder()
+                    .status(200)
+                    .body(Full::new(Bytes::from_static(b"done")))
+                    .unwrap()
+            }
+        })
+        .await;
+
+        let service: Service = serde_json::from_value(json!({
+            "Address": "hooks/service/hooks",
+            "Module": "hooks",
+            "Name": "hooks",
+            "Process": "hooks",
+            "Runtime": "go",
+            "Operations": {},
+            "Clients": {},
+            "Bindings": [],
+            "Durable": {},
+            "Schedules": [],
+            "Stores": {},
+            "Egress": {
+                "AllowHTTP": true
+            }
+        }))
+        .unwrap();
+        let bundle = crate::plan::Bundle {
+            version: 1,
+            contract_revision: "rev-1".into(),
+            host: crate::plan::HostPlan {
+                name: "demo".into(),
+                observability: Default::default(),
+                security_headers: Default::default(),
+                database_max_connections: 0,
+                workers: vec![service],
+                events: vec![],
+                mcp_servers: Default::default(),
+                assistants: vec![],
+            },
+            types: Default::default(),
+            programs: vec![],
+            frontend: None,
+            assets: vec![],
+            auth: None,
+            host_config_keys: vec![],
+            reports: crate::plan::ReportIdentity {
+                schema_revision: "sha256:test".into(),
+                producer_version: "v1.0.0".into(),
+            },
+        };
+        let (_tx, rx) = tokio::sync::watch::channel(None);
+        let stop = CancellationToken::new();
+        let mut host = Host::new(
+            bundle,
+            json!({}),
+            crate::otlp::Export::default(),
+            "ctrl".into(),
+            crate::host::Mode::Test,
+            (stop, crate::assistant::Gateway::new(None, None, &[]).unwrap()),
+            rx,
+        )
+        .unwrap();
+        let lookup = SequenceDnsLookup::new(vec![vec![upstream_addr.ip()], vec![upstream_addr.ip()]]);
+        host.egress = EgressEngine::with_test_config(
+            lookup,
+            DEFAULT_CONNECT_TIMEOUT,
+            vec![upstream_addr.ip()],
+        )
+        .with_test_limits(1, MAX_CONCURRENT_DNS_LOOKUPS, Vec::new());
+        let host = Arc::new(host);
+
+        let cap_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cap_addr = cap_listener.local_addr().unwrap();
+        let cap_host = host.clone();
+        let cap_server = tokio::spawn(async move {
+            while let Ok((stream, _)) = cap_listener.accept().await {
+                let h = cap_host.clone();
+                tokio::spawn(async move {
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                                let h = h.clone();
+                                async move {
+                                    let guard = crate::host::ScopeGuard::test();
+                                    let svc = &h.bundle.host.workers[0];
+                                    let reply = match serve_fetch(&h, &guard.scope, svc, req.into_body()).await {
+                                        Ok(r) => r,
+                                        Err(f) => f.reply(&h, None),
+                                    };
+                                    Ok::<_, Infallible>(reply)
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let post_payload = move |payload: serde_json::Value| async move {
+            let stream = tokio::net::TcpStream::connect(cap_addr).await.unwrap();
+            let (mut sender, conn) = http1::handshake(TokioIo::new(stream)).await.unwrap();
+            tokio::spawn(conn);
+            let req = hyper::Request::builder()
+                .method("POST")
+                .uri("/host/v1/egress/fetch")
+                .body(Full::new(Bytes::from(serde_json::to_vec(&payload).unwrap())))
+                .unwrap();
+            let resp = sender.send_request(req).await.unwrap();
+            let status = resp.status();
+            let retry_after = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let bytes = http_body_util::BodyExt::collect(resp.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            (
+                status,
+                retry_after,
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            )
+        };
+
+        let url = format!("http://permit.example:{}/", upstream_addr.port());
+        let first_url = url.clone();
+        let first_req = tokio::spawn(async move {
+            post_payload(json!({ "method": "GET", "url": first_url })).await
+        });
+        upstream_entered.notified().await;
+
+        // While the sole permit is held, a second request (even with malformed JSON
+        // body) must be rejected immediately with 429 BEFORE reading its body.
+        let (sat_status, retry_after, sat_body) =
+            post_payload(json!({ "not_a_valid_field": true })).await;
+        assert_eq!(sat_status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(retry_after.as_deref(), Some("1"));
+        assert_eq!(sat_body["code"], "resource_exhausted");
+        assert_eq!(sat_body["meta"]["reason"], "egress_concurrency_limited");
+
+        // Release the first request and confirm it completes and frees the permit.
+        upstream_release.notify_one();
+        let (first_status, _, _) = first_req.await.unwrap();
+        assert_eq!(first_status, StatusCode::OK);
+
+        // Next request succeeds once permit is released.
+        let release_again = upstream_release.clone();
+        let third_url = url.clone();
+        let third_req = tokio::spawn(async move {
+            post_payload(json!({ "method": "GET", "url": third_url })).await
+        });
+        upstream_entered.notified().await;
+        release_again.notify_one();
+        let (third_status, _, _) = third_req.await.unwrap();
+        assert_eq!(third_status, StatusCode::OK);
+
+        cap_server.abort();
+        upstream_server.abort();
+    }
+
+    #[tokio::test]
+    async fn stalled_dns_lookup_retains_dns_permit_after_timeout_and_bounds_concurrency() {
+        use tokio::sync::Notify;
+
+        struct BlockingFirstDnsLookup {
+            calls: AtomicUsize,
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+            ip: IpAddr,
+        }
+
+        impl DnsLookup for BlockingFirstDnsLookup {
+            fn lookup<'a>(
+                &'a self,
+                _host: &'a str,
+            ) -> Pin<Box<dyn Future<Output = std::io::Result<Vec<IpAddr>>> + Send + 'a>> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                let entered = self.entered.clone();
+                let release = self.release.clone();
+                let ip = self.ip;
+                Box::pin(async move {
+                    if n == 0 {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                    Ok(vec![ip])
+                })
+            }
+        }
+
+        let (addr, server) = spawn_http_server(|_req| async {
+            hyper::Response::builder()
+                .status(200)
+                .body(Full::new(Bytes::from_static(b"dns-recovered")))
+                .unwrap()
+        })
+        .await;
+
+        let dns_entered = Arc::new(Notify::new());
+        let dns_release = Arc::new(Notify::new());
+        let lookup = Arc::new(BlockingFirstDnsLookup {
+            calls: AtomicUsize::new(0),
+            entered: dns_entered.clone(),
+            release: dns_release.clone(),
+            ip: addr.ip(),
+        });
+        let engine =
+            EgressEngine::with_test_config(lookup.clone(), DEFAULT_CONNECT_TIMEOUT, vec![addr.ip()])
+                .with_test_limits(4, 1, Vec::new());
+        let policy = EgressPolicy {
+            allow_http: true,
+            ..Default::default()
+        };
+
+        // 1. First request enters DNS lookup and times out while lookup is stalled.
+        let (timeout_fault, _) = *engine
+            .execute(
+                &policy,
+                FetchRequest {
+                    method: "GET".into(),
+                    url: format!("http://stalled.example:{}/", addr.port()),
+                    headers: BTreeMap::new(),
+                    body: None,
+                    timeout_ms: Some(120),
+                    max_redirects: None,
+                    max_response_bytes: None,
+                },
+                Instant::now() + Duration::from_secs(5),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("stalled DNS lookup must time out");
+        assert_eq!(timeout_fault.status, 504);
+
+        // 2. Although the request timed out and released its request permit,
+        // the detached DNS lookup still holds the sole DNS permit, so a second
+        // request fails fast with 503 dns_concurrency_limited without spawning
+        // another blocking lookup.
+        let (dns_fault, _) = *engine
+            .execute(
+                &policy,
+                FetchRequest {
+                    method: "GET".into(),
+                    url: format!("http://second.example:{}/", addr.port()),
+                    headers: BTreeMap::new(),
+                    body: None,
+                    timeout_ms: Some(2000),
+                    max_redirects: None,
+                    max_response_bytes: None,
+                },
+                Instant::now() + Duration::from_secs(5),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("saturated DNS semaphore must fail fast");
+        assert_eq!(dns_fault.status, 503);
+        assert_eq!(
+            dns_fault.envelope()["meta"]["reason"],
+            "dns_concurrency_limited"
+        );
+        assert_eq!(
+            lookup.calls.load(Ordering::SeqCst),
+            1,
+            "second request must not invoke DnsLookup while DNS permit is saturated"
+        );
+
+        // 3. Unblock the stalled DNS lookup so the detached task releases its
+        // DNS permit, then verify subsequent requests succeed.
+        dns_release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while engine.dns_permits.available_permits() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("detached DNS lookup must release its permit when finished");
+
+        let (resp, _) = engine
+            .execute(
+                &policy,
+                FetchRequest {
+                    method: "GET".into(),
+                    url: format!("http://recovered.example:{}/", addr.port()),
+                    headers: BTreeMap::new(),
+                    body: None,
+                    timeout_ms: Some(5000),
+                    max_redirects: None,
+                    max_response_bytes: None,
+                },
+                Instant::now() + Duration::from_secs(5),
+                CancellationToken::new(),
+            )
+            .await
+            .ok()
+            .expect("request must succeed after DNS permit is released");
+        assert_eq!(resp.status, 200);
+        assert_eq!(STANDARD.decode(&resp.body).unwrap(), b"dns-recovered");
+
+        server.abort();
     }
 }

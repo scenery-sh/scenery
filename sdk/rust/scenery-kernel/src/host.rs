@@ -547,7 +547,7 @@ impl Host {
             engine: Engine::new(),
             live_hub: crate::live_hub::LiveHub::new(),
             authz_cache: crate::authz_cache::AuthzCache::new(),
-            egress: crate::egress::EgressEngine::new(),
+            egress: crate::egress::EgressEngine::from_env()?,
             sessions: crate::database::Pool::new(),
             rate_limiter: crate::rate_limit::RateLimiter::default(),
             body_budget: crate::http_codec::BodyBudget::from_env(),
