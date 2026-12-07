@@ -194,16 +194,17 @@ type workerHostPlan struct {
 }
 
 type workerProgram struct {
-	Service    string                `json:"service"`
-	Services   []string              `json:"services,omitempty"`
-	Process    string                `json:"process"`
-	Binary     string                `json:"binary"`
-	Digest     string                `json:"digest"`
-	Runtime    string                `json:"runtime"`
-	Identity   workerProcessIdentity `json:"identity"`
-	Databases  map[string]string     `json:"databases,omitempty"`
-	ConfigKeys []string              `json:"config_keys,omitempty"`
-	config     *workerruntime.ConfigSnapshot
+	Service     string                `json:"service"`
+	Services    []string              `json:"services,omitempty"`
+	Process     string                `json:"process"`
+	Binary      string                `json:"binary"`
+	Digest      string                `json:"digest"`
+	Runtime     string                `json:"runtime"`
+	Identity    workerProcessIdentity `json:"identity"`
+	Databases   map[string]string     `json:"databases,omitempty"`
+	ConfigKeys  []string              `json:"config_keys,omitempty"`
+	BuildTarget string                `json:"-"`
+	config      *workerruntime.ConfigSnapshot
 }
 
 func projectRustBuilds(result *compiler.Result, plan []workerplan.WorkerServicePlan, role string) (map[string]rustbuild.Service, error) {
@@ -518,6 +519,15 @@ func (bundle *workerBundle) addGoWorkers(ctx context.Context, compiled *compiler
 	if err := join(); err != nil {
 		return nil, err
 	}
+	dedicatedComputeByService := make(map[string]string)
+	for _, service := range bundle.Host.Workers {
+		for _, durable := range service.Durable {
+			if durable.Process != "" && durable.Process != service.Process {
+				dedicatedComputeByService[service.Address] = durable.Process
+			}
+		}
+	}
+	emittedCompute := make(map[string]bool)
 	for _, process := range processes.Services {
 		identity := process.Identity
 		procID := goProcesses[process.Service]
@@ -529,14 +539,32 @@ func (bundle *workerBundle) addGoWorkers(ctx context.Context, compiled *compiler
 		if len(dbAddrs) == 0 {
 			dbAddrs = []string{process.Service}
 		}
+		databases := mergedServiceSQLDatabases(resources, dbAddrs)
+		procIdentity := workerProcessIdentity{
+			ContractRevision: identity.ContractRevision, ImplementationRevision: identity.ImplementationRevision,
+			BuildInputDigest: identity.BuildInputDigest, Target: identity.GoTarget,
+		}
 		bundle.Programs = append(bundle.Programs, workerProgram{
 			Service: process.Service, Services: append([]string(nil), hosted...), Process: procID, Binary: process.Binary, Digest: process.ArtifactDigest, Runtime: "go",
-			Databases: mergedServiceSQLDatabases(resources, dbAddrs),
-			Identity: workerProcessIdentity{
-				ContractRevision: identity.ContractRevision, ImplementationRevision: identity.ImplementationRevision,
-				BuildInputDigest: identity.BuildInputDigest, Target: identity.GoTarget,
-			},
+			Databases: databases,
+			Identity:  procIdentity,
 		})
+		for _, svcAddr := range dbAddrs {
+			computeProcID := dedicatedComputeByService[svcAddr]
+			if computeProcID == "" || emittedCompute[computeProcID] {
+				continue
+			}
+			emittedCompute[computeProcID] = true
+			computeServices := append([]string(nil), hosted...)
+			if len(computeServices) == 0 {
+				computeServices = []string{svcAddr}
+			}
+			bundle.Programs = append(bundle.Programs, workerProgram{
+				Service: svcAddr + "#compute", Services: computeServices, Process: computeProcID,
+				Binary: process.Binary, Digest: process.ArtifactDigest, Runtime: "go",
+				Databases: databases, Identity: procIdentity, BuildTarget: process.Service,
+			})
+		}
 	}
 	return preparation, nil
 }

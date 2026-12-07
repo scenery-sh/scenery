@@ -88,6 +88,8 @@ var authoredFieldOverrides = map[authoredFieldKey]authoredFieldOverride{
 	{Revision: "scenery.event.idempotency", Name: "mode"}:                             {Constraints: enumConstraint("keyed", "none")},
 	{Revision: "scenery.operation.idempotency", Name: "mode"}:                         {Constraints: enumConstraint("keyed", "none")},
 	{Revision: "scenery.source.execution", Name: "mode"}:                              {Constraints: enumConstraint("direct", "durable")},
+	{Revision: "scenery.source.execution", Name: "dedicated_worker"}:                  {Default: false, DefaultSource: "spec"},
+	{Revision: "scenery.execution.concurrency", Name: "fairness"}:                     {Default: "fifo", DefaultSource: "spec", Constraints: enumConstraint("fifo", "round_robin")},
 	{Revision: "scenery.execution.retry", Name: "strategy"}:                           {Constraints: enumConstraint("exponential", "none")},
 	{Revision: "scenery.execution.deduplication", Name: "conflict"}:                   {Constraints: enumConstraint("return_existing")},
 	{Revision: "scenery.source.binding", Name: "delivery"}:                            {Constraints: enumConstraint("call", "enqueue", "stream", "stream_out", "wait")},

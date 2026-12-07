@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"scenery.sh/internal/postgresdb"
 	"scenery.sh/internal/runtimeapi"
 	"scenery.sh/internal/workerabi"
 	"scenery.sh/runtime/shared"
@@ -145,6 +146,7 @@ type workerInvocationMetadata struct {
 	Headers            http.Header       `json:"headers,omitempty"`
 	API                *workerAPIDesc    `json:"api,omitempty"`
 	CronIdempotencyKey string            `json:"cron_idempotency_key,omitempty"`
+	TestBranchDBURL    string            `json:"test_branch_db_url,omitempty"`
 }
 
 type workerAPIDesc struct {
@@ -300,6 +302,9 @@ func goWorkerContext(ctx context.Context, invocation workerabi.Invocation) (cont
 			started: metadata.Started, requestType: metadata.Type, generation: wire.Generation}
 	}
 	ctx = withState(runtimeapi.WithInvocation(ctx, token), state)
+	if metadata.TestBranchDBURL != "" {
+		ctx = postgresdb.WithTestBranchURL(ctx, metadata.TestBranchDBURL)
+	}
 	if wire.StagedObject != nil && wire.StagedObject.StagingID != "" {
 		ctx = shared.WithStagedUpload(ctx, shared.StagedObjectRef{
 			StagingID:   wire.StagedObject.StagingID,

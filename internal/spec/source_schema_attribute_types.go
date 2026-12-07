@@ -503,6 +503,8 @@ func authoredAttributeType(revision, name string) (map[string]any, string) {
 			return primitive("positive_int")
 		case "timeout", "lease":
 			return primitive("duration")
+		case "dedicated_worker":
+			return primitive("bool")
 		default:
 			return primitive("string")
 		}
@@ -520,6 +522,9 @@ func authoredAttributeType(revision, name string) (map[string]any, string) {
 	case "scenery.execution.concurrency":
 		if name == "key" {
 			return typedReference()
+		}
+		if name == "fairness" {
+			return primitive("string")
 		}
 		return primitive("positive_int")
 	case "scenery.execution.retention", "scenery.execution.deduplication":

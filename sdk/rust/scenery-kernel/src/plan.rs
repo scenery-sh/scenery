@@ -430,6 +430,8 @@ pub(crate) struct Binding {
 #[serde(rename_all = "PascalCase")]
 pub(crate) struct Durable {
     pub operation: String,
+    #[serde(default)]
+    pub process: String,
     pub registration: Registration,
     #[serde(deserialize_with = "nullable")]
     pub dedupe: Vec<Key>,
@@ -442,6 +444,14 @@ pub(crate) struct Durable {
 impl Durable {
     pub(crate) fn on_failure_address(&self) -> Option<&str> {
         self.on_failure.as_deref().filter(|value| !value.is_empty())
+    }
+
+    pub(crate) fn target_process<'a>(&'a self, service: &'a Service) -> &'a str {
+        if self.process.is_empty() {
+            service.process.as_str()
+        } else {
+            self.process.as_str()
+        }
     }
 }
 
@@ -467,6 +477,8 @@ pub(crate) struct Registration {
     pub max_concurrency: i32,
     #[serde(default)]
     pub per_key_concurrency: i32,
+    #[serde(default)]
+    pub fairness: String,
     pub deduplication_retention: i64,
     pub deduplication_conflict: String,
 }
@@ -878,6 +890,17 @@ impl Bundle {
                         "service is covered by multiple worker artifacts"
                     );
                     matched_any = true;
+                } else if service
+                    .durable
+                    .values()
+                    .any(|durable| durable.process == program.process)
+                {
+                    ensure!(
+                        service.runtime == program.runtime
+                            && program.covers_service(&service.address),
+                        "dedicated compute worker artifact does not match a service declaration"
+                    );
+                    matched_any = true;
                 }
             }
             ensure!(
@@ -1055,6 +1078,8 @@ pub(crate) struct ResolvedServices {
     /// Services whose worker processes must run locally in this replica to
     /// execute claimed work, direct sync client calls, and `authz_check`s.
     pub local_process_services: BTreeSet<String>,
+    /// Whether this replica runs durable consumers / schedules (`Role::All` or `Role::Worker`).
+    pub runs_workers: bool,
 }
 
 fn is_durable_delivery(service: &Service, binding: &Binding) -> bool {
@@ -1190,6 +1215,7 @@ impl Bundle {
         Ok(ResolvedServices {
             claimed_services,
             local_process_services,
+            runs_workers: role.runs_workers(),
         })
     }
 
@@ -1198,6 +1224,25 @@ impl Bundle {
         self.programs
             .iter()
             .filter(|artifact| {
+                let is_dedicated_compute = self.host.workers.iter().any(|service| {
+                    service.process != artifact.process
+                        && service
+                            .durable
+                            .values()
+                            .any(|durable| durable.process == artifact.process)
+                });
+                if is_dedicated_compute {
+                    if !resolved.runs_workers {
+                        return false;
+                    }
+                    return self.host.workers.iter().any(|service| {
+                        resolved.claimed_services.contains(&service.address)
+                            && service
+                                .durable
+                                .values()
+                                .any(|durable| durable.process == artifact.process)
+                    });
+                }
                 resolved
                     .local_process_services
                     .iter()
@@ -2500,5 +2545,137 @@ mod tests {
             .map(|p| p.process.as_str())
             .collect();
         assert_eq!(ingress_procs, vec!["api"]);
+    }
+
+    #[test]
+    fn dedicated_compute_worker_artifact_verifies_and_spawns_only_for_worker_role() {
+        let raw = r#"{
+            "version": 1,
+            "contract_revision": "rev-compute",
+            "reports": { "schema_revision": "r1", "producer_version": "0.1" },
+            "types": {},
+            "programs": [
+                {
+                    "service": "designs/service/designs",
+                    "services": ["designs/service/designs"],
+                    "process": "worker-designs",
+                    "binary": "services/worker-designs",
+                    "digest": "sha256:aaa",
+                    "runtime": "go",
+                    "identity": {
+                        "contract_revision": "rev-compute",
+                        "implementation_revision": "imp-1",
+                        "build_input_digest": "in-1",
+                        "go_target": "dev"
+                    }
+                },
+                {
+                    "service": "designs/service/designs#compute",
+                    "services": ["designs/service/designs"],
+                    "process": "compute-designs",
+                    "binary": "services/compute-designs",
+                    "digest": "sha256:aaa",
+                    "runtime": "go",
+                    "identity": {
+                        "contract_revision": "rev-compute",
+                        "implementation_revision": "imp-1",
+                        "build_input_digest": "in-1",
+                        "go_target": "dev"
+                    }
+                }
+            ],
+            "host": {
+                "Name": "app",
+                "Workers": [
+                    {
+                        "Address": "designs/service/designs",
+                        "Module": "designs",
+                        "Name": "designs",
+                        "Process": "worker-designs",
+                        "Runtime": "go",
+                        "Operations": {
+                            "designs/operation/read": { "Input": "json", "Outcomes": {"result.ok": "json"} },
+                            "designs/operation/simulate": { "Input": "json", "Outcomes": {"result.ok": "json"} }
+                        },
+                        "Clients": {},
+                        "Bindings": [
+                            {
+                                "Address": "designs/binding/read",
+                                "Operation": "designs/operation/read",
+                                "Visibility": "public",
+                                "Delivery": "call",
+                                "Execution": "",
+                                "HTTP": {
+                                    "Path": "/designs",
+                                    "Method": "GET",
+                                    "Access": "public",
+                                    "Request": { "Mappings": [], "ContextMappings": [], "TransportStatuses": {} },
+                                    "Responses": {}
+                                },
+                                "Policy": {
+                                    "BindingAddress": "designs/binding/read",
+                                    "AuthorizationStrategy": "public",
+                                    "AuthorizationRules": [],
+                                    "TotalInvocationTimeoutNanos": 1000000000,
+                                    "MaxRequestHeaderBytes": 0,
+                                    "CORS": "none",
+                                    "AllowedOrigins": [],
+                                    "TransportStatuses": {}
+                                }
+                            }
+                        ],
+                        "Durable": {
+                            "designs/execution/simulate_durable": {
+                                "Operation": "designs/operation/simulate",
+                                "Process": "compute-designs",
+                                "Registration": {
+                                    "Address": "designs/execution/simulate_durable",
+                                    "EngineAddress": "app/execution_engine/jobs",
+                                    "ExternalName": "designs.simulate",
+                                    "Service": "designs",
+                                    "Revision": 1,
+                                    "DefaultTimeout": 60000000000,
+                                    "DefaultLease": 30000000000,
+                                    "MaxAttempts": 3,
+                                    "RetryInitial": 1000000000,
+                                    "RetryMax": 10000000000,
+                                    "RetryBackoff": 2.0,
+                                    "RetryJitter": 0.1,
+                                    "SuccessRetention": 1000000000,
+                                    "FailureRetention": 1000000000,
+                                    "MaxConcurrency": 2,
+                                    "PerKeyConcurrency": 1,
+                                    "Fairness": "round_robin",
+                                    "DeduplicationRetention": 1000000000,
+                                    "DeduplicationConflict": "return_existing"
+                                },
+                                "Dedupe": [],
+                                "Concurrency": []
+                            }
+                        },
+                        "Schedules": [],
+                        "Stores": {}
+                    }
+                ]
+            }
+        }"#;
+        let bundle: Bundle = serde_json::from_str(raw).unwrap();
+        bundle.verify().expect("dedicated compute artifact must verify");
+
+        let ingress = bundle.resolve_services(Role::Ingress, None).unwrap();
+        let ingress_procs: Vec<&str> = bundle
+            .select_programs(&ingress)
+            .into_iter()
+            .map(|p| p.process.as_str())
+            .collect();
+        assert_eq!(ingress_procs, vec!["worker-designs"]);
+
+        let worker = bundle.resolve_services(Role::Worker, None).unwrap();
+        let worker_procs: Vec<&str> = bundle
+            .select_programs(&worker)
+            .into_iter()
+            .map(|p| p.process.as_str())
+            .collect();
+        assert_eq!(worker_procs, vec!["worker-designs", "compute-designs"]);
     }
 }

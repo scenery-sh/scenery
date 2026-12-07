@@ -386,6 +386,22 @@ pub(crate) async fn ingress(
         return attest(empty(StatusCode::NOT_FOUND), &generation, None);
     }
     let live_path = mounted_path.unwrap_or(path.as_str());
+    if live_path == "/__scenery/test/branches" && method == Method::POST {
+        let response = match crate::test_branch::serve_create(host).await {
+            Ok(resp) => resp,
+            Err(fault) => fault.reply(host, None),
+        };
+        return attest(response, &generation, None);
+    }
+    if let Some(branch_id) = live_path.strip_prefix("/__scenery/test/branches/")
+        && method == Method::DELETE
+    {
+        let response = match crate::test_branch::serve_delete(host, branch_id).await {
+            Ok(resp) => resp,
+            Err(fault) => fault.reply(host, None),
+        };
+        return attest(response, &generation, None);
+    }
     if method == Method::GET
         && (live_path == "/_live/events" || live_path.starts_with("/_live/jobs/"))
     {
@@ -603,6 +619,18 @@ pub(crate) async fn ingress(
         Err(error) => return Fault::internal(error).reply(host, Some(policy)),
     };
     call.origin = crate::host::CallOrigin::PublicHttp;
+    if host.development
+        && let Some(branch_id) = crate::test_branch::extract_branch_id(request.headers())
+    {
+        let Some(branch_url) = host.test_branches.resolve_url(&branch_id) else {
+            return attest(
+                Fault::new(404, "not_found", "test branch not found").reply(host, Some(policy)),
+                &generation,
+                None,
+            );
+        };
+        call.test_branch_db_url = Some(branch_url);
+    }
     call.raw_uri = raw_uri;
     call.request = Some(Arc::new(worker_request(
         method.as_str(),

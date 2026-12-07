@@ -255,6 +255,7 @@ pub(crate) struct Call {
     pub execution_id: Option<String>,
     pub caller: String,
     pub cron_idempotency_key: Option<String>,
+    pub test_branch_db_url: Option<String>,
     pub event_depth: u32,
     pub stack: Vec<String>,
     pub cancel: CancellationToken,
@@ -305,6 +306,7 @@ impl Call {
             execution_id: None,
             caller: String::new(),
             cron_idempotency_key: None,
+            test_branch_db_url: None,
             event_depth: 0,
             stack: Vec::new(),
             deadline: Instant::now() + timeout,
@@ -606,6 +608,7 @@ pub(crate) struct Host {
     pub engine: Engine,
     pub live_hub: crate::live_hub::LiveHub,
     pub authz_cache: crate::authz_cache::AuthzCache,
+    pub test_branches: crate::test_branch::TestBranches,
     pub egress: crate::egress::EgressEngine,
     pub origins: gateway::Origins,
     pub sessions: crate::database::Pool,
@@ -680,6 +683,7 @@ impl Host {
             engine: Engine::new(),
             live_hub: crate::live_hub::LiveHub::new(),
             authz_cache: crate::authz_cache::AuthzCache::new(),
+            test_branches: crate::test_branch::TestBranches::new(),
             egress: crate::egress::EgressEngine::from_env()?,
             sessions: crate::database::Pool::new(),
             db_readiness: crate::gateway::ReadinessProbe::new(),
@@ -1931,10 +1935,26 @@ impl Host {
         mode: &str,
         input: &Value,
     ) -> Result<Outcome, Fault> {
+        self.invoke_on_process(call, service, &service.process, address, binding, mode, input)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn invoke_on_process(
+        &self,
+        call: &Call,
+        service: &Service,
+        process_id: &str,
+        address: &str,
+        binding: Option<&str>,
+        mode: &str,
+        input: &Value,
+    ) -> Result<Outcome, Fault> {
         let mut no_staged = None;
-        self.invoke_with_upload(
+        self.invoke_with_upload_on_process(
             call,
             service,
+            process_id,
             address,
             binding,
             mode,
@@ -1957,6 +1977,33 @@ impl Host {
         binary: Option<(String, Vec<Bytes>, usize)>,
         staged_upload: &mut Option<crate::storage::StagedUploadGuard>,
     ) -> Result<Outcome, Fault> {
+        self.invoke_with_upload_on_process(
+            call,
+            service,
+            &service.process,
+            address,
+            binding,
+            mode,
+            input,
+            binary,
+            staged_upload,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn invoke_with_upload_on_process(
+        &self,
+        call: &Call,
+        service: &Service,
+        process_id: &str,
+        address: &str,
+        binding: Option<&str>,
+        mode: &str,
+        input: &Value,
+        binary: Option<(String, Vec<Bytes>, usize)>,
+        staged_upload: &mut Option<crate::storage::StagedUploadGuard>,
+    ) -> Result<Outcome, Fault> {
         if call.cancel.is_cancelled() || Instant::now() >= call.deadline {
             return Err(Fault::deadline());
         }
@@ -1964,7 +2011,7 @@ impl Host {
         let slot = call
             .generation
             .workers
-            .get(&service.process)
+            .get(process_id)
             .ok_or_else(|| Fault::unavailable(Delivery::NotSent))?;
         let worker = match slot
             .acquire()
@@ -2201,6 +2248,12 @@ impl Host {
             (Method::POST, "/host/v1/durable/progress") => {
                 crate::durable::serve_progress(self, scope, service, request.into_body()).await
             }
+            (Method::POST, "/host/v1/durable/step/load") => {
+                crate::durable::serve_step_load(self, scope, service, request.into_body()).await
+            }
+            (Method::POST, "/host/v1/durable/step/save") => {
+                crate::durable::serve_step_save(self, scope, service, request.into_body()).await
+            }
             (Method::POST, "/host/v1/durable/wake") => crate::durable::serve_wake(self).await,
             (Method::POST, "/host/v1/durable/stage") => {
                 #[derive(serde::Deserialize)]
@@ -2309,7 +2362,7 @@ impl Host {
                     .bundle
                     .programs
                     .iter()
-                    .find(|program| program.service == service.address)
+                    .find(|program| program.service == service.address || program.covers_service(&service.address))
                     .map(|program| program.config_keys.as_slice())
                     .unwrap_or_default();
                 let snapshot = project_snapshot(&self.configuration, &service.address, keys);
@@ -2451,6 +2504,13 @@ fn worker_invocation_metadata(
         .filter(|value| !value.is_empty())
     {
         metadata["cron_idempotency_key"] = json!(key);
+    }
+    if let Some(branch_url) = call
+        .test_branch_db_url
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        metadata["test_branch_db_url"] = json!(branch_url);
     }
     metadata
 }

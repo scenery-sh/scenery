@@ -97,7 +97,7 @@ func (dev *workerDevelopment) project(bundle workerBundle) (workerRebuildPlan, e
 		}
 		plan.Programs = append(plan.Programs, launch)
 		service := slices.IndexFunc(bundle.Host.Workers, func(service workerplan.WorkerServicePlan) bool {
-			return service.Address == program.Service || service.Process == program.Process
+			return service.Address == program.Service || service.Process == program.Process || slices.Contains(program.Services, service.Address)
 		})
 		if service < 0 {
 			return plan, fmt.Errorf("missing worker service %s", program.Service)
@@ -106,7 +106,7 @@ func (dev *workerDevelopment) project(bundle workerBundle) (workerRebuildPlan, e
 		switch program.Runtime {
 		case "go":
 			command.Program, command.Directory, command.Environment = "go", plan.GoWorkspace, dev.goWorkspace.GoEnvironment
-			command.Args, command.Roots, err = build.DevelopmentWorkerCommand(dev.goWorkspace, program.Service, program.Identity.ContractRevision)
+			command.Args, command.Roots, err = build.DevelopmentWorkerCommand(dev.goWorkspace, firstNonEmpty(program.BuildTarget, program.Service), program.Identity.ContractRevision)
 		case "rust":
 			command.Program = "cargo"
 			target := dev.rust.selection[program.Service]

@@ -30,6 +30,8 @@ type Host interface {
 	ConnectionToken(context.Context, string, string, []string) (string, error)
 	CancelDurableJob(ctx context.Context, executionID string) (bool, error)
 	ReportDurableProgress(ctx context.Context, stage string, progress float64, meta any) error
+	LoadDurableStep(ctx context.Context, name string) ([]byte, bool, error)
+	SaveDurableStep(ctx context.Context, name string, output []byte) error
 	WakeDurable(ctx context.Context) error
 	WakeEvent(ctx context.Context, eventName, eventID string) error
 	SealSecret(ctx context.Context, purpose, aad, tenantID string, plaintext []byte) ([]byte, error)

@@ -73,6 +73,14 @@ func (sdkHost) ReportDurableProgress(ctx context.Context, stage string, progress
 	return ReportDurableProgress(ctx, stage, progress, meta)
 }
 
+func (sdkHost) LoadDurableStep(ctx context.Context, name string) ([]byte, bool, error) {
+	return LoadDurableStep(ctx, name)
+}
+
+func (sdkHost) SaveDurableStep(ctx context.Context, name string, output []byte) error {
+	return SaveDurableStep(ctx, name, output)
+}
+
 func (sdkHost) WakeDurable(ctx context.Context) error {
 	return WakeDurable(ctx)
 }

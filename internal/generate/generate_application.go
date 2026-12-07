@@ -388,7 +388,7 @@ func renderApplicationAdapterSource(contractRevision, packageIdentity, packageAB
 		variable := fmt.Sprintf("dependency%d", index)
 		switch dependency.Resolver {
 		case "sql":
-			fmt.Fprintf(&b, "\t\t\t\t%s, err := scenerydb.Get(ctx, %q); if err != nil { return fmt.Errorf(\"resolve dependency %s: %%w\", err) }; input.Dependencies.%s = %s\n", variable, dependency.RuntimeName, dependency.Name, dependency.Field, variable)
+			fmt.Fprintf(&b, "\t\t\t\t%s, err := scenerydb.OpenSQL(ctx, %q); if err != nil { return fmt.Errorf(\"resolve dependency %s: %%w\", err) }; input.Dependencies.%s = %s\n", variable, dependency.RuntimeName, dependency.Name, dependency.Field, variable)
 		case "object":
 			fmt.Fprintf(&b, "\t\t\t\tinput.Dependencies.%s = sceneryruntime.WorkerStorage(%q)\n", dependency.Field, dependency.Name)
 		}

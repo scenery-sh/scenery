@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"strconv"
 	"strings"
@@ -21,8 +22,16 @@ func (p workerPlanProjection) durable(service workerplan.WorkerServicePlan, exec
 	factor, _ := strconv.ParseFloat(cp.StringValue(retry["factor"]), 64)
 	jitter, _ := strconv.ParseFloat(cp.StringValue(retry["jitter"]), 64)
 	retryOnTimeout, _ := retry["on_timeout"].(bool)
+	dedicatedWorker, _ := spec["dedicated_worker"].(bool)
+	processOverride := ""
+	if dedicatedWorker && service.Runtime == "go" {
+		digest := sha256.Sum256([]byte("compute/" + service.Address))
+		processOverride = fmt.Sprintf("compute-%x", digest[:8])
+	}
+	fairness := strings.TrimSpace(cp.StringValue(concurrency["fairness"]))
 	plan := workerplan.WorkerDurablePlan{
 		Operation: operation.Address,
+		Process:   processOverride,
 		OnFailure: workerReference(execution, onFailure["execution"], "execution"),
 		Registration: workerplan.ContractDurableRegistration{
 			// Like the native runtime, an unnamed durable execution is its own task:
@@ -34,7 +43,7 @@ func (p workerPlanProjection) durable(service workerplan.WorkerServicePlan, exec
 			RetryMax: time.Duration(workerDuration(retry["maximum"])), RetryBackoff: factor, RetryJitter: jitter,
 			RetryOnTimeout:   retryOnTimeout,
 			SuccessRetention: time.Duration(workerDuration(retention["success"])), FailureRetention: time.Duration(workerDuration(retention["failure"])),
-			MaxConcurrency: int(workerInt(concurrency["limit"])), PerKeyConcurrency: int(workerInt(concurrency["per_key_limit"])), DeduplicationRetention: time.Duration(workerDuration(dedupe["retention"])),
+			MaxConcurrency: int(workerInt(concurrency["limit"])), PerKeyConcurrency: int(workerInt(concurrency["per_key_limit"])), Fairness: fairness, DeduplicationRetention: time.Duration(workerDuration(dedupe["retention"])),
 			DeduplicationConflict: cp.StringValue(dedupe["conflict"]),
 		},
 	}

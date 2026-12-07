@@ -56,6 +56,7 @@ mod storage;
 mod supervisor;
 mod telemetry;
 mod telemetry_summary;
+mod test_branch;
 mod test_mode;
 mod transport;
 mod values;

@@ -187,6 +187,42 @@ func ReportDurableProgress(ctx context.Context, stage string, progress float64, 
 	return err
 }
 
+// LoadDurableStep loads a previously saved checkpoint for the named step within
+// the currently executing durable job. Returns (nil, false, nil) when no checkpoint
+// exists yet.
+func LoadDurableStep(ctx context.Context, name string) ([]byte, bool, error) {
+	data, err := callWorkerCapability(ctx, http.MethodPost, "durable/step/load", struct {
+		StepName string `json:"step_name"`
+	}{StepName: strings.TrimSpace(name)})
+	if err != nil {
+		return nil, false, err
+	}
+	var resp struct {
+		Found  bool            `json:"found"`
+		Output json.RawMessage `json:"output"`
+	}
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return nil, false, workerUnavailable(workerabi.Unknown, fmt.Errorf("invalid durable step load response"))
+	}
+	if !resp.Found {
+		return nil, false, nil
+	}
+	return []byte(resp.Output), true, nil
+}
+
+// SaveDurableStep persists a checkpointed step output for the currently
+// executing durable job so retries resume past completed steps.
+func SaveDurableStep(ctx context.Context, name string, output []byte) error {
+	_, err := callWorkerCapability(ctx, http.MethodPost, "durable/step/save", struct {
+		StepName string          `json:"step_name"`
+		Output   json.RawMessage `json:"output"`
+	}{
+		StepName: strings.TrimSpace(name),
+		Output:   json.RawMessage(output),
+	})
+	return err
+}
+
 // SealSecret asks the Host to encrypt plaintext with its managed symmetric
 // sealing key, bound to the calling service, tenant, purpose, and optional AAD.
 func SealSecret(ctx context.Context, purpose, aad, tenantID string, plaintext []byte) ([]byte, error) {

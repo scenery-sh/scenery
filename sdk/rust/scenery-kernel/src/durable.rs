@@ -191,6 +191,23 @@ ON scenery.rate_limit_buckets(full_at);
 
 CREATE INDEX IF NOT EXISTS rate_limit_buckets_route_full_at_idx
 ON scenery.rate_limit_buckets(route_key, full_at);
+
+CREATE TABLE IF NOT EXISTS scenery.durable_concurrency_fairness (
+  service TEXT NOT NULL,
+  task_name TEXT NOT NULL,
+  concurrency_key TEXT NOT NULL,
+  last_claimed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (service, task_name, concurrency_key)
+);
+
+CREATE TABLE IF NOT EXISTS scenery.durable_steps (
+  service TEXT NOT NULL,
+  job_id TEXT NOT NULL,
+  step_name TEXT NOT NULL,
+  output_json JSONB NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (service, job_id, step_name)
+);
 "#;
 
 /// Deterministic SHA-256 checksum for `DURABLE_SCHEMA_V7_SQL`.
@@ -410,13 +427,19 @@ impl Engine {
             let services: Vec<_> = services.iter().collect();
             client
                 .execute(
-                    "DELETE FROM scenery.durable_jobs
-                 WHERE service = ANY($1::text[]) AND completed_at IS NOT NULL AND (
-                    (state = 'succeeded' AND success_retention_ms > 0 AND
-                     completed_at <= now() - (success_retention_ms * interval '1 millisecond'))
-                    OR (state IN ('failed','canceled') AND failure_retention_ms > 0 AND
-                        completed_at <= now() - (failure_retention_ms * interval '1 millisecond'))
-                 )",
+                    "WITH deleted AS (
+                        DELETE FROM scenery.durable_jobs
+                        WHERE service = ANY($1::text[]) AND completed_at IS NOT NULL AND (
+                           (state = 'succeeded' AND success_retention_ms > 0 AND
+                            completed_at <= now() - (success_retention_ms * interval '1 millisecond'))
+                           OR (state IN ('failed','canceled') AND failure_retention_ms > 0 AND
+                               completed_at <= now() - (failure_retention_ms * interval '1 millisecond'))
+                        )
+                        RETURNING service, id
+                     )
+                     DELETE FROM scenery.durable_steps s
+                     USING deleted d
+                     WHERE s.service = d.service AND s.job_id = d.id",
                     &[&services],
                 )
                 .await?;
@@ -2251,13 +2274,17 @@ async fn execute_next(
     if stop.is_cancelled() {
         return Ok(false);
     }
+    let round_robin = reg.fairness.eq_ignore_ascii_case("round_robin");
     let claimed_at = Instant::now();
     let row = match timeout(
         DB_STEP_TIMEOUT,
         client.query_opt(
             "WITH candidate AS (
-                SELECT j.id, t.default_lease_ms, t.default_timeout_ms FROM scenery.durable_jobs j
+                SELECT j.id, j.concurrency_key, t.default_lease_ms, t.default_timeout_ms FROM scenery.durable_jobs j
                 JOIN scenery.durable_tasks t ON t.service=j.service AND t.name=j.task_name AND t.version=j.task_version
+                LEFT JOIN scenery.durable_concurrency_fairness f
+                  ON f.service=j.service AND f.task_name=j.task_name
+                 AND f.concurrency_key=COALESCE(j.concurrency_key,'')
                 WHERE j.service=$1 AND j.task_name=$2 AND j.task_version=$5 AND t.enabled AND j.state='queued'
                 AND j.run_after <= now() AND j.attempt < j.max_attempts
                 AND (
@@ -2277,7 +2304,9 @@ async fn execute_next(
                           AND COALESCE(r.concurrency_key,'')=COALESCE(j.concurrency_key,'')
                     ) < t.per_key_concurrency)
                 )
-                ORDER BY j.priority DESC, (
+                ORDER BY j.priority DESC,
+                CASE WHEN $6::boolean THEN COALESCE(f.last_claimed_at, to_timestamp(0)) ELSE to_timestamp(0) END ASC,
+                (
                     SELECT count(*) FROM scenery.durable_jobs r
                     WHERE r.service=j.service AND r.task_name=j.task_name AND r.state='running'
                       AND COALESCE(r.concurrency_key,'')=COALESCE(j.concurrency_key,'')
@@ -2287,12 +2316,16 @@ async fn execute_next(
                     lease_until=now() + (c.default_lease_ms * interval '1 millisecond'),
                     timeout_at=now() + (c.default_timeout_ms * interval '1 millisecond'),updated_at=now()
                 FROM candidate c WHERE j.service=$1 AND j.id=c.id
-                RETURNING j.id,j.state,j.attempt,j.result_blob,j.error_blob,j.input_blob,j.memo_json
+                RETURNING j.id,j.state,j.attempt,j.result_blob,j.error_blob,j.input_blob,j.memo_json,j.concurrency_key
+             ), fairness_mark AS (
+                INSERT INTO scenery.durable_concurrency_fairness(service,task_name,concurrency_key,last_claimed_at)
+                SELECT $1,$2,concurrency_key,clock_timestamp() FROM leased WHERE $6::boolean AND COALESCE(concurrency_key,'') <> ''
+                ON CONFLICT (service,task_name,concurrency_key) DO UPDATE SET last_claimed_at=clock_timestamp()
              ), event AS (
                 INSERT INTO scenery.durable_job_events(service,job_id,attempt,event_type,payload_blob)
                 SELECT $1,id,attempt,'job.leased','{}'::bytea FROM leased
-             ) SELECT * FROM leased",
-            &[&reg.service, &reg.external_name, &lease_id, &owner, &(reg.revision as i32)],
+             ) SELECT id,state,attempt,result_blob,error_blob,input_blob,memo_json FROM leased",
+            &[&reg.service, &reg.external_name, &lease_id, &owner, &(reg.revision as i32), &round_robin],
         ),
     )
     .await
@@ -2322,7 +2355,15 @@ async fn execute_next(
         let input = values::normalize(&host.bundle.types, &operation.input, input)
             .map_err(Fault::internal)?;
         let outcome = host
-            .invoke(&call, service, &plan.operation, None, "durable", &input)
+            .invoke_on_process(
+                &call,
+                service,
+                plan.target_process(service),
+                &plan.operation,
+                None,
+                "durable",
+                &input,
+            )
             .await?;
         if outcome.is_streamed() {
             return Err(Fault::internal("execution returned a stream"));
@@ -2890,6 +2931,110 @@ pub(crate) async fn serve_progress(
 pub(crate) async fn serve_wake(host: &Host) -> Result<Reply, Fault> {
     host.engine.wake_consumers();
     Ok(json_reply(StatusCode::OK, &json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DurableStepLoadRequest {
+    step_name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DurableStepSaveRequest {
+    step_name: String,
+    output: Value,
+}
+
+/// Handles `POST /host/v1/durable/step/load` from a running durable worker,
+/// returning a previously saved checkpoint output for `(service, job_id, step_name)`.
+pub(crate) async fn serve_step_load(
+    host: &Host,
+    scope: &crate::host::Scope,
+    service: &Service,
+    body: Incoming,
+) -> Result<Reply, Fault> {
+    let Some(execution_id) = scope
+        .call
+        .execution_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+    else {
+        return Err(Fault::new(
+            400,
+            "failed_precondition",
+            "durable step checkpointing requires an active durable execution",
+        ));
+    };
+    let raw = transport::read(body, 64 << 10)
+        .await
+        .map_err(|_| Fault::invalid())?;
+    let req: DurableStepLoadRequest =
+        serde_json::from_slice(&raw).map_err(|_| Fault::invalid())?;
+    let step_name = req.step_name.trim();
+    if step_name.is_empty() || step_name.len() > 256 {
+        return Err(Fault::invalid());
+    }
+    let client = host.engine.connection().await.map_err(Fault::internal)?;
+    let row = client
+        .query_opt(
+            "SELECT output_json FROM scenery.durable_steps
+             WHERE service=$1 AND job_id=$2 AND step_name=$3 LIMIT 1",
+            &[&service.name, &execution_id, &step_name],
+        )
+        .await
+        .map_err(Fault::internal)?;
+    let reply = match row {
+        Some(row) => {
+            let output: Value = row.get(0);
+            json_reply(StatusCode::OK, &json!({ "found": true, "output": output }))
+        }
+        None => json_reply(StatusCode::OK, &json!({ "found": false })),
+    };
+    Ok(reply)
+}
+
+/// Handles `POST /host/v1/durable/step/save` from a running durable worker,
+/// persisting a checkpoint output for `(service, job_id, step_name)` in PostgreSQL.
+pub(crate) async fn serve_step_save(
+    host: &Host,
+    scope: &crate::host::Scope,
+    service: &Service,
+    body: Incoming,
+) -> Result<Reply, Fault> {
+    let Some(execution_id) = scope
+        .call
+        .execution_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+    else {
+        return Err(Fault::new(
+            400,
+            "failed_precondition",
+            "durable step checkpointing requires an active durable execution",
+        ));
+    };
+    let raw = transport::read(body, 4 << 20)
+        .await
+        .map_err(|_| Fault::invalid())?;
+    let req: DurableStepSaveRequest =
+        serde_json::from_slice(&raw).map_err(|_| Fault::invalid())?;
+    let step_name = req.step_name.trim();
+    if step_name.is_empty() || step_name.len() > 256 {
+        return Err(Fault::invalid());
+    }
+    let client = host.engine.connection().await.map_err(Fault::internal)?;
+    client
+        .execute(
+            "INSERT INTO scenery.durable_steps(service, job_id, step_name, output_json)
+             VALUES($1, $2, $3, $4)
+             ON CONFLICT (service, job_id, step_name) DO UPDATE
+               SET output_json = EXCLUDED.output_json, created_at = now()",
+            &[&service.name, &execution_id, &step_name, &req.output],
+        )
+        .await
+        .map_err(Fault::internal)?;
+    Ok(json_reply(StatusCode::OK, &json!({ "ok": true })))
 }
 
 #[derive(Debug)]

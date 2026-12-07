@@ -157,7 +157,7 @@ var (
 
 	executionRetrySourceSchema = sourceSchema("scenery.execution.retry", 0,
 		[]string{"strategy", "initial", "factor", "maximum", "jitter", "on_timeout"}, []string{"strategy"}, nil)
-	executionConcurrencySourceSchema   = sourceSchema("scenery.execution.concurrency", 0, []string{"key", "limit", "per_key_limit"}, []string{"key", "limit"}, nil)
+	executionConcurrencySourceSchema   = sourceSchema("scenery.execution.concurrency", 0, []string{"key", "limit", "per_key_limit", "fairness"}, []string{"key", "limit"}, nil)
 	executionRetentionSourceSchema     = sourceSchema("scenery.execution.retention", 0, []string{"success", "failure"}, []string{"success", "failure"}, nil)
 	executionDeduplicationSourceSchema = sourceSchema("scenery.execution.deduplication", 0, []string{"retention", "conflict"}, []string{"retention", "conflict"}, nil)
 	executionOnFailureSourceSchema     = sourceSchema("scenery.execution.on-failure", 0, []string{"execution"}, []string{"execution"}, nil)

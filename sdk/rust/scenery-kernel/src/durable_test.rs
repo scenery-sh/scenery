@@ -251,6 +251,7 @@ fn effective_timeout_and_lease_normalize_zero_and_clamp_lease_to_timeout() {
         failure_retention: 0,
         max_concurrency: 1,
         per_key_concurrency: 0,
+        fairness: String::new(),
         deduplication_retention: 0,
         deduplication_conflict: "return_existing".into(),
     };
@@ -623,6 +624,8 @@ fn incremental_v7_schema_does_not_touch_live_durable_tables() {
         "scenery.assistant_commands",
         "assistant_commands_status_check",
         "scenery.rate_limit_buckets",
+        "scenery.durable_concurrency_fairness",
+        "scenery.durable_steps",
     ] {
         assert!(
             DURABLE_SCHEMA_V7_SQL.contains(expected),

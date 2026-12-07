@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 
+	"scenery.sh/datasource"
 	"scenery.sh/internal/envpolicy"
 	"scenery.sh/internal/postgresdb"
 	"scenery.sh/internal/postgresname"
@@ -19,6 +20,106 @@ var (
 	getEnv = envpolicy.Get
 )
 
+// OpenSQL resolves a service's SQL pool and wraps it in a branch-aware
+// datasource.SQL handle. When an invocation context carries an active dev/test
+// branch override (`X-Scenery-Test-Branch`), queries transparently execute
+// against the isolated branch database with the service's search_path.
+func OpenSQL(ctx context.Context, service ...string) (datasource.SQL, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	resolved, err := resolveDatabaseURL(service...)
+	if err != nil {
+		return nil, err
+	}
+	base, err := getPoolForURL(ctx, resolved.URL, resolved.Service, resolved.Schema, resolved.Source)
+	if err != nil {
+		return nil, err
+	}
+	return &branchableSQL{
+		base:    base,
+		service: resolved.Service,
+		schema:  resolved.Schema,
+	}, nil
+}
+
+func getPoolForURL(ctx context.Context, rawURL, service, schema, source string) (*sql.DB, error) {
+	poolsMu.Lock()
+	defer poolsMu.Unlock()
+	if pool := pools[rawURL]; pool != nil {
+		return pool, nil
+	}
+	if _, err := postgresdb.ParseURL(rawURL); err != nil {
+		return nil, fmt.Errorf("scenery db: service %q schema %q must use a postgres:// or postgresql:// URL from %s or DATABASE_URL: %w", service, schema, source, err)
+	}
+	pool, err := postgresdb.Open(ctx, rawURL)
+	if err != nil {
+		return nil, fmt.Errorf("scenery db: open Postgres database for service %q schema %q from %s: %w", service, schema, source, err)
+	}
+	pools[rawURL] = pool
+	return pool, nil
+}
+
+type branchableSQL struct {
+	base    *sql.DB
+	service string
+	schema  string
+}
+
+func (b *branchableSQL) target(ctx context.Context) (*sql.DB, error) {
+	branchBase := postgresdb.TestBranchURLFromContext(ctx)
+	if branchBase == "" {
+		return b.base, nil
+	}
+	branchURL, err := postgresdb.ServiceURL(branchBase, b.schema)
+	if err != nil {
+		return nil, err
+	}
+	return getPoolForURL(ctx, branchURL, b.service, b.schema, "test_branch")
+}
+
+func (b *branchableSQL) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	db, err := b.target(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return db.ExecContext(ctx, query, args...)
+}
+
+func (b *branchableSQL) PrepareContext(ctx context.Context, query string) (*sql.Stmt, error) {
+	db, err := b.target(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return db.PrepareContext(ctx, query)
+}
+
+func (b *branchableSQL) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	db, err := b.target(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return db.QueryContext(ctx, query, args...)
+}
+
+func (b *branchableSQL) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	db, err := b.target(ctx)
+	if err != nil {
+		canceledCtx, cancel := context.WithCancelCause(ctx)
+		cancel(err)
+		return b.base.QueryRowContext(canceledCtx, "SELECT 1")
+	}
+	return db.QueryRowContext(ctx, query, args...)
+}
+
+func (b *branchableSQL) BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error) {
+	db, err := b.target(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return db.BeginTx(ctx, opts)
+}
+
 func Get(ctx context.Context, service ...string) (*sql.DB, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -27,22 +128,7 @@ func Get(ctx context.Context, service ...string) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	poolsMu.Lock()
-	defer poolsMu.Unlock()
-	if pool := pools[resolved.URL]; pool != nil {
-		return pool, nil
-	}
-	var pool *sql.DB
-	if _, err := postgresdb.ParseURL(resolved.URL); err != nil {
-		return nil, fmt.Errorf("scenery db: service %q schema %q must use a postgres:// or postgresql:// URL from %s or DATABASE_URL: %w", resolved.Service, resolved.Schema, resolved.Source, err)
-	}
-	pool, err = postgresdb.Open(ctx, resolved.URL)
-	if err != nil {
-		return nil, fmt.Errorf("scenery db: open Postgres database for service %q schema %q from %s: %w", resolved.Service, resolved.Schema, resolved.Source, err)
-	}
-	pools[resolved.URL] = pool
-	return pool, nil
+	return getPoolForURL(ctx, resolved.URL, resolved.Service, resolved.Schema, resolved.Source)
 }
 
 func Close(service ...string) error {

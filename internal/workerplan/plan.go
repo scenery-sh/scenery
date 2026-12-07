@@ -92,6 +92,7 @@ type WorkerBindingPlan struct {
 
 type WorkerDurablePlan struct {
 	Operation    string
+	Process      string `json:",omitempty"`
 	Registration ContractDurableRegistration
 	Dedupe       []WorkerKeyField
 	Concurrency  []WorkerKeyField
@@ -308,7 +309,8 @@ type ContractDurableRegistration struct {
 	SuccessRetention       time.Duration
 	FailureRetention       time.Duration
 	MaxConcurrency         int
-	PerKeyConcurrency      int `json:",omitempty"`
+	PerKeyConcurrency      int    `json:",omitempty"`
+	Fairness               string `json:",omitempty"`
 	DeduplicationRetention time.Duration
 	DeduplicationConflict  string
 }
