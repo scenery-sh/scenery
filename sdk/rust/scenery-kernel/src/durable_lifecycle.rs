@@ -81,7 +81,7 @@ pub(crate) async fn enqueue_on_failure(
         "error": error_message,
         "input": original_input,
     });
-    let memo = json!({
+    let mut memo = json!({
         "origin": original_memo.get("origin").cloned().unwrap_or(Value::Null),
         "trace_id": original_memo.get("trace_id").cloned().unwrap_or(Value::Null),
         "traceparent": original_memo.get("traceparent").cloned().unwrap_or(Value::Null),
@@ -98,6 +98,7 @@ pub(crate) async fn enqueue_on_failure(
         "failure_reason": reason,
         "event_depth": original_memo["event_depth"].as_u64().unwrap_or(0),
     });
+    crate::durable::stamp_durable_audit_memo(&mut memo, service, target);
     let key = format!("on_failure:{job_id}");
     let (target_job, inserted) = enqueue_job(tx, target, &payload, &memo, Some(key)).await?;
     if inserted

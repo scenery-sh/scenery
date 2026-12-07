@@ -894,4 +894,44 @@ fn durable_v6_to_v7_upgrade_uses_concurrent_index_without_alter_table() {
     );
     assert!(concurrent_upgrade_sql(DurableMigrationPlan::BootstrapFresh).is_none());
     assert!(concurrent_upgrade_sql(DurableMigrationPlan::UpToDate).is_none());
+
+    // Upgrade lock must poll with pg_try_advisory_lock (never blocking pg_advisory_lock
+    // inside SQL, which holds a snapshot and can deadlock CREATE INDEX CONCURRENTLY).
+    assert!(
+        DURABLE_SCHEMA_TRY_LOCK_SQL.contains("pg_try_advisory_lock"),
+        "upgrade lock SQL must use pg_try_advisory_lock: {DURABLE_SCHEMA_TRY_LOCK_SQL}"
+    );
+    assert!(
+        !DURABLE_SCHEMA_TRY_LOCK_SQL.contains("pg_advisory_lock("),
+        "upgrade lock SQL must not use blocking pg_advisory_lock: {DURABLE_SCHEMA_TRY_LOCK_SQL}"
+    );
+    assert!(
+        DURABLE_SCHEMA_UNLOCK_SQL.contains("pg_advisory_unlock"),
+        "upgrade unlock SQL must release session advisory lock: {DURABLE_SCHEMA_UNLOCK_SQL}"
+    );
+
+    // Invalid partial index from an aborted CONCURRENTLY build must be detected
+    // via pg_index.indisvalid and dropped concurrently before rebuilding.
+    assert!(
+        ACTIVE_STATE_INDEX_VALIDITY_SQL.contains("indisvalid")
+            && ACTIVE_STATE_INDEX_VALIDITY_SQL.contains("durable_jobs_active_state_idx"),
+        "validity query must inspect pg_index.indisvalid: {ACTIVE_STATE_INDEX_VALIDITY_SQL}"
+    );
+    assert!(
+        DROP_INVALID_ACTIVE_STATE_INDEX_CONCURRENTLY_SQL
+            .contains("DROP INDEX CONCURRENTLY IF EXISTS scenery.durable_jobs_active_state_idx"),
+        "invalid index cleanup must use DROP INDEX CONCURRENTLY: {DROP_INVALID_ACTIVE_STATE_INDEX_CONCURRENTLY_SQL}"
+    );
+    assert_eq!(
+        plan_active_state_index_action(Some(true)),
+        ActiveStateIndexAction::AlreadyValid
+    );
+    assert_eq!(
+        plan_active_state_index_action(Some(false)),
+        ActiveStateIndexAction::DropAndRebuild
+    );
+    assert_eq!(
+        plan_active_state_index_action(None),
+        ActiveStateIndexAction::Create
+    );
 }

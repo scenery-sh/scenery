@@ -36,6 +36,19 @@ pub(crate) const ACTIVE_STATE_INDEX_SQL: &str =
     "CREATE INDEX IF NOT EXISTS durable_jobs_active_state_idx ON scenery.durable_jobs (state) WHERE state <> 'succeeded'";
 pub(crate) const ACTIVE_STATE_INDEX_CONCURRENTLY_SQL: &str =
     "CREATE INDEX CONCURRENTLY IF NOT EXISTS durable_jobs_active_state_idx ON scenery.durable_jobs (state) WHERE state <> 'succeeded'";
+pub(crate) const DURABLE_SCHEMA_TRY_LOCK_SQL: &str =
+    "SELECT pg_try_advisory_lock(hashtextextended('scenery.durable.store', 0))";
+pub(crate) const DURABLE_SCHEMA_UNLOCK_SQL: &str =
+    "SELECT pg_advisory_unlock(hashtextextended('scenery.durable.store', 0))";
+pub(crate) const ACTIVE_STATE_INDEX_VALIDITY_SQL: &str = "SELECT i.indisvalid
+ FROM pg_index i
+ JOIN pg_class c ON c.oid = i.indexrelid
+ JOIN pg_namespace n ON n.oid = c.relnamespace
+ WHERE n.nspname = 'scenery' AND c.relname = 'durable_jobs_active_state_idx'";
+pub(crate) const DROP_INVALID_ACTIVE_STATE_INDEX_CONCURRENTLY_SQL: &str =
+    "DROP INDEX CONCURRENTLY IF EXISTS scenery.durable_jobs_active_state_idx";
+const DURABLE_UPGRADE_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(75);
+const DURABLE_UPGRADE_LOCK_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_STAGE_TTL_SECS: u32 = 60;
 const MAX_STAGE_TTL_SECS: u32 = 300;
 const QUEUE_DEPTH_CACHE_TTL: Duration = Duration::from_secs(3);
@@ -276,6 +289,12 @@ impl Engine {
         if replay {
             memo["replay"] = json!(true);
         }
+        if let Some(ctx) = audit {
+            stamp_durable_audit_memo(&mut memo, ctx.service, plan);
+        } else {
+            memo["audit"] = json!(false);
+            memo["operation"] = json!(plan.operation);
+        }
         let audit_ctx = audit.filter(|ctx| {
             ctx.service
                 .operations
@@ -350,9 +369,7 @@ impl Engine {
             .enqueue(call, plan, input, audit)
             .await
             .map_err(|_| Fault::new(409, "dispatch.rejected", "could not enqueue execution"))?;
-        if let Some(slot) = accepted_execution_id {
-            *slot.lock().expect("accepted execution id lock") = Some(job.id.clone());
-        }
+        record_accepted_execution_id(accepted_execution_id, &job.id);
         if delivery == "wait" {
             let (job, timed_out) = self
                 .observe(&reg.service, job, call.deadline)
@@ -419,7 +436,13 @@ impl Engine {
                 "request exceeds the worker invocation limit",
             ));
         }
-        let memo = dispatch_memo(call);
+        let mut memo = dispatch_memo(call);
+        if let Some(ctx) = audit {
+            stamp_durable_audit_memo(&mut memo, ctx.service, plan);
+        } else {
+            memo["audit"] = json!(false);
+            memo["operation"] = json!(plan.operation);
+        }
         let commit_token = random_hex::<32>().map_err(Fault::internal)?;
         let token_hash = stage_token_hash(&commit_token);
         let ttl_ms = normalize_stage_ttl_ms(ttl_seconds);
@@ -939,6 +962,34 @@ pub(crate) fn dispatch_memo(call: &Call) -> Value {
     })
 }
 
+/// Records declarative audit metadata on a durable job's `memo_json` so
+/// out-of-band cancelers (such as `scenery worker durable jobs cancel`) know
+/// whether the job is an audited operation and can emit matching unified audit
+/// records without loading the service bundle.
+pub(crate) fn stamp_durable_audit_memo(memo: &mut Value, service: &Service, plan: &Durable) {
+    let audited = service
+        .operations
+        .get(&plan.operation)
+        .is_some_and(|op| op.audit);
+    if let Some(obj) = memo.as_object_mut() {
+        obj.insert("audit".to_owned(), json!(audited));
+        obj.insert("operation".to_owned(), json!(plan.operation));
+        obj.insert("service_address".to_owned(), json!(service.address));
+        obj.insert("service_name".to_owned(), json!(service.name));
+    }
+}
+
+/// Stores the newly enqueued durable job's `execution_id` into the shared audit
+/// slot immediately after `enqueue` commits and before `observe().await` begins.
+pub(crate) fn record_accepted_execution_id(
+    slot: Option<&std::sync::Mutex<Option<String>>>,
+    job_id: &str,
+) {
+    if let Some(slot) = slot {
+        *slot.lock().expect("accepted execution id lock") = Some(job_id.to_owned());
+    }
+}
+
 /// Context for writing an `accepted` declarative audit event in the same
 /// PostgreSQL transaction as durable job creation (`enqueue`, `stage`, `wait`,
 /// `schedule`).
@@ -1021,19 +1072,33 @@ pub(crate) fn build_durable_cancel_audit_event(
     } else {
         job_call.caller.as_str()
     };
-    let canceler_actor_id = canceler_call
-        .principal_id()
-        .filter(|id| !id.is_empty())
+    let canceler_impersonation = canceler_call
+        .workload
+        .is_none()
+        .then(|| canceler_call.principal.as_ref())
+        .flatten()
+        .filter(|claims| !claims.actor.trim().is_empty());
+    let canceler_actor_id = canceler_impersonation
+        .map(|claims| claims.actor.trim())
+        .or_else(|| canceler_call.principal_id().filter(|id| !id.is_empty()))
         .unwrap_or(service.address.as_str());
     let canceler_actor_type = crate::audit::default_actor_type(canceler_call);
+    let mut canceled_by = serde_json::Map::new();
+    canceled_by.insert("actor_id".to_owned(), json!(canceler_actor_id));
+    canceled_by.insert("actor_type".to_owned(), json!(canceler_actor_type));
+    if let Some(claims) = canceler_impersonation {
+        if !claims.user.trim().is_empty() {
+            canceled_by.insert("impersonated_user_id".to_owned(), json!(claims.user.trim()));
+        }
+        if !claims.impersonation_id.trim().is_empty() {
+            canceled_by.insert(
+                "impersonation_id".to_owned(),
+                json!(claims.impersonation_id.trim()),
+            );
+        }
+    }
     let mut extra = serde_json::Map::new();
-    extra.insert(
-        "canceled_by".to_owned(),
-        json!({
-            "actor_id": canceler_actor_id,
-            "actor_type": canceler_actor_type,
-        }),
-    );
+    extra.insert("canceled_by".to_owned(), Value::Object(canceled_by));
     Ok(crate::audit::build_operation_audit_event(
         &job_call,
         service,
@@ -1394,6 +1459,76 @@ async fn record_schema_version(client: &impl GenericClient) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActiveStateIndexAction {
+    AlreadyValid,
+    DropAndRebuild,
+    Create,
+}
+
+/// Decides how to converge `scenery.durable_jobs_active_state_idx` given the
+/// current `pg_index.indisvalid` lookup result (`None` when absent).
+pub(crate) fn plan_active_state_index_action(indisvalid: Option<bool>) -> ActiveStateIndexAction {
+    match indisvalid {
+        Some(true) => ActiveStateIndexAction::AlreadyValid,
+        Some(false) => ActiveStateIndexAction::DropAndRebuild,
+        None => ActiveStateIndexAction::Create,
+    }
+}
+
+/// Acquires the session-level durable upgrade advisory lock via non-blocking
+/// `pg_try_advisory_lock` polling with Tokio sleeps outside SQL so waiting
+/// replicas hold no active Postgres snapshot that could deadlock
+/// `CREATE INDEX CONCURRENTLY` on another replica.
+async fn acquire_durable_upgrade_lock(client: &Client) -> Result<()> {
+    let deadline = Instant::now() + DURABLE_UPGRADE_LOCK_TIMEOUT;
+    loop {
+        let acquired: bool = client
+            .query_one(DURABLE_SCHEMA_TRY_LOCK_SQL, &[])
+            .await
+            .context("lock durable schema upgrade")?
+            .get(0);
+        if acquired {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            anyhow::bail!("timed out waiting for durable schema upgrade advisory lock");
+        }
+        sleep(DURABLE_UPGRADE_LOCK_POLL_INTERVAL).await;
+    }
+}
+
+async fn check_active_state_index_valid(client: &Client) -> Result<Option<bool>> {
+    let row = client
+        .query_opt(ACTIVE_STATE_INDEX_VALIDITY_SQL, &[])
+        .await
+        .context("inspect durable active state index validity")?;
+    Ok(row.map(|r| r.get(0)))
+}
+
+async fn ensure_active_state_index_concurrently(client: &Client, create_sql: &str) -> Result<()> {
+    match plan_active_state_index_action(check_active_state_index_valid(client).await?) {
+        ActiveStateIndexAction::AlreadyValid => return Ok(()),
+        ActiveStateIndexAction::DropAndRebuild => {
+            client
+                .batch_execute(DROP_INVALID_ACTIVE_STATE_INDEX_CONCURRENTLY_SQL)
+                .await
+                .context("drop invalid durable active state index concurrently")?;
+        }
+        ActiveStateIndexAction::Create => {}
+    }
+    client
+        .batch_execute(create_sql)
+        .await
+        .context("build durable active state index concurrently")?;
+    let valid = check_active_state_index_valid(client).await?;
+    ensure!(
+        valid == Some(true),
+        "durable_jobs_active_state_idx is missing or invalid after concurrent build"
+    );
+    Ok(())
+}
+
 /// Installs the durable and schedule tables. Once the current schema version is
 /// recorded in `scenery.durable_schema_migrations`, startup skips DDL so live
 /// consumers and schedulers never contend with `ALTER TABLE` or index locks.
@@ -1436,15 +1571,11 @@ pub(crate) async fn install_schema(client: &mut Client) -> Result<()> {
     }
 
     // Upgrading an existing database requires running CREATE INDEX CONCURRENTLY
-    // outside a transaction. Serialize concurrent upgraders with a session-level
-    // advisory lock and always release it before returning.
-    client
-        .execute(
-            "SELECT pg_advisory_lock(hashtextextended('scenery.durable.store', 0))",
-            &[],
-        )
-        .await
-        .context("lock durable schema upgrade")?;
+    // outside a transaction. Serialize concurrent upgraders with a non-blocking
+    // pg_try_advisory_lock polling loop outside SQL so waiting replicas never
+    // hold a snapshot that blocks CREATE INDEX CONCURRENTLY, and always release
+    // the session advisory lock before returning.
+    acquire_durable_upgrade_lock(client).await?;
     let upgrade_result: Result<()> = async {
         let locked_plan = check_durable_migration_state(client).await?;
         match locked_plan {
@@ -1474,10 +1605,7 @@ pub(crate) async fn install_schema(client: &mut Client) -> Result<()> {
                     .context("upgrade durable schema base")?;
                 tx.commit().await.context("commit durable schema base")?;
                 if let Some(sql) = concurrent_upgrade_sql(locked_plan) {
-                    client
-                        .batch_execute(sql)
-                        .await
-                        .context("build durable active state index concurrently")?;
+                    ensure_active_state_index_concurrently(client, sql).await?;
                 }
                 let tx = client
                     .transaction()
@@ -1489,10 +1617,7 @@ pub(crate) async fn install_schema(client: &mut Client) -> Result<()> {
             }
             DurableMigrationPlan::UpgradeV6ToV7Concurrently => {
                 if let Some(sql) = concurrent_upgrade_sql(locked_plan) {
-                    client
-                        .batch_execute(sql)
-                        .await
-                        .context("build durable active state index concurrently")?;
+                    ensure_active_state_index_concurrently(client, sql).await?;
                 }
                 let tx = client
                     .transaction()
@@ -1505,12 +1630,7 @@ pub(crate) async fn install_schema(client: &mut Client) -> Result<()> {
         }
     }
     .await;
-    let _ = client
-        .execute(
-            "SELECT pg_advisory_unlock(hashtextextended('scenery.durable.store', 0))",
-            &[],
-        )
-        .await;
+    let _ = client.execute(DURABLE_SCHEMA_UNLOCK_SQL, &[]).await;
     upgrade_result
 }
 

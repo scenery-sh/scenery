@@ -432,6 +432,7 @@ impl Event {
                 .filter(|plan| plan.operation == subscription.operation)
                 .context("subscriber execution is absent from bundle")?;
             memo["caller_binding"] = json!(subscription.address);
+            crate::durable::stamp_durable_audit_memo(&mut memo, owner, plan);
             let key = format!("event:{id}:{}", subscription.address);
             let (sub_job, inserted) = enqueue_job(&tx, plan, payload, &memo, Some(key)).await?;
             if inserted
@@ -596,6 +597,7 @@ impl Event {
                 .filter(|plan| plan.operation == subscription.operation)
                 .context("subscriber execution is absent from bundle")?;
             memo["caller_binding"] = json!(subscription.address);
+            crate::durable::stamp_durable_audit_memo(&mut memo, owner, plan);
             let sub_key = format!("event:{id}:{}", subscription.address);
             let (sub_job, sub_inserted, _) = stage_job(
                 &tx,

@@ -1451,7 +1451,17 @@ impl Host {
         } else {
             "wait"
         };
-        let accepted_execution_id = Mutex::new(None::<String>);
+        // Share the execution_id slot directly with PendingAuditState so an
+        // HTTP `wait` canceled mid-observe still sees the enqueued job's ID.
+        let accepted_execution_id = deferred_audit
+            .map(|state| {
+                state
+                    .lock()
+                    .expect("pending audit mutex")
+                    .execution_id
+                    .clone()
+            })
+            .unwrap_or_else(|| Arc::new(Mutex::new(None)));
         let outcome = async {
             Self::authorize(call, &binding.policy, &input)?;
             if let Some(check) = &binding.policy.authz_check {
@@ -1487,7 +1497,7 @@ impl Host {
                         durable_delivery,
                         &input,
                         audit_ctx.as_ref(),
-                        Some(&accepted_execution_id),
+                        Some(accepted_execution_id.as_ref()),
                     )
                     .await;
                 if let Some(job_id) = accepted_execution_id

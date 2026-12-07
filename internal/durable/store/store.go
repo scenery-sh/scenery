@@ -2,10 +2,15 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"os"
+	"os/user"
 	"strings"
 	"sync"
 	"time"
@@ -388,7 +393,9 @@ func (s *Store) CancelJob(ctx context.Context, jobID string) error {
 	}
 	var attempt int
 	var taskName string
-	if err := tx.QueryRowContext(ctx, `SELECT attempt, task_name FROM scenery.durable_jobs WHERE service = $1 AND id = $2 FOR UPDATE`, s.Service, jobID).Scan(&attempt, &taskName); err != nil {
+	var memoRaw []byte
+	var inputRaw []byte
+	if err := tx.QueryRowContext(ctx, `SELECT attempt, task_name, memo_json, input_blob FROM scenery.durable_jobs WHERE service = $1 AND id = $2 FOR UPDATE`, s.Service, jobID).Scan(&attempt, &taskName, &memoRaw, &inputRaw); err != nil {
 		return rollback(tx, fmt.Errorf("durable store: load job %q: %w", jobID, err))
 	}
 	res, err := tx.ExecContext(ctx, `
@@ -411,6 +418,9 @@ VALUES ($1, $2, $3, 'job.canceled', 'json', '{}'::bytea)
 `, s.Service, jobID, attempt); err != nil {
 		return rollback(tx, fmt.Errorf("durable store: append job.canceled event: %w", err))
 	}
+	if err := recordCancelAuditEvent(ctx, sqlCancelAuditTx{tx: tx}, s.Service, jobID, taskName, memoRaw, inputRaw, cliOperatorIdentity()); err != nil {
+		return rollback(tx, err)
+	}
 	if err := notifyTx(ctx, tx, s.Service, notification{Kind: "done", Task: taskName, Job: jobID}); err != nil {
 		return rollback(tx, err)
 	}
@@ -418,6 +428,199 @@ VALUES ($1, $2, $3, 'job.canceled', 'json', '{}'::bytea)
 		return fmt.Errorf("durable store: commit cancel job: %w", err)
 	}
 	return nil
+}
+
+type cancelAuditRow interface {
+	Scan(dest ...any) error
+}
+
+type cancelAuditTx interface {
+	queryAuditRow(ctx context.Context, query string, args ...any) cancelAuditRow
+	execAudit(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+type sqlCancelAuditTx struct{ tx *sql.Tx }
+
+func (w sqlCancelAuditTx) queryAuditRow(ctx context.Context, query string, args ...any) cancelAuditRow {
+	return w.tx.QueryRowContext(ctx, query, args...)
+}
+
+func (w sqlCancelAuditTx) execAudit(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	return w.tx.ExecContext(ctx, query, args...)
+}
+
+type cancelJobMemo struct {
+	Audit          bool   `json:"audit"`
+	TenantID       string `json:"tenant_id"`
+	Operation      string `json:"operation"`
+	ServiceAddress string `json:"service_address"`
+	ServiceName    string `json:"service_name"`
+	CallerBinding  string `json:"caller_binding"`
+	TraceID        string `json:"trace_id"`
+	SessionID      string `json:"session_id"`
+}
+
+const cancelAuditInsertSQL = `
+INSERT INTO scenery.audit_events (
+	id, tenant_id, actor_id, actor_type, impersonator_id, session_id,
+	category, action, resource_type, resource_id, outcome,
+	service, operation, request_id, trace_id, metadata
+) VALUES (
+	$1, $2, $3, 'operator', '', $4,
+	'app', $5, $6, $7, 'canceled',
+	$8, $9, $10, $11, $12::jsonb
+)
+ON CONFLICT (id) DO NOTHING`
+
+// recordCancelAuditEvent writes a unified tenant audit event inside the same
+// cancellation transaction when the canceled durable job was declared with
+// audit = true and Host's scenery.audit_events table already exists. The CLI
+// never runs DDL against scenery.audit_events.
+func recordCancelAuditEvent(
+	ctx context.Context,
+	tx cancelAuditTx,
+	service, jobID, taskName string,
+	memoRaw, inputRaw []byte,
+	operator string,
+) error {
+	var memo cancelJobMemo
+	if len(memoRaw) > 0 {
+		if err := json.Unmarshal(memoRaw, &memo); err != nil {
+			return nil
+		}
+	}
+	if !memo.Audit {
+		return nil
+	}
+	var auditTableExists bool
+	if err := tx.queryAuditRow(ctx, `SELECT to_regclass('scenery.audit_events') IS NOT NULL`).Scan(&auditTableExists); err != nil {
+		return fmt.Errorf("durable store: check unified audit table: %w", err)
+	}
+	if !auditTableExists {
+		return nil
+	}
+	actorID := strings.TrimSpace(operator)
+	if actorID == "" {
+		actorID = "cli"
+	}
+	serviceName := strings.TrimSpace(memo.ServiceName)
+	if serviceName == "" {
+		serviceName = service
+	}
+	serviceAddr := strings.TrimSpace(memo.ServiceAddress)
+	if serviceAddr == "" {
+		serviceAddr = serviceName
+	}
+	operation := strings.TrimSpace(memo.Operation)
+	action := cancelAuditAction(serviceName, taskName, operation)
+	metaMap := map[string]any{
+		"delivery":     "durable",
+		"detail":       "job.canceled",
+		"declarative":  true,
+		"execution_id": jobID,
+		"canceled_by": map[string]any{
+			"actor_id":   actorID,
+			"actor_type": "operator",
+			"source":     "cli",
+		},
+	}
+	if binding := strings.TrimSpace(memo.CallerBinding); binding != "" {
+		metaMap["binding"] = binding
+	}
+	metaJSON, err := json.Marshal(metaMap)
+	if err != nil {
+		return fmt.Errorf("durable store: marshal cancel audit metadata: %w", err)
+	}
+	eventID, err := newAuditEventID()
+	if err != nil {
+		return fmt.Errorf("durable store: generate cancel audit event id: %w", err)
+	}
+	if _, err := tx.execAudit(
+		ctx,
+		cancelAuditInsertSQL,
+		eventID,
+		strings.TrimSpace(memo.TenantID),
+		actorID,
+		strings.TrimSpace(memo.SessionID),
+		action,
+		serviceName,
+		extractAuditResourceID(inputRaw),
+		serviceAddr,
+		operation,
+		jobID,
+		strings.TrimSpace(memo.TraceID),
+		string(metaJSON),
+	); err != nil {
+		return fmt.Errorf("durable store: record unified cancel audit event: %w", err)
+	}
+	return nil
+}
+
+func cancelAuditAction(serviceName, taskName, operation string) string {
+	if operation != "" {
+		shortOp := operation
+		if idx := strings.LastIndex(operation, "/"); idx >= 0 {
+			shortOp = operation[idx+1:]
+		}
+		if shortOp != "" {
+			return serviceName + "." + shortOp
+		}
+	}
+	if strings.HasPrefix(taskName, serviceName+".") {
+		return taskName
+	}
+	return serviceName + "." + taskName
+}
+
+func extractAuditResourceID(inputRaw []byte) string {
+	if len(inputRaw) == 0 {
+		return ""
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(inputRaw, &payload); err != nil {
+		return ""
+	}
+	raw, ok := payload["id"].(string)
+	if !ok {
+		return ""
+	}
+	id := strings.TrimSpace(raw)
+	if id == "" || len(id) > 128 {
+		return ""
+	}
+	for _, r := range id {
+		if unicode.IsControl(r) {
+			return ""
+		}
+	}
+	return id
+}
+
+func newAuditEventID() (string, error) {
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return "aud_" + hex.EncodeToString(buf), nil
+}
+
+func cliOperatorIdentity() string {
+	name := ""
+	if current, err := user.Current(); err == nil && strings.TrimSpace(current.Username) != "" {
+		name = strings.TrimSpace(current.Username)
+	}
+	host, _ := os.Hostname()
+	host = strings.TrimSpace(host)
+	switch {
+	case name != "" && host != "":
+		return name + "@" + host
+	case name != "":
+		return name
+	case host != "":
+		return host
+	default:
+		return "cli"
+	}
 }
 
 func (s *Store) RetryJob(ctx context.Context, jobID string) error {

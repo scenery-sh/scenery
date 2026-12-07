@@ -434,70 +434,15 @@ pub(crate) async fn ingress(
     )
     .await;
     if let Some(guard) = audit_guard {
-        let to_record = {
-            let mut state = guard.state().lock().expect("pending audit mutex");
-            state.call.principal = call.principal.clone();
-            if !state.armed {
-                None
-            } else if let Some(pending) = state.pending.clone() {
-                Some((state.event_id.clone(), pending))
-            } else if let Err(fault) = &result {
-                let audit_outcome = if matches!(
-                    fault.status,
-                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
-                ) {
-                    Some("denied")
-                } else if fault.code == "deadline_exceeded"
-                    || fault.code == "dispatch.wait_timeout"
-                {
-                    Some(
-                        if call.cancel.is_cancelled()
-                            && call.resolved_cancel_cause() == scenery_wire::CancelCause::Cancel
-                        {
-                            "canceled"
-                        } else {
-                            "timeout"
-                        },
-                    )
-                } else {
-                    None
-                };
-                audit_outcome.map(|outcome| {
-                    let pending = crate::audit::PendingAudit {
-                        input: state.input.clone(),
-                        outcome,
-                        detail: Some(fault.code.to_owned()),
-                        execution_id: state.call.execution_id.clone(),
-                    };
-                    state.pending = Some(pending.clone());
-                    (state.event_id.clone(), pending)
-                })
-            } else {
-                None
-            }
-        };
-        if let Some((event_id, pending)) = to_record {
-            let mut event = crate::audit::build_operation_audit_event(
-                &call,
-                selected.service,
-                &selected.binding.operation,
-                &selected.binding.address,
-                &selected.binding.delivery,
-                &pending.input,
-                pending.outcome,
-                pending.detail.as_deref(),
-                pending.execution_id.as_deref(),
-                None,
-            );
-            event.id = event_id;
-            crate::audit::record_operation_audit_event_bounded(
-                host,
-                &selected.binding.operation,
-                event,
-            )
-            .await;
-        }
-        guard.disarm();
+        finalize_http_audit(
+            host,
+            selected.service,
+            selected.binding,
+            &call,
+            guard,
+            result.as_ref().err(),
+        )
+        .await;
     }
     let (mut response, worker, error) = match result {
         Ok((response, worker, error)) => (response, worker, error),
@@ -612,11 +557,80 @@ fn worker_request(
     })
 }
 
+pub(crate) async fn finalize_http_audit(
+    host: &Host,
+    service: &Service,
+    binding: &Binding,
+    call: &Call,
+    guard: crate::audit::PendingAuditGuard,
+    fault: Option<&Fault>,
+) {
+    let to_record = {
+        let mut state = guard.state().lock().expect("pending audit mutex");
+        state.call.principal = call.principal.clone();
+        if !state.armed {
+            None
+        } else if let Some(pending) = state.pending.clone() {
+            Some((state.event_id.clone(), pending))
+        } else if let Some(fault) = fault {
+            let audit_outcome = if matches!(
+                fault.status,
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ) {
+                Some("denied")
+            } else if fault.code == "deadline_exceeded"
+                || fault.code == "dispatch.wait_timeout"
+            {
+                Some(
+                    if call.cancel.is_cancelled()
+                        && call.resolved_cancel_cause() == scenery_wire::CancelCause::Cancel
+                    {
+                        "canceled"
+                    } else {
+                        "timeout"
+                    },
+                )
+            } else {
+                None
+            };
+            audit_outcome.map(|outcome| {
+                let pending = crate::audit::PendingAudit {
+                    input: state.input.clone(),
+                    outcome,
+                    detail: Some(fault.code.to_owned()),
+                    execution_id: state.resolved_execution_id(),
+                };
+                state.pending = Some(pending.clone());
+                (state.event_id.clone(), pending)
+            })
+        } else {
+            None
+        }
+    };
+    if let Some((event_id, pending)) = to_record {
+        let mut event = crate::audit::build_operation_audit_event(
+            call,
+            service,
+            &binding.operation,
+            &binding.address,
+            &binding.delivery,
+            &pending.input,
+            pending.outcome,
+            pending.detail.as_deref(),
+            pending.execution_id.as_deref(),
+            None,
+        );
+        event.id = event_id;
+        crate::audit::record_operation_audit_event_bounded(host, &binding.operation, event).await;
+    }
+    guard.disarm();
+}
+
 /// Serves an admitted route until its invocation is cancelled or expires. A
 /// binding that waits for a durable execution declares the expiry as
 /// `dispatch.wait_timeout`. The wait observes this same deadline, so the
 /// outcome must not depend on which of the two notices it first.
-async fn bounded<T>(
+pub(crate) async fn bounded<T>(
     cancel: CancellationToken,
     deadline: Instant,
     delivery: &str,

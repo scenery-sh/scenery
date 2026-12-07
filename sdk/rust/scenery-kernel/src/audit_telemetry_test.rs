@@ -1621,6 +1621,119 @@ async fn canceling_anonymous_durable_job_does_not_leak_canceler_tenant_or_actor(
     assert_eq!(ev.metadata["execution_id"], "job_anon_99");
     assert_eq!(ev.metadata["canceled_by"]["actor_id"], "canceler-user");
     assert_eq!(ev.metadata["canceled_by"]["actor_type"], "user");
+    assert!(ev.metadata["canceled_by"].get("impersonated_user_id").is_none());
+    assert!(ev.metadata["canceled_by"].get("impersonation_id").is_none());
+}
+
+#[test]
+fn impersonated_durable_cancel_records_operator_actor_and_impersonated_user() {
+    let service: Service = serde_json::from_value(json!({
+        "Address": "orders/service/orders",
+        "Module": "orders",
+        "Name": "orders",
+        "Process": "orders",
+        "Runtime": "go",
+        "Operations": {
+            "orders/operation/export": {
+                "Input": "json",
+                "Outcomes": {"result.ok": "json"},
+                "Audit": true
+            }
+        },
+        "Clients": {},
+        "Bindings": [],
+        "Durable": {
+            "orders/execution/export": {
+                "Operation": "orders/operation/export",
+                "Registration": {
+                    "Service": "orders",
+                    "Address": "orders/execution/export",
+                    "EngineAddress": "scenery/durable",
+                    "ExternalName": "orders.export",
+                    "Revision": 1,
+                    "DefaultTimeout": 5_000_000_000u64,
+                    "DefaultLease": 5_000_000_000u64,
+                    "MaxAttempts": 1,
+                    "MaxConcurrency": 1,
+                    "PerKeyConcurrency": 0,
+                    "DeduplicationRetention": 60_000_000_000i64,
+                    "DeduplicationConflict": "return_existing",
+                    "RetryInitial": 1_000_000_000i64,
+                    "RetryMax": 5_000_000_000i64,
+                    "RetryBackoff": 2.0,
+                    "RetryJitter": 0.1,
+                    "RetryOnTimeout": false,
+                    "SuccessRetention": 60_000_000_000i64,
+                    "FailureRetention": 60_000_000_000i64
+                },
+                "Dedupe": [],
+                "Concurrency": []
+            }
+        },
+        "Schedules": [],
+        "Stores": {}
+    }))
+    .unwrap();
+    let guard = crate::host::ScopeGuard::test();
+    let generation = guard.scope.call.generation.clone();
+    let plan = service.durable.get("orders/execution/export").unwrap();
+
+    // Operator impersonating a tenant user cancels a durable job belonging to tenant-a.
+    let mut canceler_call = Call::new(
+        generation,
+        &hyper::HeaderMap::new(),
+        "POST",
+        "/cancel",
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    canceler_call.principal = Some(Claims {
+        user: "target-user-1".into(),
+        tenant: "tenant-a".into(),
+        session: "sess-imp-1".into(),
+        actor: "operator-admin-9".into(),
+        impersonation_id: "imp-uuid-77".into(),
+        superadmin: true,
+        operator_mode: true,
+        ..Claims::default()
+    });
+
+    let mut job_memo = json!({
+        "origin": "public_http",
+        "trace_id": "0123456789abcdef0123456789abcdef",
+        "caller_binding": "orders/binding/export",
+        "principal": "job-owner-1",
+        "tenant_id": "tenant-a",
+        "session_id": "sess-owner-1"
+    });
+    crate::durable::stamp_durable_audit_memo(&mut job_memo, &service, plan);
+    assert_eq!(job_memo["audit"], true);
+    assert_eq!(job_memo["operation"], "orders/operation/export");
+
+    let event = crate::durable::build_durable_cancel_audit_event(
+        &canceler_call,
+        &service,
+        plan,
+        "job_imp_cancel_1",
+        &job_memo,
+        &json!({"id": "export_55"}),
+    )
+    .unwrap();
+
+    assert_eq!(event.tenant_id, "tenant-a");
+    assert_eq!(event.actor_id, "job-owner-1");
+    assert_eq!(event.outcome, "canceled");
+    assert_eq!(event.metadata["execution_id"], "job_imp_cancel_1");
+    assert_eq!(event.metadata["canceled_by"]["actor_id"], "operator-admin-9");
+    assert_eq!(event.metadata["canceled_by"]["actor_type"], "operator");
+    assert_eq!(
+        event.metadata["canceled_by"]["impersonated_user_id"],
+        "target-user-1"
+    );
+    assert_eq!(
+        event.metadata["canceled_by"]["impersonation_id"],
+        "imp-uuid-77"
+    );
 }
 
 #[tokio::test]
@@ -1892,4 +2005,171 @@ async fn outer_transport_drop_still_persists_timeout_and_canceled_audit_via_drop
     warm_worker.stop_process();
     http_server.abort();
     server_task.abort();
+}
+
+#[tokio::test]
+async fn interrupted_http_wait_preserves_enqueued_execution_id_in_timeout_audit() {
+    let service: Service = serde_json::from_value(json!({
+        "Address": "orders/service/orders",
+        "Module": "orders",
+        "Name": "orders",
+        "Process": "orders",
+        "Runtime": "go",
+        "Operations": {
+            "orders/operation/fulfill": {
+                "Input": "json",
+                "Outcomes": {"result.ok": "json"},
+                "Audit": true
+            }
+        },
+        "Clients": {},
+        "Bindings": [{
+            "Address": "orders/binding/fulfill",
+            "Operation": "orders/operation/fulfill",
+            "Visibility": "",
+            "Delivery": "wait",
+            "Execution": "orders/execution/fulfill",
+            "HTTP": null,
+            "MCP": false,
+            "Policy": {
+                "BindingAddress": "orders/binding/fulfill",
+                "AuthorizationStrategy": "public",
+                "AuthorizationRules": [],
+                "TotalInvocationTimeoutNanos": 50_000_000u64,
+                "MaxRequestHeaderBytes": 0,
+                "CORS": "none",
+                "AllowedOrigins": [],
+                "TransportStatuses": {}
+            }
+        }],
+        "Durable": {},
+        "Schedules": [],
+        "Stores": {}
+    }))
+    .unwrap();
+    let scope_guard = crate::host::ScopeGuard::test();
+    let generation = scope_guard.scope.call.generation.clone();
+    let host = make_host(service, generation.clone());
+    let svc = &host.bundle.host.workers[0];
+    let binding = &svc.bindings[0];
+
+    // Case 1: gateway::bounded cancels wait mid-observe before dispatch returns.
+    let mut call1 = Call::new(
+        generation.clone(),
+        &hyper::HeaderMap::new(),
+        "POST",
+        "/orders/fulfill",
+        Duration::from_millis(40),
+    )
+    .unwrap();
+    call1.principal = Some(Claims {
+        user: "user-1".into(),
+        tenant: "tenant-wait".into(),
+        session: "sess-1".into(),
+        ..Claims::default()
+    });
+    let guard1 = crate::audit::PendingAuditGuard::new(
+        host.clone(),
+        svc.address.clone(),
+        binding.operation.clone(),
+        binding.address.clone(),
+        binding.delivery.clone(),
+        call1.clone(),
+        None,
+    );
+    let slot1 = {
+        let mut st = guard1.state().lock().expect("pending audit mutex");
+        st.input = json!({"id": "ord_wait_1"});
+        st.execution_id.clone()
+    };
+    let res1: Result<(), crate::host::Fault> = crate::gateway::bounded(
+        call1.cancel.clone(),
+        call1.deadline,
+        &binding.delivery,
+        async move {
+            // Mirrors Engine::dispatch storing job.id right after enqueue and
+            // BEFORE observe().await suspends until the HTTP deadline fires.
+            crate::durable::record_accepted_execution_id(Some(slot1.as_ref()), "job_wait_timeout_1");
+            std::future::pending::<Result<(), crate::host::Fault>>().await
+        },
+    )
+    .await;
+    let fault1 = res1.expect_err("bounded wait must expire with wait_timeout");
+    assert_eq!(fault1.code, "dispatch.wait_timeout");
+    crate::gateway::finalize_http_audit(&host, svc, binding, &call1, guard1, Some(&fault1)).await;
+
+    // Case 2: outer transport timeout drops PendingAuditGuard mid-observe.
+    let mut call2 = Call::new(
+        generation,
+        &hyper::HeaderMap::new(),
+        "POST",
+        "/orders/fulfill",
+        Duration::from_millis(20),
+    )
+    .unwrap();
+    call2.principal = Some(Claims {
+        user: "user-1".into(),
+        tenant: "tenant-wait".into(),
+        session: "sess-1".into(),
+        ..Claims::default()
+    });
+    {
+        let guard2 = crate::audit::PendingAuditGuard::new(
+            host.clone(),
+            svc.address.clone(),
+            binding.operation.clone(),
+            binding.address.clone(),
+            binding.delivery.clone(),
+            call2.clone(),
+            None,
+        );
+        let slot2 = {
+            let mut st = guard2.state().lock().expect("pending audit mutex");
+            st.input = json!({"id": "ord_wait_2"});
+            st.execution_id.clone()
+        };
+        crate::durable::record_accepted_execution_id(Some(slot2.as_ref()), "job_wait_drop_2");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Dropping guard2 here simulates outer transport write timeout dropping
+        // gateway::public before dispatch() returns.
+    }
+
+    let mut events = Vec::new();
+    for _ in 0..40 {
+        let page = host
+            .audit
+            .query(
+                &host,
+                &crate::audit::AuditQuery {
+                    tenant_id: Some("tenant-wait".into()),
+                    limit: 10,
+                    ..Default::default()
+                },
+            )
+            .await
+            .ok()
+            .unwrap();
+        events = page.events;
+        if events.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    assert_eq!(events.len(), 2, "expected both wait-timeout audit events: {events:?}");
+    let bounded_ev = events
+        .iter()
+        .find(|e| e.resource_id == "ord_wait_1")
+        .expect("bounded wait timeout event must be persisted");
+    assert_eq!(bounded_ev.outcome, "timeout");
+    assert_eq!(bounded_ev.metadata["detail"], "dispatch.wait_timeout");
+    assert_eq!(bounded_ev.metadata["execution_id"], "job_wait_timeout_1");
+
+    let drop_ev = events
+        .iter()
+        .find(|e| e.resource_id == "ord_wait_2")
+        .expect("drop-guard wait timeout event must be persisted");
+    assert_eq!(drop_ev.outcome, "timeout");
+    assert_eq!(drop_ev.metadata["detail"], "deadline_exceeded");
+    assert_eq!(drop_ev.metadata["execution_id"], "job_wait_drop_2");
 }

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"os"
@@ -309,6 +310,142 @@ func TestJobAdminListEventsCancelAndRetry(t *testing.T) {
 			t.Fatalf("events = %+v, want %s", got, want)
 		}
 	}
+}
+
+type fakeCancelAuditRow struct {
+	exists bool
+}
+
+func (r fakeCancelAuditRow) Scan(dest ...any) error {
+	if len(dest) == 1 {
+		if ptr, ok := dest[0].(*bool); ok {
+			*ptr = r.exists
+		}
+	}
+	return nil
+}
+
+type fakeCancelAuditSQL struct {
+	query string
+	args  []any
+}
+
+type fakeCancelAuditTx struct {
+	tableExists bool
+	queries     []fakeCancelAuditSQL
+	execs       []fakeCancelAuditSQL
+}
+
+func (f *fakeCancelAuditTx) queryAuditRow(_ context.Context, query string, args ...any) cancelAuditRow {
+	f.queries = append(f.queries, fakeCancelAuditSQL{query: query, args: args})
+	return fakeCancelAuditRow{exists: f.tableExists}
+}
+
+func (f *fakeCancelAuditTx) execAudit(_ context.Context, query string, args ...any) (sql.Result, error) {
+	f.execs = append(f.execs, fakeCancelAuditSQL{query: query, args: args})
+	return nil, nil
+}
+
+func TestCancelJobUnifiedAudit(t *testing.T) {
+	auditedMemo := []byte(`{
+		"audit": true,
+		"tenant_id": "tenant-42",
+		"operation": "orders/operation/fulfill",
+		"service_address": "orders/service/orders",
+		"service_name": "orders",
+		"caller_binding": "orders/binding/fulfill",
+		"trace_id": "0123456789abcdef0123456789abcdef",
+		"session_id": "sess-1"
+	}`)
+	input := []byte(`{"id":"ord_99"}`)
+
+	t.Run("audited job writes unified audit row when scenery.audit_events exists", func(t *testing.T) {
+		tx := &fakeCancelAuditTx{tableExists: true}
+		if err := recordCancelAuditEvent(context.Background(), tx, "orders", "job_123", "orders.fulfill", auditedMemo, input, "ops@host"); err != nil {
+			t.Fatalf("recordCancelAuditEvent: %v", err)
+		}
+		if len(tx.queries) != 1 || !strings.Contains(tx.queries[0].query, "to_regclass('scenery.audit_events') IS NOT NULL") {
+			t.Fatalf("expected single regclass check query, got %+v", tx.queries)
+		}
+		if len(tx.execs) != 1 {
+			t.Fatalf("expected 1 unified audit insert, got %d", len(tx.execs))
+		}
+		ins := tx.execs[0]
+		if !strings.Contains(ins.query, "INSERT INTO scenery.audit_events") ||
+			!strings.Contains(ins.query, "'operator'") ||
+			!strings.Contains(ins.query, "'app'") ||
+			!strings.Contains(ins.query, "'canceled'") ||
+			!strings.Contains(ins.query, "ON CONFLICT (id) DO NOTHING") {
+			t.Fatalf("unexpected insert SQL: %s", ins.query)
+		}
+		if strings.Contains(strings.ToUpper(ins.query), "CREATE TABLE") {
+			t.Fatalf("CLI cancel must never run DDL: %s", ins.query)
+		}
+		if gotID, _ := ins.args[0].(string); !strings.HasPrefix(gotID, "aud_") {
+			t.Fatalf("event id = %q, want aud_* prefix", gotID)
+		}
+		if ins.args[1] != "tenant-42" || ins.args[2] != "ops@host" || ins.args[3] != "sess-1" {
+			t.Fatalf("unexpected tenant/actor/session args: %+v", ins.args[:4])
+		}
+		if ins.args[4] != "orders.fulfill" || ins.args[5] != "orders" || ins.args[6] != "ord_99" {
+			t.Fatalf("unexpected action/resource args: %+v", ins.args[4:7])
+		}
+		if ins.args[7] != "orders/service/orders" || ins.args[8] != "orders/operation/fulfill" || ins.args[9] != "job_123" {
+			t.Fatalf("unexpected service/operation/request args: %+v", ins.args[7:10])
+		}
+		var meta map[string]any
+		if err := json.Unmarshal([]byte(ins.args[11].(string)), &meta); err != nil {
+			t.Fatalf("unmarshal metadata: %v", err)
+		}
+		if meta["execution_id"] != "job_123" || meta["delivery"] != "durable" {
+			t.Fatalf("unexpected metadata: %+v", meta)
+		}
+		canceledBy, ok := meta["canceled_by"].(map[string]any)
+		if !ok || canceledBy["source"] != "cli" || canceledBy["actor_id"] != "ops@host" || canceledBy["actor_type"] != "operator" {
+			t.Fatalf("unexpected canceled_by metadata: %+v", meta["canceled_by"])
+		}
+	})
+
+	t.Run("audited job skips insert without DDL when scenery.audit_events does not exist", func(t *testing.T) {
+		tx := &fakeCancelAuditTx{tableExists: false}
+		if err := recordCancelAuditEvent(context.Background(), tx, "orders", "job_123", "orders.fulfill", auditedMemo, input, "ops@host"); err != nil {
+			t.Fatalf("recordCancelAuditEvent: %v", err)
+		}
+		if len(tx.queries) != 1 {
+			t.Fatalf("expected 1 regclass query, got %d", len(tx.queries))
+		}
+		if len(tx.execs) != 0 {
+			t.Fatalf("expected 0 execs when audit_events is absent, got %d", len(tx.execs))
+		}
+	})
+
+	t.Run("non-audited job does not touch scenery.audit_events", func(t *testing.T) {
+		tx := &fakeCancelAuditTx{tableExists: true}
+		nonAuditedMemo := []byte(`{"audit": false, "tenant_id": "tenant-42"}`)
+		if err := recordCancelAuditEvent(context.Background(), tx, "orders", "job_456", "orders.sync", nonAuditedMemo, input, "ops@host"); err != nil {
+			t.Fatalf("recordCancelAuditEvent: %v", err)
+		}
+		if len(tx.queries) != 0 || len(tx.execs) != 0 {
+			t.Fatalf("expected no audit queries or inserts for non-audited job, got queries=%d execs=%d", len(tx.queries), len(tx.execs))
+		}
+	})
+
+	t.Run("action falls back to service.task_name when operation is absent from memo", func(t *testing.T) {
+		tx := &fakeCancelAuditTx{tableExists: true}
+		memo := []byte(`{"audit": true, "tenant_id": "tenant-7"}`)
+		if err := recordCancelAuditEvent(context.Background(), tx, "billing", "job_789", "invoice_sync", memo, nil, ""); err != nil {
+			t.Fatalf("recordCancelAuditEvent: %v", err)
+		}
+		if len(tx.execs) != 1 {
+			t.Fatalf("expected 1 insert, got %d", len(tx.execs))
+		}
+		if tx.execs[0].args[2] != "cli" {
+			t.Fatalf("actor_id = %v, want cli fallback", tx.execs[0].args[2])
+		}
+		if tx.execs[0].args[4] != "billing.invoice_sync" {
+			t.Fatalf("action = %v, want billing.invoice_sync", tx.execs[0].args[4])
+		}
+	})
 }
 
 func openLiveTestStore(t *testing.T, service string) *Store {

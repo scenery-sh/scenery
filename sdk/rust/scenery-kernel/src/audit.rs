@@ -48,6 +48,8 @@ pub(crate) const AUDIT_SCHEMA_VERSION: i32 = 1;
 pub(crate) const AUDIT_SCHEMA_NAME: &str = "unified_audit_and_auth_backfill";
 pub(crate) const AUDIT_SCHEMA_CHECKSUM: &str = "audit-postgres-v1-auth-trigger";
 pub(crate) const AUDIT_AUTH_SYNC_TRIGGER_NAME: &str = "scenery_auth_events_sync_audit_trg";
+pub(crate) const AUDIT_DDL_LOCK_TIMEOUT_SQL: &str = "SET LOCAL lock_timeout = '5s'";
+const AUDIT_BACKFILL_BATCH_SIZE: i64 = 5_000;
 
 pub(crate) const AUDIT_SCHEMA_SQL: &str = r#"
 CREATE SCHEMA IF NOT EXISTS scenery;
@@ -280,6 +282,93 @@ BEGIN
 END $$;
 "#;
 
+pub(crate) const AUDIT_AUTH_BACKFILL_BATCH_SQL: &str = r#"
+WITH batch AS (
+  SELECT
+    e.id,
+    e.event_type,
+    e.user_id,
+    e.actor_user_id,
+    e.tenant_id,
+    e.session_id,
+    e.ip_hash,
+    e.user_agent,
+    e.created_at,
+    CASE
+      WHEN e.metadata IS NOT NULL
+        AND length(e.metadata) > 0
+        AND left(btrim(convert_from(e.metadata, 'UTF8')), 1) = '{'
+      THEN convert_from(e.metadata, 'UTF8')::jsonb
+      ELSE '{}'::jsonb
+    END AS meta_json
+  FROM scenery.scenery_auth_auth_events e
+  WHERE ($1::text = '' OR e.id > $1::uuid)
+  ORDER BY e.id ASC
+  LIMIT $2
+),
+inserted AS (
+  INSERT INTO scenery.audit_events (
+    id,
+    tenant_id,
+    actor_id,
+    actor_type,
+    impersonator_id,
+    session_id,
+    category,
+    action,
+    resource_type,
+    resource_id,
+    outcome,
+    service,
+    operation,
+    request_id,
+    trace_id,
+    client_ip,
+    user_agent,
+    metadata,
+    created_at
+  )
+  SELECT
+    'auth_' || batch.id::text,
+    COALESCE(batch.tenant_id::text, ''),
+    CASE
+      WHEN batch.event_type IN ('superadmin_granted', 'superadmin_revoked')
+      THEN COALESCE(NULLIF(batch.meta_json->>'operator', ''), COALESCE(batch.actor_user_id::text, COALESCE(batch.user_id::text, '')))
+      ELSE COALESCE(NULLIF(batch.user_id::text, ''), COALESCE(batch.actor_user_id::text, ''))
+    END,
+    CASE
+      WHEN batch.event_type IN ('superadmin_granted', 'superadmin_revoked') THEN 'operator'
+      ELSE 'user'
+    END,
+    COALESCE(batch.actor_user_id::text, ''),
+    COALESCE(batch.session_id::text, ''),
+    'auth',
+    batch.event_type,
+    'auth',
+    COALESCE(NULLIF(batch.user_id::text, ''), COALESCE(batch.session_id::text, '')),
+    CASE
+      WHEN batch.event_type LIKE '%\_failed' ESCAPE '\'
+        OR batch.event_type LIKE '%\_denied' ESCAPE '\'
+      THEN 'failure'
+      ELSE 'success'
+    END,
+    'scenery/auth',
+    batch.event_type,
+    '',
+    '',
+    COALESCE(batch.ip_hash, ''),
+    LEFT(COALESCE(batch.user_agent, ''), 512),
+    batch.meta_json,
+    batch.created_at
+  FROM batch
+  ON CONFLICT (id) DO NOTHING
+)
+SELECT
+  count(*)::bigint,
+  COALESCE((SELECT id::text FROM batch ORDER BY id DESC LIMIT 1), '')
+FROM batch
+"#;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub(crate) struct AuditEvent {
     pub id: String,
@@ -332,15 +421,56 @@ pub(crate) struct AuditStore {
     memory: Mutex<MemoryAudit>,
 }
 
-/// Installs `scenery.audit_events`, installs the `AFTER INSERT` mirror trigger
-/// on `scenery.scenery_auth_auth_events` when that table exists, and
-/// idempotently backfills historical auth rows under a single shared advisory
-/// lock and versioned migration ledger.
+/// Backfills historical rows from `scenery.scenery_auth_auth_events` into
+/// `scenery.audit_events` in bounded idempotent batches outside any DDL
+/// transaction so live logins/refreshes are never blocked by trigger locks.
+async fn backfill_auth_events_batched(client: &tokio_postgres::Client) -> Result<()> {
+    let auth_table_exists: bool = client
+        .query_one(
+            "SELECT to_regclass('scenery.scenery_auth_auth_events') IS NOT NULL",
+            &[],
+        )
+        .await
+        .context("check auth events table for backfill")?
+        .get(0);
+    if !auth_table_exists {
+        return Ok(());
+    }
+    let mut cursor = String::new();
+    loop {
+        let row = client
+            .query_one(
+                AUDIT_AUTH_BACKFILL_BATCH_SQL,
+                &[&cursor, &AUDIT_BACKFILL_BATCH_SIZE],
+            )
+            .await
+            .context("backfill legacy auth audit events")?;
+        let scanned: i64 = row.get(0);
+        let next_cursor: String = row.get(1);
+        if scanned < AUDIT_BACKFILL_BATCH_SIZE || next_cursor.is_empty() {
+            break;
+        }
+        cursor = next_cursor;
+    }
+    Ok(())
+}
+
+/// Installs `scenery.audit_events` and the `AFTER INSERT` mirror trigger on
+/// `scenery.scenery_auth_auth_events` in a fast bounded-timeout DDL
+/// transaction, commits immediately to release the table lock, then runs the
+/// idempotent historical backfill outside the lock before recording the
+/// migration version.
 pub(crate) async fn install_schema(client: &mut tokio_postgres::Client) -> Result<()> {
+    // Transaction 1 (fast DDL): create tables, indexes, trigger function, and
+    // trigger, then commit immediately so SHARE ROW EXCLUSIVE on
+    // scenery_auth_auth_events is held only for milliseconds.
     let tx = client
         .transaction()
         .await
         .context("initialize audit schema")?;
+    tx.execute(AUDIT_DDL_LOCK_TIMEOUT_SQL, &[])
+        .await
+        .context("set audit DDL lock_timeout")?;
     tx.execute(
         "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
         &[&AUDIT_SCHEMA_LOCK_KEY],
@@ -378,9 +508,24 @@ pub(crate) async fn install_schema(client: &mut tokio_postgres::Client) -> Resul
     tx.batch_execute(AUDIT_AUTH_SYNC_TRIGGER_SQL)
         .await
         .context("install auth audit sync trigger")?;
-    tx.batch_execute(AUDIT_AUTH_BACKFILL_SQL)
+    tx.commit().await.context("commit audit schema DDL")?;
+
+    // Step 2 (outside the DDL lock): backfill historical rows in bounded
+    // idempotent batches. Concurrent inserts are already mirrored by the
+    // committed trigger above.
+    backfill_auth_events_batched(client).await?;
+
+    // Step 3: record migration version as completed once backfill finishes.
+    let tx = client
+        .transaction()
         .await
-        .context("backfill legacy auth audit events")?;
+        .context("record audit schema migration")?;
+    tx.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        &[&AUDIT_SCHEMA_LOCK_KEY],
+    )
+    .await
+    .context("lock audit schema migration record")?;
     tx.execute(
         "INSERT INTO scenery.audit_schema_migrations (version, name, checksum)
          VALUES ($1, $2, $3)
@@ -394,14 +539,14 @@ pub(crate) async fn install_schema(client: &mut tokio_postgres::Client) -> Resul
     )
     .await
     .context("record audit schema migration")?;
-    tx.commit().await.context("commit audit schema")?;
+    tx.commit().await.context("commit audit schema migration")?;
     Ok(())
 }
 
-/// Idempotently ensures the `AFTER INSERT` sync trigger and backfill on
-/// `scenery.scenery_auth_auth_events` are installed once the auth table exists.
-/// Returns immediately without taking DDL locks when the trigger is already
-/// present.
+/// Idempotently ensures the `AFTER INSERT` sync trigger on
+/// `scenery.scenery_auth_auth_events` is installed once the auth table exists,
+/// commits immediately to release the table lock, then backfills any pre-trigger
+/// rows outside the DDL transaction.
 pub(crate) async fn ensure_auth_sync_trigger_installed(
     client: &mut tokio_postgres::Client,
 ) -> Result<()> {
@@ -409,6 +554,9 @@ pub(crate) async fn ensure_auth_sync_trigger_installed(
         .transaction()
         .await
         .context("ensure auth audit sync trigger")?;
+    tx.execute(AUDIT_DDL_LOCK_TIMEOUT_SQL, &[])
+        .await
+        .context("set audit trigger lock_timeout")?;
     tx.execute(
         "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
         &[&AUDIT_SCHEMA_LOCK_KEY],
@@ -448,10 +596,11 @@ pub(crate) async fn ensure_auth_sync_trigger_installed(
     tx.batch_execute(AUDIT_AUTH_SYNC_TRIGGER_SQL)
         .await
         .context("install auth audit sync trigger")?;
-    tx.batch_execute(AUDIT_AUTH_BACKFILL_SQL)
-        .await
-        .context("backfill legacy auth audit events")?;
     tx.commit().await.context("commit auth audit sync trigger")?;
+
+    // Run idempotent backfill after committing the trigger DDL so live auth
+    // writes are never blocked for the backfill duration.
+    backfill_auth_events_batched(client).await?;
     Ok(())
 }
 
@@ -1079,6 +1228,19 @@ pub(crate) struct PendingAuditState {
     pub call: Call,
     pub input: Value,
     pub pending: Option<PendingAudit>,
+    /// Shared slot populated as soon as durable `enqueue` commits so an HTTP
+    /// `wait` interrupted mid-`observe()` still records the job's `execution_id`.
+    pub execution_id: Arc<Mutex<Option<String>>>,
+}
+
+impl PendingAuditState {
+    pub(crate) fn resolved_execution_id(&self) -> Option<String> {
+        self.execution_id
+            .lock()
+            .expect("pending audit execution_id mutex")
+            .clone()
+            .or_else(|| self.call.execution_id.clone())
+    }
 }
 
 /// RAII drop-guard armed before dispatching an `audit = true` HTTP operation.
@@ -1108,12 +1270,14 @@ impl PendingAuditGuard {
         let event_id = random_hex::<16>()
             .map(|hex| format!("aud_{hex}"))
             .unwrap_or_default();
+        let execution_id = Arc::new(Mutex::new(call.execution_id.clone()));
         let state = Arc::new(Mutex::new(PendingAuditState {
             armed: true,
             event_id,
             call,
             input: Value::Null,
             pending: None,
+            execution_id,
         }));
         Self {
             host,
@@ -1165,7 +1329,7 @@ impl Drop for PendingAuditGuard {
                 } else {
                     ("canceled", Some("request_canceled".to_owned()))
                 };
-                let exec_id = call.execution_id.clone();
+                let exec_id = state.resolved_execution_id();
                 (event_id, call, state.input.clone(), outcome, detail, exec_id)
             }
         };
@@ -2185,16 +2349,24 @@ mod tests {
     fn audit_migration_and_backfill_sql_are_consolidated_and_idempotent() {
         assert!(AUDIT_SCHEMA_SQL.contains("scenery.audit_schema_migrations"));
         assert!(AUDIT_SCHEMA_SQL.contains("scenery.audit_events"));
+        assert_eq!(AUDIT_DDL_LOCK_TIMEOUT_SQL, "SET LOCAL lock_timeout = '5s'");
         assert!(AUDIT_AUTH_SYNC_TRIGGER_SQL.contains("scenery.sync_auth_event_to_audit()"));
         assert!(AUDIT_AUTH_SYNC_TRIGGER_SQL.contains("AFTER INSERT ON scenery.scenery_auth_auth_events"));
         assert!(AUDIT_AUTH_SYNC_TRIGGER_SQL.contains("'auth_' || NEW.id::text"));
         assert!(AUDIT_AUTH_SYNC_TRIGGER_SQL.contains("ON CONFLICT (id) DO NOTHING"));
+        assert!(
+            !AUDIT_AUTH_SYNC_TRIGGER_SQL.contains("FROM scenery.scenery_auth_auth_events"),
+            "trigger DDL transaction must not bundle historical table scan backfill"
+        );
         assert!(AUDIT_AUTH_BACKFILL_SQL.contains("scenery.scenery_auth_auth_events"));
         assert!(AUDIT_AUTH_BACKFILL_SQL.contains("'auth_' || src.id::text"));
         assert!(AUDIT_AUTH_BACKFILL_SQL.contains("ON CONFLICT (id) DO NOTHING"));
         assert!(AUDIT_AUTH_BACKFILL_SQL.contains("superadmin_granted"));
         assert!(AUDIT_AUTH_BACKFILL_SQL.contains("superadmin_revoked"));
         assert!(AUDIT_AUTH_BACKFILL_SQL.contains("src.created_at"));
+        assert!(AUDIT_AUTH_BACKFILL_BATCH_SQL.contains("ORDER BY e.id ASC"));
+        assert!(AUDIT_AUTH_BACKFILL_BATCH_SQL.contains("LIMIT $2"));
+        assert!(AUDIT_AUTH_BACKFILL_BATCH_SQL.contains("ON CONFLICT (id) DO NOTHING"));
         let durable_sql = include_str!("durable_schema.sql");
         assert!(
             !durable_sql.contains("CREATE TABLE IF NOT EXISTS scenery.audit_events"),
