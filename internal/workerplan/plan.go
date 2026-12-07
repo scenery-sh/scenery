@@ -51,12 +51,13 @@ type WorkerEgressPlan struct {
 }
 
 type WorkerEventPlan struct {
-	Address       string
-	ExternalName  string
-	PayloadType   string
-	ClientVisible bool `json:",omitempty"`
-	Dedupe        []WorkerKeyField
-	Subscriptions []WorkerEventSubscriptionPlan
+	Address             string
+	ExternalName        string
+	PayloadType         string
+	ClientVisible       bool     `json:",omitempty"`
+	ClientVisibleFields []string `json:",omitempty"`
+	Dedupe              []WorkerKeyField
+	Subscriptions       []WorkerEventSubscriptionPlan
 }
 
 type WorkerEventSubscriptionPlan struct {
@@ -185,6 +186,7 @@ type ContractHTTPPolicy struct {
 }
 
 type ContractAuthzCheck struct {
+	PolicyAddress string `json:",omitempty"`
 	Service       string
 	Operation     string
 	ResourceKey   string

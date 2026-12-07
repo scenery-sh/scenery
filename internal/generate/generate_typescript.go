@@ -269,7 +269,7 @@ func renderTypeScriptTargetWithCatalog(result *Result, target Resource, root str
 	if runtimeCapabilities.retry {
 		indexRuntimeTypes += ", RetryRuntime"
 	}
-	indexSource := "// Code generated for the application. DO NOT EDIT.\nexport * from \"./client.js\";\nexport * from \"./types.js\";\nexport { createBrowserAuth, createReauthorizingFetch, extractJwtLifetimeMs } from \"./auth.js\";\nexport type { BrowserAuthChangeEvent, BrowserAuthChannel, BrowserAuthLock, BrowserAuthOptions, BrowserAuthPauseReason, BrowserAuthPayload, BrowserAuthPrincipal, BrowserAuthSession, BrowserFetch, ReauthorizingFetchOptions } from \"./auth.js\";\nexport { isTerminalLiveJobState, subscribeLiveEvents, subscribeLiveJob, waitForLiveJob } from \"./live.js\";\nexport type { ClientVisibleEventName, LiveEventsSubscriptionOptions, LiveFetch, LiveJobEvent, LiveJobSubscriptionOptions, LiveJobWaitOptions, LiveStreamBaseOptions, LiveTenantEvent } from \"./live.js\";\nexport { date, dateTime, decimal, duration, jsonNumber, isJsonNumber, relativePath, ClientError, ProblemError, isProblemError, unwrap, url, uuid } from \"./runtime.js\";\nexport type { " + indexRuntimeTypes + " } from \"./runtime.js\";\nexport * from \"./metadata.js\";\n"
+	indexSource := "// Code generated for the application. DO NOT EDIT.\nexport * from \"./client.js\";\nexport * from \"./types.js\";\nexport { createBrowserAuth, createReauthorizingFetch, extractJwtLifetimeMs } from \"./auth.js\";\nexport type { BrowserAuthChangeEvent, BrowserAuthChannel, BrowserAuthLock, BrowserAuthOptions, BrowserAuthPauseReason, BrowserAuthPayload, BrowserAuthPrincipal, BrowserAuthSession, BrowserFetch, ReauthorizingFetchOptions } from \"./auth.js\";\nexport { isTerminalLiveJobState, subscribeLiveEvents, subscribeLiveJob, waitForLiveJob } from \"./live.js\";\nexport type { ClientVisibleEventName, ClientVisibleEventPayloads, LiveEventsSubscriptionOptions, LiveFetch, LiveJobEvent, LiveJobSubscriptionOptions, LiveJobWaitOptions, LiveStreamBaseOptions, LiveTenantEvent, LiveTenantEventPayload } from \"./live.js\";\nexport { date, dateTime, decimal, duration, jsonNumber, isJsonNumber, relativePath, ClientError, ProblemError, isProblemError, unwrap, url, uuid } from \"./runtime.js\";\nexport type { " + indexRuntimeTypes + " } from \"./runtime.js\";\nexport * from \"./metadata.js\";\n"
 	if len(assistants) > 0 {
 		indexSource += "export * from \"./assistant.js\";\n"
 	}
@@ -363,6 +363,11 @@ func typescriptProjectionResources(all, bindings, reachable []Resource, target R
 	for _, resource := range all {
 		if resource.Kind == "scenery.http-gateway" && gateways[resource.Name] {
 			selected[resource.Address] = resource
+		}
+		if resource.Kind == "scenery.event" {
+			if visible, _ := resource.Spec["client_visible"].(bool); visible {
+				selected[resource.Address] = resource
+			}
 		}
 	}
 	result := make([]Resource, 0, len(selected))

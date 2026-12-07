@@ -348,6 +348,54 @@ func GetTelemetrySummary(ctx context.Context, window string) ([]byte, error) {
 	return callWorkerCapability(ctx, http.MethodGet, path, nil)
 }
 
+// CheckAuthzResource evaluates a declarative authorization check policy against
+// the current request's authenticated principal using the Host's shared authz cache.
+func CheckAuthzResource(ctx context.Context, policy, resourceID string) (bool, error) {
+	data, err := callWorkerCapability(ctx, http.MethodPost, "authz/check", struct {
+		Policy     string `json:"policy"`
+		ResourceID string `json:"resource_id"`
+	}{
+		Policy:     strings.TrimSpace(policy),
+		ResourceID: strings.TrimSpace(resourceID),
+	})
+	if err != nil {
+		return false, err
+	}
+	var resp struct {
+		Allowed bool `json:"allowed"`
+	}
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return false, workerUnavailable(workerabi.Unknown, fmt.Errorf("invalid authz check response"))
+	}
+	return resp.Allowed, nil
+}
+
+// FilterAuthzResources evaluates a declarative authorization check policy over
+// a batch of resource IDs using the Host's shared authz cache, returning the
+// subset of allowed IDs in input order.
+func FilterAuthzResources(ctx context.Context, policy string, resourceIDs []string) ([]string, error) {
+	if len(resourceIDs) == 0 {
+		return nil, nil
+	}
+	data, err := callWorkerCapability(ctx, http.MethodPost, "authz/filter", struct {
+		Policy      string   `json:"policy"`
+		ResourceIDs []string `json:"resource_ids"`
+	}{
+		Policy:      strings.TrimSpace(policy),
+		ResourceIDs: resourceIDs,
+	})
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		AllowedIDs []string `json:"allowed_ids"`
+	}
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return nil, workerUnavailable(workerabi.Unknown, fmt.Errorf("invalid authz filter response"))
+	}
+	return resp.AllowedIDs, nil
+}
+
 func currentWorkerInvocation(ctx context.Context, invocation any) bool {
 	current, currentOK := runtimeapi.InvocationFromContext(ctx)
 	token, ok := invocation.(runtimeapi.Invocation)

@@ -104,3 +104,11 @@ func (sdkHost) QueryAuditEvents(ctx context.Context, rawQuery string) ([]byte, e
 func (sdkHost) GetTelemetrySummary(ctx context.Context, window string) ([]byte, error) {
 	return GetTelemetrySummary(ctx, window)
 }
+
+func (sdkHost) CheckAuthzResource(ctx context.Context, policy, resourceID string) (bool, error) {
+	return CheckAuthzResource(ctx, policy, resourceID)
+}
+
+func (sdkHost) FilterAuthzResources(ctx context.Context, policy string, resourceIDs []string) ([]string, error) {
+	return FilterAuthzResources(ctx, policy, resourceIDs)
+}

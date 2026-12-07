@@ -183,9 +183,10 @@ func copyWorkerAssets(assets []workerAsset, bundleRoot string, forbiddenOutputs 
 type workerHostPlan struct {
 	Name                   string
 	Observability          workerplan.ObservabilityConfig
-	SecurityHeaders        map[string]string                  `json:",omitempty"`
-	DatabaseMaxConnections int                                `json:",omitempty"`
-	StorageQuotas          map[string]workerplan.StorageQuota `json:",omitempty"`
+	SecurityHeaders        map[string]string                        `json:",omitempty"`
+	DatabaseMaxConnections int                                      `json:",omitempty"`
+	StorageQuotas          map[string]workerplan.StorageQuota       `json:",omitempty"`
+	AuthzChecks            map[string]workerplan.ContractAuthzCheck `json:",omitempty"`
 	Workers                []workerplan.WorkerServicePlan
 	Events                 []workerplan.WorkerEventPlan    `json:",omitempty"`
 	MCPServers             map[string]mcpcontract.Manifest `json:",omitempty"`
@@ -391,9 +392,10 @@ func prepareWorkerBundle(ctx context.Context, result *compiler.Result, role stri
 			}
 		}
 	}
+	authzChecks := projectWorkerAuthzChecks(result.Manifest)
 	bundle := workerBundle{
 		Version: 1, ContractRevision: result.Manifest.ContractRevision,
-		Host:  workerHostPlan{Name: result.Manifest.Application.Name, SecurityHeaders: gatewaySecurityHeaders, Workers: plan, Events: events},
+		Host:  workerHostPlan{Name: result.Manifest.Application.Name, SecurityHeaders: gatewaySecurityHeaders, AuthzChecks: authzChecks, Workers: plan, Events: events},
 		Types: types,
 		// An application without native services still has a program list.
 		Programs: []workerProgram{},

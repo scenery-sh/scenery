@@ -27,6 +27,7 @@ func validateDomainEvents(resources []Resource, byAddress map[string]Resource) [
 			if !validEventKey(byAddress, resource) {
 				diagnostics = append(diagnostics, resourceDiagnostic("SCN2312", "event idempotency must be none without a key or keyed with direct payload record fields", resource))
 			}
+			diagnostics = append(diagnostics, validateEventClientVisibleFields(byAddress, resource)...)
 		case "scenery.service":
 			publishers := namedChildren(resource.Spec, "publisher")
 			for _, publisher := range publishers {
@@ -131,6 +132,39 @@ func validEventKey(resources map[string]Resource, event Resource) bool {
 	default:
 		return false
 	}
+}
+
+func validateEventClientVisibleFields(resources map[string]Resource, event Resource) []Diagnostic {
+	raw, exists := event.Spec["client_visible_fields"]
+	if !exists || raw == nil {
+		return nil
+	}
+	fields, ok := raw.([]any)
+	if !ok {
+		return []Diagnostic{resourceDiagnostic("SCN2316", "event client_visible_fields must be a list of direct payload field names", event)}
+	}
+	if len(fields) == 0 {
+		return nil
+	}
+	visible, _ := event.Spec["client_visible"].(bool)
+	if !visible {
+		return []Diagnostic{resourceDiagnostic("SCN2316", "event client_visible_fields requires client_visible = true", event)}
+	}
+	seen := map[string]bool{}
+	var diagnostics []Diagnostic
+	for _, item := range fields {
+		name := strings.TrimSpace(stringValue(item))
+		if !validSemanticName(name) || recordFieldType(resources, event.Module, event.Spec["payload"], []string{name}) == nil {
+			diagnostics = append(diagnostics, resourceDiagnostic("SCN2316", "event client_visible_fields entry "+name+" must match a direct payload record field", event))
+			continue
+		}
+		if seen[name] {
+			diagnostics = append(diagnostics, resourceDiagnostic("SCN2316", "duplicate client_visible_fields entry "+name, event))
+			continue
+		}
+		seen[name] = true
+	}
+	return diagnostics
 }
 
 func validateSubscription(subscription Resource, resources map[string]Resource, routes map[[2]string]bool) []Diagnostic {

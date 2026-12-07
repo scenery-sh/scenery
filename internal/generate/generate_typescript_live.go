@@ -7,9 +7,24 @@ import (
 	"strings"
 )
 
-func clientVisibleEventNames(resources []Resource) []string {
+type liveEventFieldSpec struct {
+	WireName string
+	TSType   string
+	Optional bool
+}
+
+type liveEventSpec struct {
+	Name   string
+	Fields []liveEventFieldSpec
+}
+
+func clientVisibleEvents(resources []Resource) []liveEventSpec {
+	byAddress := make(map[string]Resource, len(resources))
+	for _, r := range resources {
+		byAddress[r.Address] = r
+	}
 	seen := map[string]bool{}
-	var names []string
+	var out []liveEventSpec
 	for _, r := range resources {
 		if r.Kind != "scenery.event" {
 			continue
@@ -22,29 +37,167 @@ func clientVisibleEventNames(resources []Resource) []string {
 		if name == "" {
 			name = r.Address
 		}
-		if name != "" && !seen[name] {
-			seen[name] = true
-			names = append(names, name)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, liveEventSpec{
+			Name:   name,
+			Fields: clientVisibleEventFieldSpecs(byAddress, r),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+func clientVisibleEventFieldSpecs(byAddress map[string]Resource, event Resource) []liveEventFieldSpec {
+	rawFields, ok := event.Spec["client_visible_fields"].([]any)
+	if !ok || len(rawFields) == 0 {
+		return nil
+	}
+	payloadExpr := typeExpression(event.Spec["payload"])
+	payloadAddr := resolveResourceRef(event, payloadExpr, "record")
+	record, exists := byAddress[payloadAddr]
+	if !exists || record.Kind != "scenery.record" {
+		// Fall back to app-level shared record resolution when local module doesn't own it.
+		if kind, name, ok := strings.Cut(strings.TrimSpace(payloadExpr), "."); ok && kind == "record" {
+			record = byAddress["app/record/"+name]
 		}
 	}
-	sort.Strings(names)
-	return names
+	fieldsByName := map[string]map[string]any{}
+	if record.Kind == "scenery.record" {
+		for _, field := range namedChildren(record.Spec, "field") {
+			fieldsByName[stringValue(field["name"])] = field
+		}
+	}
+	seen := map[string]bool{}
+	var out []liveEventFieldSpec
+	for _, item := range rawFields {
+		name := strings.TrimSpace(stringValue(item))
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		field, found := fieldsByName[name]
+		if !found {
+			out = append(out, liveEventFieldSpec{WireName: name, TSType: "unknown", Optional: true})
+			continue
+		}
+		wireName := strings.TrimSpace(stringValue(field["wire_name"]))
+		if wireName == "" {
+			wireName = name
+		}
+		tsTypeExpr, optional := tsLiveWireType(byAddress, record, typeExpression(field["type"]))
+		out = append(out, liveEventFieldSpec{
+			WireName: wireName,
+			TSType:   tsTypeExpr,
+			Optional: optional,
+		})
+	}
+	return out
+}
+
+func tsLiveWireType(byAddress map[string]Resource, owner Resource, raw string) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	if strings.HasPrefix(raw, "optional(") && strings.HasSuffix(raw, ")") {
+		inner, _ := tsLiveWireType(byAddress, owner, strings.TrimSuffix(strings.TrimPrefix(raw, "optional("), ")"))
+		return inner, true
+	}
+	if strings.HasPrefix(raw, "nullable(") && strings.HasSuffix(raw, ")") {
+		inner, opt := tsLiveWireType(byAddress, owner, strings.TrimSuffix(strings.TrimPrefix(raw, "nullable("), ")"))
+		return inner + " | null", opt
+	}
+	if (strings.HasPrefix(raw, "list(") || strings.HasPrefix(raw, "set(")) && strings.HasSuffix(raw, ")") {
+		open := strings.IndexByte(raw, '(')
+		inner, _ := tsLiveWireType(byAddress, owner, raw[open+1:len(raw)-1])
+		if strings.Contains(inner, " | ") {
+			return "readonly (" + inner + ")[]", false
+		}
+		return "readonly " + inner + "[]", false
+	}
+	if strings.HasPrefix(raw, "map(") && strings.HasSuffix(raw, ")") {
+		inner, _ := tsLiveWireType(byAddress, owner, strings.TrimSuffix(strings.TrimPrefix(raw, "map("), ")"))
+		return "Readonly<Record<string, " + inner + ">>", false
+	}
+	switch raw {
+	case "bool":
+		return "boolean", false
+	case "int", "int32", "int64", "uint32", "uint64", "size", "float32", "float64":
+		return "number", false
+	case "string", "uuid", "date", "datetime", "duration", "decimal", "url", "relative_path", "bytes":
+		return "string", false
+	}
+	addr := resolveResourceRef(owner, raw, "")
+	if target, ok := byAddress[addr]; ok && target.Kind == "scenery.enum" {
+		values := namedChildren(target.Spec, "value")
+		if len(values) > 0 {
+			quoted := make([]string, 0, len(values))
+			for _, v := range values {
+				wire := strings.TrimSpace(stringValue(v["wire_value"]))
+				if wire == "" {
+					wire = stringValue(v["name"])
+				}
+				if wire != "" {
+					quoted = append(quoted, strconv.Quote(wire))
+				}
+			}
+			if len(quoted) > 0 {
+				return strings.Join(quoted, " | "), false
+			}
+		}
+		return "string", false
+	}
+	return "unknown", false
 }
 
 func renderTSLiveClient(resources []Resource) string {
-	events := clientVisibleEventNames(resources)
+	events := clientVisibleEvents(resources)
 	eventUnion := "string"
 	if len(events) > 0 {
 		quoted := make([]string, len(events))
-		for i, name := range events {
-			quoted[i] = strconv.Quote(name)
+		for i, ev := range events {
+			quoted[i] = strconv.Quote(ev.Name)
 		}
 		eventUnion = strings.Join(quoted, " | ")
 	}
 	var b strings.Builder
 	b.WriteString("// Code generated for the application. DO NOT EDIT.\n\n")
 	fmt.Fprintf(&b, "export type ClientVisibleEventName = %s;\n\n", eventUnion)
-	b.WriteString(`export type LiveFetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+
+	hasPayloads := false
+	for _, ev := range events {
+		if len(ev.Fields) > 0 {
+			hasPayloads = true
+			break
+		}
+	}
+	if hasPayloads {
+		b.WriteString("export type ClientVisibleEventPayloads = {\n")
+		for _, ev := range events {
+			if len(ev.Fields) == 0 {
+				continue
+			}
+			fmt.Fprintf(&b, "  readonly %s: Readonly<{\n", strconv.Quote(ev.Name))
+			for _, field := range ev.Fields {
+				opt := ""
+				if field.Optional {
+					opt = "?"
+				}
+				fmt.Fprintf(&b, "    readonly %s%s: %s;\n", strconv.Quote(field.WireName), opt, field.TSType)
+			}
+			b.WriteString("  }>;\n")
+		}
+		b.WriteString("};\n\n")
+	} else {
+		b.WriteString("export type ClientVisibleEventPayloads = Readonly<Record<never, never>>;\n\n")
+	}
+
+	b.WriteString(`export type LiveTenantEventPayload<Name extends string = ClientVisibleEventName> =
+  Name extends keyof ClientVisibleEventPayloads
+    ? ClientVisibleEventPayloads[Name]
+    : Readonly<Record<string, unknown>>;
+
+export type LiveFetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
 export type LiveJobEvent = Readonly<{
   execution_id: string;
@@ -56,10 +209,14 @@ export type LiveJobEvent = Readonly<{
   meta?: unknown;
 }>;
 
-export type LiveTenantEvent<Name extends string = ClientVisibleEventName> = Readonly<{
-  event_id: string;
-  event: Name;
-}>;
+export type LiveTenantEvent<Name extends string = ClientVisibleEventName> =
+  Name extends string
+    ? Readonly<{
+        event_id: string;
+        event: Name;
+        payload?: LiveTenantEventPayload<Name>;
+      }>
+    : never;
 
 export type LiveStreamBaseOptions = {
   baseUrl?: string;
@@ -135,13 +292,24 @@ function parseLiveJobEvent(rawFrame: string): LiveJobEvent | null {
 
 function parseLiveTenantEvent<Name extends string>(rawFrame: string): LiveTenantEvent<Name> | null {
   const frame = parseSseFrame(rawFrame);
-  if (!frame || (frame.event !== "event" && frame.event !== "message")) return null;
+  if (!frame) return null;
   try {
-    const parsed = JSON.parse(frame.data) as Partial<{ event_id: string; event: string }>;
+    const parsed = JSON.parse(frame.data) as Partial<{ event_id: string; event: string; payload?: unknown }>;
     if (!parsed || typeof parsed.event_id !== "string" || typeof parsed.event !== "string") {
       return null;
     }
-    return { event_id: parsed.event_id, event: parsed.event as Name };
+    if (frame.event !== "event" && frame.event !== "message" && frame.event !== parsed.event) {
+      return null;
+    }
+    const payload =
+      parsed.payload && typeof parsed.payload === "object" && !Array.isArray(parsed.payload)
+        ? (parsed.payload as LiveTenantEventPayload<Name>)
+        : undefined;
+    return {
+      event_id: parsed.event_id,
+      event: parsed.event as Name,
+      ...(payload !== undefined ? { payload } : {}),
+    } as LiveTenantEvent<Name>;
   } catch {
     return null;
   }
@@ -299,7 +467,10 @@ export function subscribeLiveEvents<Name extends string = ClientVisibleEventName
   options: LiveEventsSubscriptionOptions<Name> = {},
 ): () => void {
   const filter = options.events && options.events.length > 0 ? new Set<string>(options.events) : null;
-  const url = liveUrl(options.baseUrl, "/_live/events");
+  const query = options.events && options.events.length > 0
+    ? "?events=" + encodeURIComponent(options.events.join(","))
+    : "";
+  const url = liveUrl(options.baseUrl, "/_live/events" + query);
   return openSseLoop(url, { maxRetries: 5, ...options }, (rawFrame) => {
     const event = parseLiveTenantEvent<Name>(rawFrame);
     if (!event) return false;

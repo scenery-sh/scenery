@@ -315,42 +315,73 @@ func (p workerPlanProjection) policy(service workerplan.WorkerServicePlan, bindi
 		})
 	}
 	policy.AuthorizationRuleCount = len(policy.AuthorizationRules)
-	if check, ok := auth.Spec["check"].(map[string]any); ok {
-		opAddr := workerReference(auth, check["operation"], "operation")
-		if opRes, exists := p.resources[opAddr]; exists && opRes.Kind == "scenery.operation" {
-			svcAddr := workerReference(opRes, opRes.Spec["service"], "service")
-			ttl := workerDuration(check["cache_ttl"])
-			if ttl <= 0 {
-				ttl = int64(30 * time.Second)
-			}
-			action := strings.TrimSpace(cp.StringValue(check["action"]))
-			if action == "" {
-				action = "access"
-			}
-			resKey := strings.TrimPrefix(strings.TrimSpace(cp.StringValue(check["resource_key"])), "input.")
-			var invalidate []string
-			if rawEvents, ok := check["invalidate_on"].([]any); ok {
-				for _, item := range rawEvents {
-					if s := strings.TrimSpace(cp.StringValue(item)); s != "" {
-						invalidate = append(invalidate, s)
-					}
-				}
-			}
-			policy.AuthzCheck = &workerplan.ContractAuthzCheck{
-				Service:       svcAddr,
-				Operation:     opAddr,
-				ResourceKey:   resKey,
-				Action:        action,
-				CacheTTLNanos: ttl,
-				InvalidateOn:  invalidate,
-			}
-		}
-	}
+	policy.AuthzCheck = projectAuthzCheck(p.resources, auth)
 	pipeline := p.resources[workerReference(binding, binding.Spec["pipeline"], "pipeline")]
 	for _, step := range cp.OrderedChildren(pipeline.Spec, "step") {
 		policy.PipelineSteps = append(policy.PipelineSteps, workerRefText(step["use"]))
 	}
 	return policy
+}
+
+func projectAuthzCheck(resources map[string]graph.Resource, auth graph.Resource) *workerplan.ContractAuthzCheck {
+	check, ok := auth.Spec["check"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	opAddr := workerReference(auth, check["operation"], "operation")
+	opRes, exists := resources[opAddr]
+	if !exists || opRes.Kind != "scenery.operation" {
+		return nil
+	}
+	svcAddr := workerReference(opRes, opRes.Spec["service"], "service")
+	ttl := workerDuration(check["cache_ttl"])
+	if ttl <= 0 {
+		ttl = int64(30 * time.Second)
+	}
+	action := strings.TrimSpace(cp.StringValue(check["action"]))
+	if action == "" {
+		action = "access"
+	}
+	resKey := strings.TrimPrefix(strings.TrimSpace(cp.StringValue(check["resource_key"])), "input.")
+	var invalidate []string
+	if rawEvents, ok := check["invalidate_on"].([]any); ok {
+		for _, item := range rawEvents {
+			if s := strings.TrimSpace(cp.StringValue(item)); s != "" {
+				invalidate = append(invalidate, s)
+			}
+		}
+	}
+	return &workerplan.ContractAuthzCheck{
+		PolicyAddress: auth.Address,
+		Service:       svcAddr,
+		Operation:     opAddr,
+		ResourceKey:   resKey,
+		Action:        action,
+		CacheTTLNanos: ttl,
+		InvalidateOn:  invalidate,
+	}
+}
+
+func projectWorkerAuthzChecks(manifest *graph.Manifest) map[string]workerplan.ContractAuthzCheck {
+	if manifest == nil {
+		return nil
+	}
+	resources := cp.ResourcesByAddress(manifest)
+	var checks map[string]workerplan.ContractAuthzCheck
+	for _, resource := range manifest.Resources {
+		if resource.Kind != "scenery.authorization" {
+			continue
+		}
+		check := projectAuthzCheck(resources, resource)
+		if check == nil {
+			continue
+		}
+		if checks == nil {
+			checks = make(map[string]workerplan.ContractAuthzCheck)
+		}
+		checks[resource.Address] = *check
+	}
+	return checks
 }
 
 func workerDuration(value any) int64 {

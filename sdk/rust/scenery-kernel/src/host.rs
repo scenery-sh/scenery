@@ -1276,17 +1276,43 @@ impl Host {
         check: &crate::plan::AuthzCheck,
         input: &Value,
     ) -> Result<(), Fault> {
+        let resource_id =
+            extract_resource_key(input, &check.resource_key).ok_or_else(Fault::forbidden)?;
+        let allowed = self
+            .evaluate_authz_resource_check(call, binding_address, check, &resource_id, true)
+            .await?;
+        if allowed {
+            Ok(())
+        } else {
+            Err(Fault::forbidden())
+        }
+    }
+
+    async fn evaluate_authz_resource_check(
+        &self,
+        call: &Call,
+        caller_address: &str,
+        check: &crate::plan::AuthzCheck,
+        resource_id: &str,
+        sync_db: bool,
+    ) -> Result<bool, Fault> {
         let principal = call.principal.as_ref().ok_or_else(Fault::forbidden)?;
         if principal.user.is_empty() || principal.tenant.is_empty() {
             return Err(Fault::forbidden());
         }
-        let resource_id =
-            extract_resource_key(input, &check.resource_key).ok_or_else(Fault::forbidden)?;
+        if resource_id.is_empty() {
+            return Ok(false);
+        }
+        let cache_scope = if check.policy_address.is_empty() {
+            caller_address
+        } else {
+            check.policy_address.as_str()
+        };
         let mut scopes = principal.scopes.clone();
         scopes.sort();
         scopes.dedup();
         let cache_key = crate::authz_cache::AuthzCacheKey {
-            binding_address: binding_address.to_owned(),
+            binding_address: cache_scope.to_owned(),
             operation: check.operation.clone(),
             tenant_id: principal.tenant.clone(),
             principal_id: principal.user.clone(),
@@ -1302,13 +1328,11 @@ impl Host {
             resource_id: resource_id.to_owned(),
             action: check.action.clone(),
         };
-        self.sync_authz_cache_from_db().await;
+        if sync_db {
+            self.sync_authz_cache_from_db().await;
+        }
         if let Some(allowed) = self.authz_cache.get(&cache_key) {
-            return if allowed {
-                Ok(())
-            } else {
-                Err(Fault::forbidden())
-            };
+            return Ok(allowed);
         }
         let check_service = self
             .service(&check.service)
@@ -1324,7 +1348,7 @@ impl Host {
                 &principal.user,
                 &check.invalidate_on,
             );
-            let check_call = call.descend(binding_address, None)?;
+            let check_call = call.descend(caller_address, None)?;
             let check_input = json!({
                 "principal_id": principal.user,
                 "tenant_id": principal.tenant,
@@ -1352,19 +1376,150 @@ impl Host {
                 started_gen,
             );
             if !allowed {
-                return Err(Fault::forbidden());
+                return Ok(false);
             }
             if fresh {
-                return Ok(());
+                return Ok(true);
             }
             // A relevant revocation/event for this tenant/user/policy raced with
             // this check; retry once against fresh state, and fail closed if
             // another relevant invalidation races on the second attempt.
             if attempt == 1 {
-                return Err(Fault::forbidden());
+                return Ok(false);
             }
         }
-        Err(Fault::forbidden())
+        Ok(false)
+    }
+
+    fn resolve_authz_policy<'a>(
+        &'a self,
+        service: &Service,
+        policy: &str,
+    ) -> Option<(&'a str, &'a crate::plan::AuthzCheck)> {
+        let trimmed = policy.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some((addr, check)) = self.bundle.host.authz_checks.get_key_value(trimmed) {
+            return Some((addr.as_str(), check));
+        }
+        let local_addr = format!("{}/authorization/{trimmed}", service.module);
+        if let Some((addr, check)) = self.bundle.host.authz_checks.get_key_value(&local_addr) {
+            return Some((addr.as_str(), check));
+        }
+        let app_addr = format!("app/authorization/{trimmed}");
+        if let Some((addr, check)) = self.bundle.host.authz_checks.get_key_value(&app_addr) {
+            return Some((addr.as_str(), check));
+        }
+        None
+    }
+
+    async fn serve_authz_check(
+        &self,
+        scope: &Scope,
+        service: &Service,
+        body: Incoming,
+    ) -> Result<Reply, Fault> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct AuthzCheckRequest {
+            policy: String,
+            resource_id: String,
+        }
+        let raw = read(body, MAX_METADATA).await.map_err(|_| Fault::invalid())?;
+        let req: AuthzCheckRequest = serde_json::from_slice(&raw).map_err(|_| Fault::invalid())?;
+        let (policy_addr, check) = self
+            .resolve_authz_policy(service, &req.policy)
+            .ok_or_else(|| {
+                Fault::new(400, "invalid_argument", "unknown authorization check policy")
+            })?;
+        let mut call = scope.call.clone();
+        call.cancel = scope.cancel.child_token();
+        let allowed = self
+            .evaluate_authz_resource_check(&call, policy_addr, check, req.resource_id.trim(), true)
+            .await?;
+        let mut reply = json_reply(StatusCode::OK, &json!({ "allowed": allowed }));
+        header(reply.headers_mut(), "cache-control", "no-store");
+        Ok(reply)
+    }
+
+    async fn serve_authz_filter(
+        &self,
+        scope: &Scope,
+        service: &Service,
+        body: Incoming,
+    ) -> Result<Reply, Fault> {
+        use futures_util::StreamExt;
+        const MAX_FILTER_IDS: usize = 2_000;
+        const MAX_FILTER_CONCURRENCY: usize = 16;
+
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct AuthzFilterRequest {
+            policy: String,
+            resource_ids: Vec<String>,
+        }
+        let raw = read(body, 256 << 10).await.map_err(|_| Fault::invalid())?;
+        let req: AuthzFilterRequest =
+            serde_json::from_slice(&raw).map_err(|_| Fault::invalid())?;
+        let (policy_addr, check) = self
+            .resolve_authz_policy(service, &req.policy)
+            .ok_or_else(|| {
+                Fault::new(400, "invalid_argument", "unknown authorization check policy")
+            })?;
+        if req.resource_ids.len() > MAX_FILTER_IDS {
+            return Err(Fault::new(
+                400,
+                "invalid_argument",
+                "resource_ids exceeds maximum batch size of 2000",
+            ));
+        }
+        let mut call = scope.call.clone();
+        call.cancel = scope.cancel.child_token();
+        let principal = call.principal.as_ref().ok_or_else(Fault::forbidden)?;
+        if principal.user.is_empty() || principal.tenant.is_empty() {
+            return Err(Fault::forbidden());
+        }
+        let mut seen = BTreeSet::new();
+        let mut unique_ids = Vec::with_capacity(req.resource_ids.len());
+        for raw_id in req.resource_ids {
+            let trimmed = raw_id.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+                unique_ids.push(trimmed.to_owned());
+            }
+        }
+        if unique_ids.is_empty() {
+            let mut reply = json_reply(StatusCode::OK, &json!({ "allowed_ids": [] }));
+            header(reply.headers_mut(), "cache-control", "no-store");
+            return Ok(reply);
+        }
+        self.sync_authz_cache_from_db().await;
+        let results: Vec<Result<(usize, String, bool), Fault>> =
+            futures_util::stream::iter(unique_ids.into_iter().enumerate())
+                .map(|(idx, id)| {
+                    let call = &call;
+                    async move {
+                        let allowed = self
+                            .evaluate_authz_resource_check(call, policy_addr, check, &id, false)
+                            .await?;
+                        Ok((idx, id, allowed))
+                    }
+                })
+                .buffer_unordered(MAX_FILTER_CONCURRENCY)
+                .collect()
+                .await;
+        let mut allowed_pairs = Vec::new();
+        for item in results {
+            let (idx, id, allowed) = item?;
+            if allowed {
+                allowed_pairs.push((idx, id));
+            }
+        }
+        allowed_pairs.sort_by_key(|(idx, _)| *idx);
+        let allowed_ids: Vec<String> = allowed_pairs.into_iter().map(|(_, id)| id).collect();
+        let mut reply = json_reply(StatusCode::OK, &json!({ "allowed_ids": allowed_ids }));
+        header(reply.headers_mut(), "cache-control", "no-store");
+        Ok(reply)
     }
 
     /// Synchronizes cross-replica authorization invalidations (domain events and
@@ -2023,6 +2178,14 @@ impl Host {
     ) -> Result<Reply, Fault> {
         let path = request.uri().path();
         match (request.method().clone(), path) {
+            (Method::POST, "/host/v1/authz/check") => {
+                self.serve_authz_check(scope, service, request.into_body())
+                    .await
+            }
+            (Method::POST, "/host/v1/authz/filter") => {
+                self.serve_authz_filter(scope, service, request.into_body())
+                    .await
+            }
             (Method::POST, "/host/v1/events/emit") => {
                 crate::events::emit(self, scope, service, request.into_body()).await
             }

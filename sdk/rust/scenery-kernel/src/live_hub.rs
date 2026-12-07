@@ -109,11 +109,13 @@ impl JobProgressEvent {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct TenantEvent {
     pub event_id: String,
     pub event: String,
     pub tenant_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<serde_json::Map<String, Value>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -145,6 +147,15 @@ impl RelayPayload {
                 .is_some_and(|encoded| encoded.len() > MAX_STORED_META_BYTES)
         {
             event.meta = None;
+        }
+        if let RelayPayload::TenantEvent(ref mut event) = self
+            && event
+                .payload
+                .as_ref()
+                .and_then(|payload| serde_json::to_string(payload).ok())
+                .is_some_and(|encoded| encoded.len() > MAX_STORED_META_BYTES)
+        {
+            event.payload = None;
         }
         serde_json::to_value(&self).ok()
     }
@@ -1226,13 +1237,14 @@ fn event_sse_stream(
                         if !verify_live_principal(st.host.as_ref(), &st.principal).await {
                             return None;
                         }
-                        let frame = format_sse_frame(
-                            &event.event,
-                            &json!({
-                                "event_id": event.event_id,
-                                "event": event.event,
-                            }),
-                        );
+                        let mut data = json!({
+                            "event_id": event.event_id,
+                            "event": event.event,
+                        });
+                        if let Some(payload) = event.payload {
+                            data["payload"] = Value::Object(payload);
+                        }
+                        let frame = format_sse_frame(&event.event, &data);
                         return Some((Ok(Frame::data(frame)), st));
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
@@ -1361,16 +1373,19 @@ mod tests {
             event_id: "e1".into(),
             event: "project.updated".into(),
             tenant_id: "tenant-b".into(),
+            payload: None,
         });
         hub.publish_tenant_event(TenantEvent {
             event_id: "e2".into(),
             event: "design.deleted".into(),
             tenant_id: "tenant-a".into(),
+            payload: None,
         });
         hub.publish_tenant_event(TenantEvent {
             event_id: "e3".into(),
             event: "project.updated".into(),
             tenant_id: "tenant-a".into(),
+            payload: None,
         });
 
         let frame = stream.next().await.unwrap().unwrap().into_data().unwrap();
@@ -1379,12 +1394,26 @@ mod tests {
         assert!(text.contains("\"event_id\":\"e3\""));
         assert!(!text.contains("\"payload\""));
 
+        let mut visible_payload = serde_json::Map::new();
+        visible_payload.insert("project_id".into(), json!("proj-42"));
+        hub.publish_tenant_event(TenantEvent {
+            event_id: "e3b".into(),
+            event: "project.updated".into(),
+            tenant_id: "tenant-a".into(),
+            payload: Some(visible_payload),
+        });
+        let frame_with_payload = stream.next().await.unwrap().unwrap().into_data().unwrap();
+        let text_with_payload = std::str::from_utf8(&frame_with_payload).unwrap();
+        assert!(text_with_payload.contains("event: project.updated"));
+        assert!(text_with_payload.contains("\"payload\":{\"project_id\":\"proj-42\"}"));
+
         // Disabling member terminates the open SSE stream immediately.
         hub.revoke_member("u1", "tenant-a");
         hub.publish_tenant_event(TenantEvent {
             event_id: "e4".into(),
             event: "project.updated".into(),
             tenant_id: "tenant-a".into(),
+            payload: None,
         });
         assert!(stream.next().await.is_none());
     }
@@ -1419,10 +1448,13 @@ mod tests {
         assert_eq!(b_jobs.recv().await.unwrap(), job);
 
         // Tenant events and revocations relay cleanly across replicas.
+        let mut evt_payload = serde_json::Map::new();
+        evt_payload.insert("invoice_id".into(), json!("inv-9"));
         let tenant_event = TenantEvent {
             event_id: "evt-9".into(),
             event: "invoice.paid".into(),
             tenant_id: "tenant-1".into(),
+            payload: Some(evt_payload),
         };
         let encoded_event = RelayPayload::TenantEvent(tenant_event.clone())
             .into_db_json()

@@ -97,6 +97,8 @@ pub(crate) struct Event {
     payload_type: String,
     #[serde(default)]
     client_visible: bool,
+    #[serde(default, deserialize_with = "nullable")]
+    client_visible_fields: Vec<String>,
     #[serde(deserialize_with = "nullable")]
     dedupe: Vec<Key>,
     #[serde(deserialize_with = "nullable")]
@@ -296,13 +298,12 @@ pub(crate) async fn wake(host: &Host, scope: &Scope, body: Incoming) -> Result<R
     host.engine.wake_consumers();
     let event_name = req.event.trim();
     if !event_name.is_empty() {
-        let client_visible = host
+        let matched = host
             .bundle
             .host
             .events
             .iter()
-            .find(|e| e.external_name == event_name)
-            .is_some_and(|e| e.client_visible);
+            .find(|e| e.external_name == event_name);
         if let Some(tenant_id) = scope
             .call
             .principal
@@ -312,12 +313,31 @@ pub(crate) async fn wake(host: &Host, scope: &Scope, body: Incoming) -> Result<R
         {
             host.authz_cache
                 .invalidate_tenant_event(&tenant_id, event_name);
-            if client_visible && !req.event_id.trim().is_empty() {
+            let event_id = req.event_id.trim();
+            if let Some(event) = matched.filter(|e| e.client_visible)
+                && !event_id.is_empty()
+            {
+                let mut visible_payload = None;
+                if !event.client_visible_fields.is_empty()
+                    && let Ok(client) = host.engine.connection().await
+                    && let Ok(Some(row)) = client
+                        .query_opt(
+                            "SELECT payload_blob FROM scenery.domain_events WHERE id = $1 AND state = 'published' LIMIT 1",
+                            &[&event_id],
+                        )
+                        .await
+                {
+                    let blob: Vec<u8> = row.get(0);
+                    if let Ok(parsed) = values::parse(&blob) {
+                        visible_payload = event.project_client_payload(&parsed);
+                    }
+                }
                 host.live_hub
                     .publish_tenant_event(crate::live_hub::TenantEvent {
-                        event_id: req.event_id.trim().to_owned(),
+                        event_id: event_id.to_owned(),
                         event: event_name.to_owned(),
                         tenant_id,
+                        payload: visible_payload,
                     });
             }
         } else {
@@ -336,6 +356,20 @@ fn event_dedupe_key(payload: &Value, keys: &[Key]) -> Result<String> {
 }
 
 impl Event {
+    fn project_client_payload(&self, payload: &Value) -> Option<serde_json::Map<String, Value>> {
+        if !self.client_visible || self.client_visible_fields.is_empty() {
+            return None;
+        }
+        let obj = payload.as_object()?;
+        let mut out = serde_json::Map::new();
+        for field in &self.client_visible_fields {
+            if let Some(value) = obj.get(field) {
+                out.insert(field.clone(), value.clone());
+            }
+        }
+        if out.is_empty() { None } else { Some(out) }
+    }
+
     fn admit(&self, types: &values::Types, call: &Call, raw: &[u8]) -> Result<Value, Fault> {
         if call.event_depth >= MAX_EVENT_DEPTH {
             return Err(Fault::new(
@@ -477,6 +511,7 @@ impl Event {
                     event_id: id.clone(),
                     event: self.external_name.clone(),
                     tenant_id,
+                    payload: self.project_client_payload(payload),
                 });
             }
         } else {
@@ -834,5 +869,28 @@ mod tests {
             .publishers
             .insert("dangling".into(), "example/event/missing".into());
         assert!(verify_events(&[sample_event(json!([]))], &[worker]).is_err());
+    }
+
+    #[test]
+    fn project_client_payload_whitelists_declared_fields_only() {
+        let mut event = sample_event(json!([]));
+        let raw = json!({
+            "project_id": "proj-1",
+            "status": "completed",
+            "internal_secret": "do-not-leak"
+        });
+        assert!(event.project_client_payload(&raw).is_none());
+
+        event.client_visible = true;
+        assert!(event.project_client_payload(&raw).is_none());
+
+        event.client_visible_fields = vec!["project_id".into(), "status".into()];
+        let projected = event
+            .project_client_payload(&raw)
+            .expect("expected whitelisted payload");
+        assert_eq!(projected.len(), 2);
+        assert_eq!(projected.get("project_id"), Some(&json!("proj-1")));
+        assert_eq!(projected.get("status"), Some(&json!("completed")));
+        assert!(!projected.contains_key("internal_secret"));
     }
 }

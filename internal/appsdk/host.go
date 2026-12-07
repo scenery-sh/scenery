@@ -38,6 +38,8 @@ type Host interface {
 	RecordAuditEvent(ctx context.Context, payload []byte) ([]byte, error)
 	QueryAuditEvents(ctx context.Context, rawQuery string) ([]byte, error)
 	GetTelemetrySummary(ctx context.Context, window string) ([]byte, error)
+	CheckAuthzResource(ctx context.Context, policy, resourceID string) (bool, error)
+	FilterAuthzResources(ctx context.Context, policy string, resourceIDs []string) ([]string, error)
 }
 
 // EgressRequest describes an outbound HTTP request executed through the

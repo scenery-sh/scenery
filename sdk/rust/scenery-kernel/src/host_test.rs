@@ -387,6 +387,7 @@ fn operator_same_origin_check_rejects_foreign_origins_and_allows_matching() {
                 security_headers: Default::default(),
                 database_max_connections: 0,
                 storage_quotas: Default::default(),
+            authz_checks: Default::default(),
                 mcp_servers: Default::default(),
                 assistants: vec![],
             },
@@ -876,6 +877,7 @@ async fn authz_check_e2e_caches_separates_sessions_and_invalidates_on_event() {
             security_headers: Default::default(),
             database_max_connections: 0,
             storage_quotas: Default::default(),
+            authz_checks: Default::default(),
             workers: vec![service],
             events: vec![],
             mcp_servers: Default::default(),
@@ -1095,6 +1097,7 @@ async fn object_stream_e2e_worker_returns_object_ref_over_uds() {
             security_headers: Default::default(),
             database_max_connections: 0,
             storage_quotas: Default::default(),
+            authz_checks: Default::default(),
             workers: vec![service],
             events: vec![],
             mcp_servers: Default::default(),
@@ -1277,6 +1280,7 @@ async fn staged_upload_e2e_passes_staged_ref_over_uds_and_cleans_up_uncommitted(
             security_headers: Default::default(),
             database_max_connections: 0,
             storage_quotas: Default::default(),
+            authz_checks: Default::default(),
             workers: vec![service],
             events: vec![],
             mcp_servers: Default::default(),
@@ -1441,6 +1445,7 @@ async fn pre_staging_authz_and_strict_scope_and_tenant_binding_on_commit() {
             security_headers: Default::default(),
             database_max_connections: 0,
             storage_quotas: Default::default(),
+            authz_checks: Default::default(),
             workers: vec![service],
             events: vec![],
             mcp_servers: Default::default(),
@@ -1807,6 +1812,7 @@ async fn gateway_activates_staging_for_compiled_direct_route_with_non_empty_exec
             security_headers: Default::default(),
             database_max_connections: 0,
             storage_quotas: Default::default(),
+            authz_checks: Default::default(),
             workers: vec![service],
             events: vec![],
             mcp_servers: Default::default(),
@@ -2025,6 +2031,7 @@ async fn mid_upload_authz_check_revocation_blocks_post_upload_dispatch() {
             security_headers: Default::default(),
             database_max_connections: 0,
             storage_quotas: Default::default(),
+            authz_checks: Default::default(),
             workers: vec![service],
             events: vec![],
             mcp_servers: Default::default(),
@@ -2275,6 +2282,7 @@ async fn streamed_response_keeps_staged_upload_alive_until_scope_ends() {
             security_headers: Default::default(),
             database_max_connections: 0,
             storage_quotas: Default::default(),
+            authz_checks: Default::default(),
             workers: vec![service],
             events: vec![],
             mcp_servers: Default::default(),
@@ -2401,6 +2409,220 @@ async fn streamed_response_keeps_staged_upload_alive_until_scope_ends() {
         !temp_file.exists(),
         "uncommitted staged upload must be cleaned up once the streamed response Scope ends"
     );
+
+    warm_worker.stop_process();
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn worker_authz_check_and_filter_share_host_cache_and_preserve_order() {
+    use http_body_util::BodyExt;
+    use hyper::service::service_fn;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let directory = tempfile::tempdir().unwrap();
+    let worker_socket = directory.path().join("worker.sock");
+    let listener = tokio::net::UnixListener::bind(&worker_socket).unwrap();
+    let check_calls = Arc::new(AtomicUsize::new(0));
+    let check_calls_srv = Arc::clone(&check_calls);
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let cc = Arc::clone(&check_calls_srv);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                    let cc = Arc::clone(&cc);
+                    async move {
+                        let raw = req.into_body().collect().await.unwrap().to_bytes();
+                        let inv: Value = serde_json::from_slice(&raw).unwrap();
+                        let resource_id = inv["input"]["resource_id"].as_str().unwrap_or_default();
+                        cc.fetch_add(1, Ordering::SeqCst);
+                        let allowed = resource_id != "site-denied";
+                        let body = serde_json::to_vec(&json!({
+                            "outcome": {"kind": "result", "name": "ok", "value": {"allowed": allowed}}
+                        }))
+                        .unwrap();
+                        let mut resp = hyper::Response::new(
+                            http_body_util::Full::new(bytes::Bytes::from(body)),
+                        );
+                        resp.headers_mut().insert(
+                            "content-type",
+                            HeaderValue::from_static("application/json"),
+                        );
+                        resp.headers_mut().insert(
+                            scenery_wire::CONTRACT_HEADER,
+                            HeaderValue::from_static("contract"),
+                        );
+                        resp.headers_mut().insert(
+                            scenery_wire::IMPLEMENTATION_HEADER,
+                            HeaderValue::from_static("implementation"),
+                        );
+                        Ok::<_, std::convert::Infallible>(resp)
+                    }
+                });
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let service: crate::plan::Service = serde_json::from_value(json!({
+        "Address": "projects/service/projects",
+        "Module": "projects",
+        "Name": "projects",
+        "Process": "projects",
+        "Runtime": "go",
+        "Operations": {
+            "projects/operation/check_access": {"Input": "json", "Outcomes": {"result.ok": "json"}}
+        },
+        "Clients": {},
+        "Bindings": [],
+        "Durable": {},
+        "Schedules": [],
+        "Stores": {}
+    }))
+    .unwrap();
+    let check_plan: crate::plan::AuthzCheck = serde_json::from_value(json!({
+        "PolicyAddress": "app/authorization/site_id_viewer",
+        "Service": "projects/service/projects",
+        "Operation": "projects/operation/check_access",
+        "ResourceKey": "id",
+        "Action": "site:viewer",
+        "CacheTTLNanos": 30_000_000_000u64,
+        "InvalidateOn": ["project.access_changed"]
+    }))
+    .unwrap();
+    let bundle = crate::plan::Bundle {
+        version: 1,
+        contract_revision: "contract".into(),
+        host: crate::plan::HostPlan {
+            name: "demo".into(),
+            observability: Default::default(),
+            security_headers: Default::default(),
+            database_max_connections: 0,
+            storage_quotas: Default::default(),
+            authz_checks: std::collections::BTreeMap::from([(
+                "app/authorization/site_id_viewer".to_owned(),
+                check_plan,
+            )]),
+            workers: vec![service],
+            events: vec![],
+            mcp_servers: Default::default(),
+            assistants: vec![],
+        },
+        types: Default::default(),
+        programs: vec![],
+        frontend: None,
+        assets: vec![],
+        auth: None,
+        host_config_keys: vec![],
+        reports: crate::plan::ReportIdentity {
+            schema_revision: "sha256:test".into(),
+            producer_version: "v1.0.0".into(),
+        },
+    };
+    let warm_worker = Arc::new(crate::process::Worker::test_worker(directory.path()).unwrap());
+    let generation = Arc::new(Generation {
+        number: 1,
+        identity: crate::process::BuildIdentity {
+            contract_revision: "contract".into(),
+            implementation_revision: "implementation".into(),
+            build_input_digest: "inputs".into(),
+            go_target: "test".into(),
+        },
+        workers: std::collections::BTreeMap::from([(
+            "projects".to_owned(),
+            Arc::new(WorkerSlot::warm(
+                directory.path().to_path_buf(),
+                warm_worker.clone(),
+            )),
+        )]),
+        retired: CancellationToken::new(),
+    });
+    let (_gen_tx, gen_rx) = watch::channel(Some(generation.clone()));
+    let stop = CancellationToken::new();
+    let host = Host::new(
+        bundle,
+        json!({}),
+        crate::otlp::Export::default(),
+        "control".into(),
+        Mode::Production,
+        (
+            stop.clone(),
+            crate::assistant::Gateway::new(None, None, &[]).unwrap(),
+        ),
+        gen_rx,
+    )
+    .unwrap();
+
+    let mut call = Call::new(
+        generation.clone(),
+        &HeaderMap::new(),
+        "GET",
+        "/house/sites",
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    call.principal = Some(crate::auth::Claims {
+        user: "user-1".into(),
+        tenant: "tenant-1".into(),
+        session: "sess-1".into(),
+        auth_method: "session".into(),
+        ..Default::default()
+    });
+    let svc = &host.bundle.host.workers[0];
+    let (policy_addr, check) = host
+        .resolve_authz_policy(svc, "site_id_viewer")
+        .expect("short name must resolve app-level policy");
+    assert_eq!(policy_addr, "app/authorization/site_id_viewer");
+
+    // 1. Single resource check populates AuthzCache.
+    assert!(
+        host.evaluate_authz_resource_check(&call, policy_addr, check, "site-1", true)
+            .await
+            .ok()
+            .expect("site-1 allowed")
+    );
+    assert_eq!(check_calls.load(Ordering::SeqCst), 1);
+
+    // 2. Repeated check hits AuthzCache (zero additional worker invocations).
+    assert!(
+        host.evaluate_authz_resource_check(&call, policy_addr, check, "site-1", true)
+            .await
+            .ok()
+            .expect("cached site-1 allowed")
+    );
+    assert_eq!(check_calls.load(Ordering::SeqCst), 1);
+
+    // 3. Batch evaluation: only misses (site-denied, site-2) hit the worker.
+    let mut allowed_out = Vec::new();
+    for id in ["site-1", "site-denied", "site-2"] {
+        if host
+            .evaluate_authz_resource_check(&call, policy_addr, check, id, false)
+            .await
+            .ok()
+            .expect("batch element check")
+        {
+            allowed_out.push(id);
+        }
+    }
+    assert_eq!(allowed_out, vec!["site-1", "site-2"]);
+    assert_eq!(check_calls.load(Ordering::SeqCst), 3);
+
+    // 4. Domain event invalidation evicts cached entries so the next check re-evaluates.
+    host.authz_cache
+        .invalidate_tenant_event("tenant-1", "project.access_changed");
+    assert!(
+        host.evaluate_authz_resource_check(&call, policy_addr, check, "site-1", true)
+            .await
+            .ok()
+            .expect("re-evaluated site-1 allowed")
+    );
+    assert_eq!(check_calls.load(Ordering::SeqCst), 4);
 
     warm_worker.stop_process();
     server_task.abort();

@@ -47,6 +47,8 @@ pub(crate) struct HostPlan {
     pub database_max_connections: usize,
     #[serde(default)]
     pub storage_quotas: BTreeMap<String, StorageQuota>,
+    #[serde(default)]
+    pub authz_checks: BTreeMap<String, AuthzCheck>,
     #[serde(rename = "MCPServers", default)]
     pub mcp_servers: BTreeMap<String, crate::mcp::Manifest>,
     #[serde(default)]
@@ -646,6 +648,8 @@ impl HostPlan {
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub(crate) struct AuthzCheck {
+    #[serde(default)]
+    pub policy_address: String,
     pub service: String,
     pub operation: String,
     pub resource_key: String,

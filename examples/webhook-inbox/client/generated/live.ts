@@ -2,6 +2,13 @@
 
 export type ClientVisibleEventName = string;
 
+export type ClientVisibleEventPayloads = Readonly<Record<never, never>>;
+
+export type LiveTenantEventPayload<Name extends string = ClientVisibleEventName> =
+  Name extends keyof ClientVisibleEventPayloads
+    ? ClientVisibleEventPayloads[Name]
+    : Readonly<Record<string, unknown>>;
+
 export type LiveFetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
 export type LiveJobEvent = Readonly<{
@@ -14,10 +21,14 @@ export type LiveJobEvent = Readonly<{
   meta?: unknown;
 }>;
 
-export type LiveTenantEvent<Name extends string = ClientVisibleEventName> = Readonly<{
-  event_id: string;
-  event: Name;
-}>;
+export type LiveTenantEvent<Name extends string = ClientVisibleEventName> =
+  Name extends string
+    ? Readonly<{
+        event_id: string;
+        event: Name;
+        payload?: LiveTenantEventPayload<Name>;
+      }>
+    : never;
 
 export type LiveStreamBaseOptions = {
   baseUrl?: string;
@@ -93,13 +104,24 @@ function parseLiveJobEvent(rawFrame: string): LiveJobEvent | null {
 
 function parseLiveTenantEvent<Name extends string>(rawFrame: string): LiveTenantEvent<Name> | null {
   const frame = parseSseFrame(rawFrame);
-  if (!frame || (frame.event !== "event" && frame.event !== "message")) return null;
+  if (!frame) return null;
   try {
-    const parsed = JSON.parse(frame.data) as Partial<{ event_id: string; event: string }>;
+    const parsed = JSON.parse(frame.data) as Partial<{ event_id: string; event: string; payload?: unknown }>;
     if (!parsed || typeof parsed.event_id !== "string" || typeof parsed.event !== "string") {
       return null;
     }
-    return { event_id: parsed.event_id, event: parsed.event as Name };
+    if (frame.event !== "event" && frame.event !== "message" && frame.event !== parsed.event) {
+      return null;
+    }
+    const payload =
+      parsed.payload && typeof parsed.payload === "object" && !Array.isArray(parsed.payload)
+        ? (parsed.payload as LiveTenantEventPayload<Name>)
+        : undefined;
+    return {
+      event_id: parsed.event_id,
+      event: parsed.event as Name,
+      ...(payload !== undefined ? { payload } : {}),
+    } as LiveTenantEvent<Name>;
   } catch {
     return null;
   }
@@ -257,7 +279,10 @@ export function subscribeLiveEvents<Name extends string = ClientVisibleEventName
   options: LiveEventsSubscriptionOptions<Name> = {},
 ): () => void {
   const filter = options.events && options.events.length > 0 ? new Set<string>(options.events) : null;
-  const url = liveUrl(options.baseUrl, "/_live/events");
+  const query = options.events && options.events.length > 0
+    ? "?events=" + encodeURIComponent(options.events.join(","))
+    : "";
+  const url = liveUrl(options.baseUrl, "/_live/events" + query);
   return openSseLoop(url, { maxRetries: 5, ...options }, (rawFrame) => {
     const event = parseLiveTenantEvent<Name>(rawFrame);
     if (!event) return false;

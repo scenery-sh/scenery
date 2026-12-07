@@ -54,10 +54,28 @@ func projectWorkerEvents(manifest *graph.Manifest, services []workerplan.WorkerS
 		subs := subscriptions[event.Address]
 		slices.SortFunc(subs, func(a, b workerplan.WorkerEventSubscriptionPlan) int { return cmp.Compare(a.Address, b.Address) })
 		clientVisible, _ := event.Spec["client_visible"].(bool)
+		var clientVisibleFields []string
+		if rawFields, ok := event.Spec["client_visible_fields"].([]any); ok && len(rawFields) > 0 {
+			shape := cp.ResolveOperationInputShape(projection.resources, payload)
+			seen := make(map[string]bool, len(rawFields))
+			for _, item := range rawFields {
+				name := cp.StringValue(item)
+				if name == "" {
+					continue
+				}
+				if field, exists := shape.Fields[name]; exists && field.WireName != "" {
+					name = field.WireName
+				}
+				if !seen[name] {
+					seen[name] = true
+					clientVisibleFields = append(clientVisibleFields, name)
+				}
+			}
+		}
 		events = append(events, workerplan.WorkerEventPlan{
 			Address: event.Address, ExternalName: firstNonEmpty(cp.StringValue(event.Spec["external_name"]), event.Address),
 			PayloadType: workerTypeExpression(projection.resources, event.Module, event.Spec["payload"]), ClientVisible: clientVisible,
-			Dedupe: fields, Subscriptions: subs,
+			ClientVisibleFields: clientVisibleFields, Dedupe: fields, Subscriptions: subs,
 		})
 	}
 	slices.SortFunc(events, func(a, b workerplan.WorkerEventPlan) int { return cmp.Compare(a.Address, b.Address) })

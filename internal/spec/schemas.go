@@ -72,7 +72,7 @@ var resourceSchemas = map[string]resourceSchema{
 	"scenery.binding":      {"contract", []string{"operation", "execution", "protocol", "delivery", "authentication", "authorization", "pipeline"}, []string{"gateway", "operation", "execution", "protocol", "delivery", "exposure", "authentication", "authorization", "pipeline"}, nil},
 	"scenery.mcp-server":   {"contract", []string{"capability", "max_input_bytes", "max_result_bytes"}, []string{"max_input_bytes", "max_result_bytes"}, nil},
 	"scenery.assistant":    {"contract", []string{"mcp_server", "implementation", "surface"}, []string{"mcp_server"}, nil},
-	"scenery.event":        {"contract", []string{"payload"}, []string{"payload", "external_name", "client_visible"}, nil},
+	"scenery.event":        {"contract", []string{"payload"}, []string{"payload", "external_name", "client_visible", "client_visible_fields"}, nil},
 	"scenery.subscription": {"contract", []string{"event", "invoke"}, []string{"event"}, nil},
 	"scenery.schedule":     {"contract", []string{"trigger", "invoke", "overlap"}, []string{"overlap"}, nil},
 	"scenery.page":         {"contract", []string{"path"}, []string{"path", "load", "application_key", "access_key"}, nil},
