@@ -30,7 +30,18 @@ func (resolver *goContractTypeResolver) Type(value any) string {
 		return resolver.Expression(expression)
 	}
 	if reference := refString(value); reference != "" {
-		if target, ok := resolver.resources[reference]; ok && isNamedContractType(target) {
+		resolvedRef := reference
+		if parts := strings.Split(reference, "."); len(parts) == 4 && parts[0] == "module" && (parts[2] == "record" || parts[2] == "enum" || parts[2] == "union") {
+			resolvedRef = parts[1] + "/" + parts[2] + "/" + parts[3]
+		} else if len(parts) == 2 && (parts[0] == "record" || parts[0] == "enum" || parts[0] == "union") {
+			local := resolver.module + "/" + parts[0] + "/" + parts[1]
+			if _, ok := resolver.resources[local]; ok {
+				resolvedRef = local
+			} else if _, ok := resolver.resources["app/"+parts[0]+"/"+parts[1]]; ok {
+				resolvedRef = "app/" + parts[0] + "/" + parts[1]
+			}
+		}
+		if target, ok := resolver.resources[resolvedRef]; ok && isNamedContractType(target) {
 			if target.Module == resolver.module || resolver.embedded[target.Address] {
 				return goName(target.Name)
 			}

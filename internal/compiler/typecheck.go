@@ -71,13 +71,13 @@ func validateUnion(resource Resource, resources map[string]Resource) []Diagnosti
 	}
 	for _, variant := range namedChildren(resource.Spec, "variant") {
 		reference := refString(variant["type"])
-		parts := strings.Split(reference, ".")
-		if len(parts) != 2 || parts[0] != "record" {
-			diagnostics = append(diagnostics, Diagnostic{Code: "SCN1210", Severity: "error", Message: "union variants must use record payloads", Address: resource.Address})
-			continue
-		}
-		record, ok := resources[resourceAddress(resource.Module, "record", parts[1])]
-		if !ok {
+		address := resolveNamedTypeAddress(resource.Module, reference, resources)
+		record, ok := resources[address]
+		if !ok || record.Kind != "scenery.record" {
+			parts := strings.Split(reference, ".")
+			if !(len(parts) == 2 && parts[0] == "record") && !strings.Contains(reference, "/record/") && !(len(parts) == 4 && parts[0] == "module" && parts[2] == "record") {
+				diagnostics = append(diagnostics, Diagnostic{Code: "SCN1210", Severity: "error", Message: "union variants must use record payloads", Address: resource.Address})
+			}
 			continue
 		}
 		for _, field := range namedChildren(record.Spec, "field") {
@@ -226,11 +226,38 @@ func validateTypeValue(resource Resource, value any, types map[string]bool) []Di
 			continue
 		}
 		parts := strings.Split(name, ".")
-		if len(parts) != 2 || (parts[0] != "record" && parts[0] != "enum" && parts[0] != "union") || !types[resource.Module+"/"+parts[0]+"/"+parts[1]] {
-			diagnostics = append(diagnostics, Diagnostic{Code: "SCN1203", Severity: "error", Message: "unknown type reference " + name, Address: resource.Address})
+		if len(parts) == 4 && parts[0] == "module" && (parts[2] == "record" || parts[2] == "enum" || parts[2] == "union") && types[parts[1]+"/"+parts[2]+"/"+parts[3]] {
+			continue
 		}
+		if len(parts) == 2 && (parts[0] == "record" || parts[0] == "enum" || parts[0] == "union") &&
+			(types[resource.Module+"/"+parts[0]+"/"+parts[1]] || types["app/"+parts[0]+"/"+parts[1]]) {
+			continue
+		}
+		diagnostics = append(diagnostics, Diagnostic{Code: "SCN1203", Severity: "error", Message: "unknown type reference " + name, Address: resource.Address})
 	}
 	return diagnostics
+}
+
+func resolveNamedTypeAddress(module, reference string, resources map[string]Resource) string {
+	if strings.Contains(reference, "/") {
+		return reference
+	}
+	parts := strings.Split(reference, ".")
+	if len(parts) == 4 && parts[0] == "module" && (parts[2] == "record" || parts[2] == "enum" || parts[2] == "union") {
+		return resourceAddress(parts[1], parts[2], parts[3])
+	}
+	if len(parts) == 2 && (parts[0] == "record" || parts[0] == "enum" || parts[0] == "union") {
+		local := resourceAddress(module, parts[0], parts[1])
+		if _, ok := resources[local]; ok {
+			return local
+		}
+		global := resourceAddress("app", parts[0], parts[1])
+		if _, ok := resources[global]; ok {
+			return global
+		}
+		return local
+	}
+	return reference
 }
 
 func moduleInstancePath(resource Resource) string {

@@ -286,6 +286,8 @@ pub(crate) struct Policy {
     #[serde(deserialize_with = "nullable")]
     pub authorization_rules: Vec<Rule>,
     #[serde(default)]
+    pub authz_check: Option<AuthzCheck>,
+    #[serde(default)]
     pub auth_scheme: String,
     #[serde(default)]
     pub rate_limit: Option<RateLimit>,
@@ -390,6 +392,19 @@ impl HostPlan {
             idle,
         }
     }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct AuthzCheck {
+    pub service: String,
+    pub operation: String,
+    pub resource_key: String,
+    pub action: String,
+    #[serde(default)]
+    pub cache_ttl_nanos: u64,
+    #[serde(default, deserialize_with = "nullable")]
+    pub invalidate_on: Vec<String>,
 }
 
 #[derive(Clone, Deserialize)]

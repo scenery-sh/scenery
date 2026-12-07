@@ -10,6 +10,7 @@ mod auth_delivery;
 mod auth_google;
 mod auth_organizations;
 mod auth_sessions;
+mod authz_cache;
 mod browser_auth;
 #[cfg(test)]
 mod browser_auth_test;

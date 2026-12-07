@@ -467,6 +467,7 @@ pub(crate) struct Host {
     pub telemetry: telemetry::Sink,
     pub engine: Engine,
     pub live_hub: crate::live_hub::LiveHub,
+    pub authz_cache: crate::authz_cache::AuthzCache,
     pub origins: gateway::Origins,
     pub sessions: crate::database::Pool,
     pub rate_limiter: crate::rate_limit::RateLimiter,
@@ -522,6 +523,7 @@ impl Host {
             telemetry,
             engine: Engine::new(),
             live_hub: crate::live_hub::LiveHub::new(),
+            authz_cache: crate::authz_cache::AuthzCache::new(),
             sessions: crate::database::Pool::new(),
             rate_limiter: crate::rate_limit::RateLimiter::default(),
             body_budget: crate::http_codec::BodyBudget::from_env(),
@@ -983,6 +985,79 @@ impl Host {
         }
     }
 
+    async fn evaluate_authz_check(
+        &self,
+        call: &Call,
+        binding_address: &str,
+        check: &crate::plan::AuthzCheck,
+        input: &Value,
+    ) -> Result<(), Fault> {
+        let principal = call.principal.as_ref().ok_or_else(Fault::forbidden)?;
+        if principal.user.is_empty() || principal.tenant.is_empty() {
+            return Err(Fault::forbidden());
+        }
+        let mut cursor = input;
+        for part in check.resource_key.split('.') {
+            if part.is_empty() {
+                continue;
+            }
+            cursor = cursor.get(part).ok_or_else(Fault::forbidden)?;
+        }
+        let resource_id = cursor
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(Fault::forbidden)?;
+        let cache_key = crate::authz_cache::AuthzCacheKey {
+            operation: check.operation.clone(),
+            tenant_id: principal.tenant.clone(),
+            principal_id: principal.user.clone(),
+            resource_id: resource_id.to_owned(),
+            action: check.action.clone(),
+        };
+        if let Some(allowed) = self.authz_cache.get(&cache_key) {
+            return if allowed {
+                Ok(())
+            } else {
+                Err(Fault::forbidden())
+            };
+        }
+        let check_service = self
+            .service(&check.service)
+            .ok_or_else(|| Fault::internal("authorization check service is not declared"))?;
+        let check_call = call.descend(binding_address, None)?;
+        let check_input = json!({
+            "principal_id": principal.user,
+            "tenant_id": principal.tenant,
+            "resource_id": resource_id,
+            "action": check.action,
+        });
+        let outcome = self
+            .invoke(
+                &check_call,
+                check_service,
+                &check.operation,
+                None,
+                "direct",
+                &check_input,
+            )
+            .await
+            .map_err(|_| Fault::forbidden())?;
+        let allowed = outcome.kind == "result" && outcome.payload["allowed"].as_bool() == Some(true);
+        let ttl = if check.cache_ttl_nanos > 0 {
+            Duration::from_nanos(check.cache_ttl_nanos)
+        } else {
+            Duration::from_secs(30)
+        };
+        self.authz_cache
+            .insert(cache_key, allowed, ttl, &check.invalidate_on);
+        if allowed {
+            Ok(())
+        } else {
+            Err(Fault::forbidden())
+        }
+    }
+
     pub(crate) async fn dispatch(
         &self,
         call: &Call,
@@ -1009,6 +1084,10 @@ impl Host {
         let input = values::normalize(&self.bundle.types, &operation.input, input)
             .map_err(|_| Fault::invalid())?;
         Self::authorize(call, &binding.policy, &input)?;
+        if let Some(check) = &binding.policy.authz_check {
+            self.evaluate_authz_check(call, &binding.address, check, &input)
+                .await?;
+        }
         let mut child = call.descend(&binding.address, Some(&binding.policy))?;
         child.caller.clone_from(&binding.address);
         if binding.delivery == "enqueue"

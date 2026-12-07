@@ -196,6 +196,8 @@ func qualifyWorkerType(module, expression string) string {
 		kind, name, local := strings.Cut(word, ".")
 		if local && (kind == "record" || kind == "enum" || kind == "union") {
 			out.WriteString(graph.ResourceAddress(module, kind, name))
+		} else if parts := strings.Split(word, "."); len(parts) == 4 && parts[0] == "module" && (parts[2] == "record" || parts[2] == "enum" || parts[2] == "union") {
+			out.WriteString(graph.ResourceAddress(parts[1], parts[2], parts[3]))
 		} else {
 			out.WriteString(word)
 		}
@@ -275,6 +277,37 @@ func (p workerPlanProjection) policy(service workerplan.WorkerServicePlan, bindi
 		})
 	}
 	policy.AuthorizationRuleCount = len(policy.AuthorizationRules)
+	if check, ok := auth.Spec["check"].(map[string]any); ok {
+		opAddr := workerReference(auth, check["operation"], "operation")
+		if opRes, exists := p.resources[opAddr]; exists && opRes.Kind == "scenery.operation" {
+			svcAddr := workerReference(opRes, opRes.Spec["service"], "service")
+			ttl := workerDuration(check["cache_ttl"])
+			if ttl <= 0 {
+				ttl = int64(30 * time.Second)
+			}
+			action := strings.TrimSpace(cp.StringValue(check["action"]))
+			if action == "" {
+				action = "access"
+			}
+			resKey := strings.TrimPrefix(strings.TrimSpace(cp.StringValue(check["resource_key"])), "input.")
+			var invalidate []string
+			if rawEvents, ok := check["invalidate_on"].([]any); ok {
+				for _, item := range rawEvents {
+					if s := strings.TrimSpace(cp.StringValue(item)); s != "" {
+						invalidate = append(invalidate, s)
+					}
+				}
+			}
+			policy.AuthzCheck = &workerplan.ContractAuthzCheck{
+				Service:       svcAddr,
+				Operation:     opAddr,
+				ResourceKey:   resKey,
+				Action:        action,
+				CacheTTLNanos: ttl,
+				InvalidateOn:  invalidate,
+			}
+		}
+	}
 	pipeline := p.resources[workerReference(binding, binding.Spec["pipeline"], "pipeline")]
 	for _, step := range cp.OrderedChildren(pipeline.Spec, "step") {
 		policy.PipelineSteps = append(policy.PipelineSteps, workerRefText(step["use"]))

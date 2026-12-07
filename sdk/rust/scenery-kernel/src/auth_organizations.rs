@@ -29,13 +29,20 @@ pub(crate) async fn serve(
         }
         Route::Accept => accept(browser, &tx, claims, text(input, "token")).await?,
         Route::Role(tenant, user) => {
-            change_member(&tx, claims, tenant, user, Some(text(input, "role"))).await?
+            let reply = change_member(&tx, claims, tenant, user, Some(text(input, "role"))).await?;
+            tx.commit().await.map_err(Fault::internal)?;
+            browser.host.authz_cache.invalidate_member(user, tenant);
+            return Ok(reply);
         }
         Route::Disable(tenant) => {
             let target_user = text(input, "user_id");
             let reply = change_member(&tx, claims, tenant, target_user, None).await?;
             tx.commit().await.map_err(Fault::internal)?;
             browser.host.live_hub.revoke_member(target_user, tenant);
+            browser
+                .host
+                .authz_cache
+                .invalidate_member(target_user, tenant);
             return Ok(reply);
         }
         Route::Impersonate => start_impersonation(browser, &tx, claims, input).await?,

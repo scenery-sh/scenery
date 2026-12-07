@@ -75,6 +75,9 @@ var (
 		[]string{"paths", "optional"}, []string{"paths"}, nil)
 
 	authorizationRuleSourceSchema = sourceSchema("scenery.authorization.rule", 1, []string{"allow", "deny"}, nil, nil)
+	authorizationCheckSourceSchema = sourceSchema("scenery.authorization.check", 0,
+		[]string{"operation", "resource_key", "action", "cache_ttl", "invalidate_on"},
+		[]string{"operation", "resource_key"}, nil)
 	pipelineStepSourceSchema      = sourceSchema("scenery.pipeline.step", 1, []string{"use"}, []string{"use"}, nil)
 	goTargetTestSourceSchema      = sourceSchema("scenery.go-target.test", 0, []string{"additional_build_tags", "packages"}, nil, nil)
 
@@ -248,7 +251,7 @@ func serviceConfigSchema() *authoredBlockSchema {
 
 var authoredResourceChildren = map[string]map[string]authoredChildSchema{
 	"go_target":         {"test": singleton(goTargetTestSourceSchema)},
-	"authorization":     {"rule": ordered(authorizationRuleSourceSchema)},
+	"authorization":     {"rule": ordered(authorizationRuleSourceSchema), "check": singleton(authorizationCheckSourceSchema)},
 	"pipeline":          {"step": ordered(pipelineStepSourceSchema)},
 	"typescript_client": {"retry": singleton(typescriptRetrySourceSchema), "react": singleton(typescriptReactSourceSchema)},
 	"service":           {"implementation": singleton(serviceImplementationSourceSchema), "dependency": repeated(serviceDependencySourceSchema), "config": singleton(serviceConfigSourceSchema), "client": repeated(serviceClientSourceSchema), "publisher": repeated(servicePublisherSourceSchema), "lifecycle": singleton(serviceLifecycleSourceSchema), "http_defaults": singleton(serviceHTTPDefaultsSourceSchema)},

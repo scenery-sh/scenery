@@ -163,12 +163,22 @@ type ContractHTTPPolicy struct {
 	AuthorizationStrategy       string
 	AuthorizationRuleCount      int
 	AuthorizationRules          []ContractAuthorizationRule
-	AuthScheme                  string             `json:",omitempty"`
-	RateLimit                   *ContractRateLimit `json:",omitempty"`
-	SecurityHeaders             map[string]string  `json:",omitempty"`
+	AuthzCheck                  *ContractAuthzCheck `json:",omitempty"`
+	AuthScheme                  string              `json:",omitempty"`
+	RateLimit                   *ContractRateLimit  `json:",omitempty"`
+	SecurityHeaders             map[string]string   `json:",omitempty"`
 	PipelineSteps               []string
 	FrameworkGuarantee          string
 	TransportStatuses           map[string]int
+}
+
+type ContractAuthzCheck struct {
+	Service       string
+	Operation     string
+	ResourceKey   string
+	Action        string
+	CacheTTLNanos int64
+	InvalidateOn  []string `json:",omitempty"`
 }
 
 type ContractRateLimit struct {

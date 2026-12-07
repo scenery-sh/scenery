@@ -287,18 +287,21 @@ impl Event {
         .await?;
         tx.commit().await?;
         conn.release();
-        if self.client_visible
-            && let Some(tenant_id) = call
-                .principal
-                .as_ref()
-                .map(|p| p.tenant.clone())
-                .filter(|t| !t.is_empty())
+        if let Some(tenant_id) = call
+            .principal
+            .as_ref()
+            .map(|p| p.tenant.clone())
+            .filter(|t| !t.is_empty())
         {
-            host.live_hub.publish_tenant_event(crate::live_hub::TenantEvent {
-                event_id: id.clone(),
-                event: self.external_name.clone(),
-                tenant_id,
-            });
+            host.authz_cache
+                .invalidate_tenant_event(&tenant_id, &self.external_name);
+            if self.client_visible {
+                host.live_hub.publish_tenant_event(crate::live_hub::TenantEvent {
+                    event_id: id.clone(),
+                    event: self.external_name.clone(),
+                    tenant_id,
+                });
+            }
         }
         Ok(EventReceipt {
             event_id: id,

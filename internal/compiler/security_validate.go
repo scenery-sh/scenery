@@ -9,6 +9,7 @@ import (
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 
+	scenery "scenery.sh/internal/contract"
 	"scenery.sh/internal/contractpolicy"
 )
 
@@ -18,7 +19,7 @@ func validateSecurityResources(resources []Resource) []Diagnostic {
 	for _, resource := range resources {
 		switch resource.Kind {
 		case "scenery.authorization":
-			diagnostics = append(diagnostics, validateAuthorizationResource(resource)...)
+			diagnostics = append(diagnostics, validateAuthorizationResource(byAddress, resource)...)
 		case "scenery.pipeline":
 			diagnostics = append(diagnostics, validatePipelineResource(resource)...)
 		}
@@ -199,7 +200,7 @@ func validateBindingAuthentication(resources map[string]Resource, binding Resour
 	}
 }
 
-func validateAuthorizationResource(resource Resource) []Diagnostic {
+func validateAuthorizationResource(resources map[string]Resource, resource Resource) []Diagnostic {
 	strategy := stringValue(resource.Spec["strategy"])
 	knownStrategies := map[string]bool{"deny_unless_allowed": true, "all_must_allow": true, "first_applicable": true}
 	var diagnostics []Diagnostic
@@ -246,6 +247,23 @@ func validateAuthorizationResource(resource Resource) []Diagnostic {
 		})
 		if err := contractpolicy.ValidateContractAuthorizationExpression(source); err != nil {
 			diagnostics = append(diagnostics, securityDiagnostic("SCN4105", "authorization rule "+name+" is outside the runtime expression subset: "+err.Error(), resource, "/spec/rule/"+name+"/allow"))
+		}
+	}
+	if check, ok := resource.Spec["check"].(map[string]any); ok {
+		opRef := resolveResourceRef(resource, refString(check["operation"]), "operation")
+		if op, exists := resources[opRef]; !exists || op.Kind != "scenery.operation" {
+			diagnostics = append(diagnostics, securityDiagnostic("SCN4108", "authorization check operation must resolve to a declared operation", resource, "/spec/check/operation"))
+		}
+		resKey := strings.TrimSpace(stringValue(check["resource_key"]))
+		if !strings.HasPrefix(resKey, "input.") || len(resKey) <= len("input.") {
+			diagnostics = append(diagnostics, securityDiagnostic("SCN4108", "authorization check resource_key must be an input.<field> path", resource, "/spec/check/resource_key"))
+		}
+		if rawTTL := strings.TrimSpace(stringValue(check["cache_ttl"])); rawTTL != "" {
+			ttl, err := scenery.ParseDuration(rawTTL)
+			maxTTL, _ := scenery.ParseDuration("5m")
+			if err != nil || ttl.Sign() <= 0 || ttl.Cmp(maxTTL) > 0 {
+				diagnostics = append(diagnostics, securityDiagnostic("SCN4108", "authorization check cache_ttl must be a positive duration at most 5m", resource, "/spec/check/cache_ttl"))
+			}
 		}
 	}
 	return diagnostics

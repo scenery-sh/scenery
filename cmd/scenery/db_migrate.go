@@ -154,12 +154,49 @@ func writeDBLifecycleJSON(stdout io.Writer, result any, resultErr error) error {
 // Discover all source inputs before allocation or SQL. Files are immutable
 // within this invocation and contiguous by revision, not filesystem order.
 func discoverDBMigrationPlans(root string, cfg appcfg.Config, requirements compiler.SQLRequirements) ([]dbMigrationPlan, error) {
-	if len(cfg.Database.Migrations) > 256 {
+	configuredList := append([]appcfg.DatabaseMigrationConfig(nil), cfg.Database.Migrations...)
+	if cfg.Database.MigrationsAutoDiscover {
+		explicit := map[string]bool{}
+		for _, entry := range configuredList {
+			explicit[strings.TrimSpace(entry.Service)] = true
+		}
+		for _, binding := range requirements.Bindings() {
+			if binding.Schema == "scenery" || explicit[binding.Name] {
+				continue
+			}
+			conventionDir := filepath.ToSlash(filepath.Join(binding.Name, "db", "migrations"))
+			absDir := filepath.Join(root, filepath.FromSlash(conventionDir))
+			entries, err := os.ReadDir(absDir)
+			if err != nil {
+				continue
+			}
+			hasSQL := false
+			for _, e := range entries {
+				if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
+					hasSQL = true
+					break
+				}
+			}
+			if !hasSQL {
+				continue
+			}
+			autoEntry := appcfg.DatabaseMigrationConfig{
+				Service:   binding.Name,
+				Directory: conventionDir,
+			}
+			verifyRel := filepath.ToSlash(filepath.Join(binding.Name, "db", "initial-verification.sql"))
+			if info, err := os.Stat(filepath.Join(root, filepath.FromSlash(verifyRel))); err == nil && info.Mode().IsRegular() {
+				autoEntry.InitialVerification = verifyRel
+			}
+			configuredList = append(configuredList, autoEntry)
+		}
+	}
+	if len(configuredList) > 256 {
 		return nil, preconditionErrorf("database.migrations exceeds 256 service bindings")
 	}
-	plans := make([]dbMigrationPlan, 0, len(cfg.Database.Migrations))
+	plans := make([]dbMigrationPlan, 0, len(configuredList))
 	seen := map[string]bool{}
-	for _, configured := range cfg.Database.Migrations {
+	for _, configured := range configuredList {
 		binding, ok := requirements.Binding(configured.Service)
 		if !ok || binding.Schema == "scenery" || seen[binding.Schema] {
 			return nil, preconditionErrorf("migration service %q must select one distinct application SQL binding", configured.Service)

@@ -248,6 +248,17 @@ func authoredAttributeType(revision, name string) (map[string]any, string) {
 			return typeExpression()
 		}
 		return primitive("string")
+	case "scenery.authorization.check":
+		switch name {
+		case "operation":
+			return resourceRef("operation")
+		case "cache_ttl":
+			return primitive("duration")
+		case "invalidate_on":
+			return map[string]any{"collection": "list", "items": map[string]any{"primitive": "string"}}, "exact"
+		default:
+			return primitive("string")
+		}
 	case "scenery.source.event":
 		if name == "payload" {
 			return typeExpression()
