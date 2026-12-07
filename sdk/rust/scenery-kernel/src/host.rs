@@ -443,6 +443,19 @@ pub(crate) struct ScopeGuard {
     scopes: Scopes,
     id: String,
     pub scope: Arc<Scope>,
+    staged_upload: Option<crate::storage::StagedUploadGuard>,
+}
+
+impl ScopeGuard {
+    /// Ends the capability scope and awaits cleanup of any uncommitted staged
+    /// upload bound to this scope (used for non-streamed responses).
+    pub(crate) async fn finish(mut self) {
+        self.scope.cancel.cancel();
+        self.scopes.lock().expect("scope mutex").remove(&self.id);
+        if let Some(staged) = self.staged_upload.take() {
+            staged.cleanup().await;
+        }
+    }
 }
 
 impl Drop for ScopeGuard {
@@ -486,6 +499,7 @@ impl ScopeGuard {
                 token: String::new(),
                 cancel: CancellationToken::new(),
             }),
+            staged_upload: None,
         }
     }
 }
@@ -1291,20 +1305,21 @@ impl Host {
     /// Performs body-independent binding authorization (strategy, policy rules,
     /// and non-body `authz_check`) before opening a staged upload writer so
     /// unauthorized callers cannot consume Host staging disk/S3/budget.
+    /// Dispatch still runs the full `authz_check` post-upload so revocations
+    /// that happen during the upload are strictly enforced.
     pub(crate) async fn pre_authorize_http(
         &self,
         call: &Call,
         binding: &Binding,
         pre_input: &Value,
         allow_authz_check: bool,
-    ) -> Result<Option<String>, Fault> {
+    ) -> Result<(), Fault> {
         Self::authorize(call, &binding.policy, pre_input)?;
         if allow_authz_check && let Some(check) = &binding.policy.authz_check {
             self.evaluate_authz_check(call, &binding.address, check, pre_input)
                 .await?;
-            return Ok(extract_resource_key(pre_input, &check.resource_key));
         }
-        Ok(None)
+        Ok(())
     }
 
     pub(crate) async fn dispatch_with_upload(
@@ -1314,30 +1329,25 @@ impl Host {
         binding: &Binding,
         input: Value,
         binary: Option<(String, Vec<Bytes>, usize)>,
-        staged_object: Option<scenery_wire::StagedObjectRef>,
+        mut staged_upload: Option<crate::storage::StagedUploadGuard>,
     ) -> Result<Outcome, Fault> {
-        self.dispatch_with_prechecked_upload(
-            call,
-            service,
-            binding,
-            input,
-            binary,
-            staged_object,
-            None,
-        )
-        .await
+        let result = self
+            .dispatch_with_upload_inner(call, service, binding, input, binary, &mut staged_upload)
+            .await;
+        if let Some(guard) = staged_upload.take() {
+            guard.cleanup().await;
+        }
+        result
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn dispatch_with_prechecked_upload(
+    async fn dispatch_with_upload_inner(
         &self,
         call: &Call,
         service: &Service,
         binding: &Binding,
         input: Value,
         binary: Option<(String, Vec<Bytes>, usize)>,
-        staged_object: Option<scenery_wire::StagedObjectRef>,
-        pre_checked_resource_id: Option<&str>,
+        staged_upload: &mut Option<crate::storage::StagedUploadGuard>,
     ) -> Result<Outcome, Fault> {
         let operation = service
             .operations
@@ -1347,13 +1357,8 @@ impl Host {
             .map_err(|_| Fault::invalid())?;
         Self::authorize(call, &binding.policy, &input)?;
         if let Some(check) = &binding.policy.authz_check {
-            let current_resource = extract_resource_key(&input, &check.resource_key);
-            let already_checked = pre_checked_resource_id.is_some()
-                && current_resource.as_deref() == pre_checked_resource_id;
-            if !already_checked {
-                self.evaluate_authz_check(call, &binding.address, check, &input)
-                    .await?;
-            }
+            self.evaluate_authz_check(call, &binding.address, check, &input)
+                .await?;
         }
         let mut child = call.descend(&binding.address, Some(&binding.policy))?;
         child.caller.clone_from(&binding.address);
@@ -1361,7 +1366,7 @@ impl Host {
             || binding.delivery == "wait"
             || (binding.mcp && service.durable.contains_key(&binding.execution))
         {
-            if binary.is_some() || staged_object.is_some() {
+            if binary.is_some() || staged_upload.is_some() {
                 return Err(Fault::new(
                     413,
                     "transport.payload_too_large",
@@ -1387,7 +1392,7 @@ impl Host {
             "direct",
             &input,
             binary,
-            staged_object,
+            staged_upload,
         )
         .await
     }
@@ -1401,8 +1406,18 @@ impl Host {
         mode: &str,
         input: &Value,
     ) -> Result<Outcome, Fault> {
-        self.invoke_with_upload(call, service, address, binding, mode, input, None, None)
-            .await
+        let mut no_staged = None;
+        self.invoke_with_upload(
+            call,
+            service,
+            address,
+            binding,
+            mode,
+            input,
+            None,
+            &mut no_staged,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1415,7 +1430,7 @@ impl Host {
         mode: &str,
         input: &Value,
         binary: Option<(String, Vec<Bytes>, usize)>,
-        staged_object: Option<scenery_wire::StagedObjectRef>,
+        staged_upload: &mut Option<crate::storage::StagedUploadGuard>,
     ) -> Result<Outcome, Fault> {
         if call.cancel.is_cancelled() || Instant::now() >= call.deadline {
             return Err(Fault::deadline());
@@ -1479,10 +1494,13 @@ impl Host {
             return Err(Fault::unavailable(Delivery::NotSent));
         }
         let scope_id = random_hex::<32>().map_err(Fault::internal)?;
-        if let Some(ref staged) = staged_object {
+        let staged_object = if let Some(guard) = staged_upload.as_ref() {
             self.staged_uploads
-                .bind_scope(&staged.staging_id, &scope_id, &service.address)?;
-        }
+                .bind_scope(&guard.meta.staging_id, &scope_id, &service.address)?;
+            Some(guard.meta.clone())
+        } else {
+            None
+        };
         let scope = Arc::new(Scope {
             id: scope_id.clone(),
             call: call.clone(),
@@ -1500,6 +1518,7 @@ impl Host {
             scopes: self.capability_scopes.clone(),
             id: scope_id.clone(),
             scope: scope.clone(),
+            staged_upload: staged_upload.take(),
         };
         let metadata =
             worker_invocation_metadata(&self.telemetry, call, service, &scope.endpoint, mode);

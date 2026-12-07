@@ -54,7 +54,14 @@ func newRuntimeStore(name string, cfg storageconfig.RuntimeStoreConfig, namespac
 		if root == "" {
 			return nil, fmt.Errorf("storage store %q root is empty", name)
 		}
-		local := &localRuntimeStore{name: name, root: root, maxObjectBytes: cfg.MaxObjectBytes, tenantScoped: cfg.TenantScoped}
+		local := &localRuntimeStore{
+			name:             name,
+			root:             root,
+			maxObjectBytes:   cfg.MaxObjectBytes,
+			maxTenantBytes:   cfg.MaxTenantBytes,
+			maxTenantObjects: cfg.MaxTenantObjects,
+			tenantScoped:     cfg.TenantScoped,
+		}
 		if namespace != nil {
 			var err error
 			local.namespace, err = namespace.Handle()

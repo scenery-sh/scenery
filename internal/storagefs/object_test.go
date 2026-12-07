@@ -304,3 +304,60 @@ func TestReclaimRecognizesOrphanedHexStagedUploads(t *testing.T) {
 		t.Fatalf("expected orphaned staged upload to be removed, stat err=%v", err)
 	}
 }
+
+func TestRejectedQuotaPutLeavesNoOrphanedVersionsOrStagingFiles(t *testing.T) {
+	ctx := context.Background()
+	parent := t.TempDir()
+	if err := os.Chmod(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ns, err := AllocateExternal(ctx, filepath.Join(parent, "storage"), Binding{AppID: "app", AppRoot: "/app", UserID: os.Getuid()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := ns.StoreWithQuota(Scope{Store: "files", Tenant: "acme"}, 0, 8, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Oversized relative to tenant byte quota (10 > 8): MUST fail BEFORE writing to versions/.
+	if _, err := store.Put(ctx, "too-big.bin", strings.NewReader("0123456789"), PutOptions{}); !errors.Is(err, ErrQuotaExceeded) {
+		t.Fatalf("expected ErrQuotaExceeded for byte quota, got %v", err)
+	}
+	countUnder := func(subdir string) int {
+		t.Helper()
+		count := 0
+		_ = filepath.WalkDir(filepath.Join(ns.Path, "generations"), func(p string, d os.DirEntry, err error) error {
+			if err == nil && !d.IsDir() && strings.Contains(filepath.ToSlash(p), "/"+subdir+"/") {
+				count++
+			}
+			return nil
+		})
+		return count
+	}
+	if n := countUnder("versions"); n != 0 {
+		t.Fatalf("rejected byte-quota Put left %d orphaned files in versions/", n)
+	}
+	if n := countUnder("staging"); n != 0 {
+		t.Fatalf("rejected byte-quota Put left %d orphaned files in staging/", n)
+	}
+
+	// Write one valid 4-byte object -> exactly 1 version file.
+	if _, err := store.Put(ctx, "ok.bin", strings.NewReader("abcd"), PutOptions{}); err != nil {
+		t.Fatalf("valid Put failed: %v", err)
+	}
+	if n := countUnder("versions"); n != 1 {
+		t.Fatalf("expected 1 version file after valid Put, got %d", n)
+	}
+
+	// Second object rejected by object-count quota (limit 1) -> STILL exactly 1 version file!
+	if _, err := store.Put(ctx, "second.bin", strings.NewReader("ef"), PutOptions{}); !errors.Is(err, ErrQuotaExceeded) {
+		t.Fatalf("expected ErrQuotaExceeded for object quota, got %v", err)
+	}
+	if n := countUnder("versions"); n != 1 {
+		t.Fatalf("rejected object-quota Put left orphaned files in versions/ (got %d, want 1)", n)
+	}
+	if n := countUnder("staging"); n != 0 {
+		t.Fatalf("rejected object-quota Put left %d orphaned files in staging/", n)
+	}
+}

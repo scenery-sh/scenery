@@ -214,3 +214,31 @@ func projectStorageQuotas(cfg app.Config, manifest *graph.Manifest) (map[string]
 	}
 	return quotas, nil
 }
+
+// mergeStorageConfigQuotas returns a shallow copy of cfg with per-tenant
+// storage quotas declared on `.scn` object data-sources merged into
+// cfg.Storage.Stores (preserving `.scenery.json` precedence).
+func mergeStorageConfigQuotas(cfg app.Config, manifest *graph.Manifest) (app.Config, error) {
+	quotas, err := projectStorageQuotas(cfg, manifest)
+	if err != nil {
+		return cfg, err
+	}
+	if len(quotas) == 0 || len(cfg.Storage.Stores) == 0 {
+		return cfg, nil
+	}
+	merged := cfg
+	stores := make(map[string]app.StorageStoreConfig, len(cfg.Storage.Stores))
+	for name, store := range cfg.Storage.Stores {
+		if q, ok := quotas[name]; ok {
+			if store.MaxTenantBytes == 0 && q.MaxTenantBytes > 0 {
+				store.MaxTenantBytes = q.MaxTenantBytes
+			}
+			if store.MaxTenantObjects == 0 && q.MaxTenantObjects > 0 {
+				store.MaxTenantObjects = q.MaxTenantObjects
+			}
+		}
+		stores[name] = store
+	}
+	merged.Storage.Stores = stores
+	return merged, nil
+}

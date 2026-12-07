@@ -18,6 +18,7 @@ type Idle = Arc<Mutex<Vec<(Client, JoinHandle<()>)>>>;
 /// Hands out at most `SESSIONS` database sessions at a time and keeps the
 /// idle ones open, so an unauthenticated request can neither open a backend
 /// of its own nor exhaust the database's connection limit.
+#[derive(Clone)]
 pub(crate) struct Pool {
     permits: Arc<Semaphore>,
     idle: Idle,

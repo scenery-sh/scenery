@@ -343,7 +343,17 @@ impl StagedBackend {
     async fn delete_async(&self) {
         match self {
             Self::LocalFile { path, .. } => {
+                struct PendingLocalDelete(Option<PathBuf>);
+                impl Drop for PendingLocalDelete {
+                    fn drop(&mut self) {
+                        if let Some(path) = self.0.take() {
+                            let _ = std::fs::remove_file(path);
+                        }
+                    }
+                }
+                let mut guard = PendingLocalDelete(Some(path.clone()));
                 let _ = tokio::fs::remove_file(path).await;
+                guard.0 = None;
             }
             Self::S3Object { bucket, object_key } => {
                 crate::s3_storage::delete_raw_with_retry(bucket.clone(), object_key.clone()).await;
@@ -1167,6 +1177,7 @@ async fn serve_commit(
                 name,
                 tenant,
                 key,
+                quota,
                 &checkout.meta,
                 &checkout.backend,
                 &opts,
@@ -1197,6 +1208,7 @@ async fn commit_staged_proxy(
     name: &str,
     tenant: &str,
     key: &str,
+    quota: StorageQuota,
     staged: &scenery_wire::StagedObjectRef,
     backend: &StagedBackend,
     opts: &CommitOptions,
@@ -1261,6 +1273,20 @@ async fn commit_staged_proxy(
         "x-scenery-storage-tenant",
         &values::base64url(tenant.as_bytes()),
     );
+    if quota.max_tenant_bytes > 0 {
+        header(
+            request.headers_mut(),
+            "x-scenery-storage-max-tenant-bytes",
+            &quota.max_tenant_bytes.to_string(),
+        );
+    }
+    if quota.max_tenant_objects > 0 {
+        header(
+            request.headers_mut(),
+            "x-scenery-storage-max-tenant-objects",
+            &quota.max_tenant_objects.to_string(),
+        );
+    }
     let stream = UnixStream::connect(socket).await.map_err(Fault::internal)?;
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
@@ -1423,6 +1449,8 @@ async fn serve_store(
     parts.uri = path.parse().map_err(Fault::internal)?;
     parts.headers.remove("authorization");
     parts.headers.remove("x-worker-scope");
+    parts.headers.remove("x-scenery-storage-max-tenant-bytes");
+    parts.headers.remove("x-scenery-storage-max-tenant-objects");
     header(&mut parts.headers, "host", "storage");
     header(
         &mut parts.headers,
@@ -1434,6 +1462,20 @@ async fn serve_store(
         "x-scenery-storage-tenant",
         &values::base64url(tenant.as_bytes()),
     );
+    if quota.max_tenant_bytes > 0 {
+        header(
+            &mut parts.headers,
+            "x-scenery-storage-max-tenant-bytes",
+            &quota.max_tenant_bytes.to_string(),
+        );
+    }
+    if quota.max_tenant_objects > 0 {
+        header(
+            &mut parts.headers,
+            "x-scenery-storage-max-tenant-objects",
+            &quota.max_tenant_objects.to_string(),
+        );
+    }
     let stream = UnixStream::connect(socket).await.map_err(Fault::internal)?;
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await

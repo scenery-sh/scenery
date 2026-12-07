@@ -608,11 +608,20 @@ async fn serve_route(
                 || key.starts_with(&format!("{body_target}."))
         });
     let authz_inspects_body = rule_inspects_body || check_inspects_body;
+    // Direct HTTP routes always carry a compiled execution reference (for
+    // timeout/metadata) that is absent from `service.durable`. Match `host.rs`
+    // dispatch classification instead of requiring `binding.execution.is_empty()`.
+    let is_durable_binding = matches!(
+        selected.binding.delivery.as_str(),
+        "enqueue" | "wait" | "durable"
+    ) || selected
+        .service
+        .durable
+        .contains_key(&selected.binding.execution);
     let allow_streamed_bytes = (selected.service.runtime.is_empty()
         || selected.service.runtime == "go"
         || selected.service.runtime == "rust")
-        && selected.binding.execution.is_empty()
-        && selected.binding.delivery != "durable"
+        && !is_durable_binding
         && !authz_inspects_body;
     let body_staged = selected
         .route
@@ -631,8 +640,10 @@ async fn serve_route(
             .filter(|t| !t.is_empty()),
     });
     // Perform body-independent binding authorization BEFORE opening a staged
-    // upload writer or consuming Host staging budget.
-    let pre_checked_resource = if staging_opts.is_some() {
+    // upload writer or consuming Host staging budget. Dispatch still runs the
+    // full post-upload authz check so mid-upload permission revocations block
+    // worker execution.
+    if staging_opts.is_some() {
         let pre_mapped =
             decode_request_metadata(&request, &selected.path, &selected.route.request, call)?;
         host.pre_authorize_http(
@@ -641,10 +652,8 @@ async fn serve_route(
             &Value::Object(pre_mapped),
             !check_inspects_body,
         )
-        .await?
-    } else {
-        None
-    };
+        .await?;
+    }
     let decoded = decode_request_with_staging(
         request,
         &selected.path,
@@ -655,23 +664,17 @@ async fn serve_route(
         staging_opts,
     )
     .await?;
-    let mut staged_guard = decoded.staged_upload;
-    let staged_ref = staged_guard.as_ref().map(|guard| guard.meta.clone());
     let dispatch_result = host
-        .dispatch_with_prechecked_upload(
+        .dispatch_with_upload(
             call,
             selected.service,
             selected.binding,
             decoded.input,
             decoded.binary_stream,
-            staged_ref,
-            pre_checked_resource.as_deref(),
+            decoded.staged_upload,
         )
         .await;
     drop(decoded._budget);
-    if let Some(guard) = staged_guard.take() {
-        guard.cleanup().await;
-    }
     let outcome = dispatch_result?;
     let key = if outcome.name == "dispatch.enqueued" {
         outcome.name.clone()

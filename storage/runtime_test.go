@@ -271,3 +271,48 @@ func TestWorkerStoreCommitDiscardStagedAndQuotaExceeded(t *testing.T) {
 		t.Fatalf("unexpected discard URI: %s", gotDiscardPath)
 	}
 }
+
+func TestLocalRuntimeStoreEnforcesConfiguredTenantQuotas(t *testing.T) {
+	parent := t.TempDir()
+	if err := os.Chmod(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(parent, "storage")
+	store, err := newRuntimeStore("uploads", storageconfig.RuntimeStoreConfig{
+		Kind:             "local",
+		Root:             root,
+		TenantScoped:     true,
+		MaxObjectBytes:   1024,
+		MaxTenantBytes:   10,
+		MaxTenantObjects: 2,
+	}, nil)
+	if err != nil {
+		t.Fatalf("newRuntimeStore: %v", err)
+	}
+	ctx := WithTenantID(t.Context(), "tenant-a")
+
+	if _, err := store.Put(ctx, "a.bin", strings.NewReader("123456"), PutOptions{}); err != nil {
+		t.Fatalf("first put failed: %v", err)
+	}
+	// Exceeds 10-byte tenant quota (6 + 6 = 12 > 10).
+	_, err = store.Put(ctx, "b.bin", strings.NewReader("123456"), PutOptions{})
+	if !errors.Is(err, ErrQuotaExceeded) {
+		t.Fatalf("expected ErrQuotaExceeded for byte quota, got %v", err)
+	}
+	var qerr *QuotaExceededError
+	if !errors.As(err, &qerr) || qerr.Resource != "bytes" || qerr.Limit != 10 {
+		t.Fatalf("unexpected byte QuotaExceededError: %+v", qerr)
+	}
+	// 4 bytes fits (10/10 bytes, 2/2 objects); 3rd object hits object-count quota.
+	if _, err := store.Put(ctx, "b.bin", strings.NewReader("1234"), PutOptions{}); err != nil {
+		t.Fatalf("second put failed: %v", err)
+	}
+	_, err = store.Put(ctx, "c.bin", strings.NewReader(""), PutOptions{})
+	if !errors.Is(err, ErrQuotaExceeded) {
+		t.Fatalf("expected ErrQuotaExceeded for object quota, got %v", err)
+	}
+	qerr = nil
+	if !errors.As(err, &qerr) || qerr.Resource != "objects" || qerr.Limit != 2 {
+		t.Fatalf("unexpected object QuotaExceededError: %+v", qerr)
+	}
+}

@@ -217,7 +217,12 @@ func storageStoreForCLI(ctx context.Context, cfg appcfg.Config, plan *storageNam
 			return nil, owner, err
 		}
 	}
-	store, err := namespace.Store(storagefs.Scope{Store: opts.Store, Tenant: opts.Tenant}, policy.MaxObjectBytes)
+	store, err := namespace.StoreWithQuota(
+		storagefs.Scope{Store: opts.Store, Tenant: opts.Tenant},
+		policy.MaxObjectBytes,
+		policy.MaxTenantBytes,
+		policy.MaxTenantObjects,
+	)
 	return store, owner, err
 }
 

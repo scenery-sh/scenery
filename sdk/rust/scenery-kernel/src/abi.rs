@@ -130,6 +130,7 @@ impl Worker {
                 let data = read(body, MAX_METADATA)
                     .await
                     .map_err(|_| Fault::unavailable(Delivery::Unknown))?;
+                guard.finish().await;
                 (data, None, None, None)
             }
             Some(OBJECT_MEDIA_TYPE) => {
@@ -141,6 +142,7 @@ impl Worker {
                 let (kind, name, payload) = scenery_wire::decode_outcome(&decoded.outcome)
                     .map_err(|_| Fault::unavailable(Delivery::Unknown))?;
                 let payload = values::parse(payload.get().as_bytes()).map_err(Fault::internal)?;
+                guard.finish().await;
                 return Ok(Outcome {
                     kind,
                     name,

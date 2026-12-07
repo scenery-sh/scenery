@@ -432,7 +432,11 @@ impl S3StagingWriter {
             // response is strictly parsed and contains a valid <ETag> so any
             // failure or cancellation still aborts the multipart upload on drop.
             let body_xml = read_text(response, 64 << 10).await?;
-            parse_s3_200_etag(&body_xml, "CompleteMultipartUpload")?;
+            parse_s3_200_etag(
+                &body_xml,
+                "CompleteMultipartUpload",
+                "CompleteMultipartUploadResult",
+            )?;
             self.upload_id = None;
         } else {
             let data = std::mem::take(&mut self.part_buf);
@@ -534,22 +538,36 @@ impl S3CleanupQueue {
             return;
         }
         handle.spawn(async {
-            struct WorkerGuard;
+            struct WorkerGuard {
+                disarmed: bool,
+            }
             impl Drop for WorkerGuard {
                 fn drop(&mut self) {
-                    S3CleanupQueue::global()
-                        .worker_running
-                        .store(false, Ordering::Release);
+                    if !self.disarmed {
+                        S3CleanupQueue::global()
+                            .worker_running
+                            .store(false, Ordering::Release);
+                    }
                 }
             }
-            let _guard = WorkerGuard;
+            let mut guard = WorkerGuard { disarmed: false };
             loop {
                 let next = {
-                    S3CleanupQueue::global()
+                    let mut pending = S3CleanupQueue::global()
                         .pending
                         .lock()
-                        .expect("s3 cleanup queue mutex")
-                        .pop_front()
+                        .expect("s3 cleanup queue mutex");
+                    if let Some(task) = pending.pop_front() {
+                        Some(task)
+                    } else {
+                        // Clear worker_running while holding the queue mutex so
+                        // a concurrent enqueue never misses spawning a worker.
+                        S3CleanupQueue::global()
+                            .worker_running
+                            .store(false, Ordering::Release);
+                        guard.disarmed = true;
+                        None
+                    }
                 };
                 let Some(task) = next else {
                     break;
@@ -558,6 +576,36 @@ impl S3CleanupQueue {
                     .await;
             }
         });
+    }
+}
+
+/// RAII guard created before the first `.await` of an S3 cleanup operation
+/// (`DeleteObject` or `AbortMultipartUpload`). Disarmed only after the remote
+/// cleanup definitively succeeds; if the future is dropped/cancelled mid-await
+/// or fails, `Drop` hands the cleanup task to the bounded background retry queue.
+struct PendingS3CleanupGuard {
+    task: Option<S3CleanupTask>,
+}
+
+impl PendingS3CleanupGuard {
+    fn new(task: S3CleanupTask) -> Self {
+        Self { task: Some(task) }
+    }
+
+    fn task(&self) -> &S3CleanupTask {
+        self.task.as_ref().expect("pending S3 cleanup task")
+    }
+
+    fn disarm(&mut self) {
+        self.task = None;
+    }
+}
+
+impl Drop for PendingS3CleanupGuard {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            S3CleanupQueue::global().enqueue(task);
+        }
     }
 }
 
@@ -618,9 +666,9 @@ async fn run_s3_cleanup_with_retry(
 }
 
 pub(crate) async fn delete_raw_with_retry(bucket: Arc<Bucket>, object_key: String) {
-    let task = S3CleanupTask::DeleteObject { bucket, object_key };
-    if !execute_s3_cleanup_once(&task).await {
-        S3CleanupQueue::global().enqueue(task);
+    let mut guard = PendingS3CleanupGuard::new(S3CleanupTask::DeleteObject { bucket, object_key });
+    if execute_s3_cleanup_once(guard.task()).await {
+        guard.disarm();
     }
 }
 
@@ -629,13 +677,13 @@ pub(crate) fn enqueue_delete_raw(bucket: Arc<Bucket>, object_key: String) {
 }
 
 async fn abort_multipart_with_retry(bucket: Arc<Bucket>, object_key: String, upload_id: String) {
-    let task = S3CleanupTask::AbortMultipart {
+    let mut guard = PendingS3CleanupGuard::new(S3CleanupTask::AbortMultipart {
         bucket,
         object_key,
         upload_id,
-    };
-    if !execute_s3_cleanup_once(&task).await {
-        S3CleanupQueue::global().enqueue(task);
+    });
+    if execute_s3_cleanup_once(guard.task()).await {
+        guard.disarm();
     }
 }
 
@@ -647,12 +695,250 @@ fn enqueue_abort_multipart(bucket: Arc<Bucket>, object_key: String, upload_id: S
     });
 }
 
-/// Strictly validates the XML body of an S3 200 OK response for operations
+/// Strictly validates the XML structure of an S3 200 OK response for operations
 /// (`CopyObject`, `CompleteMultipartUpload`) that can return HTTP 200 with an
-/// XML `<Error>` body. Rejects any `<Error>` response or missing/empty `<ETag>`.
-fn parse_s3_200_etag(xml: &str, op: &str) -> Result<String, Fault> {
-    if xml.contains("<Error>") || xml.contains("<Error ") || xml.contains("</Error>") {
-        let code = element(xml, "Code").map(unescape).unwrap_or_default();
+/// XML `<Error>` body or a truncated response. Verifies well-formed XML tags,
+/// optional `<?xml ...?>` prolog, exact root element (`expected_root`, never
+/// `Error`) with matching closing tag, no trailing content, and a non-empty
+/// direct `<ETag>` child element.
+fn parse_s3_200_etag(xml: &str, op: &str, expected_root: &str) -> Result<String, Fault> {
+    let malformed = |reason: &str| Fault::internal(format!("S3 {op} returned invalid XML: {reason}"));
+    let src = xml.strip_prefix('\u{feff}').unwrap_or(xml);
+    let bytes = src.as_bytes();
+    let mut pos = 0usize;
+
+    let skip_ws = |pos: &mut usize| {
+        while *pos < bytes.len() && matches!(bytes[*pos], b' ' | b'\t' | b'\r' | b'\n') {
+            *pos += 1;
+        }
+    };
+    let is_name_char = |b: u8| {
+        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':')
+    };
+    let is_name_start = |b: u8| b.is_ascii_alphabetic() || matches!(b, b'_' | b':');
+    fn local_name(name: &str) -> &str {
+        name.rsplit_once(':').map_or(name, |(_, local)| local)
+    }
+
+    // Optional prolog: whitespace, <?xml ...?> processing instructions, and <!-- ... --> comments.
+    loop {
+        skip_ws(&mut pos);
+        if src[pos..].starts_with("<?") {
+            let Some(end) = src[pos + 2..].find("?>") else {
+                return Err(malformed("unclosed XML declaration"));
+            };
+            pos += 2 + end + 2;
+        } else if src[pos..].starts_with("<!--") {
+            let Some(end) = src[pos + 4..].find("-->") else {
+                return Err(malformed("unclosed XML comment"));
+            };
+            pos += 4 + end + 3;
+        } else {
+            break;
+        }
+    }
+
+    // Helper to parse an opening tag `<Name attr="val" ...>` or self-closing `<Name .../>`.
+    let parse_open_tag = |pos: &mut usize| -> Result<(&str, bool), Fault> {
+        if *pos >= bytes.len() || bytes[*pos] != b'<' {
+            return Err(malformed("expected opening tag"));
+        }
+        *pos += 1;
+        let name_start = *pos;
+        if *pos >= bytes.len() || !is_name_start(bytes[*pos]) {
+            return Err(malformed("invalid tag name"));
+        }
+        *pos += 1;
+        while *pos < bytes.len() && is_name_char(bytes[*pos]) {
+            *pos += 1;
+        }
+        let name = &src[name_start..*pos];
+        loop {
+            let had_ws = *pos < bytes.len() && matches!(bytes[*pos], b' ' | b'\t' | b'\r' | b'\n');
+            skip_ws(pos);
+            if *pos >= bytes.len() {
+                return Err(malformed("unclosed opening tag"));
+            }
+            if src[*pos..].starts_with("/>") {
+                *pos += 2;
+                return Ok((name, true));
+            }
+            if bytes[*pos] == b'>' {
+                *pos += 1;
+                return Ok((name, false));
+            }
+            if !had_ws {
+                return Err(malformed("missing whitespace before attribute"));
+            }
+            // Parse attribute: name = "value" | 'value'
+            if !is_name_start(bytes[*pos]) {
+                return Err(malformed("invalid attribute name"));
+            }
+            *pos += 1;
+            while *pos < bytes.len() && is_name_char(bytes[*pos]) {
+                *pos += 1;
+            }
+            skip_ws(pos);
+            if *pos >= bytes.len() || bytes[*pos] != b'=' {
+                return Err(malformed("expected '=' after attribute name"));
+            }
+            *pos += 1;
+            skip_ws(pos);
+            if *pos >= bytes.len() || !matches!(bytes[*pos], b'"' | b'\'') {
+                return Err(malformed("expected quoted attribute value"));
+            }
+            let quote = bytes[*pos];
+            *pos += 1;
+            let mut closed = false;
+            while *pos < bytes.len() {
+                let b = bytes[*pos];
+                if b == b'<' {
+                    return Err(malformed("unescaped '<' in attribute value"));
+                }
+                *pos += 1;
+                if b == quote {
+                    closed = true;
+                    break;
+                }
+            }
+            if !closed {
+                return Err(malformed("unclosed attribute value"));
+            }
+        }
+    };
+
+    if pos >= bytes.len() || bytes[pos] != b'<' || src[pos..].starts_with("</") || src[pos..].starts_with("<!") {
+        return Err(malformed("missing root element"));
+    }
+    let (root_name, root_self_closing) = parse_open_tag(&mut pos)?;
+    let root_local = local_name(root_name);
+    let is_error_root = root_local == "Error";
+    if !is_error_root && root_local != expected_root {
+        return Err(malformed(&format!("unexpected root element <{root_name}>")));
+    }
+
+    let mut stack: Vec<&str> = Vec::new();
+    if !root_self_closing {
+        stack.push(root_name);
+    }
+
+    let mut etag: Option<String> = None;
+    let mut error_code: Option<String> = None;
+    let mut capture: Option<(&'static str, String)> = None;
+
+    while !stack.is_empty() {
+        if pos >= bytes.len() {
+            return Err(malformed("truncated XML before closing root tag"));
+        }
+        if src[pos..].starts_with("<!--") {
+            let Some(end) = src[pos + 4..].find("-->") else {
+                return Err(malformed("unclosed XML comment"));
+            };
+            pos += 4 + end + 3;
+        } else if src[pos..].starts_with("<![CDATA[") {
+            let Some(end) = src[pos + 9..].find("]]>") else {
+                return Err(malformed("unclosed CDATA section"));
+            };
+            let chunk = &src[pos + 9..pos + 9 + end];
+            if let Some((_, buf)) = &mut capture {
+                buf.push_str(chunk);
+            }
+            pos += 9 + end + 3;
+        } else if src[pos..].starts_with("</") {
+            pos += 2;
+            let name_start = pos;
+            if pos >= bytes.len() || !is_name_start(bytes[pos]) {
+                return Err(malformed("invalid closing tag name"));
+            }
+            pos += 1;
+            while pos < bytes.len() && is_name_char(bytes[pos]) {
+                pos += 1;
+            }
+            let close_name = &src[name_start..pos];
+            skip_ws(&mut pos);
+            if pos >= bytes.len() || bytes[pos] != b'>' {
+                return Err(malformed("unclosed closing tag"));
+            }
+            pos += 1;
+            let Some(open_name) = stack.pop() else {
+                return Err(malformed("unexpected closing tag"));
+            };
+            if open_name != close_name {
+                return Err(malformed(&format!(
+                    "mismatched closing tag </{close_name}> for <{open_name}>"
+                )));
+            }
+            if stack.len() == 1
+                && let Some((kind, value)) = capture.take()
+            {
+                match kind {
+                    "etag" => {
+                        if etag.is_none() {
+                            etag = Some(value);
+                        }
+                    }
+                    "code" => {
+                        if error_code.is_none() {
+                            error_code = Some(value);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        } else if src[pos..].starts_with("<?") || src[pos..].starts_with("<!") {
+            return Err(malformed("unexpected directive inside XML body"));
+        } else if bytes[pos] == b'<' {
+            let (tag_name, self_closing) = parse_open_tag(&mut pos)?;
+            let tag_local = local_name(tag_name);
+            if capture.is_some() {
+                return Err(malformed("unexpected nested element inside scalar value"));
+            }
+            if !is_error_root && tag_local == "Error" {
+                return Err(malformed("unexpected <Error> element inside result"));
+            }
+            if !self_closing {
+                stack.push(tag_name);
+                if stack.len() == 2 {
+                    if !is_error_root && tag_local == "ETag" {
+                        capture = Some(("etag", String::new()));
+                    } else if is_error_root && tag_local == "Code" {
+                        capture = Some(("code", String::new()));
+                    }
+                }
+            }
+        } else {
+            let Some(rel_next) = src[pos..].find('<') else {
+                return Err(malformed("truncated XML text before closing tag"));
+            };
+            let text = &src[pos..pos + rel_next];
+            if text.contains("]]>") {
+                return Err(malformed("illegal ']]>' in character data"));
+            }
+            if let Some((_, buf)) = &mut capture {
+                buf.push_str(&unescape(text));
+            }
+            pos += rel_next;
+        }
+    }
+
+    // Only whitespace and comments may follow the closing root tag.
+    loop {
+        skip_ws(&mut pos);
+        if src[pos..].starts_with("<!--") {
+            let Some(end) = src[pos + 4..].find("-->") else {
+                return Err(malformed("unclosed trailing XML comment"));
+            };
+            pos += 4 + end + 3;
+        } else {
+            break;
+        }
+    }
+    if pos != bytes.len() {
+        return Err(malformed("trailing content after closing root element"));
+    }
+
+    if is_error_root {
+        let code = error_code.map(|v| v.trim().to_owned()).unwrap_or_default();
         eprintln!("storage backend {op} returned 200 Error: {code}");
         return Err(match code.as_str() {
             "AccessDenied" => Fault::forbidden(),
@@ -661,12 +947,10 @@ fn parse_s3_200_etag(xml: &str, op: &str) -> Result<String, Fault> {
             _ => unavailable(),
         });
     }
-    let etag = element(xml, "ETag")
-        .map(unescape)
-        .map(|value| value.trim().to_owned())
+
+    etag.map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| Fault::internal(format!("S3 {op} response omitted ETag")))?;
-    Ok(etag)
+        .ok_or_else(|| Fault::internal(format!("S3 {op} response omitted ETag")))
 }
 
 fn client() -> &'static reqwest::Client {
@@ -1057,27 +1341,56 @@ pub(crate) async fn commit_staged(
     }
 
     let quota_key = partition.quota_key();
+    let pg_pool = db.filter(|_| crate::plan::resolve_app_database_url().is_ok());
+    let use_pg = pg_pool.is_some();
     let track_quota =
         quota.is_enabled() || quota_tracker.is_some_and(|tracker| tracker.has_partition(&quota_key));
-    let partition_lock = track_quota
+
+    let mut pg_reservation: Option<PgQuotaReservationGuard> = None;
+    let partition_lock = (!use_pg && track_quota)
         .then(|| quota_tracker.map(|tracker| tracker.partition_lock(&quota_key)))
         .flatten();
-    let mut usage_guard = match &partition_lock {
-        Some(lock) => Some(lock.lock().await),
-        None => None,
-    };
-    let next_usage = partition
-        .prepare_write_quota(
-            key,
-            staged.size,
-            if_match.as_ref(),
-            opts.if_none_match,
-            quota,
-            usage_guard.as_deref_mut(),
-            quota_tracker,
-            db,
-        )
-        .await?;
+    let mut usage_guard = None;
+    let mut next_local_usage: Option<crate::storage::TenantUsage> = None;
+
+    if let Some(pool) = pg_pool {
+        if quota.is_enabled() {
+            let old_size = partition
+                .check_write_preconditions(key, if_match.as_ref(), opts.if_none_match)
+                .await?;
+            pg_reservation = Some(
+                partition
+                    .pg_reserve_write(
+                        quota_tracker,
+                        pool,
+                        &quota_key,
+                        quota,
+                        old_size,
+                        staged.size,
+                    )
+                    .await?,
+            );
+        } else if track_quota {
+            partition
+                .pg_mark_dirty(quota_tracker, pool, &quota_key)
+                .await?;
+        }
+    } else {
+        usage_guard = match &partition_lock {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
+        next_local_usage = partition
+            .prepare_write_quota_local(
+                key,
+                staged.size,
+                if_match.as_ref(),
+                opts.if_none_match,
+                quota,
+                usage_guard.as_deref_mut(),
+            )
+            .await?;
+    }
 
     let mut headers = HeaderMap::new();
     header(&mut headers, "content-type", &media_type);
@@ -1093,91 +1406,104 @@ pub(crate) async fn commit_staged(
         header(&mut headers, "if-none-match", "*");
     }
 
-    // Mark cached usage dirty BEFORE executing any potentially-effective S3
+    // Invalidate local cached usage BEFORE executing any potentially-effective S3
     // mutation so errors, timeouts, or cancellations force an authoritative
     // rescan on the next check.
-    if let Some(slot) = usage_guard.as_deref_mut() {
+    if !use_pg
+        && let Some(slot) = usage_guard.as_deref_mut()
+    {
         *slot = None;
-    }
-    if track_quota {
-        partition
-            .pg_mark_dirty(quota_tracker, db, &quota_key)
-            .await?;
     }
 
     let dest = partition.object(key);
     let url = bucket.url(Some(&dest), &[]);
-    let etag = match backend {
-        crate::storage::StagedBackend::S3Object {
-            bucket: src_bucket,
-            object_key: src_key,
-        } if bucket.same_bucket(src_bucket) => {
-            let copy_source = src_bucket.copy_source_header(src_key);
-            header(&mut headers, "x-amz-copy-source", &copy_source);
-            header(&mut headers, "x-amz-metadata-directive", "REPLACE");
-            let response = bucket
-                .send(Method::PUT, url, headers, EMPTY_PAYLOAD, None)
-                .await?;
-            if !response.status().is_success() {
-                return Err(failure(response).await);
+    let s3_result: Result<String, Fault> = async {
+        match backend {
+            crate::storage::StagedBackend::S3Object {
+                bucket: src_bucket,
+                object_key: src_key,
+            } if bucket.same_bucket(src_bucket) => {
+                let copy_source = src_bucket.copy_source_header(src_key);
+                header(&mut headers, "x-amz-copy-source", &copy_source);
+                header(&mut headers, "x-amz-metadata-directive", "REPLACE");
+                let response = bucket
+                    .send(Method::PUT, url, headers, EMPTY_PAYLOAD, None)
+                    .await?;
+                if !response.status().is_success() {
+                    return Err(failure(response).await);
+                }
+                // Per AWS S3 API docs, CopyObject may return HTTP 200 with an XML
+                // <Error> body. Strictly read and parse the XML body and require a
+                // non-empty <ETag> before crediting quota or deleting the staged copy.
+                let xml = read_text(response, 64 << 10).await?;
+                parse_s3_200_etag(&xml, "CopyObject", "CopyObjectResult")
             }
-            // Per AWS S3 API docs, CopyObject may return HTTP 200 with an XML
-            // <Error> body. Strictly read and parse the XML body and require a
-            // non-empty <ETag> before crediting quota or deleting the staged copy.
-            let xml = read_text(response, 64 << 10).await?;
-            parse_s3_200_etag(&xml, "CopyObject")?
+            crate::storage::StagedBackend::LocalFile { path, .. } => {
+                let file = tokio::fs::File::open(path)
+                    .await
+                    .map_err(|_| Fault::new(404, "not_found", "staged upload is unavailable"))?;
+                header(&mut headers, "content-length", &staged.size.to_string());
+                let body = reqwest::Body::wrap_stream(ReaderStream::new(file));
+                let response = bucket
+                    .send(Method::PUT, url, headers, &staged.sha256, Some(body))
+                    .await?;
+                if !response.status().is_success() {
+                    return Err(failure(response).await);
+                }
+                Ok(response
+                    .headers()
+                    .get("etag")
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned())
+            }
+            crate::storage::StagedBackend::S3Object {
+                bucket: src_bucket,
+                object_key: src_key,
+            } => {
+                let stream = src_bucket.read_raw_stream(src_key).await?;
+                header(&mut headers, "content-length", &staged.size.to_string());
+                let body = reqwest::Body::wrap_stream(stream);
+                let response = bucket
+                    .send(Method::PUT, url, headers, &staged.sha256, Some(body))
+                    .await?;
+                if !response.status().is_success() {
+                    return Err(failure(response).await);
+                }
+                Ok(response
+                    .headers()
+                    .get("etag")
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned())
+            }
         }
-        crate::storage::StagedBackend::LocalFile { path, .. } => {
-            let file = tokio::fs::File::open(path)
-                .await
-                .map_err(|_| Fault::new(404, "not_found", "staged upload is unavailable"))?;
-            header(&mut headers, "content-length", &staged.size.to_string());
-            let body = reqwest::Body::wrap_stream(ReaderStream::new(file));
-            let response = bucket
-                .send(Method::PUT, url, headers, &staged.sha256, Some(body))
-                .await?;
-            if !response.status().is_success() {
-                return Err(failure(response).await);
+    }
+    .await;
+
+    let etag = match s3_result {
+        Ok(etag) => {
+            if let Some(reservation) = pg_reservation.take() {
+                reservation.settle_success().await;
             }
-            response
-                .headers()
-                .get("etag")
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or_default()
-                .to_owned()
+            etag
         }
-        crate::storage::StagedBackend::S3Object {
-            bucket: src_bucket,
-            object_key: src_key,
-        } => {
-            let stream = src_bucket.read_raw_stream(src_key).await?;
-            header(&mut headers, "content-length", &staged.size.to_string());
-            let body = reqwest::Body::wrap_stream(stream);
-            let response = bucket
-                .send(Method::PUT, url, headers, &staged.sha256, Some(body))
-                .await?;
-            if !response.status().is_success() {
-                return Err(failure(response).await);
+        Err(err) => {
+            if let Some(reservation) = pg_reservation.take() {
+                reservation.release_dirty().await;
             }
-            response
-                .headers()
-                .get("etag")
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or_default()
-                .to_owned()
+            return Err(err);
         }
     };
 
-    if let Some(updated) = next_usage {
-        if let Some(slot) = usage_guard.as_deref_mut() {
-            *slot = Some(crate::storage::CachedTenantUsage {
-                usage: updated,
-                version: 0,
-            });
-        }
-        partition
-            .pg_record_usage(quota_tracker, db, &quota_key, updated)
-            .await;
+    if !use_pg
+        && let Some(updated) = next_local_usage
+        && let Some(slot) = usage_guard.as_deref_mut()
+    {
+        *slot = Some(crate::storage::CachedTenantUsage {
+            usage: updated,
+            version: 0,
+        });
     }
     let mut object = json!({
         "store": partition.name, "key": key, "size_bytes": staged.size, "content_type": media_type,
@@ -1190,6 +1516,385 @@ pub(crate) async fn commit_staged(
         object["metadata"] = metadata.clone();
     }
     Ok((json_reply(StatusCode::CREATED, &object), false))
+}
+
+const PG_QUOTA_SCHEMA_SQL: &str = "
+CREATE SCHEMA IF NOT EXISTS scenery;
+CREATE TABLE IF NOT EXISTS scenery.scenery_storage_quota_usage (
+    partition_key TEXT PRIMARY KEY,
+    bytes BIGINT NOT NULL DEFAULT 0,
+    objects BIGINT NOT NULL DEFAULT 0,
+    reserved_bytes BIGINT NOT NULL DEFAULT 0,
+    reserved_objects BIGINT NOT NULL DEFAULT 0,
+    dirty BOOLEAN NOT NULL DEFAULT TRUE,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+ALTER TABLE scenery.scenery_storage_quota_usage
+    ADD COLUMN IF NOT EXISTS reserved_bytes BIGINT NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS reserved_objects BIGINT NOT NULL DEFAULT 0;
+";
+
+const PG_QUOTA_ENSURE_ROW_SQL: &str = "
+INSERT INTO scenery.scenery_storage_quota_usage
+    (partition_key, bytes, objects, reserved_bytes, reserved_objects, dirty, updated_at)
+VALUES ($1, 0, 0, 0, 0, TRUE, now())
+ON CONFLICT (partition_key) DO NOTHING;
+";
+
+const PG_QUOTA_LOCK_ROW_SQL: &str = "
+SELECT bytes, objects, reserved_bytes, reserved_objects, dirty,
+       (updated_at < now() - interval '5 minutes') AS stale
+FROM scenery.scenery_storage_quota_usage
+WHERE partition_key = $1
+FOR UPDATE;
+";
+
+const PG_QUOTA_UPDATE_RESERVATION_SQL: &str = "
+UPDATE scenery.scenery_storage_quota_usage
+SET bytes = $2,
+    objects = $3,
+    reserved_bytes = $4,
+    reserved_objects = $5,
+    dirty = $6,
+    updated_at = now()
+WHERE partition_key = $1;
+";
+
+const PG_QUOTA_SETTLE_SUCCESS_SQL: &str = "
+UPDATE scenery.scenery_storage_quota_usage
+SET bytes = GREATEST(0, bytes + $2),
+    objects = GREATEST(0, objects + $3),
+    reserved_bytes = GREATEST(0, reserved_bytes - $4),
+    reserved_objects = GREATEST(0, reserved_objects - $5),
+    updated_at = now()
+WHERE partition_key = $1;
+";
+
+const PG_QUOTA_RELEASE_DIRTY_SQL: &str = "
+UPDATE scenery.scenery_storage_quota_usage
+SET reserved_bytes = GREATEST(0, reserved_bytes - $2),
+    reserved_objects = GREATEST(0, reserved_objects - $3),
+    dirty = TRUE,
+    updated_at = now()
+WHERE partition_key = $1;
+";
+
+const PG_QUOTA_MARK_DIRTY_SQL: &str = "
+INSERT INTO scenery.scenery_storage_quota_usage
+    (partition_key, bytes, objects, reserved_bytes, reserved_objects, dirty, updated_at)
+VALUES ($1, 0, 0, 0, 0, TRUE, now())
+ON CONFLICT (partition_key) DO UPDATE SET dirty = TRUE, updated_at = now();
+";
+
+const PG_QUOTA_APPLY_DELETE_DELTA_SQL: &str = "
+UPDATE scenery.scenery_storage_quota_usage
+SET bytes = GREATEST(0, bytes - $2),
+    objects = GREATEST(0, objects - $3),
+    updated_at = now()
+WHERE partition_key = $1;
+";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PgQuotaRow {
+    bytes: u64,
+    objects: u64,
+    reserved_bytes: u64,
+    reserved_objects: u64,
+    dirty: bool,
+    stale_reservation: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QuotaReservationDelta {
+    reserve_bytes: u64,
+    reserve_objects: u64,
+    settle_bytes_delta: i64,
+    settle_objects_delta: i64,
+}
+
+/// Computes the atomic reservation transition for a write against the locked
+/// Postgres quota row. Never holds DB locks across S3 I/O: concurrent replicas
+/// see in-flight `reserved_bytes` / `reserved_objects` under `SELECT ... FOR UPDATE`.
+fn plan_pg_reservation(
+    store: &str,
+    tenant: &str,
+    quota: crate::plan::StorageQuota,
+    row: PgQuotaRow,
+    scanned: Option<crate::storage::TenantUsage>,
+    old_size: Option<u64>,
+    new_size: u64,
+) -> Result<(PgQuotaRow, QuotaReservationDelta), Fault> {
+    let (base, eff_reserved_bytes, eff_reserved_objects, next_dirty) = if row.dirty {
+        let base = scanned.ok_or_else(unavailable)?;
+        if row.stale_reservation || (row.reserved_bytes == 0 && row.reserved_objects == 0) {
+            (base, 0u64, 0u64, false)
+        } else {
+            // Another replica holds an active in-flight reservation while the
+            // row is dirty; keep its reservation and keep dirty = true so the
+            // next idle write reconciles once reservations drain.
+            (base, row.reserved_bytes, row.reserved_objects, true)
+        }
+    } else {
+        (
+            crate::storage::TenantUsage {
+                bytes: row.bytes,
+                objects: row.objects,
+            },
+            row.reserved_bytes,
+            row.reserved_objects,
+            false,
+        )
+    };
+
+    let effective_usage = crate::storage::TenantUsage {
+        bytes: base.bytes.saturating_add(eff_reserved_bytes),
+        objects: base.objects.saturating_add(eff_reserved_objects),
+    };
+    if quota.is_enabled() {
+        crate::storage::QuotaTracker::check_write(
+            store,
+            tenant,
+            quota,
+            effective_usage,
+            old_size,
+            new_size,
+        )?;
+    }
+
+    let delta = match old_size {
+        Some(prev) => {
+            let settle_bytes_delta = if new_size >= prev {
+                i64::try_from(new_size - prev).unwrap_or(i64::MAX)
+            } else {
+                -(i64::try_from(prev - new_size).unwrap_or(i64::MAX))
+            };
+            QuotaReservationDelta {
+                reserve_bytes: new_size.saturating_sub(prev),
+                reserve_objects: 0,
+                settle_bytes_delta,
+                settle_objects_delta: 0,
+            }
+        }
+        None => QuotaReservationDelta {
+            reserve_bytes: new_size,
+            reserve_objects: 1,
+            settle_bytes_delta: i64::try_from(new_size).unwrap_or(i64::MAX),
+            settle_objects_delta: 1,
+        },
+    };
+
+    let next_row = PgQuotaRow {
+        bytes: base.bytes,
+        objects: base.objects,
+        reserved_bytes: eff_reserved_bytes.saturating_add(delta.reserve_bytes),
+        reserved_objects: eff_reserved_objects.saturating_add(delta.reserve_objects),
+        dirty: next_dirty,
+        stale_reservation: false,
+    };
+    Ok((next_row, delta))
+}
+
+#[cfg(test)]
+fn apply_pg_settle_success(row: PgQuotaRow, delta: QuotaReservationDelta) -> PgQuotaRow {
+    let bytes = if delta.settle_bytes_delta >= 0 {
+        row.bytes.saturating_add(delta.settle_bytes_delta as u64)
+    } else {
+        row.bytes
+            .saturating_sub(delta.settle_bytes_delta.unsigned_abs())
+    };
+    let objects = if delta.settle_objects_delta >= 0 {
+        row.objects
+            .saturating_add(delta.settle_objects_delta as u64)
+    } else {
+        row.objects
+            .saturating_sub(delta.settle_objects_delta.unsigned_abs())
+    };
+    PgQuotaRow {
+        bytes,
+        objects,
+        reserved_bytes: row.reserved_bytes.saturating_sub(delta.reserve_bytes),
+        reserved_objects: row.reserved_objects.saturating_sub(delta.reserve_objects),
+        dirty: row.dirty,
+        stale_reservation: false,
+    }
+}
+
+#[cfg(test)]
+fn apply_pg_release_dirty(row: PgQuotaRow, delta: QuotaReservationDelta) -> PgQuotaRow {
+    PgQuotaRow {
+        bytes: row.bytes,
+        objects: row.objects,
+        reserved_bytes: row.reserved_bytes.saturating_sub(delta.reserve_bytes),
+        reserved_objects: row.reserved_objects.saturating_sub(delta.reserve_objects),
+        dirty: true,
+        stale_reservation: false,
+    }
+}
+
+#[cfg(test)]
+fn apply_pg_delete_delta_row(row: PgQuotaRow, deleted_bytes: u64, deleted_objects: u64) -> PgQuotaRow {
+    PgQuotaRow {
+        bytes: row.bytes.saturating_sub(deleted_bytes),
+        objects: row.objects.saturating_sub(deleted_objects),
+        reserved_bytes: row.reserved_bytes,
+        reserved_objects: row.reserved_objects,
+        dirty: row.dirty,
+        stale_reservation: false,
+    }
+}
+
+async fn pg_mark_partition_dirty(pool: &crate::database::Pool, quota_key: &str) -> Result<(), Fault> {
+    let mut conn = pool.acquire().await.map_err(|_| unavailable())?;
+    let tx = conn.transaction().await.map_err(|_| unavailable())?;
+    tx.execute(PG_QUOTA_MARK_DIRTY_SQL, &[&quota_key])
+        .await
+        .map_err(|_| unavailable())?;
+    tx.commit().await.map_err(|_| unavailable())?;
+    Ok(())
+}
+
+async fn pg_release_reservation_dirty(
+    pool: crate::database::Pool,
+    quota_key: String,
+    reserve_bytes: i64,
+    reserve_objects: i64,
+) -> bool {
+    let Ok(mut conn) = pool.acquire().await else {
+        return false;
+    };
+    let Ok(tx) = conn.transaction().await else {
+        return false;
+    };
+    if tx
+        .execute(
+            PG_QUOTA_RELEASE_DIRTY_SQL,
+            &[&quota_key, &reserve_bytes, &reserve_objects],
+        )
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    tx.commit().await.is_ok()
+}
+
+/// RAII guard for an in-flight Postgres S3 quota reservation. On verified S3
+/// success, `settle_success` moves the reservation into `bytes`/`objects`.
+/// On error or cancellation (future drop), the reservation is released and the
+/// partition is marked `dirty = TRUE` so the next check reconciles against S3.
+struct PgQuotaReservationGuard {
+    pool: crate::database::Pool,
+    quota_key: String,
+    delta: QuotaReservationDelta,
+    settled: bool,
+}
+
+impl PgQuotaReservationGuard {
+    async fn settle_success(mut self) {
+        let Ok(mut conn) = self.pool.acquire().await else {
+            return;
+        };
+        let Ok(tx) = conn.transaction().await else {
+            return;
+        };
+        let reserve_bytes = i64::try_from(self.delta.reserve_bytes).unwrap_or(i64::MAX);
+        let reserve_objects = i64::try_from(self.delta.reserve_objects).unwrap_or(i64::MAX);
+        if tx
+            .execute(
+                PG_QUOTA_SETTLE_SUCCESS_SQL,
+                &[
+                    &self.quota_key,
+                    &self.delta.settle_bytes_delta,
+                    &self.delta.settle_objects_delta,
+                    &reserve_bytes,
+                    &reserve_objects,
+                ],
+            )
+            .await
+            .is_ok()
+            && tx.commit().await.is_ok()
+        {
+            self.settled = true;
+        }
+    }
+
+    async fn release_dirty(mut self) {
+        let reserve_bytes = i64::try_from(self.delta.reserve_bytes).unwrap_or(i64::MAX);
+        let reserve_objects = i64::try_from(self.delta.reserve_objects).unwrap_or(i64::MAX);
+        if pg_release_reservation_dirty(
+            self.pool.clone(),
+            self.quota_key.clone(),
+            reserve_bytes,
+            reserve_objects,
+        )
+        .await
+        {
+            self.settled = true;
+        }
+    }
+}
+
+impl Drop for PgQuotaReservationGuard {
+    fn drop(&mut self) {
+        if !self.settled
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let pool = self.pool.clone();
+            let quota_key = self.quota_key.clone();
+            let reserve_bytes = i64::try_from(self.delta.reserve_bytes).unwrap_or(i64::MAX);
+            let reserve_objects = i64::try_from(self.delta.reserve_objects).unwrap_or(i64::MAX);
+            handle.spawn(async move {
+                let _ = pg_release_reservation_dirty(pool, quota_key, reserve_bytes, reserve_objects)
+                    .await;
+            });
+        }
+    }
+}
+
+/// RAII guard for Postgres-coordinated S3 delete operations. Marks the shared
+/// partition `dirty = TRUE` if the delete fails, partially fails, or is dropped
+/// mid-flight before the relative delete delta commits.
+struct PgDirtyOnDropGuard {
+    pool: crate::database::Pool,
+    quota_key: String,
+    armed: bool,
+}
+
+impl PgDirtyOnDropGuard {
+    fn new(pool: crate::database::Pool, quota_key: String) -> Self {
+        Self {
+            pool,
+            quota_key,
+            armed: true,
+        }
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+
+    async fn mark_dirty_now(mut self) {
+        if pg_mark_partition_dirty(&self.pool, &self.quota_key)
+            .await
+            .is_ok()
+        {
+            self.armed = false;
+        }
+    }
+}
+
+impl Drop for PgDirtyOnDropGuard {
+    fn drop(&mut self) {
+        if self.armed
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let pool = self.pool.clone();
+            let quota_key = self.quota_key.clone();
+            handle.spawn(async move {
+                let _ = pg_mark_partition_dirty(&pool, &quota_key).await;
+            });
+        }
+    }
 }
 
 /// The objects of one store and tenant.
@@ -1281,18 +1986,9 @@ impl<'a> Partition<'a> {
     ) -> Result<(), Fault> {
         let init = async {
             let conn = db.acquire().await.map_err(|_| unavailable())?;
-            conn.batch_execute(
-                "CREATE SCHEMA IF NOT EXISTS scenery;
-                 CREATE TABLE IF NOT EXISTS scenery.scenery_storage_quota_usage (
-                     partition_key TEXT PRIMARY KEY,
-                     bytes BIGINT NOT NULL,
-                     objects BIGINT NOT NULL,
-                     dirty BOOLEAN NOT NULL DEFAULT TRUE,
-                     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-                 );",
-            )
-            .await
-            .map_err(|_| unavailable())?;
+            conn.batch_execute(PG_QUOTA_SCHEMA_SQL)
+                .await
+                .map_err(|_| unavailable())?;
             Ok::<(), Fault>(())
         };
         if let Some(tracker) = quota_tracker {
@@ -1306,132 +2002,132 @@ impl<'a> Partition<'a> {
         }
     }
 
-    async fn pg_read_usage(
-        &self,
-        quota_tracker: Option<&crate::storage::QuotaTracker>,
-        db: Option<&crate::database::Pool>,
-        quota_key: &str,
-    ) -> Result<Option<crate::storage::TenantUsage>, Fault> {
-        let Some(pool) = db else {
-            return Ok(None);
-        };
-        if crate::plan::resolve_app_database_url().is_err() {
-            return Ok(None);
-        }
-        Self::pg_ensure_schema(quota_tracker, pool).await?;
-        let mut conn = pool.acquire().await.map_err(|_| unavailable())?;
-        let tx = conn.transaction().await.map_err(|_| unavailable())?;
-        tx.execute(
-            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-            &[&quota_key],
-        )
-        .await
-        .map_err(|_| unavailable())?;
-        let row = tx
-            .query_opt(
-                "SELECT bytes, objects, dirty FROM scenery.scenery_storage_quota_usage WHERE partition_key = $1",
-                &[&quota_key],
-            )
-            .await
-            .map_err(|_| unavailable())?;
-        tx.commit().await.map_err(|_| unavailable())?;
-        if let Some(row) = row {
-            let bytes: i64 = row.get(0);
-            let objects: i64 = row.get(1);
-            let dirty: bool = row.get(2);
-            if !dirty && bytes >= 0 && objects >= 0 {
-                return Ok(Some(crate::storage::TenantUsage {
-                    bytes: bytes as u64,
-                    objects: objects as u64,
-                }));
-            }
-        }
-        Ok(None)
-    }
-
     async fn pg_mark_dirty(
         &self,
         quota_tracker: Option<&crate::storage::QuotaTracker>,
-        db: Option<&crate::database::Pool>,
+        pool: &crate::database::Pool,
         quota_key: &str,
     ) -> Result<(), Fault> {
-        let Some(pool) = db else {
-            return Ok(());
-        };
-        if crate::plan::resolve_app_database_url().is_err() {
-            return Ok(());
-        }
+        Self::pg_ensure_schema(quota_tracker, pool).await?;
+        pg_mark_partition_dirty(pool, quota_key).await
+    }
+
+    async fn pg_apply_delete_delta(
+        &self,
+        quota_tracker: Option<&crate::storage::QuotaTracker>,
+        pool: &crate::database::Pool,
+        quota_key: &str,
+        deleted_bytes: u64,
+        deleted_objects: u64,
+    ) -> Result<(), Fault> {
         Self::pg_ensure_schema(quota_tracker, pool).await?;
         let mut conn = pool.acquire().await.map_err(|_| unavailable())?;
         let tx = conn.transaction().await.map_err(|_| unavailable())?;
-        tx.execute(
-            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-            &[&quota_key],
-        )
-        .await
-        .map_err(|_| unavailable())?;
-        tx.execute(
-            "INSERT INTO scenery.scenery_storage_quota_usage (partition_key, bytes, objects, dirty, updated_at)
-             VALUES ($1, 0, 0, TRUE, now())
-             ON CONFLICT (partition_key) DO UPDATE SET dirty = TRUE, updated_at = now()",
-            &[&quota_key],
-        )
-        .await
-        .map_err(|_| unavailable())?;
+        let d_bytes = i64::try_from(deleted_bytes).unwrap_or(i64::MAX);
+        let d_objects = i64::try_from(deleted_objects).unwrap_or(i64::MAX);
+        tx.execute(PG_QUOTA_APPLY_DELETE_DELTA_SQL, &[&quota_key, &d_bytes, &d_objects])
+            .await
+            .map_err(|_| unavailable())?;
         tx.commit().await.map_err(|_| unavailable())?;
         Ok(())
     }
 
-    async fn pg_record_usage(
+    async fn pg_reserve_write(
         &self,
         quota_tracker: Option<&crate::storage::QuotaTracker>,
-        db: Option<&crate::database::Pool>,
+        pool: &crate::database::Pool,
         quota_key: &str,
-        usage: crate::storage::TenantUsage,
-    ) {
-        let Some(pool) = db else {
-            return;
-        };
-        if crate::plan::resolve_app_database_url().is_err() {
-            return;
-        }
-        if Self::pg_ensure_schema(quota_tracker, pool).await.is_err() {
-            return;
-        }
-        let Ok(mut conn) = pool.acquire().await else {
-            return;
-        };
-        let Ok(tx) = conn.transaction().await else {
-            return;
-        };
-        if tx
-            .execute(
-                "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-                &[&quota_key],
+        quota: crate::plan::StorageQuota,
+        old_size: Option<u64>,
+        new_size: u64,
+    ) -> Result<PgQuotaReservationGuard, Fault> {
+        Self::pg_ensure_schema(quota_tracker, pool).await?;
+        let mut scanned: Option<crate::storage::TenantUsage> = None;
+        for _ in 0..2 {
+            let mut conn = pool.acquire().await.map_err(|_| unavailable())?;
+            let tx = conn.transaction().await.map_err(|_| unavailable())?;
+            tx.execute(PG_QUOTA_ENSURE_ROW_SQL, &[&quota_key])
+                .await
+                .map_err(|_| unavailable())?;
+            let row = tx
+                .query_one(PG_QUOTA_LOCK_ROW_SQL, &[&quota_key])
+                .await
+                .map_err(|_| unavailable())?;
+            let state = PgQuotaRow {
+                bytes: row.get::<_, i64>(0).max(0) as u64,
+                objects: row.get::<_, i64>(1).max(0) as u64,
+                reserved_bytes: row.get::<_, i64>(2).max(0) as u64,
+                reserved_objects: row.get::<_, i64>(3).max(0) as u64,
+                dirty: row.get(4),
+                stale_reservation: row.get(5),
+            };
+            if state.dirty && scanned.is_none() {
+                tx.commit().await.map_err(|_| unavailable())?;
+                drop(conn);
+                scanned = Some(self.scan_usage().await?);
+                continue;
+            }
+            let (next_row, delta) = plan_pg_reservation(
+                self.name,
+                self.tenant,
+                quota,
+                state,
+                scanned,
+                old_size,
+                new_size,
+            )?;
+            let bytes = i64::try_from(next_row.bytes).unwrap_or(i64::MAX);
+            let objects = i64::try_from(next_row.objects).unwrap_or(i64::MAX);
+            let reserved_bytes = i64::try_from(next_row.reserved_bytes).unwrap_or(i64::MAX);
+            let reserved_objects = i64::try_from(next_row.reserved_objects).unwrap_or(i64::MAX);
+            tx.execute(
+                PG_QUOTA_UPDATE_RESERVATION_SQL,
+                &[
+                    &quota_key,
+                    &bytes,
+                    &objects,
+                    &reserved_bytes,
+                    &reserved_objects,
+                    &next_row.dirty,
+                ],
             )
             .await
-            .is_err()
-        {
-            return;
+            .map_err(|_| unavailable())?;
+            tx.commit().await.map_err(|_| unavailable())?;
+            return Ok(PgQuotaReservationGuard {
+                pool: pool.clone(),
+                quota_key: quota_key.to_owned(),
+                delta,
+                settled: false,
+            });
         }
-        let bytes = i64::try_from(usage.bytes).unwrap_or(i64::MAX);
-        let objects = i64::try_from(usage.objects).unwrap_or(i64::MAX);
-        if tx
-            .execute(
-                "INSERT INTO scenery.scenery_storage_quota_usage (partition_key, bytes, objects, dirty, updated_at)
-                 VALUES ($1, $2, $3, FALSE, now())
-                 ON CONFLICT (partition_key) DO UPDATE SET bytes = EXCLUDED.bytes, objects = EXCLUDED.objects, dirty = FALSE, updated_at = now()",
-                &[&quota_key, &bytes, &objects],
-            )
-            .await
-            .is_ok()
-        {
-            let _ = tx.commit().await;
-        }
+        Err(unavailable())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn prepare_write_quota(
+    async fn check_write_preconditions(
+        &self,
+        key: &str,
+        if_match: Option<&HeaderValue>,
+        absent: bool,
+    ) -> Result<Option<u64>, Fault> {
+        let existing = self.bucket.head(&self.object(key)).await?;
+        if absent && existing.is_some() {
+            return Err(precondition_failed());
+        }
+        if let Some(expected) = if_match
+            && existing.as_ref().and_then(|h| h.get("etag")) != Some(expected)
+        {
+            return Err(precondition_failed());
+        }
+        Ok(existing.as_ref().and_then(|headers| {
+            headers
+                .get("content-length")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok())
+        }))
+    }
+
+    async fn prepare_write_quota_local(
         &self,
         key: &str,
         new_size: u64,
@@ -1439,16 +2135,8 @@ impl<'a> Partition<'a> {
         absent: bool,
         quota: crate::plan::StorageQuota,
         usage_slot: Option<&mut Option<crate::storage::CachedTenantUsage>>,
-        quota_tracker: Option<&crate::storage::QuotaTracker>,
-        db: Option<&crate::database::Pool>,
     ) -> Result<Option<crate::storage::TenantUsage>, Fault> {
-        let quota_key = self.quota_key();
-        let use_pg = db.is_some() && crate::plan::resolve_app_database_url().is_ok();
-        let cached = if use_pg {
-            self.pg_read_usage(quota_tracker, db, &quota_key).await?
-        } else {
-            usage_slot.as_deref().copied().flatten().map(|c| c.usage)
-        };
+        let cached = usage_slot.as_deref().copied().flatten().map(|c| c.usage);
         if !quota.is_enabled() && cached.is_none() {
             return Ok(None);
         }
@@ -1465,21 +2153,9 @@ impl<'a> Partition<'a> {
                 scanned
             }
         };
-        let existing = self.bucket.head(&self.object(key)).await?;
-        if absent && existing.is_some() {
-            return Err(precondition_failed());
-        }
-        if let Some(expected) = if_match
-            && existing.as_ref().and_then(|h| h.get("etag")) != Some(expected)
-        {
-            return Err(precondition_failed());
-        }
-        let old_size = existing.as_ref().and_then(|headers| {
-            headers
-                .get("content-length")
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse::<u64>().ok())
-        });
+        let old_size = self
+            .check_write_preconditions(key, if_match, absent)
+            .await?;
         if quota.is_enabled() {
             Ok(Some(crate::storage::QuotaTracker::check_write(
                 self.name,
@@ -1617,27 +2293,47 @@ impl<'a> Partition<'a> {
         let metadata = user_metadata(&parts.headers)?;
         let (file, size, digest) = spool(body, limit).await?;
         let quota_key = self.quota_key();
+        let pg_pool = db.filter(|_| crate::plan::resolve_app_database_url().is_ok());
+        let use_pg = pg_pool.is_some();
         let track_quota = quota.is_enabled()
             || quota_tracker.is_some_and(|tracker| tracker.has_partition(&quota_key));
-        let partition_lock = track_quota
+
+        let mut pg_reservation: Option<PgQuotaReservationGuard> = None;
+        let partition_lock = (!use_pg && track_quota)
             .then(|| quota_tracker.map(|tracker| tracker.partition_lock(&quota_key)))
             .flatten();
-        let mut usage_guard = match &partition_lock {
-            Some(lock) => Some(lock.lock().await),
-            None => None,
-        };
-        let next_usage = self
-            .prepare_write_quota(
-                key,
-                size,
-                if_match.as_ref(),
-                absent,
-                quota,
-                usage_guard.as_deref_mut(),
-                quota_tracker,
-                db,
-            )
-            .await?;
+        let mut usage_guard = None;
+        let mut next_local_usage: Option<crate::storage::TenantUsage> = None;
+
+        if let Some(pool) = pg_pool {
+            if quota.is_enabled() {
+                let old_size = self
+                    .check_write_preconditions(key, if_match.as_ref(), absent)
+                    .await?;
+                pg_reservation = Some(
+                    self.pg_reserve_write(quota_tracker, pool, &quota_key, quota, old_size, size)
+                        .await?,
+                );
+            } else if track_quota {
+                self.pg_mark_dirty(quota_tracker, pool, &quota_key).await?;
+            }
+        } else {
+            usage_guard = match &partition_lock {
+                Some(lock) => Some(lock.lock().await),
+                None => None,
+            };
+            next_local_usage = self
+                .prepare_write_quota_local(
+                    key,
+                    size,
+                    if_match.as_ref(),
+                    absent,
+                    quota,
+                    usage_guard.as_deref_mut(),
+                )
+                .await?;
+        }
+
         let mut headers = HeaderMap::new();
         header(&mut headers, "content-type", &media_type);
         header(&mut headers, "content-length", &size.to_string());
@@ -1652,32 +2348,47 @@ impl<'a> Partition<'a> {
         if absent {
             header(&mut headers, "if-none-match", "*");
         }
-        // Invalidate cached usage BEFORE executing the S3 PUT so uncertain
+        // Invalidate local cached usage BEFORE executing the S3 PUT so uncertain
         // outcomes force an authoritative rescan on the next check.
-        if let Some(slot) = usage_guard.as_deref_mut() {
+        if !use_pg
+            && let Some(slot) = usage_guard.as_deref_mut()
+        {
             *slot = None;
-        }
-        if track_quota {
-            self.pg_mark_dirty(quota_tracker, db, &quota_key).await?;
         }
         let body = reqwest::Body::wrap_stream(ReaderStream::new(file));
         let url = self.bucket.url(Some(&self.object(key)), &[]);
-        let response = self
+        let response = match self
             .bucket
             .send(Method::PUT, url, headers, &digest, Some(body))
-            .await?;
-        if !response.status().is_success() {
-            return Err(failure(response).await);
-        }
-        if let Some(updated) = next_usage {
-            if let Some(slot) = usage_guard.as_deref_mut() {
-                *slot = Some(crate::storage::CachedTenantUsage {
-                    usage: updated,
-                    version: 0,
-                });
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                if let Some(reservation) = pg_reservation.take() {
+                    reservation.settle_success().await;
+                }
+                resp
             }
-            self.pg_record_usage(quota_tracker, db, &quota_key, updated)
-                .await;
+            Ok(resp) => {
+                if let Some(reservation) = pg_reservation.take() {
+                    reservation.release_dirty().await;
+                }
+                return Err(failure(resp).await);
+            }
+            Err(err) => {
+                if let Some(reservation) = pg_reservation.take() {
+                    reservation.release_dirty().await;
+                }
+                return Err(err);
+            }
+        };
+        if !use_pg
+            && let Some(updated) = next_local_usage
+            && let Some(slot) = usage_guard.as_deref_mut()
+        {
+            *slot = Some(crate::storage::CachedTenantUsage {
+                usage: updated,
+                version: 0,
+            });
         }
         let mut object = json!({
             "store": self.name, "key": key, "size_bytes": size, "content_type": media_type,
@@ -1709,9 +2420,11 @@ impl<'a> Partition<'a> {
         let object = self.object(key);
         let (if_match, absent) = preconditions(request)?;
         let quota_key = self.quota_key();
+        let pg_pool = db.filter(|_| crate::plan::resolve_app_database_url().is_ok());
+        let use_pg = pg_pool.is_some();
         let track_quota = quota.is_enabled()
             || quota_tracker.is_some_and(|tracker| tracker.has_partition(&quota_key));
-        let partition_lock = track_quota
+        let partition_lock = (!use_pg && track_quota)
             .then(|| quota_tracker.map(|tracker| tracker.partition_lock(&quota_key)))
             .flatten();
         let mut usage_guard = match &partition_lock {
@@ -1720,7 +2433,7 @@ impl<'a> Partition<'a> {
         };
         let base_usage = usage_guard.as_deref().copied().flatten().map(|c| c.usage);
         let mut deleted_size: Option<u64> = None;
-        if if_match.is_some() || absent || base_usage.is_some() {
+        if if_match.is_some() || absent || base_usage.is_some() || (use_pg && track_quota) {
             let current = self.bucket.head(&object).await?;
             if if_match.is_some() || absent {
                 let matches = match (&current, &if_match) {
@@ -1743,27 +2456,61 @@ impl<'a> Partition<'a> {
                     .and_then(|value| value.parse::<u64>().ok())
             });
         }
-        // Invalidate cached usage BEFORE executing DELETE so uncertain outcomes
+        // Invalidate local cached usage BEFORE executing DELETE so uncertain outcomes
         // force an authoritative rescan on the next check.
         if let Some(slot) = usage_guard.as_deref_mut() {
             *slot = None;
         }
-        if track_quota {
-            self.pg_mark_dirty(quota_tracker, db, &quota_key).await?;
-        }
+        let mut pg_dirty_guard = pg_pool
+            .filter(|_| track_quota)
+            .map(|pool| PgDirtyOnDropGuard::new(pool.clone(), quota_key.clone()));
         let mut headers = HeaderMap::new();
         if let Some(expected) = &if_match {
             headers.insert(hyper::header::IF_MATCH, expected.clone());
         }
         let url = self.bucket.url(Some(&object), &[]);
-        let response = self
+        let response = match self
             .bucket
             .send(Method::DELETE, url, headers, EMPTY_PAYLOAD, None)
-            .await?;
-        if !response.status().is_success() && response.status() != StatusCode::NOT_FOUND {
-            return Err(failure(response).await);
-        }
-        if let Some(mut usage) = base_usage {
+            .await
+        {
+            Ok(resp) if resp.status().is_success() || resp.status() == StatusCode::NOT_FOUND => {
+                resp
+            }
+            Ok(resp) => {
+                if let Some(guard) = pg_dirty_guard.take() {
+                    guard.mark_dirty_now().await;
+                }
+                return Err(failure(resp).await);
+            }
+            Err(err) => {
+                if let Some(guard) = pg_dirty_guard.take() {
+                    guard.mark_dirty_now().await;
+                }
+                return Err(err);
+            }
+        };
+        if let Some(pool) = pg_pool.filter(|_| track_quota) {
+            if response.status() == StatusCode::NOT_FOUND {
+                if let Some(guard) = pg_dirty_guard.take() {
+                    guard.disarm();
+                }
+            } else if let Some(prev_size) = deleted_size {
+                if self
+                    .pg_apply_delete_delta(quota_tracker, pool, &quota_key, prev_size, 1)
+                    .await
+                    .is_ok()
+                {
+                    if let Some(guard) = pg_dirty_guard.take() {
+                        guard.disarm();
+                    }
+                } else if let Some(guard) = pg_dirty_guard.take() {
+                    guard.mark_dirty_now().await;
+                }
+            } else if let Some(guard) = pg_dirty_guard.take() {
+                guard.mark_dirty_now().await;
+            }
+        } else if let Some(mut usage) = base_usage {
             if response.status() != StatusCode::NOT_FOUND
                 && let Some(prev_size) = deleted_size
             {
@@ -1773,8 +2520,6 @@ impl<'a> Partition<'a> {
             if let Some(slot) = usage_guard.as_deref_mut() {
                 *slot = Some(crate::storage::CachedTenantUsage { usage, version: 0 });
             }
-            self.pg_record_usage(quota_tracker, db, &quota_key, usage)
-                .await;
         }
         Ok(empty(StatusCode::NO_CONTENT))
     }
@@ -1794,9 +2539,11 @@ impl<'a> Partition<'a> {
             return Err(Fault::invalid());
         }
         let quota_key = self.quota_key();
+        let pg_pool = db.filter(|_| crate::plan::resolve_app_database_url().is_ok());
+        let use_pg = pg_pool.is_some();
         let track_quota = quota.is_enabled()
             || quota_tracker.is_some_and(|tracker| tracker.has_partition(&quota_key));
-        let partition_lock = track_quota
+        let partition_lock = (!use_pg && track_quota)
             .then(|| quota_tracker.map(|tracker| tracker.partition_lock(&quota_key)))
             .flatten();
         let mut usage_guard = match &partition_lock {
@@ -1804,94 +2551,124 @@ impl<'a> Partition<'a> {
             None => None,
         };
         let base_usage = usage_guard.as_deref().copied().flatten().map(|c| c.usage);
-        // Mark cached usage dirty BEFORE deleting any object under `prefix`.
+        // Mark local cached usage dirty BEFORE deleting any object under `prefix`.
         if let Some(slot) = usage_guard.as_deref_mut() {
             *slot = None;
         }
-        if track_quota {
-            self.pg_mark_dirty(quota_tracker, db, &quota_key).await?;
-        }
+        let mut pg_dirty_guard = pg_pool
+            .filter(|_| track_quota)
+            .map(|pool| PgDirtyOnDropGuard::new(pool.clone(), quota_key.clone()));
         let full_prefix = format!("{}{prefix}", self.root);
         let mut token: Option<String> = None;
         let mut deleted_bytes = 0u64;
         let mut deleted_objects = 0u64;
-        loop {
-            let mut parameters = vec![
-                ("list-type", "2"),
-                ("prefix", full_prefix.as_str()),
-                ("max-keys", "1000"),
-            ];
-            if let Some(current) = token.as_deref() {
-                parameters.push(("continuation-token", current));
-            }
-            let url = self.bucket.url(None, &parameters);
-            let response = self
-                .bucket
-                .send(Method::GET, url, HeaderMap::new(), EMPTY_PAYLOAD, None)
-                .await?;
-            if !response.status().is_success() {
-                return Err(failure(response).await);
-            }
-            let document = read_text(response, LIST_LIMIT).await?;
-            let entries: Vec<(String, u64)> = elements(&document, "Contents")
-                .filter_map(|entry| {
-                    let object = element(entry, "Key").map(unescape)?;
-                    let size = element(entry, "Size")
-                        .and_then(|value| value.parse::<u64>().ok())
-                        .unwrap_or(0);
-                    Some((object, size))
-                })
-                .filter(|(object, _)| {
-                    object
-                        .strip_prefix(&self.root)
-                        .is_some_and(|relative| {
-                            relative.starts_with(prefix) && path_valid(relative, false)
-                        })
-                })
-                .collect();
-            for (object, size) in entries {
-                let url = self.bucket.url(Some(&object), &[]);
-                let expected_suffix = object
-                    .split('/')
-                    .map(encode)
-                    .collect::<Vec<_>>()
-                    .join("/");
-                let expected_path = if self.bucket.path_style {
-                    format!("/{}/{expected_suffix}", encode(&self.bucket.bucket))
-                } else {
-                    format!("/{expected_suffix}")
-                };
-                if url.path() != expected_path {
-                    return Err(Fault::internal("storage backend returned an unsafe key"));
+        let delete_loop_result: Result<(), Fault> = async {
+            loop {
+                let mut parameters = vec![
+                    ("list-type", "2"),
+                    ("prefix", full_prefix.as_str()),
+                    ("max-keys", "1000"),
+                ];
+                if let Some(current) = token.as_deref() {
+                    parameters.push(("continuation-token", current));
                 }
-                let delete = self
+                let url = self.bucket.url(None, &parameters);
+                let response = self
                     .bucket
-                    .send(Method::DELETE, url, HeaderMap::new(), EMPTY_PAYLOAD, None)
+                    .send(Method::GET, url, HeaderMap::new(), EMPTY_PAYLOAD, None)
                     .await?;
-                if !delete.status().is_success() && delete.status() != StatusCode::NOT_FOUND {
-                    return Err(failure(delete).await);
+                if !response.status().is_success() {
+                    return Err(failure(response).await);
                 }
-                if delete.status() != StatusCode::NOT_FOUND {
-                    deleted_bytes = deleted_bytes.saturating_add(size);
-                    deleted_objects = deleted_objects.saturating_add(1);
+                let document = read_text(response, LIST_LIMIT).await?;
+                let entries: Vec<(String, u64)> = elements(&document, "Contents")
+                    .filter_map(|entry| {
+                        let object = element(entry, "Key").map(unescape)?;
+                        let size = element(entry, "Size")
+                            .and_then(|value| value.parse::<u64>().ok())
+                            .unwrap_or(0);
+                        Some((object, size))
+                    })
+                    .filter(|(object, _)| {
+                        object
+                            .strip_prefix(&self.root)
+                            .is_some_and(|relative| {
+                                relative.starts_with(prefix) && path_valid(relative, false)
+                            })
+                    })
+                    .collect();
+                for (object, size) in entries {
+                    let url = self.bucket.url(Some(&object), &[]);
+                    let expected_suffix = object
+                        .split('/')
+                        .map(encode)
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    let expected_path = if self.bucket.path_style {
+                        format!("/{}/{expected_suffix}", encode(&self.bucket.bucket))
+                    } else {
+                        format!("/{expected_suffix}")
+                    };
+                    if url.path() != expected_path {
+                        return Err(Fault::internal("storage backend returned an unsafe key"));
+                    }
+                    let delete = self
+                        .bucket
+                        .send(Method::DELETE, url, HeaderMap::new(), EMPTY_PAYLOAD, None)
+                        .await?;
+                    if !delete.status().is_success() && delete.status() != StatusCode::NOT_FOUND {
+                        return Err(failure(delete).await);
+                    }
+                    if delete.status() != StatusCode::NOT_FOUND {
+                        deleted_bytes = deleted_bytes.saturating_add(size);
+                        deleted_objects = deleted_objects.saturating_add(1);
+                    }
+                }
+                if element(&document, "IsTruncated") == Some("true")
+                    && let Some(next) = element(&document, "NextContinuationToken").map(unescape)
+                {
+                    token = Some(next);
+                } else {
+                    break;
                 }
             }
-            if element(&document, "IsTruncated") == Some("true")
-                && let Some(next) = element(&document, "NextContinuationToken").map(unescape)
-            {
-                token = Some(next);
-            } else {
-                break;
-            }
+            Ok(())
         }
-        if let Some(mut usage) = base_usage {
+        .await;
+        if let Err(err) = delete_loop_result {
+            if let Some(guard) = pg_dirty_guard.take() {
+                guard.mark_dirty_now().await;
+            }
+            return Err(err);
+        }
+        if let Some(pool) = pg_pool.filter(|_| track_quota) {
+            if deleted_objects == 0 {
+                if let Some(guard) = pg_dirty_guard.take() {
+                    guard.disarm();
+                }
+            } else if self
+                .pg_apply_delete_delta(
+                    quota_tracker,
+                    pool,
+                    &quota_key,
+                    deleted_bytes,
+                    deleted_objects,
+                )
+                .await
+                .is_ok()
+            {
+                if let Some(guard) = pg_dirty_guard.take() {
+                    guard.disarm();
+                }
+            } else if let Some(guard) = pg_dirty_guard.take() {
+                guard.mark_dirty_now().await;
+            }
+        } else if let Some(mut usage) = base_usage {
             usage.bytes = usage.bytes.saturating_sub(deleted_bytes);
             usage.objects = usage.objects.saturating_sub(deleted_objects);
             if let Some(slot) = usage_guard.as_deref_mut() {
                 *slot = Some(crate::storage::CachedTenantUsage { usage, version: 0 });
             }
-            self.pg_record_usage(quota_tracker, db, &quota_key, usage)
-                .await;
         }
         Ok(empty(StatusCode::NO_CONTENT))
     }

@@ -1349,7 +1349,7 @@ async fn staged_upload_e2e_passes_staged_ref_over_uds_and_cleans_up_uncommitted(
             binding,
             json!({"content": ""}),
             None,
-            Some(guard.meta.clone()),
+            Some(guard),
         )
         .await
         .ok()
@@ -1361,11 +1361,11 @@ async fn staged_upload_e2e_passes_staged_ref_over_uds_and_cleans_up_uncommitted(
         Some(&json!({"content": ""}))
     );
 
-    // Dropping the guard automatically deletes the uncommitted staged file.
-    drop(guard);
+    // Non-streamed dispatch finishes the ScopeGuard and cleans up the uncommitted
+    // staged file automatically before returning.
     assert!(
         !temp_file.exists(),
-        "uncommitted staged upload temp file must be deleted on drop"
+        "uncommitted staged upload temp file must be deleted when non-streamed dispatch completes"
     );
 
     warm_worker.stop_process();
@@ -1637,4 +1637,750 @@ async fn pre_staging_authz_and_strict_scope_and_tenant_binding_on_commit() {
     unsafe {
         std::env::remove_var("SCENERY_STORAGE_CONFIG");
     }
+}
+
+#[tokio::test]
+async fn gateway_activates_staging_for_compiled_direct_route_with_non_empty_execution() {
+    use http_body_util::BodyExt;
+    use hyper::service::service_fn;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use sha2::{Digest, Sha256};
+
+    let directory = tempfile::tempdir().unwrap();
+    let socket_path = directory.path().join("worker.sock");
+    let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+    let received_staged: Arc<std::sync::Mutex<Option<scenery_wire::StagedObjectRef>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let received_input: Arc<std::sync::Mutex<Option<Value>>> = Arc::new(std::sync::Mutex::new(None));
+    let staged_capture = received_staged.clone();
+    let input_capture = received_input.clone();
+
+    let server_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let staged_capture = staged_capture.clone();
+            let input_capture = input_capture.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                    let staged_capture = staged_capture.clone();
+                    let input_capture = input_capture.clone();
+                    async move {
+                        let body = req.into_body().collect().await.unwrap().to_bytes();
+                        let inv: scenery_wire::Invocation = serde_json::from_slice(&body).unwrap();
+                        *staged_capture.lock().unwrap() = inv.context.staged_object;
+                        let input: Value = serde_json::from_str(inv.input.get()).unwrap();
+                        *input_capture.lock().unwrap() = Some(input);
+                        let payload = serde_json::to_vec(&json!({
+                            "outcome": {"kind": "result", "name": "ok", "value": {"accepted": true}}
+                        }))
+                        .unwrap();
+                        let mut resp = hyper::Response::new(http_body_util::Full::new(Bytes::from(
+                            payload,
+                        )));
+                        resp.headers_mut().insert(
+                            "content-type",
+                            HeaderValue::from_static("application/json"),
+                        );
+                        resp.headers_mut().insert(
+                            scenery_wire::CONTRACT_HEADER,
+                            HeaderValue::from_static("contract"),
+                        );
+                        resp.headers_mut().insert(
+                            scenery_wire::IMPLEMENTATION_HEADER,
+                            HeaderValue::from_static("implementation"),
+                        );
+                        Ok::<_, std::convert::Infallible>(resp)
+                    }
+                });
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    // Compiled direct HTTP routes always carry a non-empty `Execution` address
+    // (synthesized by `http_shorthand.go` or declared `mode = "direct"`) while
+    // `Durable` does NOT contain that execution.
+    let service: crate::plan::Service = serde_json::from_value(json!({
+        "Address": "drive/service/drive",
+        "Module": "drive",
+        "Name": "drive",
+        "Process": "drive",
+        "Runtime": "go",
+        "Operations": {
+            "drive/operation/upload": {"Input": "json", "Outcomes": {"result.ok": "json"}}
+        },
+        "Clients": {},
+        "Bindings": [{
+            "Address": "drive/binding/upload",
+            "Operation": "drive/operation/upload",
+            "Visibility": "public",
+            "Delivery": "call",
+            "Execution": "drive/execution/upload_direct",
+            "Policy": {
+                "BindingAddress": "drive/binding/upload",
+                "AuthorizationStrategy": "public",
+                "AuthorizationRules": [],
+                "TotalInvocationTimeoutNanos": 5_000_000_000u64,
+                "MaxRequestHeaderBytes": 0,
+                "CORS": "none",
+                "AllowedOrigins": [],
+                "TransportStatuses": {}
+            },
+            "HTTP": {
+                "Method": "POST",
+                "Path": "/drive/upload",
+                "Access": "public",
+                "PathTail": null,
+                "Request": {
+                    "Mappings": [],
+                    "ContextMappings": [],
+                    "Body": {
+                        "Codec": "bytes",
+                        "Target": "content",
+                        "Include": [],
+                        "Except": [],
+                        "AcceptedMediaTypes": ["application/octet-stream"],
+                        "SupportedContentEncoding": [],
+                        "MaxCompressedBytes": 1048576,
+                        "MaxDecompressedBytes": 1048576,
+                        "Fields": [],
+                        "MultipartParts": [],
+                        "MaxMultipartParts": 0,
+                        "Staged": true
+                    }
+                },
+                "Responses": {
+                    "result.ok": {
+                        "Status": 200,
+                        "Codec": "json",
+                        "Media": ["application/json"],
+                        "Body": {
+                            "Path": [],
+                            "Optional": false,
+                            "DefaultEmpty": false
+                        },
+                        "Stream": false,
+                        "Options": {
+                            "MaxBytes": 0,
+                            "CompressionAlgorithms": [],
+                            "CompressionThreshold": 0
+                        },
+                        "Headers": [],
+                        "Cookies": []
+                    }
+                }
+            }
+        }],
+        "Durable": {},
+        "Schedules": [],
+        "Stores": {}
+    }))
+    .unwrap();
+    let bundle = crate::plan::Bundle {
+        version: 1,
+        contract_revision: "contract".into(),
+        host: crate::plan::HostPlan {
+            name: "demo".into(),
+            observability: Default::default(),
+            security_headers: Default::default(),
+            database_max_connections: 0,
+            storage_quotas: Default::default(),
+            workers: vec![service],
+            events: vec![],
+            mcp_servers: Default::default(),
+            assistants: vec![],
+        },
+        types: Default::default(),
+        programs: vec![],
+        frontend: None,
+        assets: vec![],
+        auth: None,
+        host_config_keys: vec![],
+        reports: crate::plan::ReportIdentity {
+            schema_revision: "sha256:test".into(),
+            producer_version: "v1.0.0".into(),
+        },
+    };
+    let warm_worker = Arc::new(crate::process::Worker::test_worker(directory.path()).unwrap());
+    let generation = Arc::new(Generation {
+        number: 1,
+        identity: crate::process::BuildIdentity {
+            contract_revision: "contract".into(),
+            implementation_revision: "implementation".into(),
+            build_input_digest: "inputs".into(),
+            go_target: "test".into(),
+        },
+        workers: std::collections::BTreeMap::from([(
+            "drive".to_owned(),
+            Arc::new(WorkerSlot::warm(
+                directory.path().to_path_buf(),
+                warm_worker.clone(),
+            )),
+        )]),
+        retired: CancellationToken::new(),
+    });
+    let (_gen_tx, gen_rx) = watch::channel(Some(generation.clone()));
+    let stop = CancellationToken::new();
+    let host = Arc::new(
+        Host::new(
+            bundle,
+            json!({}),
+            crate::otlp::Export::default(),
+            "control".into(),
+            Mode::Production,
+            (
+                stop.clone(),
+                crate::assistant::Gateway::new(None, None, &[]).unwrap(),
+            ),
+            gen_rx,
+        )
+        .unwrap(),
+    );
+
+    // Send a real HTTP POST request through Hyper into gateway::ingress.
+    let payload = b"compiled-direct-route-staged-payload";
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let (req_tx, req_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (socket, _) = tcp.accept().await.unwrap();
+        let req_tx = std::sync::Mutex::new(Some(req_tx));
+        let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+            if let Some(tx) = req_tx.lock().unwrap().take() {
+                let _ = tx.send(req);
+            }
+            async { Ok::<_, std::convert::Infallible>(empty(StatusCode::OK)) }
+        });
+        let _ = hyper::server::conn::http1::Builder::new()
+            .serve_connection(TokioIo::new(socket), svc)
+            .await;
+    });
+    let payload_bytes = Bytes::from_static(payload);
+    tokio::spawn(async move {
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        tokio::spawn(conn);
+        let req = hyper::Request::post("http://localhost/drive/upload")
+            .header("content-type", "application/octet-stream")
+            .body(http_body_util::Full::new(payload_bytes))
+            .unwrap();
+        let _ = sender.send_request(req).await;
+    });
+    let incoming_req = req_rx.await.unwrap();
+
+    let reply = crate::gateway::ingress(&host, generation, incoming_req, false).await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    let staged = received_staged
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("gateway must activate Host staging even when binding.execution is non-empty");
+    assert_eq!(staged.size, payload.len() as u64);
+    assert_eq!(staged.sha256, crate::process::hex(&Sha256::digest(payload)));
+    assert_eq!(
+        received_input.lock().unwrap().as_ref(),
+        Some(&json!({"content": ""}))
+    );
+
+    warm_worker.stop_process();
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn mid_upload_authz_check_revocation_blocks_post_upload_dispatch() {
+    use http_body_util::BodyExt;
+    use hyper::service::service_fn;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let directory = tempfile::tempdir().unwrap();
+    let socket_path = directory.path().join("worker.sock");
+    let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+    let allow_authz = Arc::new(AtomicBool::new(true));
+    let upload_calls = Arc::new(AtomicUsize::new(0));
+    let allow_clone = allow_authz.clone();
+    let uploads_clone = upload_calls.clone();
+
+    let server_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let allow_clone = allow_clone.clone();
+            let uploads_clone = uploads_clone.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                    let allow_clone = allow_clone.clone();
+                    let uploads_clone = uploads_clone.clone();
+                    async move {
+                        let body = req.into_body().collect().await.unwrap().to_bytes();
+                        let inv: scenery_wire::Invocation = serde_json::from_slice(&body).unwrap();
+                        let payload = if inv.operation == "drive/operation/check_upload" {
+                            let allowed = allow_clone.load(Ordering::SeqCst);
+                            serde_json::to_vec(&json!({
+                                "outcome": {"kind": "result", "name": "ok", "value": {"allowed": allowed}}
+                            }))
+                            .unwrap()
+                        } else {
+                            uploads_clone.fetch_add(1, Ordering::SeqCst);
+                            serde_json::to_vec(&json!({
+                                "outcome": {"kind": "result", "name": "ok", "value": {"accepted": true}}
+                            }))
+                            .unwrap()
+                        };
+                        let mut resp = hyper::Response::new(http_body_util::Full::new(Bytes::from(
+                            payload,
+                        )));
+                        resp.headers_mut().insert(
+                            "content-type",
+                            HeaderValue::from_static("application/json"),
+                        );
+                        resp.headers_mut().insert(
+                            scenery_wire::CONTRACT_HEADER,
+                            HeaderValue::from_static("contract"),
+                        );
+                        resp.headers_mut().insert(
+                            scenery_wire::IMPLEMENTATION_HEADER,
+                            HeaderValue::from_static("implementation"),
+                        );
+                        Ok::<_, std::convert::Infallible>(resp)
+                    }
+                });
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let service: crate::plan::Service = serde_json::from_value(json!({
+        "Address": "drive/service/drive",
+        "Module": "drive",
+        "Name": "drive",
+        "Process": "drive",
+        "Runtime": "go",
+        "Operations": {
+            "drive/operation/check_upload": {"Input": "json", "Outcomes": {"result.ok": "json"}},
+            "drive/operation/upload": {"Input": "json", "Outcomes": {"result.ok": "json"}}
+        },
+        "Clients": {},
+        "Bindings": [{
+            "Address": "drive/binding/upload",
+            "Operation": "drive/operation/upload",
+            "Visibility": "public",
+            "Delivery": "call",
+            "Execution": "drive/execution/upload_direct",
+            "Policy": {
+                "BindingAddress": "drive/binding/upload",
+                "AuthorizationStrategy": "deny_unless_allowed",
+                "AuthorizationRules": [{"Effect": "allow", "Expression": "true"}],
+                "AuthzCheck": {
+                    "Service": "drive/service/drive",
+                    "Operation": "drive/operation/check_upload",
+                    "ResourceKey": "folder_id",
+                    "Action": "upload",
+                    "CacheTTLNanos": 30_000_000_000u64,
+                    "InvalidateOn": ["permissions.revoked"]
+                },
+                "TotalInvocationTimeoutNanos": 5_000_000_000u64,
+                "MaxRequestHeaderBytes": 0,
+                "CORS": "none",
+                "AllowedOrigins": [],
+                "TransportStatuses": {}
+            }
+        }],
+        "Durable": {},
+        "Schedules": [],
+        "Stores": {}
+    }))
+    .unwrap();
+    let bundle = crate::plan::Bundle {
+        version: 1,
+        contract_revision: "contract".into(),
+        host: crate::plan::HostPlan {
+            name: "demo".into(),
+            observability: Default::default(),
+            security_headers: Default::default(),
+            database_max_connections: 0,
+            storage_quotas: Default::default(),
+            workers: vec![service],
+            events: vec![],
+            mcp_servers: Default::default(),
+            assistants: vec![],
+        },
+        types: Default::default(),
+        programs: vec![],
+        frontend: None,
+        assets: vec![],
+        auth: None,
+        host_config_keys: vec![],
+        reports: crate::plan::ReportIdentity {
+            schema_revision: "sha256:test".into(),
+            producer_version: "v1.0.0".into(),
+        },
+    };
+    let warm_worker = Arc::new(crate::process::Worker::test_worker(directory.path()).unwrap());
+    let generation = Arc::new(Generation {
+        number: 1,
+        identity: crate::process::BuildIdentity {
+            contract_revision: "contract".into(),
+            implementation_revision: "implementation".into(),
+            build_input_digest: "inputs".into(),
+            go_target: "test".into(),
+        },
+        workers: std::collections::BTreeMap::from([(
+            "drive".to_owned(),
+            Arc::new(WorkerSlot::warm(
+                directory.path().to_path_buf(),
+                warm_worker.clone(),
+            )),
+        )]),
+        retired: CancellationToken::new(),
+    });
+    let (_gen_tx, gen_rx) = watch::channel(Some(generation.clone()));
+    let stop = CancellationToken::new();
+    let host = Host::new(
+        bundle,
+        json!({}),
+        crate::otlp::Export::default(),
+        "control".into(),
+        Mode::Production,
+        (
+            stop.clone(),
+            crate::assistant::Gateway::new(None, None, &[]).unwrap(),
+        ),
+        gen_rx,
+    )
+    .unwrap();
+
+    let mut call = Call::new(
+        generation.clone(),
+        &HeaderMap::new(),
+        "POST",
+        "/drive/upload",
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    call.principal = Some(crate::auth::Claims {
+        user: "u1".into(),
+        tenant: "tenant-a".into(),
+        ..Default::default()
+    });
+    let svc = &host.bundle.host.workers[0];
+    let binding = &svc.bindings[0];
+
+    // 1. Pre-staging check succeeds while permission is active.
+    host.pre_authorize_http(&call, binding, &json!({"folder_id": "f1"}), true)
+        .await
+        .ok()
+        .expect("pre-staging authz_check should succeed before revocation");
+
+    // 2. Simulate upload staging completing while permission is revoked mid-upload.
+    allow_authz.store(false, Ordering::SeqCst);
+    host.authz_cache
+        .invalidate_tenant_event("tenant-a", "permissions.revoked");
+
+    let temp_file = directory.path().join("revoked-upload.tmp");
+    std::fs::write(&temp_file, b"revoked-bytes").unwrap();
+    let staged_ref = scenery_wire::StagedObjectRef {
+        staging_id: "fedcba9876543210fedcba9876543210".into(),
+        store: None,
+        tenant_id: Some("tenant-a".into()),
+        size: 13,
+        sha256: crate::process::hex(&Sha256::digest(b"revoked-bytes")),
+        content_type: "application/octet-stream".into(),
+        filename: None,
+    };
+    let guard = host.staged_uploads.register(
+        None,
+        "drive/service/drive".into(),
+        staged_ref,
+        crate::storage::StagedBackend::LocalFile {
+            path: temp_file.clone(),
+            store_root: None,
+            generation_id: None,
+            staging_name: None,
+            lease: None,
+        },
+        None,
+    );
+
+    // 3. Post-upload dispatch MUST re-evaluate authz_check, reject with 403,
+    //    never call the upload worker, and clean up the staged file.
+    let err = host
+        .dispatch_with_upload(
+            &call,
+            svc,
+            binding,
+            json!({"folder_id": "f1", "content": ""}),
+            None,
+            Some(guard),
+        )
+        .await
+        .err()
+        .expect("mid-upload revocation must block dispatch");
+    assert_eq!(err.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        upload_calls.load(Ordering::SeqCst),
+        0,
+        "upload worker must not execute after mid-upload revocation"
+    );
+    assert!(
+        !temp_file.exists(),
+        "rejected dispatch must clean up the staged upload file"
+    );
+
+    warm_worker.stop_process();
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn streamed_response_keeps_staged_upload_alive_until_scope_ends() {
+    use http_body_util::{BodyExt, StreamBody};
+    use hyper::body::Frame;
+    use hyper::service::service_fn;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use sha2::{Digest, Sha256};
+
+    let directory = tempfile::tempdir().unwrap();
+    let socket_path = directory.path().join("worker.sock");
+    let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+    let captured_scope: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    let scope_capture = captured_scope.clone();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+
+    let server_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let scope_capture = scope_capture.clone();
+            let release_rx = release_rx.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                    let scope_capture = scope_capture.clone();
+                    let release_rx = release_rx.clone();
+                    async move {
+                        let body = req.into_body().collect().await.unwrap().to_bytes();
+                        let inv: scenery_wire::Invocation = serde_json::from_slice(&body).unwrap();
+                        *scope_capture.lock().unwrap() = Some(inv.context.scope);
+
+                        // Send STREAM_MEDIA_TYPE metadata immediately, then keep the
+                        // worker response body open until the test releases it.
+                        let meta = serde_json::to_vec(&json!({
+                            "outcome": {"kind": "result", "name": "ok", "value": {}}
+                        }))
+                        .unwrap();
+                        let mut prefix = Vec::with_capacity(4 + meta.len());
+                        prefix.extend_from_slice(&(meta.len() as u32).to_be_bytes());
+                        prefix.extend_from_slice(&meta);
+
+                        let (tx, rx) = tokio::sync::mpsc::channel::<
+                            Result<Frame<Bytes>, std::io::Error>,
+                        >(4);
+                        tx.send(Ok(Frame::data(Bytes::from(prefix)))).await.unwrap();
+                        let rx_gate = release_rx.lock().await.take();
+                        tokio::spawn(async move {
+                            if let Some(gate) = rx_gate {
+                                let _ = gate.await;
+                            }
+                            let _ = tx.send(Ok(Frame::data(Bytes::from_static(b"done")))).await;
+                        });
+                        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                            rx.recv().await.map(|item| (item, rx))
+                        });
+                        let mut resp = hyper::Response::new(StreamBody::new(stream));
+                        resp.headers_mut().insert(
+                            "content-type",
+                            HeaderValue::from_static(scenery_wire::STREAM_MEDIA_TYPE),
+                        );
+                        resp.headers_mut()
+                            .insert(scenery_wire::STREAM_SIZE_HEADER, HeaderValue::from_static("4"));
+                        resp.headers_mut().insert(
+                            scenery_wire::CONTRACT_HEADER,
+                            HeaderValue::from_static("contract"),
+                        );
+                        resp.headers_mut().insert(
+                            scenery_wire::IMPLEMENTATION_HEADER,
+                            HeaderValue::from_static("implementation"),
+                        );
+                        Ok::<_, std::convert::Infallible>(resp)
+                    }
+                });
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let service: crate::plan::Service = serde_json::from_value(json!({
+        "Address": "drive/service/drive",
+        "Module": "drive",
+        "Name": "drive",
+        "Process": "drive",
+        "Runtime": "go",
+        "Operations": {
+            "drive/operation/upload_stream": {"Input": "json", "Outcomes": {"result.ok": "json"}}
+        },
+        "Clients": {},
+        "Bindings": [{
+            "Address": "drive/binding/upload_stream",
+            "Operation": "drive/operation/upload_stream",
+            "Visibility": "public",
+            "Delivery": "stream",
+            "Execution": "drive/execution/upload_stream",
+            "Policy": {
+                "BindingAddress": "drive/binding/upload_stream",
+                "AuthorizationStrategy": "public",
+                "AuthorizationRules": [],
+                "TotalInvocationTimeoutNanos": 5_000_000_000u64,
+                "MaxRequestHeaderBytes": 0,
+                "CORS": "none",
+                "AllowedOrigins": [],
+                "TransportStatuses": {}
+            }
+        }],
+        "Durable": {},
+        "Schedules": [],
+        "Stores": {}
+    }))
+    .unwrap();
+    let bundle = crate::plan::Bundle {
+        version: 1,
+        contract_revision: "contract".into(),
+        host: crate::plan::HostPlan {
+            name: "demo".into(),
+            observability: Default::default(),
+            security_headers: Default::default(),
+            database_max_connections: 0,
+            storage_quotas: Default::default(),
+            workers: vec![service],
+            events: vec![],
+            mcp_servers: Default::default(),
+            assistants: vec![],
+        },
+        types: Default::default(),
+        programs: vec![],
+        frontend: None,
+        assets: vec![],
+        auth: None,
+        host_config_keys: vec![],
+        reports: crate::plan::ReportIdentity {
+            schema_revision: "sha256:test".into(),
+            producer_version: "v1.0.0".into(),
+        },
+    };
+    let warm_worker = Arc::new(crate::process::Worker::test_worker(directory.path()).unwrap());
+    let generation = Arc::new(Generation {
+        number: 1,
+        identity: crate::process::BuildIdentity {
+            contract_revision: "contract".into(),
+            implementation_revision: "implementation".into(),
+            build_input_digest: "inputs".into(),
+            go_target: "test".into(),
+        },
+        workers: std::collections::BTreeMap::from([(
+            "drive".to_owned(),
+            Arc::new(WorkerSlot::warm(
+                directory.path().to_path_buf(),
+                warm_worker.clone(),
+            )),
+        )]),
+        retired: CancellationToken::new(),
+    });
+    let (_gen_tx, gen_rx) = watch::channel(Some(generation.clone()));
+    let stop = CancellationToken::new();
+    let host = Host::new(
+        bundle,
+        json!({}),
+        crate::otlp::Export::default(),
+        "control".into(),
+        Mode::Production,
+        (
+            stop.clone(),
+            crate::assistant::Gateway::new(None, None, &[]).unwrap(),
+        ),
+        gen_rx,
+    )
+    .unwrap();
+
+    let call = Call::new(
+        generation.clone(),
+        &HeaderMap::new(),
+        "POST",
+        "/drive/upload-stream",
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let temp_file = directory.path().join("streamed-staged.tmp");
+    let payload = b"stream-lifetime-payload";
+    std::fs::write(&temp_file, payload).unwrap();
+    let staged_ref = scenery_wire::StagedObjectRef {
+        staging_id: "11223344556677881122334455667788".into(),
+        store: None,
+        tenant_id: None,
+        size: payload.len() as u64,
+        sha256: crate::process::hex(&Sha256::digest(payload)),
+        content_type: "application/octet-stream".into(),
+        filename: None,
+    };
+    let guard = host.staged_uploads.register(
+        None,
+        "drive/service/drive".into(),
+        staged_ref.clone(),
+        crate::storage::StagedBackend::LocalFile {
+            path: temp_file.clone(),
+            store_root: None,
+            generation_id: None,
+            staging_name: None,
+            lease: None,
+        },
+        None,
+    );
+
+    let svc = &host.bundle.host.workers[0];
+    let binding = &svc.bindings[0];
+    let outcome = host
+        .dispatch_with_upload(
+            &call,
+            svc,
+            binding,
+            json!({"content": ""}),
+            None,
+            Some(guard),
+        )
+        .await
+        .ok()
+        .expect("streamed dispatch should return headers while stream is active");
+    let stream = outcome.stream.expect("expected active response stream");
+    let worker_scope_id = captured_scope
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("worker must receive scope id");
+
+    // While the streamed response Scope is active, the staged upload MUST
+    // remain on disk and committable via checkout under the worker's scope!
+    assert!(
+        temp_file.exists(),
+        "staged upload must remain alive while response stream is active"
+    );
+    let checkout = host
+        .staged_uploads
+        .checkout(&staged_ref.staging_id, &worker_scope_id, "drive/service/drive")
+        .ok()
+        .expect("staged upload must remain committable while streamed response scope is active");
+    drop(checkout);
+
+    // Finish reading and drop the stream so ScopeGuard ends -> staged upload cleans up!
+    let _ = release_tx.send(());
+    let collected = stream.collect().await.unwrap().to_bytes();
+    assert_eq!(collected.as_ref(), b"done");
+    assert!(
+        !temp_file.exists(),
+        "uncommitted staged upload must be cleaned up once the streamed response Scope ends"
+    );
+
+    warm_worker.stop_process();
+    server_task.abort();
 }

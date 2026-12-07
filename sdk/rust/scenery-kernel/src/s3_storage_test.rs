@@ -1442,3 +1442,305 @@ async fn s3_cleanup_retry_and_dirty_quota_invalidation_on_failed_mutations() {
         .expect("rescan after dirty delete must observe freed quota");
     assert_eq!(reply.status(), StatusCode::CREATED);
 }
+
+#[test]
+fn strict_s3_200_xml_validation_rejects_truncated_wrong_root_and_error_xml() {
+    // Valid CopyObjectResult with prolog, namespace, and entity-escaped ETag.
+    let copy_ok = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <CopyObjectResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+            <LastModified>2026-01-01T00:00:00.000Z</LastModified>
+            <ETag>&quot;abc123&quot;</ETag>
+        </CopyObjectResult>"#;
+    assert_eq!(
+        parse_s3_200_etag(copy_ok, "CopyObject", "CopyObjectResult")
+            .ok()
+            .as_deref(),
+        Some("\"abc123\"")
+    );
+
+    // Valid CompleteMultipartUploadResult.
+    let mp_ok = r#"<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Location>http://example</Location><Bucket>b</Bucket><Key>k</Key><ETag>"mp-1"</ETag></CompleteMultipartUploadResult>"#;
+    assert_eq!(
+        parse_s3_200_etag(
+            mp_ok,
+            "CompleteMultipartUpload",
+            "CompleteMultipartUploadResult"
+        )
+        .ok()
+        .as_deref(),
+        Some("\"mp-1\"")
+    );
+
+    // Truncated XML missing closing root tag MUST be rejected.
+    for truncated in [
+        r#"<CopyObjectResult><ETag>"x"</ETag>"#,
+        r#"<?xml version="1.0"?><CopyObjectResult><ETag>"x"</ETag><LastModified>2026"#,
+        r#"<CopyObjectResult><ETag>"x"</ETag></CopyObjectResult"#,
+    ] {
+        let err = parse_s3_200_etag(truncated, "CopyObject", "CopyObjectResult")
+            .err()
+            .expect("truncated CopyObjectResult XML must be rejected");
+        assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    assert!(
+        parse_s3_200_etag(
+            r#"<CompleteMultipartUploadResult><ETag>"x"</ETag>"#,
+            "CompleteMultipartUpload",
+            "CompleteMultipartUploadResult"
+        )
+        .is_err(),
+        "truncated CompleteMultipartUploadResult XML must be rejected"
+    );
+
+    // Error responses wrapping fake <ETag>, wrong root, trailing junk, mismatched tags, empty ETag.
+    let err_wrapping = r#"<Error><Code>InternalError</Code><Message>fail</Message><ETag>"fake"</ETag></Error>"#;
+    assert_eq!(
+        parse_s3_200_etag(err_wrapping, "CopyObject", "CopyObjectResult")
+            .err()
+            .expect("Error root with ETag must be rejected")
+            .status,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        parse_s3_200_etag(
+            r#"<Error><Code>AccessDenied</Code></Error>"#,
+            "CopyObject",
+            "CopyObjectResult"
+        )
+        .err()
+        .unwrap()
+        .status,
+        StatusCode::FORBIDDEN
+    );
+    for invalid in [
+        r#"<WrongRoot><ETag>"x"</ETag></WrongRoot>"#,
+        r#"<CopyObjectResult><ETag>"x"</ETag></CopyObjectResult><Error><Code>Bad</Code></Error>"#,
+        r#"<CopyObjectResult><ETag>"x"</Wrong></CopyObjectResult>"#,
+        r#"<CopyObjectResult><ETag>   </ETag></CopyObjectResult>"#,
+        r#"<CopyObjectResult><ETag><Nested>"x"</Nested></ETag></CopyObjectResult>"#,
+        r#"<CopyObjectResult><Error><Code>Bad</Code></Error><ETag>"x"</ETag></CopyObjectResult>"#,
+        r#"<CopyObjectResult/>"#,
+    ] {
+        assert!(
+            parse_s3_200_etag(invalid, "CopyObject", "CopyObjectResult").is_err(),
+            "malformed XML must be rejected: {invalid}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cancelled_in_flight_s3_delete_and_abort_enqueue_retry_via_drop_guard() {
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Mock S3 endpoint that stalls the FIRST DELETE for each path so we can
+    // drop/cancel the cleanup future mid-await, then accepts the retry attempt!
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let delete_attempts = Arc::new(AtomicUsize::new(0));
+    let abort_attempts = Arc::new(AtomicUsize::new(0));
+    let (first_delete_seen_tx, first_delete_seen_rx) = tokio::sync::oneshot::channel::<()>();
+    let first_delete_seen = Arc::new(Mutex::new(Some(first_delete_seen_tx)));
+    let (first_abort_seen_tx, first_abort_seen_rx) = tokio::sync::oneshot::channel::<()>();
+    let first_abort_seen = Arc::new(Mutex::new(Some(first_abort_seen_tx)));
+
+    let del_cnt = delete_attempts.clone();
+    let abt_cnt = abort_attempts.clone();
+    let del_tx = first_delete_seen.clone();
+    let abt_tx = first_abort_seen.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let del_cnt = del_cnt.clone();
+            let abt_cnt = abt_cnt.clone();
+            let del_tx = del_tx.clone();
+            let abt_tx = abt_tx.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let del_cnt = del_cnt.clone();
+                    let abt_cnt = abt_cnt.clone();
+                    let del_tx = del_tx.clone();
+                    let abt_tx = abt_tx.clone();
+                    async move {
+                        let is_abort = req
+                            .uri()
+                            .query()
+                            .is_some_and(|q| q.contains("uploadId="));
+                        if is_abort {
+                            let n = abt_cnt.fetch_add(1, Ordering::SeqCst);
+                            if n == 0 {
+                                if let Some(tx) = abt_tx.lock().unwrap().take() {
+                                    let _ = tx.send(());
+                                }
+                                // Stall first attempt until client cancels.
+                                tokio::time::sleep(Duration::from_secs(30)).await;
+                            }
+                        } else {
+                            let n = del_cnt.fetch_add(1, Ordering::SeqCst);
+                            if n == 0 {
+                                if let Some(tx) = del_tx.lock().unwrap().take() {
+                                    let _ = tx.send(());
+                                }
+                                // Stall first attempt until client cancels.
+                                tokio::time::sleep(Duration::from_secs(30)).await;
+                            }
+                        }
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::NO_CONTENT)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let store = Store::new(&endpoint, json!({}));
+    let bucket = Arc::new(Bucket::from_config(&store.store, &|_: &str| None).unwrap());
+
+    // 1. Start delete_raw_with_retry, wait until first DELETE hits the server,
+    //    then abort/drop the task mid-await! Drop guard MUST enqueue retry.
+    let del_task = tokio::spawn(delete_raw_with_retry(
+        bucket.clone(),
+        "app/_staging/cancelled-key".into(),
+    ));
+    first_delete_seen_rx.await.unwrap();
+    del_task.abort();
+    let _ = del_task.await;
+
+    for _ in 0..80 {
+        if delete_attempts.load(Ordering::SeqCst) >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        delete_attempts.load(Ordering::SeqCst) >= 2,
+        "dropping in-flight delete_raw_with_retry must enqueue retry via PendingS3CleanupGuard"
+    );
+
+    // 2. Start abort_multipart_with_retry, wait until first abort hits the server,
+    //    then abort/drop the task mid-await! Drop guard MUST enqueue retry.
+    let abt_task = tokio::spawn(abort_multipart_with_retry(
+        bucket.clone(),
+        "app/_staging/cancelled-mp".into(),
+        "upload-xyz".into(),
+    ));
+    first_abort_seen_rx.await.unwrap();
+    abt_task.abort();
+    let _ = abt_task.await;
+
+    for _ in 0..80 {
+        if abort_attempts.load(Ordering::SeqCst) >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        abort_attempts.load(Ordering::SeqCst) >= 2,
+        "dropping in-flight abort_multipart_with_retry must enqueue retry via PendingS3CleanupGuard"
+    );
+
+    server.abort();
+}
+
+#[test]
+fn pg_quota_reservation_rejects_concurrent_replicas_and_applies_relative_delete_deltas() {
+    let quota = crate::plan::StorageQuota {
+        max_tenant_bytes: 100,
+        max_tenant_objects: 1,
+    };
+
+    // Initial dirty row seeded from S3 scan (0 bytes, 0 objects).
+    let initial = PgQuotaRow {
+        bytes: 0,
+        objects: 0,
+        reserved_bytes: 0,
+        reserved_objects: 0,
+        dirty: true,
+        stale_reservation: false,
+    };
+    let scanned = Some(crate::storage::TenantUsage {
+        bytes: 0,
+        objects: 0,
+    });
+
+    // Replica A reserves a 60-byte new object under 1-object quota.
+    let (after_a_reserve, delta_a) =
+        plan_pg_reservation("files", "acme", quota, initial, scanned, None, 60)
+            .ok()
+            .expect("replica A reservation should succeed");
+    assert_eq!(after_a_reserve.bytes, 0);
+    assert_eq!(after_a_reserve.objects, 0);
+    assert_eq!(after_a_reserve.reserved_bytes, 60);
+    assert_eq!(after_a_reserve.reserved_objects, 1);
+    assert!(!after_a_reserve.dirty);
+
+    // Replica B arrives concurrently BEFORE Replica A finishes S3 PUT.
+    // Because Replica A's reservation is committed in Postgres (`reserved_objects = 1`),
+    // Replica B MUST be rejected with 413 storage_quota_exceeded!
+    let err_b = plan_pg_reservation("files", "acme", quota, after_a_reserve, None, None, 10)
+        .err()
+        .expect("concurrent replica B must be rejected by active reservation");
+    assert_eq!(err_b.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(err_b.code, "storage_quota_exceeded");
+
+    // Replica A's S3 PUT succeeds and settles: reservation moves to used counters.
+    let after_a_settle = apply_pg_settle_success(after_a_reserve, delta_a);
+    assert_eq!(after_a_settle.bytes, 60);
+    assert_eq!(after_a_settle.objects, 1);
+    assert_eq!(after_a_settle.reserved_bytes, 0);
+    assert_eq!(after_a_settle.reserved_objects, 0);
+
+    // Overwrite growing 60B -> 90B reserves only the +30B delta (0 objects).
+    let (after_grow_res, delta_grow) = plan_pg_reservation(
+        "files",
+        "acme",
+        quota,
+        after_a_settle,
+        None,
+        Some(60),
+        90,
+    )
+    .ok()
+    .expect("in-place overwrite within 100B budget should reserve +30B");
+    assert_eq!(after_grow_res.reserved_bytes, 30);
+    assert_eq!(after_grow_res.reserved_objects, 0);
+
+    // Failed S3 PUT releases reservation and marks row dirty.
+    let after_fail = apply_pg_release_dirty(after_grow_res, delta_grow);
+    assert_eq!(after_fail.reserved_bytes, 0);
+    assert_eq!(after_fail.reserved_objects, 0);
+    assert!(after_fail.dirty);
+
+    // Relative-delta delete on a shared row with concurrent in-flight reservation:
+    // Replica B deletes a 40B object while Replica A has 100B committed and 25B reserved.
+    // Relative delta updates bytes/objects WITHOUT clobbering concurrent writes/reservations!
+    let shared_row = PgQuotaRow {
+        bytes: 100,
+        objects: 2,
+        reserved_bytes: 25,
+        reserved_objects: 1,
+        dirty: false,
+        stale_reservation: false,
+    };
+    let after_del = apply_pg_delete_delta_row(shared_row, 40, 1);
+    assert_eq!(after_del.bytes, 60);
+    assert_eq!(after_del.objects, 1);
+    assert_eq!(after_del.reserved_bytes, 25);
+    assert_eq!(after_del.reserved_objects, 1);
+    assert!(!after_del.dirty);
+
+    // Verify SQL statements enforce atomic row locking, reservation columns, and relative deltas.
+    assert!(PG_QUOTA_SCHEMA_SQL.contains("reserved_bytes BIGINT"));
+    assert!(PG_QUOTA_SCHEMA_SQL.contains("reserved_objects BIGINT"));
+    assert!(PG_QUOTA_LOCK_ROW_SQL.contains("FOR UPDATE"));
+    assert!(PG_QUOTA_SETTLE_SUCCESS_SQL.contains("reserved_bytes - $4"));
+    assert!(PG_QUOTA_APPLY_DELETE_DELTA_SQL.contains("GREATEST(0, bytes - $2)"));
+    assert!(PG_QUOTA_APPLY_DELETE_DELTA_SQL.contains("GREATEST(0, objects - $3)"));
+}
