@@ -297,7 +297,7 @@ async fn run(mut input: Input) -> Result<()> {
     let plan = if let Some(watcher) = &watcher {
         watcher.initial(revision.clone())
     } else {
-        let db_budget = input.bundle.db_pool_budget();
+        let db_budget = input.bundle.db_pool_budget()?;
         LaunchPlan {
             contract_revision: revision.clone(),
             programs: input

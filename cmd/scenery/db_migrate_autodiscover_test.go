@@ -43,4 +43,10 @@ func TestDiscoverDBMigrationPlansAutoDiscover(t *testing.T) {
 	if plans[0].Service != "orders" || len(plans[0].Migrations) != 1 || plans[0].InitialVerification == nil {
 		t.Fatalf("unexpected plan: %+v", plans[0])
 	}
+
+	// Mixing migrations_auto_discover with database.apply.command must be rejected.
+	conflict := []byte(`{"name":"demo","envs":{"local":{"default":true,"port":4920}},"database":{"migrations_auto_discover":true,"apply":{"command":"echo migrate"}}}`)
+	if _, err := appcfg.ParseConfig(t.TempDir(), conflict); err == nil {
+		t.Fatal("expected error when combining migrations_auto_discover with database.apply.command")
+	}
 }

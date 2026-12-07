@@ -224,6 +224,9 @@ impl Event {
             .and_then(|value| values::normalize(types, &self.payload_type, value))
             .map_err(|_| Fault::invalid())?;
         for subscription in &self.subscriptions {
+            if subscription.policy.authz_check.is_some() {
+                return Err(Fault::forbidden());
+            }
             Host::authorize(call, &subscription.policy, &payload)?;
         }
         Ok(payload)

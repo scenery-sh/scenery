@@ -1003,12 +1003,13 @@ impl Host {
             }
             cursor = cursor.get(part).ok_or_else(Fault::forbidden)?;
         }
+        // Preserve the exact string passed to the target operation (no trimming).
         let resource_id = cursor
             .as_str()
-            .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(Fault::forbidden)?;
         let cache_key = crate::authz_cache::AuthzCacheKey {
+            binding_address: binding_address.to_owned(),
             operation: check.operation.clone(),
             tenant_id: principal.tenant.clone(),
             principal_id: principal.user.clone(),
@@ -1025,37 +1026,53 @@ impl Host {
         let check_service = self
             .service(&check.service)
             .ok_or_else(|| Fault::internal("authorization check service is not declared"))?;
-        let check_call = call.descend(binding_address, None)?;
-        let check_input = json!({
-            "principal_id": principal.user,
-            "tenant_id": principal.tenant,
-            "resource_id": resource_id,
-            "action": check.action,
-        });
-        let outcome = self
-            .invoke(
-                &check_call,
-                check_service,
-                &check.operation,
-                None,
-                "direct",
-                &check_input,
-            )
-            .await
-            .map_err(|_| Fault::forbidden())?;
-        let allowed = outcome.kind == "result" && outcome.payload["allowed"].as_bool() == Some(true);
         let ttl = if check.cache_ttl_nanos > 0 {
             Duration::from_nanos(check.cache_ttl_nanos)
         } else {
             Duration::from_secs(30)
         };
-        self.authz_cache
-            .insert(cache_key, allowed, ttl, &check.invalidate_on);
-        if allowed {
-            Ok(())
-        } else {
-            Err(Fault::forbidden())
+        for attempt in 0..2 {
+            let started_gen = self.authz_cache.current_generation();
+            let check_call = call.descend(binding_address, None)?;
+            let check_input = json!({
+                "principal_id": principal.user,
+                "tenant_id": principal.tenant,
+                "resource_id": resource_id,
+                "action": check.action,
+            });
+            let outcome = self
+                .invoke(
+                    &check_call,
+                    check_service,
+                    &check.operation,
+                    None,
+                    "direct",
+                    &check_input,
+                )
+                .await
+                .map_err(|_| Fault::forbidden())?;
+            let allowed =
+                outcome.kind == "result" && outcome.payload["allowed"].as_bool() == Some(true);
+            let fresh = self.authz_cache.insert_if_fresh(
+                cache_key.clone(),
+                allowed,
+                ttl,
+                &check.invalidate_on,
+                started_gen,
+            );
+            if !allowed {
+                return Err(Fault::forbidden());
+            }
+            if fresh {
+                return Ok(());
+            }
+            // A revocation/event raced with this check; re-evaluate once against
+            // fresh state rather than allowing based on pre-revocation data.
+            if attempt == 1 {
+                return Err(Fault::forbidden());
+            }
         }
+        Err(Fault::forbidden())
     }
 
     pub(crate) async fn dispatch(

@@ -530,8 +530,8 @@ func (c Config) Validate() error {
 	if c.Database.MaxConnections < 0 || c.Database.MaxConnections > 4096 {
 		return fmt.Errorf("database.max_connections must be between 0 and 4096")
 	}
-	if len(c.Database.Migrations) > 0 && strings.TrimSpace(c.Database.Apply.Command) != "" {
-		return fmt.Errorf("database.migrations and database.apply.command are mutually exclusive schema owners")
+	if (len(c.Database.Migrations) > 0 || c.Database.MigrationsAutoDiscover) && strings.TrimSpace(c.Database.Apply.Command) != "" {
+		return fmt.Errorf("database.migrations/migrations_auto_discover and database.apply.command are mutually exclusive schema owners")
 	}
 	if err := c.validateWatch(); err != nil {
 		return err

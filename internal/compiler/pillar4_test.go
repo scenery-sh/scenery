@@ -52,4 +52,17 @@ func TestCrossModuleSharedTypesAndAuthorizationCheckValidation(t *testing.T) {
 	if !hasDiagnostic(diags, "SCN4108") {
 		t.Fatalf("expected SCN4108 for invalid authorization.check, got %+v", diags)
 	}
+
+	// Subscriptions and schedules cannot use authorization.check.
+	withSub := append([]Resource(nil), resources...)
+	withSub = append(withSub, Resource{
+		Address: "orders/subscription/on_evt",
+		Module:  "orders",
+		Name:    "on_evt",
+		Kind:    "scenery.subscription",
+		Spec:    map[string]any{"invoke": map[string]any{"authorization": map[string]any{"$ref": "orders/authorization/project_member"}}},
+	})
+	if diags := validateSecurityResources(withSub); !hasDiagnostic(diags, "SCN4108") {
+		t.Fatalf("expected SCN4108 for subscription with authorization.check, got %+v", diags)
+	}
 }

@@ -166,6 +166,17 @@ func (dev *workerDevelopment) inputScopeRoots() []string {
 			raw = append(raw, migration.Directory)
 		}
 	}
+	if dev.cfg.Database.MigrationsAutoDiscover && dev.compiled != nil {
+		for _, binding := range dev.compiled.SQLRequirements.Bindings() {
+			if binding.Schema == "scenery" {
+				continue
+			}
+			dir := filepath.ToSlash(filepath.Join(binding.Name, "db", "migrations"))
+			if info, err := os.Stat(filepath.Join(dev.watch.root, filepath.FromSlash(dir))); err == nil && info.IsDir() {
+				raw = append(raw, dir)
+			}
+		}
+	}
 	for _, item := range dev.js {
 		raw = append(raw, item.service.Directory)
 	}

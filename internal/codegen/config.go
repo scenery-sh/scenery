@@ -59,7 +59,7 @@ func generateGroupedWorkerMain(appName string, cfg appcfg.Config, group generate
 	if cfg.Auth.Enabled {
 		buf.WriteString("\tsceneryauth.UseStandard()\n")
 	}
-	fmt.Fprintf(&buf, "\tif err := sceneryruntime.VerifyLinkedContractBundle(scenerycomposition0.ContractRevision); err != nil {\n\t\t_, _ = fmt.Fprintf(os.Stderr, \"scenery: %%v\\n\", err)\n\t\tos.Exit(1)\n\t}\n")
+	fmt.Fprintf(&buf, "\tif err := sceneryruntime.VerifyLinkedContractBundle(%q); err != nil {\n\t\t_, _ = fmt.Fprintf(os.Stderr, \"scenery: %%v\\n\", err)\n\t\tos.Exit(1)\n\t}\n", group.ContractRevision)
 	buf.WriteString("\trevisions := map[string]string{}\n")
 	for i := range group.Adapters {
 		fmt.Fprintf(&buf, "\tmaps.Copy(revisions, scenerycomposition%d.ContractRevisions)\n", i)

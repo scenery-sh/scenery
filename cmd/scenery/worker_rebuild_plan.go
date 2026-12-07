@@ -8,9 +8,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"scenery.sh/internal/app"
 	"scenery.sh/internal/build"
+	cp "scenery.sh/internal/clientprojection"
 	"scenery.sh/internal/compiler"
 	"scenery.sh/internal/envpolicy"
 	"scenery.sh/internal/pythonbuild"
@@ -54,9 +56,17 @@ func (dev *workerDevelopment) project(bundle workerBundle) (workerRebuildPlan, e
 		JSDependencies: dev.jsDependencies(),
 		Commands:       []workerBuildCommand{}, Programs: []workerLaunchProgram{},
 	}
-	if len(dev.cfg.Database.Migrations) > 0 && dev.compiled != nil && len(dev.compiled.SQLRequirements) > 0 {
-		plan.HasMigrations = true
-		plan.SQLRequirements = dev.compiled.SQLRequirements
+	if dev.compiled != nil && len(dev.compiled.SQLRequirements) > 0 {
+		hasMigs := len(dev.cfg.Database.Migrations) > 0
+		if !hasMigs && dev.cfg.Database.MigrationsAutoDiscover {
+			if plans, migErr := discoverDBMigrationPlans(dev.watch.root, dev.cfg, dev.compiled.SQLRequirements); migErr == nil && len(plans) > 0 {
+				hasMigs = true
+			}
+		}
+		if hasMigs {
+			plan.HasMigrations = true
+			plan.SQLRequirements = dev.compiled.SQLRequirements
+		}
 	}
 	var err error
 	plan.HostConfig, err = json.Marshal(struct {
@@ -86,7 +96,9 @@ func (dev *workerDevelopment) project(bundle workerBundle) (workerRebuildPlan, e
 			return plan, err
 		}
 		plan.Programs = append(plan.Programs, launch)
-		service := slices.IndexFunc(bundle.Host.Workers, func(service workerplan.WorkerServicePlan) bool { return service.Address == program.Service })
+		service := slices.IndexFunc(bundle.Host.Workers, func(service workerplan.WorkerServicePlan) bool {
+			return service.Address == program.Service || service.Process == program.Process
+		})
 		if service < 0 {
 			return plan, fmt.Errorf("missing worker service %s", program.Service)
 		}
@@ -188,6 +200,7 @@ func refreshWorkerRebuildPlan(args []string) error {
 		dev.js[i].dependencies = slices.Clone(explicit.Commands[dev.js[i].program.Process])
 	}
 	hasGo := false
+	resources := cp.ResourcesByAddress(compiled.Manifest)
 	goByProcess := map[string]int{}
 	for _, service := range bundle.Host.Workers {
 		if service.Runtime == "go" {
@@ -197,11 +210,21 @@ func refreshWorkerRebuildPlan(args []string) error {
 					bundle.Programs[idx].Services = []string{bundle.Programs[idx].Service}
 				}
 				bundle.Programs[idx].Services = append(bundle.Programs[idx].Services, service.Address)
+				bundle.Programs[idx].Databases = mergedServiceSQLDatabases(resources, bundle.Programs[idx].Services)
 				continue
 			}
 			goByProcess[service.Process] = len(bundle.Programs)
 		}
 		program := workerProgram{Service: service.Address, Process: service.Process, Runtime: service.Runtime}
+		if service.Runtime == "go" || service.Runtime == "rust" {
+			program.Databases = serviceSQLDatabases(resources, resources[service.Address])
+		}
+		if service.Runtime == "go" {
+			if group := strings.TrimSpace(cp.StringValue(resources[service.Address].Spec["worker_group"])); group != "" {
+				program.Service = "group/" + group
+				program.Services = []string{service.Address}
+			}
+		}
 		for _, js := range dev.js {
 			if js.program.Service == service.Address {
 				program = js.program

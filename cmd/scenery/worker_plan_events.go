@@ -56,7 +56,7 @@ func projectWorkerEvents(manifest *graph.Manifest, services []workerplan.WorkerS
 		clientVisible, _ := event.Spec["client_visible"].(bool)
 		events = append(events, workerplan.WorkerEventPlan{
 			Address: event.Address, ExternalName: firstNonEmpty(cp.StringValue(event.Spec["external_name"]), event.Address),
-			PayloadType: workerTypeExpression(event.Module, event.Spec["payload"]), ClientVisible: clientVisible,
+			PayloadType: workerTypeExpression(projection.resources, event.Module, event.Spec["payload"]), ClientVisible: clientVisible,
 			Dedupe: fields, Subscriptions: subs,
 		})
 	}

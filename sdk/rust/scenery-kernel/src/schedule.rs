@@ -348,6 +348,9 @@ async fn invoke(host: &Host, service: &Service, schedule: &Schedule) -> Result<(
     let operation = &service.operations[&schedule.operation];
     let input = values::normalize(&host.bundle.types, &operation.input, schedule.input.clone())
         .map_err(Fault::internal)?;
+    if schedule.policy.authz_check.is_some() {
+        return Err(Fault::forbidden());
+    }
     Host::authorize(&call, &schedule.policy, &input)?;
     if let Some(plan) = service.durable.get(&schedule.execution) {
         host.engine

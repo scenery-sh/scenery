@@ -236,6 +236,11 @@ func substituteModuleExports(value any, exports map[string]map[string]any) (any,
 		if len(typed) == 1 {
 			if reference := refString(typed); strings.HasPrefix(reference, "module.") {
 				parts := strings.Split(reference, ".")
+				if len(parts) == 4 && (parts[2] == "record" || parts[2] == "enum" || parts[2] == "union") {
+					if exports[parts[1]] == nil || exports[parts[1]][parts[2]] == nil {
+						return map[string]any{"$ref": resourceAddress(parts[1], parts[2], parts[3])}, nil
+					}
+				}
 				if len(parts) < 3 || exports[parts[1]] == nil {
 					return typed, []string{reference}
 				}

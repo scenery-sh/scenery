@@ -298,7 +298,7 @@ func (p workerPlanProjection) httpResponseValue(operation graph.Resource, outcom
 	var typeExpression string
 	for _, variant := range cp.NamedChildren(operation.Spec, kind) {
 		if cp.StringValue(variant["name"]) == name {
-			typeExpression = workerTypeExpression(operation.Module, variant["type"])
+			typeExpression = workerTypeExpression(p.resources, operation.Module, variant["type"])
 			break
 		}
 	}
@@ -318,7 +318,7 @@ func (p workerPlanProjection) httpResponseValue(operation graph.Resource, outcom
 		for _, declaration := range cp.NamedChildren(record.Spec, "field") {
 			if cp.StringValue(declaration["name"]) == field {
 				result.Path = append(result.Path, cp.WireName(declaration, field))
-				typeExpression = workerTypeExpression(record.Module, declaration["type"])
+				typeExpression = workerTypeExpression(p.resources, record.Module, declaration["type"])
 				found = true
 				break
 			}

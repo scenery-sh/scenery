@@ -18,6 +18,7 @@ import (
 	"scenery.sh/internal/generate"
 	"scenery.sh/internal/graph"
 	"scenery.sh/internal/mcpcontract"
+	"scenery.sh/internal/postgresname"
 	"scenery.sh/internal/rustbuild"
 	"scenery.sh/internal/workerplan"
 	workerruntime "scenery.sh/runtime"
@@ -73,15 +74,15 @@ func collectWorkerAssets(appRoot string, cfg app.Config) ([]workerAsset, error) 
 		if !ok {
 			return nil, preconditionErrorf("asset %q has invalid source path %q", asset.Name, asset.Source)
 		}
-		if rejectDBSeedSymlinkPath(appRoot, relSrc) != nil {
-			return nil, preconditionErrorf("asset %q source %q traverses a symlink", asset.Name, asset.Source)
-		}
 		absSrc := filepath.Join(appRoot, relSrc)
 		if _, err := os.Lstat(absSrc); err != nil {
 			if os.IsNotExist(err) && asset.Optional {
 				continue
 			}
 			return nil, preconditionErrorf("asset %q source %q is unavailable: %v", asset.Name, asset.Source, err)
+		}
+		if rejectDBSeedSymlinkPath(appRoot, relSrc) != nil {
+			return nil, preconditionErrorf("asset %q source %q traverses a symlink", asset.Name, asset.Source)
 		}
 		target := strings.TrimSpace(asset.Target)
 		if target == "" {
@@ -374,13 +375,38 @@ func serviceSQLDatabases(resources map[string]graph.Resource, service graph.Reso
 	var databases map[string]string
 	for _, dep := range dependencies {
 		if dep.Resolver == "sql" {
+			schema, err := postgresname.SchemaNameFor(dep.RuntimeName)
+			if err != nil {
+				schema = dep.RuntimeName
+			}
 			if databases == nil {
 				databases = make(map[string]string)
 			}
-			databases[dep.Name] = dep.RuntimeName
+			databases[dep.Name] = schema
 		}
 	}
 	return databases
+}
+
+func mergedServiceSQLDatabases(resources map[string]graph.Resource, serviceAddresses []string) map[string]string {
+	var merged map[string]string
+	for _, addr := range serviceAddresses {
+		svc, ok := resources[addr]
+		if !ok {
+			continue
+		}
+		for name, schema := range serviceSQLDatabases(resources, svc) {
+			if merged == nil {
+				merged = make(map[string]string)
+			}
+			key := name
+			if prev, exists := merged[key]; exists && prev != schema {
+				key = svc.Module + "." + name
+			}
+			merged[key] = schema
+		}
+	}
+	return merged
 }
 
 func (bundle *workerBundle) addRustWorkers(result *compiler.Result, selection map[string]rustbuild.Service, artifacts map[rustbuild.Service]rustbuild.Artifact) {
@@ -455,11 +481,17 @@ func (bundle *workerBundle) addGoWorkers(ctx context.Context, compiled *compiler
 	for _, process := range processes.Services {
 		identity := process.Identity
 		procID := goProcesses[process.Service]
-		if procID == "" && len(process.Services) > 0 {
-			procID = goProcesses[process.Services[0]]
+		hosted := process.Services
+		if procID == "" && len(hosted) > 0 {
+			procID = goProcesses[hosted[0]]
+		}
+		dbAddrs := hosted
+		if len(dbAddrs) == 0 {
+			dbAddrs = []string{process.Service}
 		}
 		bundle.Programs = append(bundle.Programs, workerProgram{
-			Service: process.Service, Services: append([]string(nil), process.Services...), Process: procID, Binary: process.Binary, Digest: process.ArtifactDigest, Runtime: "go",
+			Service: process.Service, Services: append([]string(nil), hosted...), Process: procID, Binary: process.Binary, Digest: process.ArtifactDigest, Runtime: "go",
+			Databases: mergedServiceSQLDatabases(resources, dbAddrs),
 			Identity: workerProcessIdentity{
 				ContractRevision: identity.ContractRevision, ImplementationRevision: identity.ImplementationRevision,
 				BuildInputDigest: identity.BuildInputDigest, Target: identity.GoTarget,
@@ -479,7 +511,7 @@ func projectWorkerTypes(manifest *graph.Manifest) (contract.ManifestTypes, error
 			shape.Kind = "record"
 			shape.UnknownFields = cp.StringValue(resource.Spec["unknown_fields"])
 			for _, field := range cp.NamedChildren(resource.Spec, "field") {
-				projected := projectWorkerField(resource, field)
+				projected := projectWorkerField(resources, resource, field)
 				if _, exists := field["default"]; exists {
 					wire, err := compiler.StaticFieldDefaultJSON(resources, resource, field)
 					if err != nil {
@@ -499,7 +531,7 @@ func projectWorkerTypes(manifest *graph.Manifest) (contract.ManifestTypes, error
 			shape.Discriminator = cp.StringValue(resource.Spec["discriminator"])
 			shape.Variants = make(map[string]string)
 			for _, variant := range cp.NamedChildren(resource.Spec, "variant") {
-				shape.Variants[cp.WireName(variant, cp.StringValue(variant["name"]))] = workerTypeExpression(resource.Module, variant["type"])
+				shape.Variants[cp.WireName(variant, cp.StringValue(variant["name"]))] = workerTypeExpression(resources, resource.Module, variant["type"])
 			}
 		default:
 			continue
@@ -509,7 +541,7 @@ func projectWorkerTypes(manifest *graph.Manifest) (contract.ManifestTypes, error
 	return types, nil
 }
 
-func projectWorkerField(resource graph.Resource, field map[string]any) contract.ManifestField {
+func projectWorkerField(resources map[string]graph.Resource, resource graph.Resource, field map[string]any) contract.ManifestField {
 	constraints := contract.ContractConstraints{
 		Pattern: cp.StringValue(field["pattern"]), Format: cp.StringValue(field["format"]), UniqueItems: field["unique_items"] == true,
 	}
@@ -528,7 +560,7 @@ func projectWorkerField(resource graph.Resource, field map[string]any) contract.
 		constraints.Maximum = new(value)
 	}
 	return contract.ManifestField{
-		Name: cp.WireName(field, cp.StringValue(field["name"])), Type: workerTypeExpression(resource.Module, field["type"]),
+		Name: cp.WireName(field, cp.StringValue(field["name"])), Type: workerTypeExpression(resources, resource.Module, field["type"]),
 		Constraints: constraints,
 	}
 }

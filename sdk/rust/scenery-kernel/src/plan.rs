@@ -639,6 +639,7 @@ impl Bundle {
             covered.len() == self.host.workers.len(),
             "bundle does not cover every service"
         );
+        self.db_pool_budget()?;
         Ok(())
     }
 }
@@ -679,36 +680,50 @@ pub(crate) fn bundle_path(root: &Path, relative: &Path) -> Result<PathBuf> {
 }
 
 /// Computes per-pool `(max_open_conns, max_idle_conns)` from a deployment-wide
-/// PostgreSQL connection budget so many worker processes cannot exceed
-/// PostgreSQL `max_connections` (e.g. default 100).
-pub(crate) fn compute_db_pool_budget(max_connections: usize, total_pools: usize) -> (usize, usize) {
-    let budget = if max_connections > 0 {
-        max_connections
-    } else {
-        80
-    };
+/// PostgreSQL connection budget so worker pools cannot exceed PostgreSQL
+/// `max_connections`. Rejects an explicit `max_connections` budget that is too
+/// small to give every pool at least 1 connection.
+pub(crate) fn compute_db_pool_budget(
+    max_connections: usize,
+    total_pools: usize,
+) -> Result<(usize, usize)> {
+    if total_pools == 0 {
+        return Ok((10, 2));
+    }
+    let explicit = max_connections > 0;
+    let budget = if explicit { max_connections } else { 80 };
     let host_reserved = 16usize.min(budget / 2);
-    let worker_budget = budget.saturating_sub(host_reserved).max(4);
-    let pools = total_pools.max(1);
-    let max_open = (worker_budget / pools).clamp(2, 10);
-    let max_idle = (max_open / 2).clamp(1, 2);
-    (max_open, max_idle)
+    let worker_budget = budget.saturating_sub(host_reserved);
+    let pools = total_pools;
+    if explicit && worker_budget < pools {
+        anyhow::bail!(
+            "database.max_connections ({budget}) leaves {worker_budget} worker connections for {pools} pools; increase max_connections or co-locate services with worker_group"
+        );
+    }
+    let max_open = (worker_budget / pools).clamp(1, 10);
+    let max_idle = (max_open / 2).min(2).clamp(0, max_open);
+    Ok((max_open, max_idle))
 }
 
 impl Bundle {
-    pub(crate) fn db_pool_budget(&self) -> (usize, usize) {
+    pub(crate) fn db_pool_budget(&self) -> Result<(usize, usize)> {
         let configured = std::env::var("SCENERY_DB_MAX_CONNECTIONS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|&v| v > 0)
             .unwrap_or(self.host.database_max_connections);
-        let go_processes = self
+        let go_pools = self
             .programs
             .iter()
             .filter(|p| p.runtime == "go")
-            .map(|p| p.databases.len().max(1))
+            .map(|p| {
+                // Inside one Go process, db.Get shares one pool per unique schema/URL.
+                let unique: std::collections::BTreeSet<&str> =
+                    p.databases.values().map(String::as_str).collect();
+                unique.len()
+            })
             .sum::<usize>();
-        compute_db_pool_budget(configured, go_processes.max(1))
+        compute_db_pool_budget(configured, go_pools)
     }
 }
 
@@ -973,10 +988,11 @@ mod tests {
 
     #[test]
     fn db_pool_budget_scales_down_for_many_workers_and_keeps_defaults_for_few() {
-        assert_eq!(compute_db_pool_budget(80, 4), (10, 2));
-        assert_eq!(compute_db_pool_budget(80, 28), (2, 1));
-        assert_eq!(compute_db_pool_budget(120, 10), (10, 2));
-        assert_eq!(compute_db_pool_budget(40, 12), (2, 1));
+        assert_eq!(compute_db_pool_budget(80, 4).unwrap(), (10, 2));
+        assert_eq!(compute_db_pool_budget(80, 28).unwrap(), (2, 1));
+        assert_eq!(compute_db_pool_budget(120, 10).unwrap(), (10, 2));
+        assert_eq!(compute_db_pool_budget(40, 24).unwrap(), (1, 0));
+        assert!(compute_db_pool_budget(40, 25).is_err());
     }
 
     #[test]

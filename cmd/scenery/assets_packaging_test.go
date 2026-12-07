@@ -43,10 +43,15 @@ func TestNativeAssetsValidationWorktreeCloneAndBundleCopy(t *testing.T) {
 		t.Fatalf("cloned asset mismatch: %q err=%v", string(got), err)
 	}
 
-	// 3. Bundle asset collection & copying stages files under assets/<target>.
+	// 3. Bundle asset collection & copying stages files under assets/<target>,
+	// and skips missing optional assets cleanly.
+	cfg.Assets = append(cfg.Assets, appcfg.AssetConfig{Name: "optional_pack", Source: "assets/missing.bin", Bundle: true, Optional: true})
 	assets, err := collectWorkerAssets(source, cfg)
 	if err != nil {
 		t.Fatalf("collectWorkerAssets failed: %v", err)
+	}
+	if len(assets) != 1 || assets[0].Name != "weather" {
+		t.Fatalf("expected missing optional asset to be skipped, got %+v", assets)
 	}
 	bundleDir := t.TempDir()
 	if err := copyWorkerAssets(assets, bundleDir); err != nil {
