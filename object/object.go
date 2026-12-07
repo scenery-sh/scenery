@@ -10,3 +10,5 @@ type PutOptions = storage.PutOptions
 type GetOptions = storage.GetOptions
 type ListOptions = storage.ListOptions
 type ListPage = storage.ListPage
+type StagedObjectRef = storage.StagedObjectRef
+type StagedStore = storage.StagedStore

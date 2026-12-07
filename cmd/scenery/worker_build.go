@@ -180,8 +180,9 @@ func copyWorkerAssets(assets []workerAsset, bundleRoot string, forbiddenOutputs 
 type workerHostPlan struct {
 	Name                   string
 	Observability          workerplan.ObservabilityConfig
-	SecurityHeaders        map[string]string `json:",omitempty"`
-	DatabaseMaxConnections int               `json:",omitempty"`
+	SecurityHeaders        map[string]string                  `json:",omitempty"`
+	DatabaseMaxConnections int                                `json:",omitempty"`
+	StorageQuotas          map[string]workerplan.StorageQuota `json:",omitempty"`
 	Workers                []workerplan.WorkerServicePlan
 	Events                 []workerplan.WorkerEventPlan    `json:",omitempty"`
 	MCPServers             map[string]mcpcontract.Manifest `json:",omitempty"`

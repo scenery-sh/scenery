@@ -88,6 +88,11 @@ impl Fault {
         }
     }
 
+    pub(crate) fn with_details(mut self, details: Value) -> Self {
+        self.details = details;
+        self
+    }
+
     pub(crate) fn rate_limited(retry_after: u64) -> Self {
         let mut fault = Self::new(429, "admission.rate_limited", "rate limit exceeded");
         fault.retry_after = Some(retry_after.max(1));
@@ -489,6 +494,8 @@ pub(crate) struct Host {
     pub sessions: crate::database::Pool,
     pub rate_limiter: crate::rate_limit::RateLimiter,
     pub body_budget: crate::http_codec::BodyBudget,
+    pub storage_quotas: crate::storage::QuotaTracker,
+    pub staged_uploads: crate::storage::StagedUploads,
     pub api_key_auth_permits: Arc<tokio::sync::Semaphore>,
     generation: watch::Receiver<Option<Arc<Generation>>>,
     capability_scopes: Scopes,
@@ -544,6 +551,8 @@ impl Host {
             sessions: crate::database::Pool::new(),
             rate_limiter: crate::rate_limit::RateLimiter::default(),
             body_budget: crate::http_codec::BodyBudget::from_env(),
+            storage_quotas: crate::storage::QuotaTracker::default(),
+            staged_uploads: crate::storage::StagedUploads::default(),
             api_key_auth_permits: Arc::new(tokio::sync::Semaphore::new(4)),
             origins: gateway::Origins::new(
                 &std::env::var("SCENERY_CORS_ALLOW_ORIGINS").unwrap_or_default(),
@@ -1236,7 +1245,7 @@ impl Host {
         binding: &Binding,
         input: Value,
     ) -> Result<Outcome, Fault> {
-        self.dispatch_with_binary(call, service, binding, input, None)
+        self.dispatch_with_upload(call, service, binding, input, None, None)
             .await
     }
 
@@ -1271,13 +1280,14 @@ impl Host {
         self.engine.stage(&child, plan, &input, ttl_seconds).await
     }
 
-    pub(crate) async fn dispatch_with_binary(
+    pub(crate) async fn dispatch_with_upload(
         &self,
         call: &Call,
         service: &Service,
         binding: &Binding,
         input: Value,
         binary: Option<(String, Vec<Bytes>, usize)>,
+        staged_object: Option<scenery_wire::StagedObjectRef>,
     ) -> Result<Outcome, Fault> {
         let operation = service
             .operations
@@ -1296,7 +1306,7 @@ impl Host {
             || binding.delivery == "wait"
             || (binding.mcp && service.durable.contains_key(&binding.execution))
         {
-            if binary.is_some() {
+            if binary.is_some() || staged_object.is_some() {
                 return Err(Fault::new(
                     413,
                     "transport.payload_too_large",
@@ -1314,7 +1324,7 @@ impl Host {
             };
             return self.engine.dispatch(&child, plan, delivery, &input).await;
         }
-        self.invoke_with_binary(
+        self.invoke_with_upload(
             &child,
             service,
             &binding.operation,
@@ -1322,6 +1332,7 @@ impl Host {
             "direct",
             &input,
             binary,
+            staged_object,
         )
         .await
     }
@@ -1335,12 +1346,12 @@ impl Host {
         mode: &str,
         input: &Value,
     ) -> Result<Outcome, Fault> {
-        self.invoke_with_binary(call, service, address, binding, mode, input, None)
+        self.invoke_with_upload(call, service, address, binding, mode, input, None, None)
             .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn invoke_with_binary(
+    pub(crate) async fn invoke_with_upload(
         &self,
         call: &Call,
         service: &Service,
@@ -1349,6 +1360,7 @@ impl Host {
         mode: &str,
         input: &Value,
         binary: Option<(String, Vec<Bytes>, usize)>,
+        staged_object: Option<scenery_wire::StagedObjectRef>,
     ) -> Result<Outcome, Fault> {
         if call.cancel.is_cancelled() || Instant::now() >= call.deadline {
             return Err(Fault::deadline());
@@ -1454,6 +1466,7 @@ impl Host {
                 metadata: Some(
                     serde_json::value::to_raw_value(&metadata).map_err(Fault::internal)?,
                 ),
+                staged_object,
             },
             input: RawValue::from_string(values::encode(input)).map_err(Fault::internal)?,
         };

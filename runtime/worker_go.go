@@ -299,5 +299,17 @@ func goWorkerContext(ctx context.Context, invocation workerabi.Invocation) (cont
 		state.trace = &traceSpan{traceID: traceID, spanID: spanID, parentSpanID: metadata.ParentSpanID, service: state.request.Service, endpoint: invocation.Operation,
 			started: metadata.Started, requestType: metadata.Type, generation: wire.Generation}
 	}
-	return withState(runtimeapi.WithInvocation(ctx, token), state), state, nil
+	ctx = withState(runtimeapi.WithInvocation(ctx, token), state)
+	if wire.StagedObject != nil && wire.StagedObject.StagingID != "" {
+		ctx = shared.WithStagedUpload(ctx, shared.StagedObjectRef{
+			StagingID:   wire.StagedObject.StagingID,
+			Store:       wire.StagedObject.Store,
+			TenantID:    wire.StagedObject.TenantID,
+			Size:        wire.StagedObject.Size,
+			SHA256:      wire.StagedObject.SHA256,
+			ContentType: wire.StagedObject.ContentType,
+			Filename:    wire.StagedObject.Filename,
+		})
+	}
+	return ctx, state, nil
 }

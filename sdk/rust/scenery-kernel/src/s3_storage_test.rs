@@ -223,6 +223,8 @@ struct Mock {
     objects: BTreeMap<String, Stored>,
     writes: Vec<HeaderMap>,
     version: u64,
+    multiparts: BTreeMap<String, (String, HeaderMap, BTreeMap<u32, (Bytes, String)>)>,
+    aborted_uploads: Vec<String>,
 }
 
 type Shared = Arc<Mutex<Mock>>;
@@ -327,6 +329,78 @@ fn answer(
         }
         return list(&state, parts.uri.query().unwrap_or_default());
     };
+    let query_map: BTreeMap<String, String> =
+        url::form_urlencoded::parse(parts.uri.query().unwrap_or_default().as_bytes())
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+    // S3 multipart upload endpoints on an object key.
+    if parts.method == Method::POST && query_map.contains_key("uploads") {
+        state.version += 1;
+        let upload_id = format!("upload-{}", state.version);
+        let mut stored_headers = HeaderMap::new();
+        for (name, value) in &parts.headers {
+            if name.as_str().starts_with("x-amz-meta-") || name == "content-type" {
+                stored_headers.insert(name.clone(), value.clone());
+            }
+        }
+        state
+            .multiparts
+            .insert(upload_id.clone(), (object, stored_headers, BTreeMap::new()));
+        return reply(
+            200,
+            &[],
+            format!("<InitiateMultipartUploadResult><UploadId>{upload_id}</UploadId></InitiateMultipartUploadResult>"),
+        );
+    }
+    if parts.method == Method::PUT
+        && let (Some(upload_id), Some(part_num)) = (
+            query_map.get("uploadId"),
+            query_map.get("partNumber").and_then(|v| v.parse::<u32>().ok()),
+        )
+    {
+        let Some((_, _, parts_map)) = state.multiparts.get_mut(upload_id) else {
+            return error(404, "NoSuchUpload");
+        };
+        let digest = hex(&Sha256::digest(&body));
+        let etag = format!("\"{}\"", &digest[..16]);
+        parts_map.insert(part_num, (body, etag.clone()));
+        return reply(200, &[("etag", etag)], "");
+    }
+    if parts.method == Method::POST
+        && let Some(upload_id) = query_map.get("uploadId")
+    {
+        let Some((key, stored_headers, parts_map)) = state.multiparts.remove(upload_id) else {
+            return error(404, "NoSuchUpload");
+        };
+        let mut assembled = Vec::new();
+        for (_, (part_bytes, _)) in parts_map {
+            assembled.extend_from_slice(&part_bytes);
+        }
+        let data = Bytes::from(assembled);
+        let digest = hex(&Sha256::digest(&data));
+        state.version += 1;
+        let etag = format!("\"{}{}\"", &digest[..24], state.version);
+        state.objects.insert(
+            key,
+            Stored {
+                data,
+                etag: etag.clone(),
+                headers: stored_headers,
+            },
+        );
+        return reply(
+            200,
+            &[("etag", etag.clone())],
+            format!("<CompleteMultipartUploadResult><ETag>{etag}</ETag></CompleteMultipartUploadResult>"),
+        );
+    }
+    if parts.method == Method::DELETE
+        && let Some(upload_id) = query_map.get("uploadId")
+    {
+        state.multiparts.remove(upload_id);
+        state.aborted_uploads.push(upload_id.clone());
+        return reply(204, &[], "");
+    }
     let current = state.objects.get(&object);
     let if_match = parts
         .headers
@@ -344,6 +418,42 @@ fn answer(
                 && current.is_some()
             {
                 return error(412, "PreconditionFailed");
+            }
+            if let Some(copy_source) = parts
+                .headers
+                .get("x-amz-copy-source")
+                .and_then(|v| v.to_str().ok())
+            {
+                let Some(src_key) = copy_source.strip_prefix("/media/").map(decode) else {
+                    return error(404, "NoSuchKey");
+                };
+                let Some(src_obj) = state.objects.get(&src_key) else {
+                    return error(404, "NoSuchKey");
+                };
+                let data = src_obj.data.clone();
+                let digest = hex(&Sha256::digest(&data));
+                state.version += 1;
+                let etag = format!("\"{}{}\"", &digest[..24], state.version);
+                let mut stored = HeaderMap::new();
+                for (name, value) in &parts.headers {
+                    if name.as_str().starts_with("x-amz-meta-") || name == "content-type" {
+                        stored.insert(name.clone(), value.clone());
+                    }
+                }
+                state.writes.push(parts.headers.clone());
+                state.objects.insert(
+                    object,
+                    Stored {
+                        data,
+                        etag: etag.clone(),
+                        headers: stored,
+                    },
+                );
+                return reply(
+                    200,
+                    &[("etag", etag.clone())],
+                    format!("<CopyObjectResult><ETag>{etag}</ETag></CopyObjectResult>"),
+                );
             }
             let digest = hex(&Sha256::digest(&body));
             if parts.headers["x-amz-content-sha256"] != digest.as_str()
@@ -521,6 +631,8 @@ impl Store {
             key: query.get("key").map(|values| values[0].as_str()),
             recursive,
             query: &query,
+            quota: crate::storage::resolve_quota(&self.store, None),
+            quota_tracker: None,
         };
         match serve(request, selection).await {
             Ok(reply) => {
@@ -868,4 +980,184 @@ async fn delete_prefix_is_scoped_and_ignores_unsafe_listed_keys() {
     assert!(objects.contains_key("app/files/tenants/YWNtZQ/keep/c.txt"));
     assert!(objects.contains_key("app/files/tenants/Z2xvYmV4/logs/2026/a.txt"));
     assert!(objects.contains_key(&poisoned));
+}
+
+#[tokio::test]
+async fn s3_tenant_quotas_and_streaming_multipart_staged_commit() {
+    let (endpoint, state) = mock_s3().await;
+    let store = Store::new(
+        &endpoint,
+        json!({
+            "max_tenant_bytes": 12,
+            "max_tenant_objects": 2,
+        }),
+    );
+    let tracker = crate::storage::QuotaTracker::default();
+    let call_tracked = |method: &'static str,
+                        tenant: &'static str,
+                        query: &'static [(&'static str, &'static str)],
+                        body: &'static [u8]| {
+        let store_cfg = store.store.clone();
+        let config = store.config.clone();
+        let tracker = tracker.clone();
+        async move {
+            let mut qmap: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for (k, v) in query {
+                qmap.entry((*k).to_owned()).or_default().push((*v).to_owned());
+            }
+            let recursive = qmap
+                .get("recursive")
+                .is_some_and(|v| matches!(v.first().map(String::as_str), Some("1" | "true")));
+            let req = Request::builder()
+                .method(method)
+                .uri("/host/v1/storage/object")
+                .body(Full::new(Bytes::from_static(body)))
+                .unwrap();
+            let sel = Selection {
+                config: &config,
+                store: &store_cfg,
+                name: "files",
+                tenant,
+                key: qmap.get("key").map(|v| v[0].as_str()),
+                recursive,
+                query: &qmap,
+                quota: crate::storage::resolve_quota(&store_cfg, None),
+                quota_tracker: Some(&tracker),
+            };
+            serve(req, sel).await
+        }
+    };
+
+    // Write 6 bytes -> ok (6/12 bytes, 1/2 objects).
+    assert_eq!(
+        call_tracked("PUT", "acme", &[("key", "a.bin")], b"123456")
+            .await
+            .ok()
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    // Overwrite a.bin with 8 bytes -> delta +2 bytes, 0 objects -> ok (8/12 bytes, 1/2 objects).
+    assert_eq!(
+        call_tracked("PUT", "acme", &[("key", "a.bin")], b"12345678")
+            .await
+            .ok()
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    // Overwrite a.bin with 13 bytes -> exceeds 12-byte quota!
+    let err = call_tracked("PUT", "acme", &[("key", "a.bin")], b"1234567890123")
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(err.code, "storage_quota_exceeded");
+
+    // Streaming S3 multipart staging upload (part_size = 2 bytes -> 2 parts of 2 bytes = 4 bytes total).
+    let bucket = Arc::new(Bucket::from_config(&store.store, &|_: &str| None).unwrap());
+    let staging_key = bucket.staging_object_key("stage-s3-1");
+    let mut writer = S3StagingWriter::with_part_size(
+        bucket.clone(),
+        staging_key.clone(),
+        "application/octet-stream".into(),
+        2,
+    );
+    writer.write_chunk(b"ab").await.ok().unwrap();
+    writer.write_chunk(b"cd").await.ok().unwrap();
+    let (size, digest, _, _) = writer.finish().await.ok().unwrap();
+    assert_eq!(size, 4);
+    assert_eq!(digest, hex(&Sha256::digest(b"abcd")));
+    assert!(state.lock().unwrap().objects.contains_key(&staging_key));
+
+    // Commit staged S3 object via server-side CopyObject -> fits (8 + 4 = 12/12 bytes, 2/2 objects)!
+    let staged_ref = scenery_wire::StagedObjectRef {
+        staging_id: "stage-s3-1".into(),
+        store: Some("files".into()),
+        tenant_id: Some("acme".into()),
+        size,
+        sha256: digest.clone(),
+        content_type: "application/octet-stream".into(),
+        filename: None,
+    };
+    let backend = crate::storage::StagedBackend::S3Object {
+        bucket: bucket.clone(),
+        object_key: staging_key.clone(),
+    };
+    let empty_q = BTreeMap::new();
+    let (reply, moved) = commit_staged(
+        Selection {
+            config: &store.config,
+            store: &store.store,
+            name: "files",
+            tenant: "acme",
+            key: Some("dir/b.bin"),
+            recursive: false,
+            query: &empty_q,
+            quota: crate::storage::resolve_quota(&store.store, None),
+            quota_tracker: Some(&tracker),
+        },
+        &staged_ref,
+        &backend,
+        &crate::storage::CommitOptions {
+            content_type: Some("text/plain".into()),
+            metadata: Some(json!({"tag": "v1"})),
+            if_match: None,
+            if_none_match: true,
+        },
+    )
+    .await
+    .ok()
+    .unwrap();
+    assert!(!moved);
+    assert_eq!(reply.status(), StatusCode::CREATED);
+    bucket.delete_raw(&staging_key).await.ok().unwrap();
+    assert!(!state.lock().unwrap().objects.contains_key(&staging_key));
+    let committed = state
+        .lock()
+        .unwrap()
+        .objects
+        .get("app/files/tenants/YWNtZQ/dir/b.bin")
+        .unwrap()
+        .data
+        .clone();
+    assert_eq!(committed, Bytes::from_static(b"abcd"));
+
+    // Third object rejected by object-count quota (2/2 objects).
+    let err = call_tracked("PUT", "acme", &[("key", "c.bin")], b"")
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(err.code, "storage_quota_exceeded");
+    assert_eq!(err.envelope()["meta"]["quota"], "objects");
+
+    // Recursive delete under `dir/` frees 4 bytes and 1 object -> new 4-byte write succeeds.
+    assert_eq!(
+        call_tracked("DELETE", "acme", &[("key", "dir/"), ("recursive", "1")], b"")
+            .await
+            .ok()
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call_tracked("PUT", "acme", &[("key", "d.bin")], b"wxyz")
+            .await
+            .ok()
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+
+    // Verify S3StagingWriter::abort aborts an in-progress multipart upload cleanly.
+    let mut aborted = S3StagingWriter::with_part_size(
+        bucket.clone(),
+        bucket.staging_object_key("stage-abort"),
+        "application/octet-stream".into(),
+        2,
+    );
+    aborted.write_chunk(b"123").await.ok().unwrap();
+    aborted.abort().await;
+    assert_eq!(state.lock().unwrap().aborted_uploads.len(), 1);
 }

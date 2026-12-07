@@ -20,6 +20,7 @@ func validateDataSemantics(resources []Resource) []Diagnostic {
 			if duplicate := duplicateStrings(stringValues(resource.Spec["require_capabilities"])); duplicate != "" {
 				diagnostics = append(diagnostics, dataDiagnostic("SCN2505", "data source repeats required capability "+duplicate, resource))
 			}
+			diagnostics = append(diagnostics, validateObjectDataSourceQuotas(resource)...)
 		}
 	}
 	sort.Slice(diagnostics, func(i, j int) bool {
@@ -70,6 +71,29 @@ func duplicateStrings(values []string) string {
 
 func dataDiagnostic(code, message string, resource Resource) Diagnostic {
 	return Diagnostic{Code: code, Severity: "error", Message: message, Address: resource.Address}
+}
+
+func validateObjectDataSourceQuotas(resource Resource) []Diagnostic {
+	capabilities := stringListSet(resource.Spec["require_capabilities"])
+	if !hasCapabilityPrefix(capabilities, "object.") {
+		return nil
+	}
+	config, _ := resource.Spec["config"].(map[string]any)
+	if len(config) == 0 {
+		return nil
+	}
+	var diagnostics []Diagnostic
+	for _, field := range []string{"max_tenant_bytes", "max_tenant_objects"} {
+		raw, present := config[field]
+		if !present || raw == nil {
+			continue
+		}
+		value, ok := integerValue(raw)
+		if !ok || value < 0 {
+			diagnostics = append(diagnostics, dataDiagnostic("SCN2505", "object data source config."+field+" must be a non-negative integer", resource))
+		}
+	}
+	return diagnostics
 }
 
 func cloneMapValue(value any) map[string]any {

@@ -55,6 +55,7 @@ pub(crate) struct Credentials {
 }
 
 /// One configured bucket and the key prefix its stores share.
+#[derive(Clone)]
 pub(crate) struct Bucket {
     endpoint: Url,
     region: String,
@@ -210,6 +211,275 @@ impl Bucket {
             StatusCode::NOT_FOUND => Ok(None),
             status if status.is_success() => Ok(Some(response.headers().clone())),
             _ => Err(failure(response).await),
+        }
+    }
+
+    pub(crate) fn same_bucket(&self, other: &Self) -> bool {
+        self.endpoint == other.endpoint
+            && self.region == other.region
+            && self.bucket == other.bucket
+            && self.path_style == other.path_style
+            && self.prefix == other.prefix
+    }
+
+    pub(crate) fn staging_object_key(&self, staging_id: &str) -> String {
+        format!("{}_staging/{staging_id}", self.prefix)
+    }
+
+    pub(crate) async fn delete_raw(&self, object: &str) -> Result<(), Fault> {
+        let url = self.url(Some(object), &[]);
+        let response = self
+            .send(Method::DELETE, url, HeaderMap::new(), EMPTY_PAYLOAD, None)
+            .await?;
+        if !response.status().is_success() && response.status() != StatusCode::NOT_FOUND {
+            return Err(failure(response).await);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn read_raw_stream(
+        &self,
+        object: &str,
+    ) -> Result<
+        std::pin::Pin<
+            Box<dyn futures_util::Stream<Item = std::result::Result<Bytes, reqwest::Error>> + Send>,
+        >,
+        Fault,
+    > {
+        let url = self.url(Some(object), &[]);
+        let response = self
+            .send(Method::GET, url, HeaderMap::new(), EMPTY_PAYLOAD, None)
+            .await?;
+        if !response.status().is_success() {
+            return Err(failure(response).await);
+        }
+        Ok(Box::pin(response.bytes_stream()))
+    }
+
+    fn copy_source_header(&self, object: &str) -> String {
+        let encoded_object = object
+            .split('/')
+            .map(encode)
+            .collect::<Vec<_>>()
+            .join("/");
+        format!("/{}/{}", encode(&self.bucket), encoded_object)
+    }
+}
+
+pub(crate) const S3_MULTIPART_PART_BYTES: usize = 5 << 20;
+
+/// Streams incoming HTTP upload chunks to an S3 staging object without
+/// buffering the full payload in RAM. Payloads below `part_size` (5 MiB) are
+/// written with a single PUT on finish; larger payloads stream as S3 multipart
+/// upload parts and abort cleanly on error or drop.
+pub(crate) struct S3StagingWriter {
+    bucket: std::sync::Arc<Bucket>,
+    object_key: String,
+    content_type: String,
+    part_size: usize,
+    part_buf: Vec<u8>,
+    upload_id: Option<String>,
+    parts: Vec<(u32, String)>,
+    hash: Sha256,
+    size: u64,
+    finished: bool,
+}
+
+impl S3StagingWriter {
+    pub(crate) fn new(
+        bucket: std::sync::Arc<Bucket>,
+        object_key: String,
+        content_type: String,
+    ) -> Self {
+        Self::with_part_size(bucket, object_key, content_type, S3_MULTIPART_PART_BYTES)
+    }
+
+    pub(crate) fn with_part_size(
+        bucket: std::sync::Arc<Bucket>,
+        object_key: String,
+        content_type: String,
+        part_size: usize,
+    ) -> Self {
+        Self {
+            bucket,
+            object_key,
+            content_type,
+            part_size: part_size.max(1),
+            part_buf: Vec::new(),
+            upload_id: None,
+            parts: Vec::new(),
+            hash: Sha256::new(),
+            size: 0,
+            finished: false,
+        }
+    }
+
+    pub(crate) async fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), Fault> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        self.size = self
+            .size
+            .checked_add(chunk.len() as u64)
+            .ok_or_else(Fault::invalid)?;
+        self.hash.update(chunk);
+        self.part_buf.extend_from_slice(chunk);
+        while self.part_buf.len() >= self.part_size {
+            if self.upload_id.is_none() {
+                self.start_multipart().await?;
+            }
+            let tail = self.part_buf.split_off(self.part_size);
+            let part = std::mem::replace(&mut self.part_buf, tail);
+            self.upload_part(part).await?;
+        }
+        Ok(())
+    }
+
+    async fn start_multipart(&mut self) -> Result<(), Fault> {
+        let url = self.bucket.url(Some(&self.object_key), &[("uploads", "")]);
+        let mut headers = HeaderMap::new();
+        header(&mut headers, "content-type", &self.content_type);
+        let response = self
+            .bucket
+            .send(Method::POST, url, headers, EMPTY_PAYLOAD, None)
+            .await?;
+        if !response.status().is_success() {
+            return Err(failure(response).await);
+        }
+        let xml = read_text(response, 64 << 10).await?;
+        let upload_id = element(&xml, "UploadId")
+            .map(unescape)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| Fault::internal("S3 CreateMultipartUpload omitted UploadId"))?;
+        self.upload_id = Some(upload_id);
+        Ok(())
+    }
+
+    async fn upload_part(&mut self, data: Vec<u8>) -> Result<(), Fault> {
+        let upload_id = self
+            .upload_id
+            .as_deref()
+            .ok_or_else(|| Fault::internal("missing S3 multipart upload id"))?;
+        let part_number = u32::try_from(self.parts.len() + 1)
+            .ok()
+            .filter(|&n| n <= 10_000)
+            .ok_or_else(|| Fault::new(413, "transport.payload_too_large", "upload exceeds S3 part limit"))?;
+        let part_num_str = part_number.to_string();
+        let url = self.bucket.url(
+            Some(&self.object_key),
+            &[("partNumber", part_num_str.as_str()), ("uploadId", upload_id)],
+        );
+        let digest = hex(&Sha256::digest(&data));
+        let mut headers = HeaderMap::new();
+        header(&mut headers, "content-length", &data.len().to_string());
+        let response = self
+            .bucket
+            .send(Method::PUT, url, headers, &digest, Some(reqwest::Body::from(data)))
+            .await?;
+        if !response.status().is_success() {
+            return Err(failure(response).await);
+        }
+        let etag = response
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        self.parts.push((part_number, etag));
+        Ok(())
+    }
+
+    pub(crate) async fn finish(
+        mut self,
+    ) -> Result<(u64, String, std::sync::Arc<Bucket>, String), Fault> {
+        let digest = hex(&self.hash.clone().finalize());
+        if let Some(upload_id) = self.upload_id.clone() {
+            if !self.part_buf.is_empty() {
+                let remaining = std::mem::take(&mut self.part_buf);
+                self.upload_part(remaining).await?;
+            }
+            let mut xml = String::from("<CompleteMultipartUpload>");
+            for (number, etag) in &self.parts {
+                xml.push_str(&format!(
+                    "<Part><PartNumber>{number}</PartNumber><ETag>{etag}</ETag></Part>"
+                ));
+            }
+            xml.push_str("</CompleteMultipartUpload>");
+            let xml_bytes = xml.into_bytes();
+            let xml_digest = hex(&Sha256::digest(&xml_bytes));
+            let url = self
+                .bucket
+                .url(Some(&self.object_key), &[("uploadId", upload_id.as_str())]);
+            let mut headers = HeaderMap::new();
+            header(&mut headers, "content-type", "application/xml");
+            header(&mut headers, "content-length", &xml_bytes.len().to_string());
+            let response = self
+                .bucket
+                .send(
+                    Method::POST,
+                    url,
+                    headers,
+                    &xml_digest,
+                    Some(reqwest::Body::from(xml_bytes)),
+                )
+                .await?;
+            if !response.status().is_success() {
+                return Err(failure(response).await);
+            }
+            self.upload_id = None;
+        } else {
+            let data = std::mem::take(&mut self.part_buf);
+            let mut headers = HeaderMap::new();
+            header(&mut headers, "content-type", &self.content_type);
+            header(&mut headers, "content-length", &data.len().to_string());
+            header(&mut headers, SHA256_HEADER, &digest);
+            let url = self.bucket.url(Some(&self.object_key), &[]);
+            let response = self
+                .bucket
+                .send(
+                    Method::PUT,
+                    url,
+                    headers,
+                    &digest,
+                    Some(reqwest::Body::from(data)),
+                )
+                .await?;
+            if !response.status().is_success() {
+                return Err(failure(response).await);
+            }
+        }
+        self.finished = true;
+        Ok((self.size, digest, self.bucket.clone(), self.object_key.clone()))
+    }
+
+    pub(crate) async fn abort(mut self) {
+        self.finished = true;
+        if let Some(upload_id) = self.upload_id.take() {
+            let url = self
+                .bucket
+                .url(Some(&self.object_key), &[("uploadId", upload_id.as_str())]);
+            let _ = self
+                .bucket
+                .send(Method::DELETE, url, HeaderMap::new(), EMPTY_PAYLOAD, None)
+                .await;
+        }
+    }
+}
+
+impl Drop for S3StagingWriter {
+    fn drop(&mut self) {
+        if !self.finished
+            && let Some(upload_id) = self.upload_id.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let bucket = self.bucket.clone();
+            let object_key = self.object_key.clone();
+            handle.spawn(async move {
+                let url = bucket.url(Some(&object_key), &[("uploadId", upload_id.as_str())]);
+                let _ = bucket
+                    .send(Method::DELETE, url, HeaderMap::new(), EMPTY_PAYLOAD, None)
+                    .await;
+            });
         }
     }
 }
@@ -482,6 +752,8 @@ where
         key,
         recursive,
         query,
+        quota,
+        quota_tracker,
         ..
     } = selection;
     if tenant.len() > 256
@@ -510,13 +782,210 @@ where
         Method::GET => partition.read(key, query).await,
         Method::PUT => {
             partition
-                .write(request, key, store["max_object_bytes"].as_u64())
+                .write(
+                    request,
+                    key,
+                    store["max_object_bytes"].as_u64(),
+                    quota,
+                    quota_tracker,
+                )
                 .await
         }
-        Method::DELETE if recursive => partition.delete_prefix(request.headers(), key).await,
-        Method::DELETE => partition.delete(request.headers(), key).await,
+        Method::DELETE if recursive => {
+            partition
+                .delete_prefix(request.headers(), key, quota, quota_tracker)
+                .await
+        }
+        Method::DELETE => {
+            partition
+                .delete(request.headers(), key, quota, quota_tracker)
+                .await
+        }
         _ => Err(Fault::invalid()),
     }
+}
+
+/// Commits a Host-staged upload into an S3 store, using server-side `CopyObject`
+/// when already staged in the same bucket or streaming from the staged local
+/// file / remote object otherwise, enforcing `max_object_bytes` and tenant quotas.
+pub(crate) async fn commit_staged(
+    selection: Selection<'_>,
+    staged: &scenery_wire::StagedObjectRef,
+    backend: &crate::storage::StagedBackend,
+    opts: &crate::storage::CommitOptions,
+) -> Result<(Reply, bool), Fault> {
+    let Selection {
+        store,
+        name,
+        tenant,
+        key,
+        quota,
+        quota_tracker,
+        ..
+    } = selection;
+    if tenant.len() > 256
+        || tenant.chars().any(char::is_control)
+        || key.is_none_or(|key| !path_valid(key, false))
+    {
+        return Err(Fault::invalid());
+    }
+    if store["access"] == "read_only" {
+        return Err(Fault::forbidden());
+    }
+    let key = key.expect("validated key");
+    let limit = store["max_object_bytes"].as_u64();
+    if limit.is_some_and(|limit| limit > 0 && staged.size > limit) {
+        return Err(Fault::new(
+            413,
+            "resource_exhausted",
+            "storage object exceeds size limit",
+        ));
+    }
+    let bucket = Bucket::from_config(store, &|name: &str| std::env::var_os(name))
+        .map_err(Fault::internal)?;
+    let partition = Partition::new(&bucket, name, tenant).map_err(Fault::internal)?;
+    let media_type = opts
+        .content_type
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .or_else(|| (!staged.content_type.is_empty()).then_some(staged.content_type.as_str()))
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            mime_guess::from_path(key)
+                .first_or_octet_stream()
+                .to_string()
+        });
+    if media_type.len() > 255 {
+        return Err(Fault::invalid());
+    }
+    let if_match = match &opts.if_match {
+        Some(value) if !value.is_empty() => {
+            Some(HeaderValue::from_str(value).map_err(|_| Fault::invalid())?)
+        }
+        _ => None,
+    };
+    if opts.if_none_match && if_match.is_some() {
+        return Err(Fault::invalid());
+    }
+
+    let quota_key = partition.quota_key();
+    let track_quota =
+        quota.is_enabled() || quota_tracker.is_some_and(|tracker| tracker.has_partition(&quota_key));
+    let partition_lock = track_quota
+        .then(|| quota_tracker.map(|tracker| tracker.partition_lock(&quota_key)))
+        .flatten();
+    let mut usage_guard = match &partition_lock {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
+    let next_usage = partition
+        .prepare_write_quota(
+            key,
+            staged.size,
+            if_match.as_ref(),
+            opts.if_none_match,
+            quota,
+            usage_guard.as_deref_mut(),
+        )
+        .await?;
+
+    let mut headers = HeaderMap::new();
+    header(&mut headers, "content-type", &media_type);
+    header(&mut headers, SHA256_HEADER, &staged.sha256);
+    if let Some(metadata) = &opts.metadata {
+        let encoded = values::base64url(values::encode(metadata).as_bytes());
+        header(&mut headers, METADATA_HEADER, &encoded);
+    }
+    if let Some(etag) = &if_match {
+        headers.insert(hyper::header::IF_MATCH, etag.clone());
+    }
+    if opts.if_none_match {
+        header(&mut headers, "if-none-match", "*");
+    }
+
+    let dest = partition.object(key);
+    let url = bucket.url(Some(&dest), &[]);
+    let etag = match backend {
+        crate::storage::StagedBackend::S3Object {
+            bucket: src_bucket,
+            object_key: src_key,
+        } if bucket.same_bucket(src_bucket) => {
+            let copy_source = src_bucket.copy_source_header(src_key);
+            header(&mut headers, "x-amz-copy-source", &copy_source);
+            header(&mut headers, "x-amz-metadata-directive", "REPLACE");
+            let response = bucket
+                .send(Method::PUT, url, headers, EMPTY_PAYLOAD, None)
+                .await?;
+            if !response.status().is_success() {
+                return Err(failure(response).await);
+            }
+            let header_etag = response
+                .headers()
+                .get("etag")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            let xml = read_text(response, 64 << 10).await.unwrap_or_default();
+            element(&xml, "ETag")
+                .map(unescape)
+                .filter(|value| !value.is_empty())
+                .unwrap_or(header_etag)
+        }
+        crate::storage::StagedBackend::LocalFile { path, .. } => {
+            let file = tokio::fs::File::open(path)
+                .await
+                .map_err(|_| Fault::new(404, "not_found", "staged upload is unavailable"))?;
+            header(&mut headers, "content-length", &staged.size.to_string());
+            let body = reqwest::Body::wrap_stream(ReaderStream::new(file));
+            let response = bucket
+                .send(Method::PUT, url, headers, &staged.sha256, Some(body))
+                .await?;
+            if !response.status().is_success() {
+                return Err(failure(response).await);
+            }
+            response
+                .headers()
+                .get("etag")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned()
+        }
+        crate::storage::StagedBackend::S3Object {
+            bucket: src_bucket,
+            object_key: src_key,
+        } => {
+            let stream = src_bucket.read_raw_stream(src_key).await?;
+            header(&mut headers, "content-length", &staged.size.to_string());
+            let body = reqwest::Body::wrap_stream(stream);
+            let response = bucket
+                .send(Method::PUT, url, headers, &staged.sha256, Some(body))
+                .await?;
+            if !response.status().is_success() {
+                return Err(failure(response).await);
+            }
+            response
+                .headers()
+                .get("etag")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned()
+        }
+    };
+
+    if let (Some(slot), Some(updated)) = (usage_guard.as_deref_mut(), next_usage) {
+        *slot = Some(updated);
+    }
+    let mut object = json!({
+        "store": partition.name, "key": key, "size_bytes": staged.size, "content_type": media_type,
+        "etag": etag, "sha256": staged.sha256, "modified_at": stamp(OffsetDateTime::now_utc()),
+    });
+    if !partition.tenant.is_empty() {
+        object["tenant"] = json!(partition.tenant);
+    }
+    if let Some(metadata) = &opts.metadata {
+        object["metadata"] = metadata.clone();
+    }
+    Ok((json_reply(StatusCode::CREATED, &object), false))
 }
 
 /// The objects of one store and tenant.
@@ -548,6 +1017,107 @@ impl<'a> Partition<'a> {
 
     fn object(&self, key: &str) -> String {
         format!("{}{key}", self.root)
+    }
+
+    fn quota_key(&self) -> String {
+        format!(
+            "s3:{}:{}:{}:{}",
+            self.bucket.endpoint, self.bucket.bucket, self.name, self.root
+        )
+    }
+
+    async fn scan_usage(&self) -> Result<crate::storage::TenantUsage, Fault> {
+        let mut usage = crate::storage::TenantUsage::default();
+        let mut token: Option<String> = None;
+        loop {
+            let mut parameters = vec![
+                ("list-type", "2"),
+                ("prefix", self.root.as_str()),
+                ("max-keys", "1000"),
+            ];
+            if let Some(current) = token.as_deref() {
+                parameters.push(("continuation-token", current));
+            }
+            let url = self.bucket.url(None, &parameters);
+            let response = self
+                .bucket
+                .send(Method::GET, url, HeaderMap::new(), EMPTY_PAYLOAD, None)
+                .await?;
+            if !response.status().is_success() {
+                return Err(failure(response).await);
+            }
+            let document = read_text(response, LIST_LIMIT).await?;
+            for entry in elements(&document, "Contents") {
+                let Some(key) = element(entry, "Key").map(unescape) else {
+                    continue;
+                };
+                if key.strip_prefix(&self.root).is_none() {
+                    continue;
+                }
+                let size = element(entry, "Size")
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(0);
+                usage.objects = usage.objects.saturating_add(1);
+                usage.bytes = usage.bytes.saturating_add(size);
+            }
+            if element(&document, "IsTruncated") == Some("true")
+                && let Some(next) = element(&document, "NextContinuationToken").map(unescape)
+            {
+                token = Some(next);
+            } else {
+                break;
+            }
+        }
+        Ok(usage)
+    }
+
+    async fn prepare_write_quota(
+        &self,
+        key: &str,
+        new_size: u64,
+        if_match: Option<&HeaderValue>,
+        absent: bool,
+        quota: crate::plan::StorageQuota,
+        usage_slot: Option<&mut Option<crate::storage::TenantUsage>>,
+    ) -> Result<Option<crate::storage::TenantUsage>, Fault> {
+        let cached = usage_slot.as_deref().copied().flatten();
+        if !quota.is_enabled() && cached.is_none() {
+            return Ok(None);
+        }
+        let base_usage = match cached {
+            Some(usage) => usage,
+            None => {
+                let scanned = self.scan_usage().await?;
+                if let Some(slot) = usage_slot {
+                    *slot = Some(scanned);
+                }
+                scanned
+            }
+        };
+        let existing = self.bucket.head(&self.object(key)).await?;
+        if absent && existing.is_some() {
+            return Err(precondition_failed());
+        }
+        if let Some(expected) = if_match
+            && existing.as_ref().and_then(|h| h.get("etag")) != Some(expected)
+        {
+            return Err(precondition_failed());
+        }
+        let old_size = existing.as_ref().and_then(|headers| {
+            headers
+                .get("content-length")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok())
+        });
+        if quota.is_enabled() {
+            Ok(Some(crate::storage::QuotaTracker::check_write(
+                quota, base_usage, old_size, new_size,
+            )?))
+        } else {
+            Ok(Some(crate::storage::QuotaTracker::apply_write(
+                base_usage, old_size, new_size,
+            )))
+        }
     }
 
     /// The Worker ABI object record of `key` from its response headers.
@@ -645,6 +1215,8 @@ impl<'a> Partition<'a> {
         request: Request<B>,
         key: &str,
         limit: Option<u64>,
+        quota: crate::plan::StorageQuota,
+        quota_tracker: Option<&crate::storage::QuotaTracker>,
     ) -> Result<Reply, Fault>
     where
         B: Body<Data = Bytes> + Unpin,
@@ -667,6 +1239,26 @@ impl<'a> Partition<'a> {
         }
         let metadata = user_metadata(&parts.headers)?;
         let (file, size, digest) = spool(body, limit).await?;
+        let quota_key = self.quota_key();
+        let track_quota = quota.is_enabled()
+            || quota_tracker.is_some_and(|tracker| tracker.has_partition(&quota_key));
+        let partition_lock = track_quota
+            .then(|| quota_tracker.map(|tracker| tracker.partition_lock(&quota_key)))
+            .flatten();
+        let mut usage_guard = match &partition_lock {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
+        let next_usage = self
+            .prepare_write_quota(
+                key,
+                size,
+                if_match.as_ref(),
+                absent,
+                quota,
+                usage_guard.as_deref_mut(),
+            )
+            .await?;
         let mut headers = HeaderMap::new();
         header(&mut headers, "content-type", &media_type);
         header(&mut headers, "content-length", &size.to_string());
@@ -690,6 +1282,9 @@ impl<'a> Partition<'a> {
         if !response.status().is_success() {
             return Err(failure(response).await);
         }
+        if let (Some(slot), Some(updated)) = (usage_guard.as_deref_mut(), next_usage) {
+            *slot = Some(updated);
+        }
         let mut object = json!({
             "store": self.name, "key": key, "size_bytes": size, "content_type": media_type,
             "etag": response.headers().get("etag").and_then(|value| value.to_str().ok()).unwrap_or_default(),
@@ -709,23 +1304,48 @@ impl<'a> Partition<'a> {
     /// backends that do not implement conditional deletes; `If-None-Match: *`
     /// checks absence first. Deleting an absent object succeeds, as it does
     /// locally.
-    async fn delete(&self, request: &HeaderMap, key: &str) -> Result<Reply, Fault> {
+    async fn delete(
+        &self,
+        request: &HeaderMap,
+        key: &str,
+        quota: crate::plan::StorageQuota,
+        quota_tracker: Option<&crate::storage::QuotaTracker>,
+    ) -> Result<Reply, Fault> {
         let object = self.object(key);
         let (if_match, absent) = preconditions(request)?;
-        if if_match.is_some() || absent {
+        let quota_key = self.quota_key();
+        let track_quota = quota.is_enabled()
+            || quota_tracker.is_some_and(|tracker| tracker.has_partition(&quota_key));
+        let partition_lock = track_quota
+            .then(|| quota_tracker.map(|tracker| tracker.partition_lock(&quota_key)))
+            .flatten();
+        let mut usage_guard = match &partition_lock {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
+        let mut deleted_size: Option<u64> = None;
+        if if_match.is_some() || absent || usage_guard.as_deref().is_some_and(Option::is_some) {
             let current = self.bucket.head(&object).await?;
-            let matches = match (&current, &if_match) {
-                (Some(_), None) => false,
-                (None, None) => true,
-                (Some(headers), Some(expected)) => headers.get("etag") == Some(expected),
-                (None, Some(_)) => false,
-            };
-            if !matches {
-                return Err(precondition_failed());
+            if if_match.is_some() || absent {
+                let matches = match (&current, &if_match) {
+                    (Some(_), None) => false,
+                    (None, None) => true,
+                    (Some(headers), Some(expected)) => headers.get("etag") == Some(expected),
+                    (None, Some(_)) => false,
+                };
+                if !matches {
+                    return Err(precondition_failed());
+                }
             }
             if current.is_none() {
                 return Ok(empty(StatusCode::NO_CONTENT));
             }
+            deleted_size = current.as_ref().and_then(|headers| {
+                headers
+                    .get("content-length")
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse::<u64>().ok())
+            });
         }
         let mut headers = HeaderMap::new();
         if let Some(expected) = &if_match {
@@ -739,18 +1359,42 @@ impl<'a> Partition<'a> {
         if !response.status().is_success() && response.status() != StatusCode::NOT_FOUND {
             return Err(failure(response).await);
         }
+        if response.status() != StatusCode::NOT_FOUND
+            && let (Some(Some(usage)), Some(prev_size)) = (usage_guard.as_deref_mut(), deleted_size)
+        {
+            usage.bytes = usage.bytes.saturating_sub(prev_size);
+            usage.objects = usage.objects.saturating_sub(1);
+        }
         Ok(empty(StatusCode::NO_CONTENT))
     }
 
     /// Deletes every object under `prefix` within this partition.
-    async fn delete_prefix(&self, request: &HeaderMap, prefix: &str) -> Result<Reply, Fault> {
+    async fn delete_prefix(
+        &self,
+        request: &HeaderMap,
+        prefix: &str,
+        quota: crate::plan::StorageQuota,
+        quota_tracker: Option<&crate::storage::QuotaTracker>,
+    ) -> Result<Reply, Fault> {
         if request.contains_key(hyper::header::IF_MATCH)
             || request.contains_key(hyper::header::IF_NONE_MATCH)
         {
             return Err(Fault::invalid());
         }
+        let quota_key = self.quota_key();
+        let track_quota = quota.is_enabled()
+            || quota_tracker.is_some_and(|tracker| tracker.has_partition(&quota_key));
+        let partition_lock = track_quota
+            .then(|| quota_tracker.map(|tracker| tracker.partition_lock(&quota_key)))
+            .flatten();
+        let mut usage_guard = match &partition_lock {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
         let full_prefix = format!("{}{prefix}", self.root);
         let mut token: Option<String> = None;
+        let mut deleted_bytes = 0u64;
+        let mut deleted_objects = 0u64;
         loop {
             let mut parameters = vec![
                 ("list-type", "2"),
@@ -766,12 +1410,23 @@ impl<'a> Partition<'a> {
                 .send(Method::GET, url, HeaderMap::new(), EMPTY_PAYLOAD, None)
                 .await?;
             if !response.status().is_success() {
+                if deleted_objects > 0
+                    && let Some(slot) = usage_guard.as_deref_mut()
+                {
+                    *slot = None;
+                }
                 return Err(failure(response).await);
             }
             let document = read_text(response, LIST_LIMIT).await?;
-            let keys: Vec<String> = elements(&document, "Contents")
-                .filter_map(|entry| element(entry, "Key").map(unescape))
-                .filter(|object| {
+            let entries: Vec<(String, u64)> = elements(&document, "Contents")
+                .filter_map(|entry| {
+                    let object = element(entry, "Key").map(unescape)?;
+                    let size = element(entry, "Size")
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    Some((object, size))
+                })
+                .filter(|(object, _)| {
                     object
                         .strip_prefix(&self.root)
                         .is_some_and(|relative| {
@@ -779,7 +1434,7 @@ impl<'a> Partition<'a> {
                         })
                 })
                 .collect();
-            for object in keys {
+            for (object, size) in entries {
                 let url = self.bucket.url(Some(&object), &[]);
                 let expected_suffix = object
                     .split('/')
@@ -792,6 +1447,9 @@ impl<'a> Partition<'a> {
                     format!("/{expected_suffix}")
                 };
                 if url.path() != expected_path {
+                    if let Some(slot) = usage_guard.as_deref_mut() {
+                        *slot = None;
+                    }
                     return Err(Fault::internal("storage backend returned an unsafe key"));
                 }
                 let delete = self
@@ -799,7 +1457,14 @@ impl<'a> Partition<'a> {
                     .send(Method::DELETE, url, HeaderMap::new(), EMPTY_PAYLOAD, None)
                     .await?;
                 if !delete.status().is_success() && delete.status() != StatusCode::NOT_FOUND {
+                    if let Some(slot) = usage_guard.as_deref_mut() {
+                        *slot = None;
+                    }
                     return Err(failure(delete).await);
+                }
+                if delete.status() != StatusCode::NOT_FOUND {
+                    deleted_bytes = deleted_bytes.saturating_add(size);
+                    deleted_objects = deleted_objects.saturating_add(1);
                 }
             }
             if element(&document, "IsTruncated") == Some("true")
@@ -809,6 +1474,10 @@ impl<'a> Partition<'a> {
             } else {
                 break;
             }
+        }
+        if let Some(Some(usage)) = usage_guard.as_deref_mut() {
+            usage.bytes = usage.bytes.saturating_sub(deleted_bytes);
+            usage.objects = usage.objects.saturating_sub(deleted_objects);
         }
         Ok(empty(StatusCode::NO_CONTENT))
     }

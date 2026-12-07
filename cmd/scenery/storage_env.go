@@ -31,9 +31,11 @@ func storageCapabilityEnv(ctx context.Context, appRoot string, cfg appcfg.Config
 	proxySocket := storageProxySocketPath(session)
 	for name, store := range cfg.Storage.Stores {
 		storeRuntime := storageconfig.RuntimeStoreConfig{
-			Access:         strings.TrimSpace(store.Access),
-			TenantScoped:   store.TenantScoped,
-			MaxObjectBytes: store.MaxObjectBytes,
+			Access:           strings.TrimSpace(store.Access),
+			TenantScoped:     store.TenantScoped,
+			MaxObjectBytes:   store.MaxObjectBytes,
+			MaxTenantBytes:   store.MaxTenantBytes,
+			MaxTenantObjects: store.MaxTenantObjects,
 		}
 		if proxySocket != "" {
 			storeRuntime.Kind = "proxy"

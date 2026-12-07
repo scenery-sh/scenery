@@ -9,7 +9,9 @@ import (
 	"scenery.sh/auth"
 	"scenery.sh/internal/app"
 	"scenery.sh/internal/appconfig"
+	cp "scenery.sh/internal/clientprojection"
 	"scenery.sh/internal/compiler"
+	"scenery.sh/internal/graph"
 	"scenery.sh/internal/workerplan"
 	workerruntime "scenery.sh/runtime"
 )
@@ -24,6 +26,7 @@ func (bundle *workerBundle) projectConfig(result *compiler.Result, env *app.Reso
 		return err
 	}
 	bundle.Host.DatabaseMaxConnections = cfg.Database.MaxConnections
+	bundle.Host.StorageQuotas = projectStorageQuotas(cfg, result.Manifest)
 	bundle.Host.Observability = workerplan.ObservabilityConfig{
 		Logs:    workerplan.EndpointFilterConfig(cfg.Observability.Logs),
 		Tracing: workerplan.EndpointFilterConfig(cfg.Observability.Tracing),
@@ -146,4 +149,57 @@ func projectWorkerConfig(base *workerruntime.ConfigSnapshot, consumer string, ke
 		}
 	}
 	return &projected
+}
+
+func projectStorageQuotas(cfg app.Config, manifest *graph.Manifest) map[string]workerplan.StorageQuota {
+	quotas := make(map[string]workerplan.StorageQuota)
+	for name, store := range cfg.Storage.Stores {
+		if store.MaxTenantBytes > 0 || store.MaxTenantObjects > 0 {
+			quotas[name] = workerplan.StorageQuota{
+				MaxTenantBytes:   store.MaxTenantBytes,
+				MaxTenantObjects: store.MaxTenantObjects,
+			}
+		}
+	}
+	if manifest != nil {
+		for _, res := range manifest.Resources {
+			if res.Kind != "scenery.data-source" {
+				continue
+			}
+			isObject := false
+			if caps, ok := res.Spec["require_capabilities"].([]any); ok {
+				for _, rawCap := range caps {
+					if strings.HasPrefix(cp.StringValue(rawCap), "object.") {
+						isObject = true
+						break
+					}
+				}
+			}
+			if !isObject {
+				continue
+			}
+			config, _ := res.Spec["config"].(map[string]any)
+			if len(config) == 0 {
+				continue
+			}
+			storeName := strings.TrimSpace(cp.StringValue(config["bucket"]))
+			if storeName == "" {
+				storeName = res.Name
+			}
+			q := quotas[storeName]
+			if v, ok := cp.IntegerValue(config["max_tenant_bytes"]); ok && v > 0 && q.MaxTenantBytes == 0 {
+				q.MaxTenantBytes = int64(v)
+			}
+			if v, ok := cp.IntegerValue(config["max_tenant_objects"]); ok && v > 0 && q.MaxTenantObjects == 0 {
+				q.MaxTenantObjects = int64(v)
+			}
+			if q.MaxTenantBytes > 0 || q.MaxTenantObjects > 0 {
+				quotas[storeName] = q
+			}
+		}
+	}
+	if len(quotas) == 0 {
+		return nil
+	}
+	return quotas
 }

@@ -13,7 +13,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::abi::Outcome;
 use crate::host::{Call, Fault, Host, Reply, body, empty, header, json_reply};
-use crate::http_codec::{decode_piece, decode_request_with_budget, encode_response};
+use crate::http_codec::{
+    MAX_ENVELOPE_RAW_BYTES, StagingOptions, decode_piece, decode_request_with_staging,
+    encode_response,
+};
 use crate::plan::{Binding, Policy, Route, Service};
 use crate::supervisor::Generation;
 use crate::transport::read;
@@ -594,29 +597,66 @@ async fn serve_route(
             }
         });
     let allow_streamed_bytes = (selected.service.runtime.is_empty()
-        || selected.service.runtime == "go")
+        || selected.service.runtime == "go"
+        || selected.service.runtime == "rust")
         && selected.binding.execution.is_empty()
         && selected.binding.delivery != "durable"
         && !authz_inspects_body;
-    let decoded = decode_request_with_budget(
+    let staging_opts = allow_streamed_bytes.then(|| {
+        let body_staged = selected
+            .route
+            .request
+            .body
+            .as_ref()
+            .is_some_and(|b| b.staged);
+        let inline_threshold = if body_staged {
+            0
+        } else {
+            std::env::var("SCENERY_STAGED_UPLOAD_THRESHOLD_BYTES")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .map(|v| v.min(MAX_ENVELOPE_RAW_BYTES))
+                .unwrap_or(MAX_ENVELOPE_RAW_BYTES)
+        };
+        StagingOptions {
+            uploads: &host.staged_uploads,
+            service: selected.service,
+            invocation_id: call.invocation_id.clone(),
+            tenant_id: call
+                .principal
+                .as_ref()
+                .map(|p| p.tenant.clone())
+                .filter(|t| !t.is_empty()),
+            inline_threshold,
+        }
+    });
+    let decoded = decode_request_with_staging(
         request,
         &selected.path,
         &selected.route.request,
         call,
         &host.body_budget,
         allow_streamed_bytes,
+        staging_opts,
     )
     .await?;
-    let outcome = host
-        .dispatch_with_binary(
+    let mut staged_guard = decoded.staged_upload;
+    let staged_ref = staged_guard.as_ref().map(|guard| guard.meta.clone());
+    let dispatch_result = host
+        .dispatch_with_upload(
             call,
             selected.service,
             selected.binding,
             decoded.input,
             decoded.binary_stream,
+            staged_ref,
         )
-        .await?;
+        .await;
     drop(decoded._budget);
+    if let Some(guard) = staged_guard.take() {
+        guard.cleanup().await;
+    }
+    let outcome = dispatch_result?;
     let key = if outcome.name == "dispatch.enqueued" {
         outcome.name.clone()
     } else {

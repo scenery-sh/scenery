@@ -419,6 +419,70 @@ func TestDiscoverRootRejectsInvalidStorageConfig(t *testing.T) {
 			t.Fatalf("DiscoverRoot default error = %v", err)
 		}
 	})
+
+	t.Run("tenant quota requires tenant_scoped", func(t *testing.T) {
+		root := t.TempDir()
+		writeAppTestFile(t, root, ".scenery.json", `{
+			"name": "storageapp",
+			"storage": {
+				"stores": {
+					"app": {
+						"kind": "local",
+						"max_tenant_bytes": 1024
+					}
+				}
+			}
+		}`)
+		_, _, err := DiscoverRoot(root)
+		if err == nil || !strings.Contains(err.Error(), "storage.stores.app.max_tenant_bytes requires tenant_scoped to be true") {
+			t.Fatalf("DiscoverRoot tenant quota error = %v", err)
+		}
+	})
+
+	t.Run("negative tenant quota rejected", func(t *testing.T) {
+		root := t.TempDir()
+		writeAppTestFile(t, root, ".scenery.json", `{
+			"name": "storageapp",
+			"storage": {
+				"stores": {
+					"app": {
+						"kind": "local",
+						"tenant_scoped": true,
+						"max_tenant_objects": -5
+					}
+				}
+			}
+		}`)
+		_, _, err := DiscoverRoot(root)
+		if err == nil || !strings.Contains(err.Error(), "storage.stores.app.max_tenant_objects must be >= 0") {
+			t.Fatalf("DiscoverRoot negative quota error = %v", err)
+		}
+	})
+
+	t.Run("valid tenant quotas accepted", func(t *testing.T) {
+		root := t.TempDir()
+		writeAppTestFile(t, root, ".scenery.json", `{
+			"name": "storageapp",
+			"storage": {
+				"stores": {
+					"app": {
+						"kind": "local",
+						"tenant_scoped": true,
+						"max_tenant_bytes": 10485760,
+						"max_tenant_objects": 500
+					}
+				}
+			}
+		}`)
+		_, cfg, err := DiscoverRoot(root)
+		if err != nil {
+			t.Fatalf("DiscoverRoot returned unexpected error: %v", err)
+		}
+		store := cfg.Storage.Stores["app"]
+		if store.MaxTenantBytes != 10485760 || store.MaxTenantObjects != 500 {
+			t.Fatalf("unexpected store quotas: %+v", store)
+		}
+	})
 }
 
 func TestEnvUICatalogOnlyOnLocal(t *testing.T) {

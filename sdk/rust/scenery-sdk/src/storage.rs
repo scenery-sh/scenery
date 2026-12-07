@@ -126,6 +126,53 @@ impl Context {
             &self.read_capability(request).await?,
         )?)
     }
+
+    pub async fn storage_commit_staged(
+        &self,
+        store: &str,
+        key: &str,
+        staging_id: &str,
+        options: StorageWriteOptions<'_>,
+    ) -> Result<serde_json::Value> {
+        let mut payload = serde_json::json!({
+            "staging_id": staging_id,
+            "if_none_match": options.if_none_match,
+        });
+        if let Some(content_type) = options.content_type {
+            payload["content_type"] = serde_json::json!(content_type);
+        }
+        if let Some(etag) = options.if_match {
+            payload["if_match"] = serde_json::json!(etag);
+        }
+        let encoded = serde_json::to_vec(&payload)?;
+        let path = object_path("commit", store, key);
+        let mut request = self.worker_request(Method::POST, &path, full(encoded))?;
+        request
+            .headers_mut()
+            .insert(CONTENT_TYPE, "application/json".parse()?);
+        let reply = self.host.send(request).await?;
+        if reply.status() != StatusCode::CREATED {
+            return Err(format!("storage commit returned HTTP {}", reply.status().as_u16()).into());
+        }
+        let data = http_body_util::Limited::new(reply.into_body(), crate::MAX_METADATA)
+            .collect()
+            .await?
+            .to_bytes();
+        Ok(serde_json::from_slice(&data)?)
+    }
+
+    pub async fn storage_discard_staged(&self, staging_id: &str) -> Result<()> {
+        let encoded = serde_json::to_vec(&serde_json::json!({"staging_id": staging_id}))?;
+        let mut request = self.worker_request(Method::POST, "storage/discard", full(encoded))?;
+        request
+            .headers_mut()
+            .insert(CONTENT_TYPE, "application/json".parse()?);
+        let reply = self.host.send(request).await?;
+        if reply.status() != StatusCode::NO_CONTENT {
+            return Err(format!("storage discard returned HTTP {}", reply.status().as_u16()).into());
+        }
+        Ok(())
+    }
 }
 
 fn object_path(action: &str, store: &str, key: &str) -> String {

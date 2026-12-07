@@ -36,8 +36,9 @@ pub use storage::{StorageRead, StorageWriteOptions};
 pub use scenery_wire::{
     BindingFailure, ConfigSnapshot, ContractBytes, Decimal, DispatchReceipt, Duration, Error,
     EventReceipt, Float32, Float64, Identity, Int64, Invocation, InvocationContext, Launch, Result,
-    StartupConfig, TelemetryRecord, Timestamp, UInt64, Unit, decode_outcome, encode_outcome, present, put_field,
-    record_object, serde, serde_json, take_field, take_optional_field, unknown_fields,
+    StagedObjectRef, StartupConfig, TelemetryRecord, Timestamp, UInt64, Unit, decode_outcome,
+    encode_outcome, present, put_field, record_object, serde, serde_json, take_field,
+    take_optional_field, unknown_fields,
 };
 pub use tokio::time::sleep;
 
@@ -211,6 +212,7 @@ impl Context {
                 locale: None,
                 execution_id: None,
                 metadata: None,
+                staged_object: None,
             },
             host: Host {
                 socket: Arc::new(PathBuf::new()),
@@ -225,6 +227,10 @@ impl Context {
     pub fn with_execution_id(mut self, execution_id: impl Into<String>) -> Self {
         self.invocation.execution_id = Some(execution_id.into());
         self
+    }
+
+    pub fn staged_upload(&self) -> Option<&StagedObjectRef> {
+        self.invocation.staged_object.as_ref()
     }
 
     pub async fn canceled(&mut self) {

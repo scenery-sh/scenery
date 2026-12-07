@@ -45,6 +45,23 @@ pub struct ObjectRef {
     pub content_type: Option<String>,
 }
 
+/// Compact reference to an HTTP upload body streamed directly into Host staging
+/// storage, passed to a worker instead of copying raw bytes through JSON.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StagedObjectRef {
+    pub staging_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    pub size: u64,
+    pub sha256: String,
+    pub content_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObjectInvocationOutcome {
@@ -156,6 +173,8 @@ pub struct InvocationContext {
     pub execution_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Box<RawValue>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_object: Option<StagedObjectRef>,
 }
 
 #[derive(Deserialize, Serialize)]

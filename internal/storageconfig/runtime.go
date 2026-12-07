@@ -15,7 +15,7 @@ import (
 const (
 	RuntimeConfigEnv        = "SCENERY_STORAGE_CONFIG"
 	RuntimeKind             = "scenery.storage.runtime"
-	runtimeSchemaDescriptor = `{"identity":"artifact","namespace":{"root":"string","binding":{"app_id":"string","app_root":"string","worktree_key":"string","user_id":"integer","managed":"boolean"},"incarnation":"string"},"default":"string","stores":{"additionalProperties":{"kind":"string","root":"string","proxy_socket":"string","access":"string","tenant_scoped":"boolean","max_object_bytes":"integer"}}}`
+	runtimeSchemaDescriptor = `{"identity":"artifact","namespace":{"root":"string","binding":{"app_id":"string","app_root":"string","worktree_key":"string","user_id":"integer","managed":"boolean"},"incarnation":"string"},"default":"string","stores":{"additionalProperties":{"kind":"string","root":"string","proxy_socket":"string","access":"string","tenant_scoped":"boolean","max_object_bytes":"integer","max_tenant_bytes":"integer","max_tenant_objects":"integer"}}}`
 )
 
 type RuntimeConfig struct {
@@ -43,12 +43,14 @@ func (n Namespace) ProxyBinding() string {
 }
 
 type RuntimeStoreConfig struct {
-	Kind           string `json:"kind"`
-	Root           string `json:"root,omitempty"`
-	ProxySocket    string `json:"proxy_socket,omitempty"`
-	Access         string `json:"access,omitempty"`
-	TenantScoped   bool   `json:"tenant_scoped,omitempty"`
-	MaxObjectBytes int64  `json:"max_object_bytes,omitempty"`
+	Kind             string `json:"kind"`
+	Root             string `json:"root,omitempty"`
+	ProxySocket      string `json:"proxy_socket,omitempty"`
+	Access           string `json:"access,omitempty"`
+	TenantScoped     bool   `json:"tenant_scoped,omitempty"`
+	MaxObjectBytes   int64  `json:"max_object_bytes,omitempty"`
+	MaxTenantBytes   int64  `json:"max_tenant_bytes,omitempty"`
+	MaxTenantObjects int64  `json:"max_tenant_objects,omitempty"`
 }
 
 func LoadRuntimeConfigValue(raw string) (RuntimeConfig, bool, error) {

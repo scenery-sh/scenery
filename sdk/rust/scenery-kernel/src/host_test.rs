@@ -385,6 +385,7 @@ fn operator_same_origin_check_rejects_foreign_origins_and_allows_matching() {
                 observability: Default::default(),
                 security_headers: Default::default(),
                 database_max_connections: 0,
+                storage_quotas: Default::default(),
                 mcp_servers: Default::default(),
                 assistants: vec![],
             },
@@ -853,6 +854,7 @@ async fn authz_check_e2e_caches_separates_sessions_and_invalidates_on_event() {
             observability: Default::default(),
             security_headers: Default::default(),
             database_max_connections: 0,
+            storage_quotas: Default::default(),
             workers: vec![service],
             events: vec![],
             mcp_servers: Default::default(),
@@ -1071,6 +1073,7 @@ async fn object_stream_e2e_worker_returns_object_ref_over_uds() {
             observability: Default::default(),
             security_headers: Default::default(),
             database_max_connections: 0,
+            storage_quotas: Default::default(),
             workers: vec![service],
             events: vec![],
             mcp_servers: Default::default(),
@@ -1145,6 +1148,222 @@ async fn object_stream_e2e_worker_returns_object_ref_over_uds() {
     assert_eq!(
         obj.content_disposition.as_deref(),
         Some("attachment; filename=\"scene.glb\"")
+    );
+
+    warm_worker.stop_process();
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn staged_upload_e2e_passes_staged_ref_over_uds_and_cleans_up_uncommitted() {
+    use http_body_util::BodyExt;
+    use hyper::service::service_fn;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use sha2::{Digest, Sha256};
+
+    let directory = tempfile::tempdir().unwrap();
+    let worker_socket = directory.path().join("worker.sock");
+    let listener = tokio::net::UnixListener::bind(&worker_socket).unwrap();
+
+    let received_staged = Arc::new(std::sync::Mutex::new(None::<scenery_wire::StagedObjectRef>));
+    let received_input = Arc::new(std::sync::Mutex::new(None::<Value>));
+    let cap_staged = Arc::clone(&received_staged);
+    let cap_input = Arc::clone(&received_input);
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let cap_staged = Arc::clone(&cap_staged);
+            let cap_input = Arc::clone(&cap_input);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                    let cap_staged = Arc::clone(&cap_staged);
+                    let cap_input = Arc::clone(&cap_input);
+                    async move {
+                        let raw = req.into_body().collect().await.unwrap().to_bytes();
+                        let inv: scenery_wire::Invocation = serde_json::from_slice(&raw).unwrap();
+                        *cap_staged.lock().unwrap() = inv.context.staged_object.clone();
+                        *cap_input.lock().unwrap() =
+                            Some(serde_json::from_str(inv.input.get()).unwrap());
+                        let body = serde_json::to_vec(&json!({
+                            "outcome": {"kind": "result", "name": "ok", "value": {"accepted": true}}
+                        }))
+                        .unwrap();
+                        let mut resp = hyper::Response::new(http_body_util::Full::new(
+                            bytes::Bytes::from(body),
+                        ));
+                        resp.headers_mut().insert(
+                            "content-type",
+                            HeaderValue::from_static("application/json"),
+                        );
+                        resp.headers_mut().insert(
+                            scenery_wire::CONTRACT_HEADER,
+                            HeaderValue::from_static("contract"),
+                        );
+                        resp.headers_mut().insert(
+                            scenery_wire::IMPLEMENTATION_HEADER,
+                            HeaderValue::from_static("implementation"),
+                        );
+                        Ok::<_, std::convert::Infallible>(resp)
+                    }
+                });
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let service: crate::plan::Service = serde_json::from_value(json!({
+        "Address": "drive/service/drive",
+        "Module": "drive",
+        "Name": "drive",
+        "Process": "drive",
+        "Runtime": "go",
+        "Operations": {
+            "drive/operation/upload": {"Input": "json", "Outcomes": {"result.ok": "json"}}
+        },
+        "Clients": {},
+        "Bindings": [{
+            "Address": "drive/binding/upload",
+            "Operation": "drive/operation/upload",
+            "Visibility": "public",
+            "Delivery": "call",
+            "Execution": "",
+            "Policy": {
+                "BindingAddress": "drive/binding/upload",
+                "AuthorizationStrategy": "public",
+                "AuthorizationRules": [],
+                "TotalInvocationTimeoutNanos": 5_000_000_000u64,
+                "MaxRequestHeaderBytes": 0,
+                "CORS": "none",
+                "AllowedOrigins": [],
+                "TransportStatuses": {}
+            }
+        }],
+        "Durable": {},
+        "Schedules": [],
+        "Stores": {"files": "app"}
+    }))
+    .unwrap();
+    let bundle = crate::plan::Bundle {
+        version: 1,
+        contract_revision: "contract".into(),
+        host: crate::plan::HostPlan {
+            name: "demo".into(),
+            observability: Default::default(),
+            security_headers: Default::default(),
+            database_max_connections: 0,
+            storage_quotas: Default::default(),
+            workers: vec![service],
+            events: vec![],
+            mcp_servers: Default::default(),
+            assistants: vec![],
+        },
+        types: Default::default(),
+        programs: vec![],
+        frontend: None,
+        assets: vec![],
+        auth: None,
+        host_config_keys: vec![],
+        reports: crate::plan::ReportIdentity {
+            schema_revision: "sha256:test".into(),
+            producer_version: "v1.0.0".into(),
+        },
+    };
+    let warm_worker = Arc::new(crate::process::Worker::test_worker(directory.path()).unwrap());
+    let generation = Arc::new(Generation {
+        number: 1,
+        identity: crate::process::BuildIdentity {
+            contract_revision: "contract".into(),
+            implementation_revision: "implementation".into(),
+            build_input_digest: "inputs".into(),
+            go_target: "test".into(),
+        },
+        workers: std::collections::BTreeMap::from([(
+            "drive".to_owned(),
+            Arc::new(WorkerSlot::warm(
+                directory.path().to_path_buf(),
+                warm_worker.clone(),
+            )),
+        )]),
+        retired: CancellationToken::new(),
+    });
+    let (_gen_tx, gen_rx) = watch::channel(Some(generation.clone()));
+    let stop = CancellationToken::new();
+    let host = Host::new(
+        bundle,
+        json!({}),
+        crate::otlp::Export::default(),
+        "control".into(),
+        Mode::Production,
+        (
+            stop.clone(),
+            crate::assistant::Gateway::new(None, None, &[]).unwrap(),
+        ),
+        gen_rx,
+    )
+    .unwrap();
+
+    let call = Call::new(
+        generation.clone(),
+        &HeaderMap::new(),
+        "POST",
+        "/drive/upload",
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let temp_file = directory.path().join("staged-upload.tmp");
+    let payload = b"zero-ram-host-staged-bytes";
+    std::fs::write(&temp_file, payload).unwrap();
+    let staged_ref = scenery_wire::StagedObjectRef {
+        staging_id: "0123456789abcdef0123456789abcdef".into(),
+        store: Some("files".into()),
+        tenant_id: Some("tenant-1".into()),
+        size: payload.len() as u64,
+        sha256: crate::process::hex(&Sha256::digest(payload)),
+        content_type: "application/octet-stream".into(),
+        filename: Some("mesh.glb".into()),
+    };
+    let guard = host.staged_uploads.register(
+        call.invocation_id.clone(),
+        "drive/service/drive".into(),
+        staged_ref.clone(),
+        crate::storage::StagedBackend::LocalFile {
+            path: temp_file.clone(),
+            store_root: None,
+            generation_id: None,
+            staging_name: None,
+        },
+    );
+
+    let svc = &host.bundle.host.workers[0];
+    let binding = &svc.bindings[0];
+    let outcome = host
+        .dispatch_with_upload(
+            &call,
+            svc,
+            binding,
+            json!({"content": ""}),
+            None,
+            Some(guard.meta.clone()),
+        )
+        .await
+        .ok()
+        .unwrap();
+    assert_eq!(outcome.payload["accepted"], true);
+    assert_eq!(received_staged.lock().unwrap().as_ref(), Some(&staged_ref));
+    assert_eq!(
+        received_input.lock().unwrap().as_ref(),
+        Some(&json!({"content": ""}))
+    );
+
+    // Dropping the guard automatically deletes the uncommitted staged file.
+    drop(guard);
+    assert!(
+        !temp_file.exists(),
+        "uncommitted staged upload temp file must be deleted on drop"
     );
 
     warm_worker.stop_process();

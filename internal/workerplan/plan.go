@@ -236,6 +236,7 @@ type ContractBodyMapping struct {
 	Fields                   []ContractInputMapping
 	MultipartParts           []ContractMultipartPart
 	MaxMultipartParts        int
+	Staged                   bool `json:",omitempty"`
 }
 
 type ContractRequestSchema struct {
@@ -307,6 +308,12 @@ type ObservabilityConfig struct {
 type EndpointFilterConfig struct {
 	IncludeEndpoints []string
 	ExcludeEndpoints []string
+}
+
+// StorageQuota declares per-tenant byte and object ceilings enforced by the Host.
+type StorageQuota struct {
+	MaxTenantBytes   int64 `json:",omitempty"`
+	MaxTenantObjects int64 `json:",omitempty"`
 }
 
 const (

@@ -653,3 +653,231 @@ async fn decode_body_rejects_oversize_content_length_stream_and_gzip_as_413() ->
     assert_eq!(fault.code, "transport.payload_too_large");
     Ok(())
 }
+
+async fn incoming_stream_bytes(
+    payload: Bytes,
+) -> Result<(Incoming, tokio::sync::oneshot::Sender<()>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let Ok((socket, _)) = listener.accept().await else {
+            return;
+        };
+        let tx = std::sync::Mutex::new(Some(tx));
+        let done_rx = std::sync::Mutex::new(Some(done_rx));
+        let service = service_fn(move |req: hyper::Request<Incoming>| {
+            if let Some(tx) = tx.lock().unwrap().take() {
+                let _ = tx.send(req.into_body());
+            }
+            let wait = done_rx.lock().unwrap().take();
+            async move {
+                if let Some(wait) = wait {
+                    let _ = wait.await;
+                }
+                Ok::<_, std::convert::Infallible>(crate::host::empty(StatusCode::OK))
+            }
+        });
+        let _ = hyper::server::conn::http1::Builder::new()
+            .serve_connection(TokioIo::new(socket), service)
+            .await;
+    });
+    tokio::spawn(async move {
+        let Ok(stream) = tokio::net::TcpStream::connect(addr).await else {
+            return;
+        };
+        let Ok((mut sender, conn)) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await
+        else {
+            return;
+        };
+        tokio::spawn(conn);
+        let req = hyper::Request::post("http://localhost/")
+            .body(Full::new(payload))
+            .unwrap();
+        let _ = sender.send_request(req).await;
+    });
+    Ok((rx.await?, done_tx))
+}
+
+#[tokio::test]
+async fn staged_upload_streams_without_ram_budget_supports_spill_gzip_and_cleanup() -> Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let service: crate::plan::Service = serde_json::from_value(json!({
+        "Address": "drive/service/drive",
+        "Module": "drive",
+        "Name": "drive",
+        "Process": "drive",
+        "Runtime": "go",
+        "Operations": {},
+        "Clients": {},
+        "Bindings": [],
+        "Durable": {},
+        "Schedules": [],
+        "Stores": {}
+    }))?;
+    let plan: crate::plan::BodyPlan = serde_json::from_value(json!({
+        "Codec": "bytes",
+        "Target": "content",
+        "Include": [],
+        "Except": [],
+        "AcceptedMediaTypes": ["application/octet-stream"],
+        "SupportedContentEncoding": ["gzip"],
+        "MaxCompressedBytes": 262144,
+        "MaxDecompressedBytes": 262144,
+        "MaxMultipartParts": 0,
+        "MultipartParts": [],
+        "Fields": [],
+        "Staged": true
+    }))?;
+    let uploads = crate::storage::StagedUploads::default();
+
+    // 1. Streaming 128 KiB upload succeeds even when BodyBudget is completely exhausted (0 bytes free).
+    let tiny_budget = BodyBudget::with_bytes(1024);
+    let _held = tiny_budget.try_acquire(1024).ok().expect("exhaust budget");
+    let big_payload = vec![0x5Au8; 128 << 10];
+    let want_sha = crate::process::hex(&Sha256::digest(&big_payload));
+    let (incoming, _done1) = incoming_stream_bytes(Bytes::from(big_payload.clone())).await?;
+    let req = hyper::Request::post("http://localhost/upload")
+        .header("content-type", "application/octet-stream")
+        .header("content-disposition", "attachment; filename=\"../dir/scene.glb\"")
+        .body(incoming)?;
+    let (value, streamed, staged_guard, permit) = decode_body_with_staging(
+        req,
+        &plan,
+        &tiny_budget,
+        true,
+        Some(StagingOptions {
+            uploads: &uploads,
+            service: &service,
+            invocation_id: "inv-1".into(),
+            tenant_id: Some("tenant-a".into()),
+            inline_threshold: 0,
+        }),
+    )
+    .await
+    .map_err(|f| anyhow::anyhow!("staged decode failed: {} {}", f.status, f.code))?;
+    assert_eq!(value, json!(""));
+    assert!(streamed.is_none());
+    assert!(permit.is_none());
+    let guard = staged_guard.expect("expected staged upload guard");
+    assert_eq!(guard.meta.size, big_payload.len() as u64);
+    assert_eq!(guard.meta.sha256, want_sha);
+    assert_eq!(guard.meta.content_type, "application/octet-stream");
+    assert_eq!(guard.meta.tenant_id.as_deref(), Some("tenant-a"));
+    assert_eq!(guard.meta.filename.as_deref(), Some("scene.glb"));
+    // Cross-invocation discard is rejected with 404.
+    let foreign_err = uploads
+        .discard(&guard.meta.staging_id, "inv-other", &service.address)
+        .await
+        .unwrap_err();
+    assert_eq!(foreign_err.status, StatusCode::NOT_FOUND);
+    // Cleanup removes the uncommitted staged entry cleanly.
+    guard.cleanup().await;
+
+    // 2. Chunked spill-to-stage: when inline_threshold is exceeded, body spills to staging and releases RAM permit.
+    let spill_budget = BodyBudget::with_bytes(4096);
+    let spill_payload = vec![0x33u8; 8192];
+    let spill_sha = crate::process::hex(&Sha256::digest(&spill_payload));
+    let (incoming, _done2) = incoming_stream_bytes(Bytes::from(spill_payload.clone())).await?;
+    let req = hyper::Request::post("http://localhost/upload")
+        .header("content-type", "application/octet-stream")
+        .body(incoming)?;
+    let (value, streamed, staged_guard, permit) = decode_body_with_staging(
+        req,
+        &plan,
+        &spill_budget,
+        true,
+        Some(StagingOptions {
+            uploads: &uploads,
+            service: &service,
+            invocation_id: "inv-2".into(),
+            tenant_id: None,
+            inline_threshold: 1024,
+        }),
+    )
+    .await
+    .map_err(|f| anyhow::anyhow!("spill decode failed: {} {}", f.status, f.code))?;
+    assert_eq!(value, json!(""));
+    assert!(streamed.is_none());
+    assert!(permit.is_none());
+    let guard = staged_guard.expect("expected spilled staged upload");
+    assert_eq!(guard.meta.size, spill_payload.len() as u64);
+    assert_eq!(guard.meta.sha256, spill_sha);
+    guard.cleanup().await;
+
+    // 3. Streaming gzip upload computes exact decompressed size/sha256 and enforces decompressed cap with 413.
+    let raw_text = b"streaming-gzip-staged-payload!".repeat(200);
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&raw_text)?;
+    let compressed = enc.finish()?;
+    let (incoming, _done3) = incoming_stream_bytes(Bytes::from(compressed.clone())).await?;
+    let req = hyper::Request::post("http://localhost/upload")
+        .header("content-type", "application/octet-stream")
+        .header("content-encoding", "gzip")
+        .body(incoming)?;
+    let (_, _, staged_guard, _) = decode_body_with_staging(
+        req,
+        &plan,
+        &tiny_budget,
+        true,
+        Some(StagingOptions {
+            uploads: &uploads,
+            service: &service,
+            invocation_id: "inv-3".into(),
+            tenant_id: None,
+            inline_threshold: 0,
+        }),
+    )
+    .await
+    .map_err(|f| anyhow::anyhow!("gzip staged decode failed: {} {}", f.status, f.code))?;
+    let guard = staged_guard.expect("expected gzip staged upload");
+    assert_eq!(guard.meta.size, raw_text.len() as u64);
+    assert_eq!(
+        guard.meta.sha256,
+        crate::process::hex(&Sha256::digest(&raw_text))
+    );
+    guard.cleanup().await;
+
+    // Gzip bomb exceeding MaxDecompressedBytes returns 413 cleanly.
+    let tight_plan: crate::plan::BodyPlan = serde_json::from_value(json!({
+        "Codec": "bytes",
+        "Target": "content",
+        "Include": [],
+        "Except": [],
+        "AcceptedMediaTypes": ["application/octet-stream"],
+        "SupportedContentEncoding": ["gzip"],
+        "MaxCompressedBytes": 65536,
+        "MaxDecompressedBytes": 128,
+        "MaxMultipartParts": 0,
+        "MultipartParts": [],
+        "Fields": [],
+        "Staged": true
+    }))?;
+    let (incoming, _done4) = incoming_stream_bytes(Bytes::from(compressed)).await?;
+    let req = hyper::Request::post("http://localhost/upload")
+        .header("content-type", "application/octet-stream")
+        .header("content-encoding", "gzip")
+        .body(incoming)?;
+    let Err(fault) = decode_body_with_staging(
+        req,
+        &tight_plan,
+        &tiny_budget,
+        true,
+        Some(StagingOptions {
+            uploads: &uploads,
+            service: &service,
+            invocation_id: "inv-4".into(),
+            tenant_id: None,
+            inline_threshold: 0,
+        }),
+    )
+    .await
+    else {
+        panic!("expected 413 for staged gzip bomb");
+    };
+    assert_eq!(fault.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(fault.code, "transport.payload_too_large");
+    Ok(())
+}

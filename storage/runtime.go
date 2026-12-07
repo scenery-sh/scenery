@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -252,6 +253,98 @@ func (s *proxyRuntimeStore) DeletePrefix(ctx context.Context, prefix string) err
 	return nil
 }
 
+func (s *proxyRuntimeStore) CommitStaged(ctx context.Context, key string, staged StagedObjectRef, opts PutOptions) (*Object, error) {
+	if !s.worker {
+		return nil, fmt.Errorf("%w: store %q does not support Host-staged uploads", ErrInvalidInput, s.name)
+	}
+	if err := ValidateKey(key); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(staged.StagingID) == "" {
+		return nil, fmt.Errorf("%w: staging_id is required", ErrInvalidInput)
+	}
+	if err := storagefs.ValidatePutOptions(opts); err != nil {
+		return nil, adaptError(err, s.name, key, false)
+	}
+	payload, err := json.Marshal(struct {
+		StagingID   string            `json:"staging_id"`
+		ContentType string            `json:"content_type,omitempty"`
+		Metadata    map[string]string `json:"metadata,omitempty"`
+		IfMatch     string            `json:"if_match,omitempty"`
+		IfNoneMatch bool              `json:"if_none_match,omitempty"`
+	}{
+		StagingID:   staged.StagingID,
+		ContentType: opts.ContentType,
+		Metadata:    opts.Metadata,
+		IfMatch:     opts.IfMatch,
+		IfNoneMatch: opts.IfNoneMatch,
+	})
+	if err != nil {
+		return nil, err
+	}
+	query := url.Values{}
+	query.Set("store", s.name)
+	query.Set("key", key)
+	if tenant, ok := explicitTenantID(ctx); ok {
+		query.Set("tenant", tenant)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://host"+workerabi.CapabilityPrefix+"storage/commit?"+query.Encode(), bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode >= 300 {
+		return nil, adaptError(proxyStorageError(resp, s.name, key), s.name, key, opts.IfNoneMatch)
+	}
+	var obj Object
+	if err := json.NewDecoder(resp.Body).Decode(&obj); err != nil {
+		return nil, err
+	}
+	return &obj, nil
+}
+
+func (s *proxyRuntimeStore) DiscardStaged(ctx context.Context, staged StagedObjectRef) error {
+	if !s.worker {
+		return fmt.Errorf("%w: store %q does not support Host-staged uploads", ErrInvalidInput, s.name)
+	}
+	if strings.TrimSpace(staged.StagingID) == "" {
+		return fmt.Errorf("%w: staging_id is required", ErrInvalidInput)
+	}
+	payload, err := json.Marshal(struct {
+		StagingID string `json:"staging_id"`
+	}{StagingID: staged.StagingID})
+	if err != nil {
+		return err
+	}
+	query := url.Values{}
+	if s.name != "" {
+		query.Set("store", s.name)
+	}
+	endpoint := "http://host" + workerabi.CapabilityPrefix + "storage/discard"
+	if len(query) > 0 {
+		endpoint += "?" + query.Encode()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode >= 300 {
+		return proxyStorageError(resp, s.name, "")
+	}
+	return nil
+}
+
 func (s *proxyRuntimeStore) newRequest(ctx context.Context, method, key string, query url.Values, body io.Reader) (*http.Request, error) {
 	if s.worker {
 		recursive := method == http.MethodDelete && query.Has("recursive")
@@ -364,6 +457,12 @@ func proxyFailureError(failure storagefs.Failure, store, key string) error {
 		return fmt.Errorf("storage access denied: %w", os.ErrPermission)
 	case "tenant_required":
 		return &TenantRequiredError{Store: store}
+	case "storage_quota_exceeded":
+		quota := ""
+		if details, ok := failure.Details.(map[string]any); ok {
+			quota, _ = details["quota"].(string)
+		}
+		return &QuotaExceededError{Store: store, Quota: quota, Message: failure.Message}
 	case "invalid_argument":
 		return &InvalidKeyError{Key: key, Reason: failure.Message}
 	default:

@@ -130,9 +130,18 @@ fn overloaded() -> Fault {
     )
 }
 
+pub(crate) struct StagingOptions<'a> {
+    pub uploads: &'a crate::storage::StagedUploads,
+    pub service: &'a crate::plan::Service,
+    pub invocation_id: String,
+    pub tenant_id: Option<String>,
+    pub inline_threshold: usize,
+}
+
 pub(crate) struct DecodedRequest {
     pub input: Value,
     pub binary_stream: Option<(String, Vec<Bytes>, usize)>,
+    pub staged_upload: Option<crate::storage::StagedUploadGuard>,
     pub _budget: Option<BodyPermit>,
 }
 
@@ -151,6 +160,7 @@ pub(crate) async fn decode_request(
     )
 }
 
+#[cfg(test)]
 pub(crate) async fn decode_request_with_budget(
     request: Request<Incoming>,
     path: &BTreeMap<&str, &str>,
@@ -158,6 +168,18 @@ pub(crate) async fn decode_request_with_budget(
     call: &mut Call,
     budget: &BodyBudget,
     allow_streamed_bytes: bool,
+) -> Result<DecodedRequest, Fault> {
+    decode_request_with_staging(request, path, plan, call, budget, allow_streamed_bytes, None).await
+}
+
+pub(crate) async fn decode_request_with_staging(
+    request: Request<Incoming>,
+    path: &BTreeMap<&str, &str>,
+    plan: &RequestPlan,
+    call: &mut Call,
+    budget: &BodyBudget,
+    allow_streamed_bytes: bool,
+    staging: Option<StagingOptions<'_>>,
 ) -> Result<DecodedRequest, Fault> {
     let mut mapped = Map::new();
     for mapping in &plan.mappings {
@@ -182,12 +204,14 @@ pub(crate) async fn decode_request_with_budget(
         }
     }
     let mut binary_stream = None;
+    let mut staged_upload = None;
     let mut body_permit = None;
     let decoded = if let Some(body) = &plan.body {
         call.has_http_body = true;
-        let (payload, streamed_raw, permit) =
-            decode_body_with_budget(request, body, budget, allow_streamed_bytes).await?;
+        let (payload, streamed_raw, staged_guard, permit) =
+            decode_body_with_staging(request, body, budget, allow_streamed_bytes, staging).await?;
         body_permit = permit;
+        staged_upload = staged_guard;
         if let Some((chunks, len)) = streamed_raw {
             binary_stream = Some((body.target.clone(), chunks, len));
         }
@@ -233,6 +257,7 @@ pub(crate) async fn decode_request_with_budget(
     Ok(DecodedRequest {
         input: decoded,
         binary_stream,
+        staged_upload,
         _budget: body_permit,
     })
 }
@@ -468,8 +493,8 @@ fn payload_too_large() -> Fault {
     )
 }
 
-const MAX_ENVELOPE_BODY_BYTES: usize = scenery_wire::MAX_METADATA - (256 << 10);
-const MAX_ENVELOPE_RAW_BYTES: usize = (MAX_ENVELOPE_BODY_BYTES / 4) * 3;
+pub(crate) const MAX_ENVELOPE_BODY_BYTES: usize = scenery_wire::MAX_METADATA - (256 << 10);
+pub(crate) const MAX_ENVELOPE_RAW_BYTES: usize = (MAX_ENVELOPE_BODY_BYTES / 4) * 3;
 
 /// Reads the declared media type of a request body. A body without one, or
 /// in a charset other than UTF-8, is never decoded.
@@ -602,12 +627,355 @@ async fn read_request_budgeted(
     })
 }
 
+#[cfg(test)]
 async fn decode_body_with_budget(
     request: Request<Incoming>,
     plan: &crate::plan::BodyPlan,
     budget: &BodyBudget,
     allow_streamed_bytes: bool,
 ) -> Result<(Value, Option<(Vec<Bytes>, usize)>, Option<BodyPermit>), Fault> {
+    let (value, streamed, _staged, permit) =
+        decode_body_with_staging(request, plan, budget, allow_streamed_bytes, None).await?;
+    Ok((value, streamed, permit))
+}
+
+/// Extracts an optional sanitized upload basename from `Content-Disposition`.
+pub(crate) fn extract_upload_filename(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get("content-disposition")?.to_str().ok()?;
+    let mut candidate: Option<String> = None;
+    for part in raw.split(';').skip(1) {
+        let Some((key, value)) = part.trim().split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        if key.eq_ignore_ascii_case("filename*") {
+            // RFC 5987: charset'lang'percent-encoded
+            if let Some((_, encoded)) = value.rsplit_once('\'')
+                && let Ok(decoded) = decode_piece(encoded)
+            {
+                candidate = Some(decoded);
+                break;
+            }
+        } else if key.eq_ignore_ascii_case("filename") && candidate.is_none() {
+            let trimmed = value
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .unwrap_or(value);
+            candidate = Some(trimmed.to_owned());
+        }
+    }
+    let name = candidate?;
+    let base = name.rsplit(['/', '\\']).next().unwrap_or_default().trim();
+    if base.is_empty()
+        || matches!(base, "." | "..")
+        || base.len() > 255
+        || base.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(base.to_owned())
+}
+
+struct BoundedDecompressSink {
+    buf: Vec<u8>,
+    total: usize,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl Write for BoundedDecompressSink {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let Some(next) = self.total.checked_add(data.len()) else {
+            self.exceeded = true;
+            return Err(std::io::Error::other("decompressed limit exceeded"));
+        };
+        if next > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::other("decompressed limit exceeded"));
+        }
+        self.total = next;
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Streams an incoming HTTP request body directly into Host staging storage
+/// without buffering the full body in RAM, incrementally computing `size` and
+/// `sha256` and enforcing both compressed and decompressed byte ceilings.
+async fn stream_request_to_staging(
+    request: Request<Incoming>,
+    encoding: &str,
+    read_limit: usize,
+    decompressed_limit: usize,
+    content_type: String,
+    staging: &StagingOptions<'_>,
+) -> Result<crate::storage::StagedUploadGuard, Fault> {
+    let filename = extract_upload_filename(request.headers());
+    let (parts, mut body) = request.into_parts();
+    let mut writer = crate::storage::StagingWriter::open(
+        staging.service,
+        content_type,
+        filename,
+        staging.tenant_id.clone(),
+    )
+    .await?;
+    let mut wire_len = 0usize;
+    let stream_result: Result<(), Fault> = if encoding == "identity" {
+        async {
+            while let Some(frame) = body.frame().await {
+                let frame = frame.map_err(|_| Fault::invalid())?;
+                if let Ok(chunk) = frame.into_data() {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    let next_len = wire_len
+                        .checked_add(chunk.len())
+                        .ok_or_else(payload_too_large)?;
+                    if next_len > read_limit {
+                        return Err(payload_too_large());
+                    }
+                    wire_len = next_len;
+                    writer.write_chunk(&chunk).await?;
+                }
+            }
+            Ok(())
+        }
+        .await
+    } else if encoding == "gzip" {
+        async {
+            let sink = BoundedDecompressSink {
+                buf: Vec::new(),
+                total: 0,
+                limit: decompressed_limit,
+                exceeded: false,
+            };
+            let mut decoder = flate2::write::GzDecoder::new(sink);
+            const SLICE_BYTES: usize = 4 << 10;
+            while let Some(frame) = body.frame().await {
+                let frame = frame.map_err(|_| Fault::invalid())?;
+                if let Ok(chunk) = frame.into_data() {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    let next_len = wire_len
+                        .checked_add(chunk.len())
+                        .ok_or_else(payload_too_large)?;
+                    if next_len > read_limit {
+                        return Err(payload_too_large());
+                    }
+                    wire_len = next_len;
+                    let mut slice = chunk.as_ref();
+                    while !slice.is_empty() {
+                        let step = slice.len().min(SLICE_BYTES);
+                        let part = &slice[..step];
+                        match decoder.write(part) {
+                            Ok(0) => return Err(Fault::invalid()),
+                            Ok(n) => {
+                                slice = &slice[n..];
+                            }
+                            Err(_) => {
+                                return Err(if decoder.get_ref().exceeded {
+                                    payload_too_large()
+                                } else {
+                                    Fault::invalid()
+                                });
+                            }
+                        }
+                        if !decoder.get_ref().buf.is_empty() {
+                            let drained = std::mem::take(&mut decoder.get_mut().buf);
+                            writer.write_chunk(&drained).await?;
+                        }
+                    }
+                }
+            }
+            if decoder.try_finish().is_err() {
+                return Err(if decoder.get_ref().exceeded {
+                    payload_too_large()
+                } else {
+                    Fault::invalid()
+                });
+            }
+            let sink = decoder.finish().map_err(|_| Fault::invalid())?;
+            if !sink.buf.is_empty() {
+                writer.write_chunk(&sink.buf).await?;
+            }
+            Ok(())
+        }
+        .await
+    } else {
+        Err(Fault::invalid())
+    };
+    if let Err(fault) = stream_result {
+        writer.abort().await;
+        return Err(fault);
+    }
+    crate::http_timeout::request_body_finished(&parts.extensions);
+    let (meta, backend) = writer.finish().await?;
+    Ok(staging.uploads.register(
+        staging.invocation_id.to_owned(),
+        staging.service.address.clone(),
+        meta,
+        backend,
+    ))
+}
+
+/// Reads an incoming identity `bytes` body with `BodyPermit`, automatically
+/// spilling into Host staging storage if a chunked upload exceeds
+/// `inline_threshold` so RAM stays bounded by `inline_threshold`.
+#[allow(clippy::too_many_arguments)]
+async fn read_or_spill_to_staging(
+    request: Request<Incoming>,
+    read_limit: usize,
+    content_type: String,
+    permit: &mut BodyPermit,
+    staging: &StagingOptions<'_>,
+) -> Result<Result<ChunkedBody, crate::storage::StagedUploadGuard>, Fault> {
+    const COALESCE_BLOCK: usize = 64 << 10;
+    const CHUNK_META_OVERHEAD: usize = 64;
+    let filename = extract_upload_filename(request.headers());
+    let (parts, mut body) = request.into_parts();
+    let mut chunks: Vec<Bytes> = Vec::new();
+    let mut coalesce: Vec<u8> = Vec::new();
+    let mut total_len = 0usize;
+    let mut writer: Option<crate::storage::StagingWriter> = None;
+
+    while let Some(frame) = body.frame().await {
+        let frame = match frame {
+            Ok(frame) => frame,
+            Err(_) => {
+                if let Some(w) = writer.take() {
+                    w.abort().await;
+                }
+                return Err(Fault::invalid());
+            }
+        };
+        if let Ok(chunk) = frame.into_data() {
+            if chunk.is_empty() {
+                continue;
+            }
+            let next_len = match total_len.checked_add(chunk.len()) {
+                Some(n) if n <= read_limit => n,
+                _ => {
+                    if let Some(w) = writer.take() {
+                        w.abort().await;
+                    }
+                    return Err(payload_too_large());
+                }
+            };
+            if let Some(w) = writer.as_mut() {
+                total_len = next_len;
+                if let Err(err) = w.write_chunk(&chunk).await {
+                    if let Some(w) = writer.take() {
+                        w.abort().await;
+                    }
+                    return Err(err);
+                }
+                continue;
+            }
+            if next_len > staging.inline_threshold {
+                let mut w = crate::storage::StagingWriter::open(
+                    staging.service,
+                    content_type.clone(),
+                    filename.clone(),
+                    staging.tenant_id.clone(),
+                )
+                .await?;
+                for prev in std::mem::take(&mut chunks) {
+                    if let Err(err) = w.write_chunk(&prev).await {
+                        w.abort().await;
+                        return Err(err);
+                    }
+                }
+                if !coalesce.is_empty() {
+                    let prev = std::mem::take(&mut coalesce);
+                    if let Err(err) = w.write_chunk(&prev).await {
+                        w.abort().await;
+                        return Err(err);
+                    }
+                }
+                permit.shrink_to(0);
+                if let Err(err) = w.write_chunk(&chunk).await {
+                    w.abort().await;
+                    return Err(err);
+                }
+                total_len = next_len;
+                writer = Some(w);
+                continue;
+            }
+            let overhead = chunks
+                .len()
+                .saturating_add(2)
+                .saturating_mul(CHUNK_META_OVERHEAD);
+            let accounted = next_len
+                .checked_add(overhead)
+                .ok_or_else(overloaded)?;
+            permit.try_grow_to(accounted)?;
+            total_len = next_len;
+            if chunk.len() >= COALESCE_BLOCK / 2 {
+                if !coalesce.is_empty() {
+                    chunks.push(Bytes::from(std::mem::take(&mut coalesce)));
+                }
+                chunks.push(chunk);
+            } else {
+                if coalesce.is_empty() {
+                    coalesce.reserve_exact(
+                        COALESCE_BLOCK.min(read_limit - (total_len - chunk.len())),
+                    );
+                }
+                if coalesce.len() + chunk.len() > COALESCE_BLOCK {
+                    chunks.push(Bytes::from(std::mem::take(&mut coalesce)));
+                    coalesce.reserve_exact(
+                        COALESCE_BLOCK.min(read_limit - (total_len - chunk.len())),
+                    );
+                }
+                coalesce.extend_from_slice(&chunk);
+                if coalesce.len() >= COALESCE_BLOCK {
+                    chunks.push(Bytes::from(std::mem::take(&mut coalesce)));
+                }
+            }
+        }
+    }
+    crate::http_timeout::request_body_finished(&parts.extensions);
+    if let Some(w) = writer {
+        let (meta, backend) = w.finish().await?;
+        let guard = staging.uploads.register(
+            staging.invocation_id.to_owned(),
+            staging.service.address.clone(),
+            meta,
+            backend,
+        );
+        return Ok(Err(guard));
+    }
+    if !coalesce.is_empty() {
+        chunks.push(Bytes::from(coalesce));
+    }
+    Ok(Ok(ChunkedBody {
+        chunks,
+        len: total_len,
+    }))
+}
+
+#[allow(clippy::type_complexity)]
+async fn decode_body_with_staging(
+    request: Request<Incoming>,
+    plan: &crate::plan::BodyPlan,
+    budget: &BodyBudget,
+    allow_streamed_bytes: bool,
+    staging: Option<StagingOptions<'_>>,
+) -> Result<
+    (
+        Value,
+        Option<(Vec<Bytes>, usize)>,
+        Option<crate::storage::StagedUploadGuard>,
+        Option<BodyPermit>,
+    ),
+    Fault,
+> {
     let mime = media_type(request.headers())?;
     let default = match plan.codec.as_str() {
         "json" => "application/json",
@@ -685,19 +1053,60 @@ async fn decode_body_with_budget(
     {
         return Err(payload_too_large());
     }
+    let upload_filename = extract_upload_filename(request.headers());
+    // Stream directly to Host staging storage (zero RAM buffering) when the
+    // route explicitly requests staging (`inline_threshold == 0`) or when a
+    // declared Content-Length exceeds the inline threshold.
+    if is_streamable_bytes
+        && let Some(ref staging_opts) = staging
+    {
+        let stage_immediately = staging_opts.inline_threshold == 0
+            || declared_len.is_some_and(|len| len > staging_opts.inline_threshold as u64);
+        if stage_immediately {
+            let guard = stream_request_to_staging(
+                request,
+                encoding,
+                read_limit,
+                decompressed,
+                mime.essence_str().to_owned(),
+                staging_opts,
+            )
+            .await?;
+            return Ok((json!(""), None, Some(guard), None));
+        }
+    }
     let initial_reserve = declared_len
         .and_then(|len| usize::try_from(len).ok())
         .unwrap_or(0);
     let mut permit = budget.try_acquire(initial_reserve)?;
-    let mut payload = read_request_budgeted(request, read_limit, &mut permit).await?;
+    let mut payload = if is_streamable_bytes
+        && encoding == "identity"
+        && let Some(ref staging_opts) = staging
+    {
+        match read_or_spill_to_staging(
+            request,
+            read_limit,
+            mime.essence_str().to_owned(),
+            &mut permit,
+            staging_opts,
+        )
+        .await?
+        {
+            Ok(chunked) => chunked,
+            Err(guard) => return Ok((json!(""), None, Some(guard), None)),
+        }
+    } else {
+        read_request_budgeted(request, read_limit, &mut permit).await?
+    };
     if encoding == "gzip" {
         let compressed_bytes = payload.into_contiguous(&mut permit)?;
         let compressed_len = compressed_bytes.len();
         let mut reader = compressed_bytes.as_ref();
         let mut decoder = GzDecoder::new(&mut reader);
-        let mut out_chunks = Vec::new();
+        let mut out_chunks: Vec<Bytes> = Vec::new();
         let mut out_len = 0usize;
         let mut chunk = [0u8; 64 << 10];
+        let mut spilled_writer: Option<crate::storage::StagingWriter> = None;
         loop {
             let n = decoder.read(&mut chunk).map_err(|_| Fault::invalid())?;
             if n == 0 {
@@ -707,7 +1116,46 @@ async fn decode_body_with_budget(
                 .checked_add(n)
                 .ok_or_else(payload_too_large)?;
             if next_out > decompressed {
+                if let Some(w) = spilled_writer.take() {
+                    w.abort().await;
+                }
                 return Err(payload_too_large());
+            }
+            if let Some(w) = spilled_writer.as_mut() {
+                if let Err(err) = w.write_chunk(&chunk[..n]).await {
+                    if let Some(w) = spilled_writer.take() {
+                        w.abort().await;
+                    }
+                    return Err(err);
+                }
+                out_len = next_out;
+                continue;
+            }
+            if is_streamable_bytes
+                && let Some(ref staging_opts) = staging
+                && next_out > staging_opts.inline_threshold
+            {
+                let mut w = crate::storage::StagingWriter::open(
+                    staging_opts.service,
+                    mime.essence_str().to_owned(),
+                    upload_filename.clone(),
+                    staging_opts.tenant_id.clone(),
+                )
+                .await?;
+                for prev in std::mem::take(&mut out_chunks) {
+                    if let Err(err) = w.write_chunk(&prev).await {
+                        w.abort().await;
+                        return Err(err);
+                    }
+                }
+                permit.shrink_to(compressed_len);
+                if let Err(err) = w.write_chunk(&chunk[..n]).await {
+                    w.abort().await;
+                    return Err(err);
+                }
+                spilled_writer = Some(w);
+                out_len = next_out;
+                continue;
             }
             // Account for both compressed input and exact chunked decompressed
             // output before allocating each chunk.
@@ -719,9 +1167,24 @@ async fn decode_body_with_budget(
             out_len = next_out;
         }
         if !reader.is_empty() {
+            if let Some(w) = spilled_writer.take() {
+                w.abort().await;
+            }
             return Err(Fault::invalid());
         }
         drop(compressed_bytes);
+        if let Some(w) = spilled_writer {
+            drop(permit);
+            let staging_opts = staging.as_ref().expect("staging enabled when spilled");
+            let (meta, backend) = w.finish().await?;
+            let guard = staging_opts.uploads.register(
+                staging_opts.invocation_id.to_owned(),
+                staging_opts.service.address.clone(),
+                meta,
+                backend,
+            );
+            return Ok((json!(""), None, Some(guard), None));
+        }
         permit.shrink_to(out_len);
         payload = ChunkedBody {
             chunks: out_chunks,
@@ -734,12 +1197,42 @@ async fn decode_body_with_budget(
         return Err(payload_too_large());
     }
     if plan.codec == "bytes" && is_streamable_bytes && payload.len > MAX_ENVELOPE_RAW_BYTES {
-        return Ok((json!(""), Some((payload.chunks, payload.len)), Some(permit)));
+        if let Some(ref staging_opts) = staging {
+            let mut writer = crate::storage::StagingWriter::open(
+                staging_opts.service,
+                mime.essence_str().to_owned(),
+                upload_filename,
+                staging_opts.tenant_id.clone(),
+            )
+            .await?;
+            for c in payload.chunks {
+                if let Err(err) = writer.write_chunk(&c).await {
+                    writer.abort().await;
+                    return Err(err);
+                }
+            }
+            drop(permit);
+            let (meta, backend) = writer.finish().await?;
+            let guard = staging_opts.uploads.register(
+                staging_opts.invocation_id.to_owned(),
+                staging_opts.service.address.clone(),
+                meta,
+                backend,
+            );
+            return Ok((json!(""), None, Some(guard), None));
+        }
+        return Ok((
+            json!(""),
+            Some((payload.chunks, payload.len)),
+            None,
+            Some(permit),
+        ));
     }
     let payload = payload.into_contiguous(&mut permit)?;
     match plan.codec.as_str() {
         "json" | "problem_json" => Ok((
             values::parse(&payload).map_err(|_| Fault::invalid())?,
+            None,
             None,
             Some(permit),
         )),
@@ -748,9 +1241,10 @@ async fn decode_body_with_budget(
                 .map(Value::String)
                 .map_err(|_| Fault::invalid())?,
             None,
+            None,
             Some(permit),
         )),
-        "bytes" => Ok((json!(STANDARD.encode(payload)), None, Some(permit))),
+        "bytes" => Ok((json!(STANDARD.encode(payload)), None, None, Some(permit))),
         "form" => {
             let text = std::str::from_utf8(&payload).map_err(|_| Fault::invalid())?;
             let mut form = values::query_pairs(Some(text));
@@ -770,14 +1264,19 @@ async fn decode_body_with_budget(
             if !form.is_empty() {
                 return Err(Fault::invalid());
             }
-            Ok((Value::Object(result), None, Some(permit)))
+            Ok((Value::Object(result), None, None, Some(permit)))
         }
         "multipart" => {
             let boundary = mime
                 .get_param("boundary")
                 .map(|value| value.as_str())
                 .ok_or_else(Fault::invalid)?;
-            Ok((multipart(payload, boundary, plan).await?, None, Some(permit)))
+            Ok((
+                multipart(payload, boundary, plan).await?,
+                None,
+                None,
+                Some(permit),
+            ))
         }
         _ => Err(Fault::new(
             415,

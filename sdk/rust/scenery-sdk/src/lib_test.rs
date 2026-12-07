@@ -229,6 +229,7 @@ fn event_emit_failure_attaches_delivery_and_normalizes_server_errors() {
                     locale: None,
                     execution_id: None,
                     metadata: None,
+                    staged_object: None,
                 },
                 host: Host {
                     socket: Arc::new(PathBuf::from("/nonexistent")),

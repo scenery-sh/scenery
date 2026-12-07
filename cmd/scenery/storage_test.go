@@ -16,6 +16,7 @@ import (
 
 	localagent "scenery.sh/internal/agent"
 	appcfg "scenery.sh/internal/app"
+	"scenery.sh/internal/graph"
 	"scenery.sh/internal/storageconfig"
 	"scenery.sh/internal/storagefs"
 	publicstorage "scenery.sh/storage"
@@ -204,5 +205,44 @@ func TestStorageProxySocketPathFallsBackToPrivateShortPath(t *testing.T) {
 	name := storageProxySocketPath(&localagent.Session{StateRoot: filepath.Join(t.TempDir(), strings.Repeat("long-", 40))})
 	if len(name) > 100 || filepath.Dir(name) == os.TempDir() {
 		t.Fatalf("unsafe socket path %q", name)
+	}
+}
+
+func TestProjectStorageQuotasFromConfigAndManifest(t *testing.T) {
+	cfg := appcfg.Config{
+		Storage: appcfg.StorageConfig{
+			Stores: map[string]appcfg.StorageStoreConfig{
+				"uploads": {
+					Kind:             "local",
+					TenantScoped:     true,
+					MaxTenantBytes:   100 << 20,
+					MaxTenantObjects: 1000,
+				},
+			},
+		},
+	}
+	manifest := &graph.Manifest{
+		Resources: []graph.Resource{
+			{
+				Address: "app/data_source/archive",
+				Kind:    "scenery.data-source",
+				Name:    "archive",
+				Spec: map[string]any{
+					"require_capabilities": []any{"object.read/v1", "object.write/v1"},
+					"config": map[string]any{
+						"bucket":             "archive",
+						"max_tenant_bytes":   50 << 20,
+						"max_tenant_objects": 250,
+					},
+				},
+			},
+		},
+	}
+	quotas := projectStorageQuotas(cfg, manifest)
+	if quotas["uploads"].MaxTenantBytes != 100<<20 || quotas["uploads"].MaxTenantObjects != 1000 {
+		t.Fatalf("unexpected uploads quota: %+v", quotas["uploads"])
+	}
+	if quotas["archive"].MaxTenantBytes != 50<<20 || quotas["archive"].MaxTenantObjects != 250 {
+		t.Fatalf("unexpected archive quota: %+v", quotas["archive"])
 	}
 }
