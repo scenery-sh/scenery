@@ -29,6 +29,15 @@ var rootResourceKinds = map[string]bool{
 	"mcp_server": true, "assistant": true,
 }
 
+// rootSharedTypeKinds are named type declarations allowed at top level in
+// app.scn so multiple modules can share one canonical schema without
+// duplicating identical record/enum/union definitions. They are kept separate
+// from rootResourceKinds so module-local `record.<name>` references continue
+// to resolve locally before falling back to `app/record/<name>`.
+var rootSharedTypeKinds = map[string]bool{
+	"record": true, "enum": true, "union": true,
+}
+
 var packageResourceKinds = map[string]bool{
 	"service": true, "record": true, "enum": true, "union": true,
 	"operation": true, "execution": true, "binding": true,
@@ -315,7 +324,7 @@ func compileSources(root string, sources []*Source, lockfile *Lockfile) (*Manife
 			}
 		case block.Type == "module":
 			modules = append(modules, block)
-		case rootResourceKinds[block.Type]:
+		case rootResourceKinds[block.Type] || rootSharedTypeKinds[block.Type]:
 			resource, diag := resourceFromBlock("app", block, item.Source.ID)
 			if diag != nil {
 				diagnostics = append(diagnostics, *diag)
@@ -426,6 +435,7 @@ func compileSources(root string, sources []*Source, lockfile *Lockfile) (*Manife
 			diagnostics = append(diagnostics, Diagnostic{Code: "SCN3010", Severity: "error", Message: "unknown root module export " + reference, Address: resources[index].Address})
 		}
 	}
+	canonicalizeSharedTypeReferences(resources)
 
 	sourceNative := cloneResourceView(sourceResources)
 	resources, resourceDiagnostics := expandHTTPDefaultsAndShorthands(resources)

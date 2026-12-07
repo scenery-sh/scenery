@@ -3,6 +3,7 @@ package compiler
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -306,4 +307,154 @@ func splitTypeArguments(value string) []string {
 	}
 	parts = append(parts, strings.TrimSpace(value[start:]))
 	return parts
+}
+
+func isSharedTypeKind(kind string) bool {
+	return kind == "record" || kind == "enum" || kind == "union"
+}
+
+// canonicalizeSharedTypeReferences rewrites cross-module (`module.<m>.<kind>.<n>`)
+// and app-shared (`<kind>.<n>` resolved to `app/<kind>/<n>`) type references into
+// canonical `<module>/<kind>/<name>` resource addresses so downstream validators,
+// HTTP/OpenAPI/MCP projections, code generators, and the runtime host resolve
+// them uniformly without changing module-local references.
+func canonicalizeSharedTypeReferences(resources []Resource) {
+	knownTypes := make(map[string]bool, len(resources))
+	for _, resource := range resources {
+		switch resource.Kind {
+		case "scenery.record", "scenery.enum", "scenery.union":
+			knownTypes[resource.Address] = true
+		}
+	}
+	if len(knownTypes) == 0 {
+		return
+	}
+	for index := range resources {
+		resource := &resources[index]
+		switch resource.Kind {
+		case "scenery.record":
+			canonicalizeChildTypeAttr(resource, "field", "type", knownTypes)
+		case "scenery.union":
+			canonicalizeChildTypeAttr(resource, "variant", "type", knownTypes)
+		case "scenery.event":
+			canonicalizeMapTypeAttr(resource, resource.Spec, "/spec", "payload", knownTypes)
+		case "scenery.operation":
+			canonicalizeMapTypeAttr(resource, resource.Spec, "/spec", "input", knownTypes)
+			canonicalizeChildTypeAttr(resource, "result", "type", knownTypes)
+			canonicalizeChildTypeAttr(resource, "error", "type", knownTypes)
+		case "scenery.service":
+			canonicalizeChildTypeAttr(resource, "config_schema", "type", knownTypes)
+		}
+	}
+}
+
+func canonicalizeChildTypeAttr(resource *Resource, childKey, attrKey string, knownTypes map[string]bool) {
+	basePath := provenanceChildPath("/spec", childKey)
+	switch typed := resource.Spec[childKey].(type) {
+	case map[string]any:
+		canonicalizeMapTypeAttr(resource, typed, basePath, attrKey, knownTypes)
+	case []any:
+		for i, item := range typed {
+			if child, ok := item.(map[string]any); ok {
+				canonicalizeMapTypeAttr(resource, child, provenanceChildPath(basePath, strconv.Itoa(i)), attrKey, knownTypes)
+			}
+		}
+	}
+}
+
+func canonicalizeMapTypeAttr(resource *Resource, container map[string]any, basePath, attrKey string, knownTypes map[string]bool) {
+	before, exists := container[attrKey]
+	if !exists || before == nil {
+		return
+	}
+	after, changed := canonicalizeSharedTypeValue(resource.Module, before, knownTypes)
+	if !changed {
+		return
+	}
+	container[attrKey] = after
+	attrPath := provenanceChildPath(basePath, attrKey)
+	if refString(before) != "" {
+		markResolvedReferenceProvenance(resource, before, after, attrPath, resource.Module, nil)
+		return
+	}
+	field := nearestFieldProvenance(resource.Origin, attrPath)
+	field.Kind = "reference"
+	field.Transformations = appendUniqueString(field.Transformations, "reference_resolution")
+	field.SourceAddress = resource.Address
+	setFieldProvenance(&resource.Origin, attrPath, after, field)
+}
+
+func canonicalizeSharedTypeValue(module string, value any, knownTypes map[string]bool) (any, bool) {
+	if reference := refString(value); reference != "" {
+		if canonical, changed := canonicalizeSharedTypeName(module, reference, knownTypes); changed {
+			return map[string]any{"$ref": canonical}, true
+		}
+		return value, false
+	}
+	if expression, ok := value.(map[string]any); ok {
+		if raw, ok := expression["$expression"].(string); ok {
+			if rewritten, changed := canonicalizeSharedTypeExpression(module, raw, knownTypes); changed {
+				return map[string]any{"$expression": rewritten}, true
+			}
+		}
+	}
+	return value, false
+}
+
+func canonicalizeSharedTypeExpression(module, raw string, knownTypes map[string]bool) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	for _, wrapper := range []string{"optional", "nullable", "list", "set", "map"} {
+		prefix := wrapper + "("
+		if strings.HasPrefix(trimmed, prefix) && strings.HasSuffix(trimmed, ")") {
+			inner := strings.TrimSpace(trimmed[len(prefix) : len(trimmed)-1])
+			rewritten, changed := canonicalizeSharedTypeExpression(module, inner, knownTypes)
+			if !changed {
+				return raw, false
+			}
+			return prefix + rewritten + ")", true
+		}
+	}
+	if strings.HasPrefix(trimmed, "tuple(") && strings.HasSuffix(trimmed, ")") {
+		args := splitTypeArguments(trimmed[len("tuple(") : len(trimmed)-1])
+		changed := false
+		for i, arg := range args {
+			if rewritten, ok := canonicalizeSharedTypeExpression(module, arg, knownTypes); ok {
+				args[i] = rewritten
+				changed = true
+			}
+		}
+		if !changed {
+			return raw, false
+		}
+		return "tuple(" + strings.Join(args, ", ") + ")", true
+	}
+	return canonicalizeSharedTypeName(module, trimmed, knownTypes)
+}
+
+func canonicalizeSharedTypeName(module, reference string, knownTypes map[string]bool) (string, bool) {
+	if strings.Contains(reference, "/") {
+		return reference, false
+	}
+	parts := strings.Split(reference, ".")
+	if len(parts) == 4 && parts[0] == "module" && isSharedTypeKind(parts[2]) {
+		target := resourceAddress(parts[1], parts[2], parts[3])
+		if knownTypes[target] {
+			return target, true
+		}
+		return reference, false
+	}
+	if len(parts) == 2 && isSharedTypeKind(parts[0]) {
+		global := resourceAddress("app", parts[0], parts[1])
+		if module == "app" {
+			if knownTypes[global] {
+				return global, true
+			}
+			return reference, false
+		}
+		local := resourceAddress(module, parts[0], parts[1])
+		if !knownTypes[local] && knownTypes[global] {
+			return global, true
+		}
+	}
+	return reference, false
 }
