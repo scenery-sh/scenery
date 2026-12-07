@@ -309,6 +309,21 @@ type EndpointFilterConfig struct {
 	ExcludeEndpoints []string
 }
 
+// FrontendCSPPolicy is one resolved Content-Security-Policy (prod or dev)
+// serialized into the worker bundle for the Rust host.
+type FrontendCSPPolicy struct {
+	Directives map[string][]string `json:"directives"`
+	ReportOnly bool                `json:"report_only,omitempty"`
+	Nonce      bool                `json:"nonce,omitempty"`
+}
+
+// FrontendCSP carries the declarative production CSP and optional development
+// override policy for served frontend HTML responses.
+type FrontendCSP struct {
+	Prod FrontendCSPPolicy  `json:"prod"`
+	Dev  *FrontendCSPPolicy `json:"dev,omitempty"`
+}
+
 const (
 	Public  = runtimeapi.Public
 	Auth    = runtimeapi.Auth

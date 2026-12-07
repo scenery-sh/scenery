@@ -11,13 +11,15 @@ import (
 	"scenery.sh/internal/compiler"
 	"scenery.sh/internal/generate"
 	"scenery.sh/internal/staticfrontend"
+	"scenery.sh/internal/workerplan"
 )
 
 type workerFrontend struct {
-	Name     string   `json:"name"`
-	Root     string   `json:"root"`
-	Reserved []string `json:"reserved"`
-	Upstream string   `json:"upstream,omitempty"`
+	Name     string                  `json:"name"`
+	Root     string                  `json:"root"`
+	Reserved []string                `json:"reserved"`
+	Upstream string                  `json:"upstream,omitempty"`
+	CSP      *workerplan.FrontendCSP `json:"csp,omitempty"`
 }
 
 func selectWorkerFrontend(root string, cfg app.Config, result *compiler.Result) (*workerFrontend, error) {
@@ -42,7 +44,11 @@ func selectWorkerFrontend(root string, cfg app.Config, result *compiler.Result) 
 			}
 		}
 	}
-	return &workerFrontend{Name: name, Root: directory, Reserved: reserved}, nil
+	csp, err := projectWorkerFrontendCSP(result.Manifest)
+	if err != nil {
+		return nil, err
+	}
+	return &workerFrontend{Name: name, Root: directory, Reserved: reserved, CSP: csp}, nil
 }
 
 func buildWorkerFrontend(ctx context.Context, result *compiler.Result, frontend workerFrontend) (*workerFrontend, error) {

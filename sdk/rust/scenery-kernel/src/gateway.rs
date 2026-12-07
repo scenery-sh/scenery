@@ -278,12 +278,7 @@ pub(crate) async fn ingress(
     {
         if preflight {
             let reply = if plan.policy.authorization_strategy == "operator" {
-                same_origin_preflight(
-                    host,
-                    &request_authority,
-                    cors_origin.as_ref(),
-                    match_method,
-                )
+                same_origin_preflight(host, &request_authority, cors_origin.as_ref(), match_method)
             } else {
                 cors_preflight(
                     &host.origins,
@@ -328,8 +323,22 @@ pub(crate) async fn ingress(
         return attest(response, &generation, None);
     }
     let Some(selected) = select_route(match_method) else {
-        let mut response = crate::frontend::serve(host.bundle.frontend.as_ref(), request).await;
-        apply_security_headers(response.headers_mut(), &host.bundle.host.security_headers);
+        let mut response =
+            crate::frontend::serve(host.bundle.frontend.as_ref(), host.development, request).await;
+        let frontend_owns_csp = host
+            .bundle
+            .frontend
+            .as_ref()
+            .is_some_and(|frontend| frontend.csp.is_some())
+            && !is_json_response(&response);
+        if frontend_owns_csp {
+            apply_security_headers_excluding_csp(
+                response.headers_mut(),
+                &host.bundle.host.security_headers,
+            );
+        } else {
+            apply_security_headers(response.headers_mut(), &host.bundle.host.security_headers);
+        }
         return attest(response, &generation, None);
     };
     let policy = &selected.binding.policy;
@@ -341,12 +350,7 @@ pub(crate) async fn ingress(
     }
     if preflight {
         let reply = if policy.authorization_strategy == "operator" {
-            same_origin_preflight(
-                host,
-                &request_authority,
-                cors_origin.as_ref(),
-                match_method,
-            )
+            same_origin_preflight(host, &request_authority, cors_origin.as_ref(), match_method)
         } else {
             cors_preflight(
                 &host.origins,
@@ -444,11 +448,29 @@ pub(crate) async fn ingress(
     attest(response, &generation, worker)
 }
 
-fn apply_security_headers(
+fn apply_security_headers(headers: &mut HeaderMap, security_headers: &BTreeMap<String, String>) {
+    apply_security_headers_filtered(headers, security_headers, false);
+}
+
+fn apply_security_headers_excluding_csp(
     headers: &mut HeaderMap,
     security_headers: &BTreeMap<String, String>,
 ) {
+    apply_security_headers_filtered(headers, security_headers, true);
+}
+
+fn apply_security_headers_filtered(
+    headers: &mut HeaderMap,
+    security_headers: &BTreeMap<String, String>,
+    skip_csp: bool,
+) {
     for (name, value) in security_headers {
+        if skip_csp
+            && (name.eq_ignore_ascii_case("content-security-policy")
+                || name.eq_ignore_ascii_case("content-security-policy-report-only"))
+        {
+            continue;
+        }
         if let Ok(header_name) = hyper::header::HeaderName::from_bytes(name.as_bytes())
             && !headers.contains_key(&header_name)
             && let Ok(header_value) = HeaderValue::from_str(value)
@@ -456,6 +478,26 @@ fn apply_security_headers(
             headers.insert(header_name, header_value);
         }
     }
+}
+
+fn is_json_response(response: &Reply) -> bool {
+    response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+        })
+        .is_some_and(|media| {
+            media == "application/json"
+                || media == "application/problem+json"
+                || media.ends_with("+json")
+        })
 }
 
 /// Describes the admitted request to workers, as the invocation metadata
@@ -571,7 +613,14 @@ async fn serve_route(
     if let Some(limit) = &policy.rate_limit
         && limit.key != "ip"
     {
-        apply_rate_limit(host, policy, limit, call.principal.as_ref(), peer_ip, headers)?;
+        apply_rate_limit(
+            host,
+            policy,
+            limit,
+            call.principal.as_ref(),
+            peer_ip,
+            headers,
+        )?;
     }
     let reply_headers = headers.clone();
     let body_target = selected
@@ -681,14 +730,10 @@ fn apply_rate_limit(
     peer_ip: Option<std::net::IpAddr>,
     headers: &HeaderMap,
 ) -> Result<(), Fault> {
-    match host.rate_limiter.check(
-        policy,
-        limit,
-        principal,
-        peer_ip,
-        headers,
-        host.development,
-    ) {
+    match host
+        .rate_limiter
+        .check(policy, limit, principal, peer_ip, headers, host.development)
+    {
         crate::rate_limit::LimitOutcome::Allowed => Ok(()),
         crate::rate_limit::LimitOutcome::Limited(retry_after) => {
             Err(Fault::rate_limited(retry_after))
@@ -1273,5 +1318,51 @@ mod tests {
         assert_eq!(capture("/files/a/b"), Some("a/b"));
         assert_eq!(capture("/files/"), Some(""));
         assert_eq!(capture("/other/a"), None);
+    }
+
+    #[test]
+    fn separates_frontend_csp_headers_from_json_api_security_headers() {
+        let gateway_headers = BTreeMap::from([
+            (
+                "content-security-policy".to_owned(),
+                "default-src 'none'; frame-ancestors 'none'".to_owned(),
+            ),
+            ("x-content-type-options".to_owned(), "nosniff".to_owned()),
+            ("x-frame-options".to_owned(), "DENY".to_owned()),
+        ]);
+
+        // Frontend HTML with report-only frontend CSP must not inherit the API's
+        // enforcing CSP, while still receiving non-CSP security headers.
+        let mut html_reply = empty(StatusCode::OK);
+        header(html_reply.headers_mut(), "content-type", "text/html");
+        header(
+            html_reply.headers_mut(),
+            "content-security-policy-report-only",
+            "default-src 'self'; script-src 'self' 'nonce-abc'",
+        );
+        assert!(!is_json_response(&html_reply));
+        apply_security_headers_excluding_csp(html_reply.headers_mut(), &gateway_headers);
+        assert!(
+            html_reply
+                .headers()
+                .get("content-security-policy")
+                .is_none()
+        );
+        assert_eq!(
+            html_reply.headers()["content-security-policy-report-only"],
+            "default-src 'self'; script-src 'self' 'nonce-abc'"
+        );
+        assert_eq!(html_reply.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(html_reply.headers()["x-frame-options"], "DENY");
+
+        // JSON API / 404 responses keep the full gateway security headers including API CSP.
+        let mut api_reply = json_reply(StatusCode::NOT_FOUND, &json!({"code": "not_found"}));
+        assert!(is_json_response(&api_reply));
+        apply_security_headers(api_reply.headers_mut(), &gateway_headers);
+        assert_eq!(
+            api_reply.headers()["content-security-policy"],
+            "default-src 'none'; frame-ancestors 'none'"
+        );
+        assert_eq!(api_reply.headers()["x-content-type-options"], "nosniff");
     }
 }

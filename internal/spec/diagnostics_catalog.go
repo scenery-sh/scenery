@@ -200,6 +200,7 @@ SCN2120|http_effective_limits|HTTP effective limits are absent or invalid
 SCN2121|http_limit_widening|An HTTP binding widens a gateway limit or compression policy
 SCN2122|http_timeout|An HTTP timeout value is invalid
 SCN2123|http_timeout_widening|An HTTP binding widens a gateway timeout
+SCN2124|http_frontend_csp|An HTTP gateway frontend Content-Security-Policy declaration is invalid
 SCN2200|execution_shape|An execution is missing its operation or mode
 SCN2201|durable_engine|A durable execution has no engine
 SCN2202|durable_revision|A durable execution revision is not positive
