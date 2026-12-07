@@ -26,7 +26,7 @@ use crate::auth::{Authentication, Claims};
 use crate::durable::Engine;
 use crate::plan::{Binding, Bundle, Policy, Service, project_snapshot};
 use crate::process::random_hex;
-use crate::supervisor::Generation;
+use crate::supervisor::{Generation, WorkerAcquire, WorkerSlot};
 use crate::transport::read;
 use crate::{gateway, policy, telemetry, values};
 
@@ -282,6 +282,20 @@ impl Call {
         child.span_id = random_hex::<8>().map_err(Fault::internal)?;
         child.cancel = self.cancel.child_token();
         Ok(child)
+    }
+
+    /// Creates a span for host work that runs immediately before a worker
+    /// invocation starts (such as on-demand worker cold start). Descended calls
+    /// attach it beside the `WORKER` span under the caller's parent; root calls
+    /// (schedules/durable jobs) attach it as a child of the root span.
+    pub(crate) fn pre_worker_span(&self) -> Result<Self, Fault> {
+        if self.stack.is_empty() {
+            return self.child_span();
+        }
+        let mut sibling = self.clone();
+        sibling.span_id = random_hex::<8>().map_err(Fault::internal)?;
+        sibling.cancel = self.cancel.child_token();
+        Ok(sibling)
     }
 
     pub(crate) fn descend(&self, address: &str, policy: Option<&Policy>) -> Result<Self, Fault> {
@@ -1339,23 +1353,59 @@ impl Host {
         if call.cancel.is_cancelled() || Instant::now() >= call.deadline {
             return Err(Fault::deadline());
         }
+        let root_started = Instant::now();
         let slot = call
             .generation
             .workers
             .get(&service.process)
             .ok_or_else(|| Fault::unavailable(Delivery::NotSent))?;
-        let worker = tokio::select! {
-            () = abi::cancelled(call.cancel.clone(), call.deadline) => {
-                return Err(Fault::deadline());
-            }
-            () = call.generation.retired.cancelled() => {
-                return Err(Fault::unavailable(Delivery::NotSent));
-            }
-            () = slot.retired.cancelled() => {
-                return Err(Fault::unavailable(Delivery::NotSent));
-            }
-            result = slot.ensure() => {
-                result.map_err(|_| Fault::unavailable(Delivery::NotSent))?
+        let worker = match slot
+            .acquire()
+            .map_err(|_| Fault::unavailable(Delivery::NotSent))?
+        {
+            WorkerAcquire::Ready(worker) => worker,
+            WorkerAcquire::Starting { state, receiver } => {
+                let start_wait = Instant::now();
+                let waited = tokio::select! {
+                    () = abi::cancelled(call.cancel.clone(), call.deadline) => {
+                        Err(Fault::deadline())
+                    }
+                    () = call.generation.retired.cancelled() => {
+                        Err(Fault::unavailable(Delivery::NotSent))
+                    }
+                    () = slot.retired.cancelled() => {
+                        Err(Fault::unavailable(Delivery::NotSent))
+                    }
+                    result = WorkerSlot::wait_started(receiver) => {
+                        result.map_err(|_| Fault::unavailable(Delivery::NotSent))
+                    }
+                };
+                let code = waited.as_ref().err().map_or("", |fault| fault.code);
+                if let Ok(startup_span) = call.pre_worker_span() {
+                    self.telemetry.worker_start_span(
+                        &startup_span,
+                        service,
+                        address,
+                        start_wait.elapsed(),
+                        code,
+                        state.as_str(),
+                    );
+                }
+                match waited {
+                    Ok(worker) => worker,
+                    Err(fault) => {
+                        if call.stack.is_empty() {
+                            self.telemetry.span(
+                                call,
+                                service,
+                                address,
+                                root_started.elapsed(),
+                                fault.code,
+                            );
+                        }
+                        return Err(fault);
+                    }
+                }
             }
         };
         if !matches!(worker.exited(), Ok(None)) {
@@ -1407,7 +1457,11 @@ impl Host {
             },
             input: RawValue::from_string(values::encode(input)).map_err(Fault::internal)?,
         };
-        let started = Instant::now();
+        let started = if call.stack.is_empty() {
+            root_started
+        } else {
+            Instant::now()
+        };
         let invoke_fut = worker.invoke_with_binary(invocation, binary, guard);
         tokio::pin!(invoke_fut);
         let result = tokio::select! {

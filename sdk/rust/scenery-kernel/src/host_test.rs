@@ -507,3 +507,231 @@ fn api_key_principal_scopes_and_rate_limit_fault_work_as_declared() {
     assert_eq!(problem["code"], "admission.rate_limited");
     assert_eq!(fault.retry_after, Some(17));
 }
+
+#[tokio::test]
+async fn cold_and_coalesced_worker_startup_emit_worker_start_spans() {
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::Builder::new()
+        .prefix("cold-span-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let slow_fail = directory.path().join("slow-fail-worker");
+    let script = b"#!/bin/sh\nsleep 0.08\nexit 1\n";
+    std::fs::write(&slow_fail, script).unwrap();
+    std::fs::set_permissions(&slow_fail, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let digest = format!("sha256:{}", crate::process::hex(&Sha256::digest(script)));
+
+    let service: Service = serde_json::from_value(json!({
+        "Address": "projects/service/projects",
+        "Module": "projects",
+        "Name": "projects",
+        "Process": "projects",
+        "Runtime": "go",
+        "Operations": {
+            "projects/operation/list": {"Input": "json", "Outcomes": {"result.ok": "json"}}
+        },
+        "Clients": {},
+        "Bindings": [{
+            "Address": "projects/binding/list_http",
+            "Operation": "projects/operation/list",
+            "Visibility": "",
+            "Delivery": "call",
+            "Execution": "projects/execution/list",
+            "HTTP": null,
+            "MCP": false,
+            "Policy": {
+                "BindingAddress": "projects/binding/list_http",
+                "AuthorizationStrategy": "public",
+                "AuthorizationRules": [],
+                "TotalInvocationTimeoutNanos": 0,
+                "MaxRequestHeaderBytes": 0,
+                "CORS": "none",
+                "AllowedOrigins": [],
+                "TransportStatuses": {},
+            },
+        }],
+        "Durable": {},
+        "Schedules": [],
+        "Stores": {},
+    }))
+    .unwrap();
+    let program = crate::process::Program {
+        process: "projects".into(),
+        service: "projects/service/projects".into(),
+        runtime: "go".into(),
+        binary: slow_fail,
+        digest,
+        identity: crate::process::BuildIdentity {
+            contract_revision: "contract".into(),
+            implementation_revision: "impl".into(),
+            build_input_digest: "digest".into(),
+            go_target: "worker".into(),
+        },
+        environment: Vec::new(),
+        startup: None,
+        artifact: None,
+    };
+    let slot = Arc::new(WorkerSlot::cold(directory.path().to_path_buf(), program));
+    let generation = Arc::new(Generation {
+        number: 1,
+        identity: crate::process::BuildIdentity {
+            contract_revision: "contract".into(),
+            implementation_revision: "impl".into(),
+            build_input_digest: "digest".into(),
+            go_target: "worker".into(),
+        },
+        workers: BTreeMap::from([("projects".to_owned(), slot)]),
+        retired: CancellationToken::new(),
+    });
+    let (_sender, receiver) = watch::channel(Some(generation.clone()));
+    let bundle: Bundle = serde_json::from_value(json!({
+        "version": 1, "contract_revision": "contract", "programs": [],
+        "reports": {"schema_revision": "sha256:fixture", "producer_version": "test"},
+        "host": {"Name": "test", "Workers": []}, "types": {},
+        "host_config_keys": [],
+    }))
+    .unwrap();
+    let host = Host::new(
+        bundle,
+        Value::Null,
+        Default::default(),
+        "control".into(),
+        crate::host::Mode::Test,
+        (
+            CancellationToken::new(),
+            crate::assistant::Gateway::new(None, None, &[]).unwrap(),
+        ),
+        receiver,
+    )
+    .unwrap();
+
+    // First call triggers the cold start; second call coalesces onto `Starting`.
+    let req1 = Call::new(
+        generation.clone(),
+        &HeaderMap::new(),
+        "GET",
+        "/projects",
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let req2 = Call::new(
+        generation.clone(),
+        &HeaderMap::new(),
+        "GET",
+        "/projects",
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let (res1, res2) = tokio::join!(
+        host.dispatch(&req1, &service, &service.bindings[0], json!({})),
+        async {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            host.dispatch(&req2, &service, &service.bindings[0], json!({}))
+                .await
+        }
+    );
+    assert_eq!(res1.err().expect("cold start error").code, "unavailable");
+    assert_eq!(res2.err().expect("coalesced start error").code, "unavailable");
+
+    for (req, expected_state) in [(&req1, "cold"), (&req2, "starting")] {
+        let snapshot = host.telemetry.snapshot(Some(&req.trace_id));
+        let spans = snapshot["spans"].as_array().unwrap();
+        assert_eq!(spans.len(), 1, "expected WORKER_START span for {expected_state}");
+        let span = &spans[0];
+        assert_eq!(span["type"], "WORKER_START");
+        assert_eq!(span["endpoint_name"], "worker.start");
+        assert_eq!(span["service_name"], "projects");
+        assert_eq!(span["parent_span_id"], req.span_id);
+        assert_ne!(span["span_id"], req.span_id);
+        assert_eq!(span["is_root"], false);
+        assert_eq!(span["is_error"], true);
+        assert_eq!(span["error_code"], "unavailable");
+        assert_eq!(
+            span["events"][0]["data"]["worker_start"]["state"],
+            expected_state
+        );
+    }
+
+    // Root invocation (e.g. schedule with empty stack) attaches WORKER_START
+    // under the root span and still emits the failed root span.
+    let sched = Call::new(
+        generation,
+        &HeaderMap::new(),
+        "SCHEDULE",
+        "projects/schedule/sync",
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let err = host
+        .invoke(
+            &sched,
+            &service,
+            "projects/operation/list",
+            None,
+            "direct",
+            &json!({}),
+        )
+        .await
+        .err()
+        .expect("schedule cold start error");
+    assert_eq!(err.code, "unavailable");
+    let snapshot = host.telemetry.snapshot(Some(&sched.trace_id));
+    let spans = snapshot["spans"].as_array().unwrap();
+    assert_eq!(spans.len(), 2);
+    let start_span = spans
+        .iter()
+        .find(|span| span["type"] == "WORKER_START")
+        .expect("WORKER_START span");
+    let root_span = spans
+        .iter()
+        .find(|span| span["type"] == "SCHEDULE")
+        .expect("SCHEDULE root span");
+    assert_eq!(start_span["parent_span_id"], sched.span_id);
+    assert_eq!(root_span["span_id"], sched.span_id);
+    assert_eq!(root_span["is_error"], true);
+
+    // Warm workers bypass startup and emit no WORKER_START span.
+    let warm_worker = Arc::new(crate::process::Worker::test_worker(directory.path()).unwrap());
+    let warm_gen = Arc::new(Generation {
+        number: 2,
+        identity: crate::process::BuildIdentity {
+            contract_revision: "contract".into(),
+            implementation_revision: "impl".into(),
+            build_input_digest: "digest".into(),
+            go_target: "worker".into(),
+        },
+        workers: BTreeMap::from([(
+            "projects".to_owned(),
+            Arc::new(WorkerSlot::warm(
+                directory.path().to_path_buf(),
+                warm_worker.clone(),
+            )),
+        )]),
+        retired: CancellationToken::new(),
+    });
+    let warm_req = Call::new(
+        warm_gen,
+        &HeaderMap::new(),
+        "GET",
+        "/projects",
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let _ = host
+        .dispatch(&warm_req, &service, &service.bindings[0], json!({}))
+        .await;
+    warm_worker.stop_process();
+    let warm_snapshot = host.telemetry.snapshot(Some(&warm_req.trace_id));
+    let warm_spans = warm_snapshot["spans"].as_array().unwrap();
+    assert!(
+        warm_spans.iter().all(|span| span["type"] != "WORKER_START"),
+        "warm worker must not emit WORKER_START: {warm_spans:?}"
+    );
+    assert!(
+        warm_spans.iter().any(|span| span["type"] == "WORKER"),
+        "warm worker must proceed directly to WORKER span: {warm_spans:?}"
+    );
+}

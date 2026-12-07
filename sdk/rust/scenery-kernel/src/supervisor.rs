@@ -29,11 +29,38 @@ use crate::transport::{Body, read, response};
 const CANDIDATE_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub(crate) type Workers = BTreeMap<String, Arc<WorkerSlot>>;
+pub(crate) type StartReceiver = watch::Receiver<Option<std::result::Result<Arc<Worker>, String>>>;
 
 enum SlotState {
     Cold,
-    Starting(watch::Receiver<Option<std::result::Result<Arc<Worker>, String>>>),
+    Starting(StartReceiver),
     Ready(Arc<Worker>),
+}
+
+/// Why a caller had to wait for a worker slot to become ready.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkerStartState {
+    /// This call triggered the on-demand worker spawn.
+    Cold,
+    /// Another call was already starting the worker; this call coalesced onto it.
+    Starting,
+}
+
+impl WorkerStartState {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Cold => "cold",
+            Self::Starting => "starting",
+        }
+    }
+}
+
+pub(crate) enum WorkerAcquire {
+    Ready(Arc<Worker>),
+    Starting {
+        state: WorkerStartState,
+        receiver: StartReceiver,
+    },
 }
 
 pub(crate) struct WorkerSlot {
@@ -70,7 +97,7 @@ impl WorkerSlot {
         }
     }
 
-    pub(crate) fn starting(&self) -> Option<watch::Receiver<Option<std::result::Result<Arc<Worker>, String>>>> {
+    pub(crate) fn starting(&self) -> Option<StartReceiver> {
         match &*self.state.lock().expect("worker slot") {
             SlotState::Starting(rx) => Some(rx.clone()),
             SlotState::Cold | SlotState::Ready(_) => None,
@@ -98,73 +125,90 @@ impl WorkerSlot {
         }
     }
 
-    /// Returns the running worker for this slot, spawning it on demand if it
-    /// has not been started yet. Concurrent callers coalesce onto a single
-    /// startup attempt, and cancelling one caller does not abort startup for
-    /// others.
-    pub(crate) async fn ensure(self: &Arc<Self>) -> std::result::Result<Arc<Worker>, String> {
-        let mut rx = {
-            let mut guard = self.state.lock().expect("worker slot");
-            match &*guard {
-                SlotState::Ready(worker) => return Ok(worker.clone()),
-                SlotState::Starting(rx) => rx.clone(),
-                SlotState::Cold => {
-                    if self.retired.is_cancelled() {
-                        return Err("worker generation retired".into());
-                    }
-                    let (tx, rx) = watch::channel(None);
-                    *guard = SlotState::Starting(rx.clone());
-                    let slot = Arc::clone(self);
-                    tokio::spawn(async move {
-                        let capabilities = slot.directory.join("capabilities.sock");
-                        let outcome =
-                            Worker::spawn(&slot.directory, &capabilities, slot.program.clone())
-                                .await;
-                        match outcome {
-                            Ok(worker) => {
-                                let worker = Arc::new(worker);
-                                let retired = {
-                                    let mut guard = slot.state.lock().expect("worker slot");
-                                    if slot.retired.is_cancelled() {
-                                        *guard = SlotState::Cold;
-                                        true
-                                    } else {
-                                        *guard = SlotState::Ready(worker.clone());
-                                        false
-                                    }
-                                };
-                                if retired {
-                                    worker.retired.cancel();
-                                    let stopped = worker.clone();
-                                    let _ = tokio::task::spawn_blocking(move || stopped.stop_process()).await;
-                                    let _ = tx.send(Some(Err("worker generation retired".into())));
-                                } else {
-                                    let _ = tx.send(Some(Ok(worker)));
-                                }
-                            }
-                            Err(error) => {
-                                let message = format!("{error:#}");
-                                eprintln!(
-                                    "on-demand worker {} failed to start: {message}",
-                                    slot.program.service
-                                );
-                                {
-                                    let mut guard = slot.state.lock().expect("worker slot");
+    /// Acquires the running worker for this slot or starts an on-demand spawn
+    /// if the slot is cold. Concurrent callers coalesce onto a single startup
+    /// attempt, and cancelling one caller does not abort startup for others.
+    pub(crate) fn acquire(self: &Arc<Self>) -> std::result::Result<WorkerAcquire, String> {
+        let mut guard = self.state.lock().expect("worker slot");
+        match &*guard {
+            SlotState::Ready(worker) => Ok(WorkerAcquire::Ready(worker.clone())),
+            SlotState::Starting(rx) => Ok(WorkerAcquire::Starting {
+                state: WorkerStartState::Starting,
+                receiver: rx.clone(),
+            }),
+            SlotState::Cold => {
+                if self.retired.is_cancelled() {
+                    return Err("worker generation retired".into());
+                }
+                let (tx, rx) = watch::channel(None);
+                *guard = SlotState::Starting(rx.clone());
+                let slot = Arc::clone(self);
+                tokio::spawn(async move {
+                    let capabilities = slot.directory.join("capabilities.sock");
+                    let outcome =
+                        Worker::spawn(&slot.directory, &capabilities, slot.program.clone()).await;
+                    match outcome {
+                        Ok(worker) => {
+                            let worker = Arc::new(worker);
+                            let retired = {
+                                let mut guard = slot.state.lock().expect("worker slot");
+                                if slot.retired.is_cancelled() {
                                     *guard = SlotState::Cold;
+                                    true
+                                } else {
+                                    *guard = SlotState::Ready(worker.clone());
+                                    false
                                 }
-                                let _ = tx.send(Some(Err(message)));
+                            };
+                            if retired {
+                                worker.retired.cancel();
+                                let stopped = worker.clone();
+                                let _ =
+                                    tokio::task::spawn_blocking(move || stopped.stop_process())
+                                        .await;
+                                let _ = tx.send(Some(Err("worker generation retired".into())));
+                            } else {
+                                let _ = tx.send(Some(Ok(worker)));
                             }
                         }
-                    });
-                    rx
-                }
+                        Err(error) => {
+                            let message = format!("{error:#}");
+                            eprintln!(
+                                "on-demand worker {} failed to start: {message}",
+                                slot.program.service
+                            );
+                            {
+                                let mut guard = slot.state.lock().expect("worker slot");
+                                *guard = SlotState::Cold;
+                            }
+                            let _ = tx.send(Some(Err(message)));
+                        }
+                    }
+                });
+                Ok(WorkerAcquire::Starting {
+                    state: WorkerStartState::Cold,
+                    receiver: rx,
+                })
             }
-        };
-        let value = rx
+        }
+    }
+
+    pub(crate) async fn wait_started(
+        mut receiver: StartReceiver,
+    ) -> std::result::Result<Arc<Worker>, String> {
+        let value = receiver
             .wait_for(Option::is_some)
             .await
             .map_err(|_| "worker startup aborted".to_owned())?;
         value.as_ref().expect("watch predicate ensured Some").clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn ensure(self: &Arc<Self>) -> std::result::Result<Arc<Worker>, String> {
+        match self.acquire()? {
+            WorkerAcquire::Ready(worker) => Ok(worker),
+            WorkerAcquire::Starting { receiver, .. } => Self::wait_started(receiver).await,
+        }
     }
 }
 

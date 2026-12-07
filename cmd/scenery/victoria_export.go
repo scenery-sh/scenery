@@ -479,7 +479,7 @@ func traceOTLPKind(kind string) uint64 {
 		return 4
 	case "EVENT", "DURABLE":
 		return 5
-	case "INTERNAL", "WORK", "AUTH":
+	case "INTERNAL", "WORK", "AUTH", "WORKER_START":
 		return 1
 	default:
 		return 2

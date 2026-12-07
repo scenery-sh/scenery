@@ -472,6 +472,41 @@ impl Sink {
         }
     }
 
+    /// Records the wait for an on-demand worker process to become ready so cold
+    /// starts are explicit in trace timelines instead of leaving an empty gap.
+    pub(crate) fn worker_start_span(
+        &self,
+        call: &Call,
+        service: &Service,
+        invoked_operation: &str,
+        duration: Duration,
+        code: &str,
+        state: &str,
+    ) {
+        if !self.tracing.allows(&service.name, invoked_operation, &call.path) {
+            return;
+        }
+        let mut attrs = Map::new();
+        attrs.insert(
+            "worker_start".into(),
+            json!({
+                "state": state,
+                "process": service.process,
+                "runtime": service.runtime,
+            }),
+        );
+        self.span_record(
+            "WORKER_START",
+            call,
+            service,
+            "worker.start",
+            duration,
+            code,
+            attrs,
+            None,
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn span_record(
         &self,

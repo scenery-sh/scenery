@@ -337,6 +337,7 @@ fn trace(record: &Value, events: &[Value]) -> Message {
             "HTTP" | "DB" | "STORAGE" => 3,
             "PUBLISH" => 4,
             "EVENT" | "DURABLE" => 5,
+            "WORKER_START" => 1,
             _ => 2,
         },
     );
