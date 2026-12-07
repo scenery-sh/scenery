@@ -1649,98 +1649,625 @@ async fn cancelled_in_flight_s3_delete_and_abort_enqueue_retry_via_drop_guard() 
     server.abort();
 }
 
+#[derive(Clone, Debug)]
+struct MockPgReservationRow {
+    id: String,
+    store: String,
+    tenant_id: String,
+    object_key: String,
+    reserved_bytes: u64,
+    reserved_objects: u64,
+    expires_at_secs: i64,
+}
+
+#[derive(Default)]
+struct MockPgQuotaTable {
+    usage: Option<PgQuotaUsageRow>,
+    reservations: Vec<MockPgReservationRow>,
+    next_id: u64,
+}
+
+impl MockPgQuotaTable {
+    fn new(usage: PgQuotaUsageRow) -> Self {
+        Self {
+            usage: Some(usage),
+            reservations: Vec::new(),
+            next_id: 1,
+        }
+    }
+
+    fn row(&self) -> PgQuotaUsageRow {
+        self.usage.expect("usage row initialized")
+    }
+
+    fn reap_expired(&mut self, store: &str, tenant: &str, now_secs: i64) -> usize {
+        let before = self.reservations.len();
+        self.reservations.retain(|r| {
+            !(r.store == store && r.tenant_id == tenant && r.expires_at_secs <= now_secs)
+        });
+        let reaped = before - self.reservations.len();
+        if reaped > 0 {
+            let next = apply_pg_reap_expired(self.row(), reaped);
+            self.usage = Some(next);
+        }
+        reaped
+    }
+
+    fn active_summary(&self, store: &str, tenant: &str, object_key: &str, now_secs: i64) -> (u64, u64, u64, bool) {
+        let mut bytes = 0u64;
+        let mut objects = 0u64;
+        let mut count = 0u64;
+        let mut key_active = false;
+        for r in &self.reservations {
+            if r.store == store && r.tenant_id == tenant && r.expires_at_secs > now_secs {
+                bytes = bytes.saturating_add(r.reserved_bytes);
+                objects = objects.saturating_add(r.reserved_objects);
+                count += 1;
+                if r.object_key == object_key {
+                    key_active = true;
+                }
+            }
+        }
+        (bytes, objects, count, key_active)
+    }
+
+    fn insert_reservation(
+        &mut self,
+        store: &str,
+        tenant: &str,
+        object_key: &str,
+        delta: QuotaReservationDelta,
+        mark_dirty: bool,
+        now_secs: i64,
+    ) -> String {
+        let id = format!("res-{}", self.next_id);
+        self.next_id += 1;
+        self.reservations.push(MockPgReservationRow {
+            id: id.clone(),
+            store: store.to_owned(),
+            tenant_id: tenant.to_owned(),
+            object_key: object_key.to_owned(),
+            reserved_bytes: delta.reserve_bytes,
+            reserved_objects: delta.reserve_objects,
+            expires_at_secs: now_secs + 300,
+        });
+        let row = self.row();
+        self.usage = Some(PgQuotaUsageRow {
+            dirty: row.dirty || mark_dirty,
+            version: row.version.saturating_add(1),
+            ..row
+        });
+        id
+    }
+
+    fn settle_by_id(&mut self, id: &str, delta: QuotaReservationDelta, contested: bool) -> bool {
+        let before = self.reservations.len();
+        self.reservations.retain(|r| r.id != id);
+        let existed = self.reservations.len() < before;
+        let next = apply_pg_settle_outcome(self.row(), existed, delta, contested);
+        self.usage = Some(next);
+        existed
+    }
+
+    fn release_dirty_by_id(&mut self, id: &str) {
+        self.reservations.retain(|r| r.id != id);
+        self.usage = Some(apply_pg_release_dirty_row(self.row()));
+    }
+}
+
 #[test]
-fn pg_quota_reservation_rejects_concurrent_replicas_and_applies_relative_delete_deltas() {
+fn pg_quota_reaping_expired_reservations_marks_dirty_and_recovers_capacity() {
     let quota = crate::plan::StorageQuota {
         max_tenant_bytes: 100,
         max_tenant_objects: 1,
     };
-
-    // Initial dirty row seeded from S3 scan (0 bytes, 0 objects).
-    let initial = PgQuotaRow {
+    let mut table = MockPgQuotaTable::new(PgQuotaUsageRow {
         bytes: 0,
         objects: 0,
-        reserved_bytes: 0,
-        reserved_objects: 0,
-        dirty: true,
-        stale_reservation: false,
-    };
-    let scanned = Some(crate::storage::TenantUsage {
-        bytes: 0,
-        objects: 0,
+        dirty: false,
+        version: 1,
     });
 
-    // Replica A reserves a 60-byte new object under 1-object quota.
-    let (after_a_reserve, delta_a) =
-        plan_pg_reservation("files", "acme", quota, initial, scanned, None, 60)
-            .ok()
-            .expect("replica A reservation should succeed");
-    assert_eq!(after_a_reserve.bytes, 0);
-    assert_eq!(after_a_reserve.objects, 0);
-    assert_eq!(after_a_reserve.reserved_bytes, 60);
-    assert_eq!(after_a_reserve.reserved_objects, 1);
-    assert!(!after_a_reserve.dirty);
-
-    // Replica B arrives concurrently BEFORE Replica A finishes S3 PUT.
-    // Because Replica A's reservation is committed in Postgres (`reserved_objects = 1`),
-    // Replica B MUST be rejected with 413 storage_quota_exceeded!
-    let err_b = plan_pg_reservation("files", "acme", quota, after_a_reserve, None, None, 10)
-        .err()
-        .expect("concurrent replica B must be rejected by active reservation");
-    assert_eq!(err_b.status, StatusCode::PAYLOAD_TOO_LARGE);
-    assert_eq!(err_b.code, "storage_quota_exceeded");
-
-    // Replica A's S3 PUT succeeds and settles: reservation moves to used counters.
-    let after_a_settle = apply_pg_settle_success(after_a_reserve, delta_a);
-    assert_eq!(after_a_settle.bytes, 60);
-    assert_eq!(after_a_settle.objects, 1);
-    assert_eq!(after_a_settle.reserved_bytes, 0);
-    assert_eq!(after_a_settle.reserved_objects, 0);
-
-    // Overwrite growing 60B -> 90B reserves only the +30B delta (0 objects).
-    let (after_grow_res, delta_grow) = plan_pg_reservation(
+    // Replica A reserves the entire 100B / 1-object budget at t = 1000 and crashes.
+    let (delta_a, mark_dirty_a) = plan_pg_write_reservation(
         "files",
         "acme",
         quota,
-        after_a_settle,
+        table.row(),
+        0,
+        0,
         None,
-        Some(60),
-        90,
+        None,
+        100,
+        false,
     )
     .ok()
-    .expect("in-place overwrite within 100B budget should reserve +30B");
-    assert_eq!(after_grow_res.reserved_bytes, 30);
-    assert_eq!(after_grow_res.reserved_objects, 0);
+    .expect("replica A reservation should succeed");
+    let res_a = table.insert_reservation("files", "acme", "crash.bin", delta_a, mark_dirty_a, 1000);
+    assert_eq!(table.row().version, 2);
 
-    // Failed S3 PUT releases reservation and marks row dirty.
-    let after_fail = apply_pg_release_dirty(after_grow_res, delta_grow);
-    assert_eq!(after_fail.reserved_bytes, 0);
-    assert_eq!(after_fail.reserved_objects, 0);
-    assert!(after_fail.dirty);
+    // At t = 1100 (before 5-minute TTL expires), Replica B sees active reservation
+    // and is rejected with 413 storage_quota_exceeded.
+    assert_eq!(table.reap_expired("files", "acme", 1100), 0);
+    let (act_b, act_o, act_cnt, _) = table.active_summary("files", "acme", "other.bin", 1100);
+    assert_eq!((act_b, act_o, act_cnt), (100, 1, 1));
+    let err_b = plan_pg_write_reservation(
+        "files",
+        "acme",
+        quota,
+        table.row(),
+        act_b,
+        act_o,
+        None,
+        None,
+        10,
+        false,
+    )
+    .err()
+    .expect("active reservation must block concurrent replica");
+    assert_eq!(err_b.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(err_b.code, "storage_quota_exceeded");
 
-    // Relative-delta delete on a shared row with concurrent in-flight reservation:
-    // Replica B deletes a 40B object while Replica A has 100B committed and 25B reserved.
-    // Relative delta updates bytes/objects WITHOUT clobbering concurrent writes/reservations!
-    let shared_row = PgQuotaRow {
-        bytes: 100,
-        objects: 2,
-        reserved_bytes: 25,
-        reserved_objects: 1,
-        dirty: false,
-        stale_reservation: false,
+    // At t = 1301 (after TTL expiry), reaping deletes Replica A's abandoned row,
+    // marks dirty = true, and increments version.
+    assert_eq!(table.reap_expired("files", "acme", 1301), 1);
+    assert!(table.row().dirty, "reaping expired reservation must mark dirty = true");
+    assert_eq!(table.row().version, 3);
+
+    // Replica B runs S3 rescan (seeing 0B, 0 objects) and applies it with version guard.
+    let scan_start_version = table.row().version;
+    let (_, _, active_after_reap, _) = table.active_summary("files", "acme", "other.bin", 1301);
+    assert_eq!(active_after_reap, 0);
+    let (reconciled, applied) = try_apply_pg_rescan(
+        table.row(),
+        scan_start_version,
+        active_after_reap,
+        crate::storage::TenantUsage {
+            bytes: 0,
+            objects: 0,
+        },
+    );
+    assert!(applied);
+    assert!(!reconciled.dirty);
+    assert_eq!(reconciled.version, 4);
+    table.usage = Some(reconciled);
+
+    // Replica B can now reserve and settle — abandoned reservation did not permanently exhaust quota.
+    let (delta_b, mark_dirty_b) = plan_pg_write_reservation(
+        "files",
+        "acme",
+        quota,
+        table.row(),
+        0,
+        0,
+        None,
+        None,
+        60,
+        false,
+    )
+    .ok()
+    .expect("reservation must succeed after reaping expired reservation");
+    let res_b = table.insert_reservation("files", "acme", "other.bin", delta_b, mark_dirty_b, 1301);
+    assert!(table.settle_by_id(&res_b, delta_b, false));
+    assert_eq!(table.row().bytes, 60);
+    assert_eq!(table.row().objects, 1);
+    assert!(!table.row().dirty);
+
+    // If stalled Replica A later wakes up and settles its already-reaped reservation,
+    // it must NOT double-apply its delta; instead it marks dirty = true and bumps version.
+    let existed = table.settle_by_id(&res_a, delta_a, false);
+    assert!(!existed);
+    assert_eq!(table.row().bytes, 60);
+    assert_eq!(table.row().objects, 1);
+    assert!(table.row().dirty);
+}
+
+#[test]
+fn pg_quota_same_key_overwrite_coordination_prevents_double_subtraction() {
+    let quota = crate::plan::StorageQuota {
+        max_tenant_bytes: 200,
+        max_tenant_objects: 5,
     };
-    let after_del = apply_pg_delete_delta_row(shared_row, 40, 1);
-    assert_eq!(after_del.bytes, 60);
-    assert_eq!(after_del.objects, 1);
-    assert_eq!(after_del.reserved_bytes, 25);
-    assert_eq!(after_del.reserved_objects, 1);
-    assert!(!after_del.dirty);
+    let mut table = MockPgQuotaTable::new(PgQuotaUsageRow {
+        bytes: 100,
+        objects: 1,
+        dirty: false,
+        version: 2,
+    });
 
-    // Verify SQL statements enforce atomic row locking, reservation columns, and relative deltas.
-    assert!(PG_QUOTA_SCHEMA_SQL.contains("reserved_bytes BIGINT"));
-    assert!(PG_QUOTA_SCHEMA_SQL.contains("reserved_objects BIGINT"));
+    // 1. Serialized same-key overwrite: Replica A overwrites a.bin (100B -> 10B).
+    let (delta_a, mark_dirty_a) = plan_pg_write_reservation(
+        "files",
+        "acme",
+        quota,
+        table.row(),
+        0,
+        0,
+        None,
+        Some(100),
+        10,
+        false,
+    )
+    .ok()
+    .expect("replica A overwrite reservation should succeed");
+    assert_eq!(delta_a.settle_bytes_delta, -90);
+    let res_a = table.insert_reservation("files", "acme", "a.bin", delta_a, mark_dirty_a, 2000);
+
+    // Replica B arrives concurrently for the exact same object_key `a.bin` and
+    // observes `key_active == true`, so it serializes and waits instead of
+    // reserving with a stale old_size = 100.
+    let (_, _, _, key_active_for_b) = table.active_summary("files", "acme", "a.bin", 2000);
+    assert!(
+        key_active_for_b,
+        "concurrent overwrite of same object_key must see key_active = true"
+    );
+    let (_, _, _, key_active_other) = table.active_summary("files", "acme", "b.bin", 2000);
+    assert!(
+        !key_active_other,
+        "unrelated object_key must not be blocked by reservation on a.bin"
+    );
+
+    // Replica A settles: usage drops 100B -> 10B and reservation on a.bin is removed.
+    assert!(table.settle_by_id(&res_a, delta_a, false));
+    assert_eq!(table.row().bytes, 10);
+    assert_eq!(table.row().objects, 1);
+    assert!(!table.row().dirty);
+
+    // Now Replica B re-reads HEAD (seeing old_size = 10B), reserves 10B -> 10B, and settles.
+    let (_, _, _, key_active_after_a) = table.active_summary("files", "acme", "a.bin", 2001);
+    assert!(!key_active_after_a);
+    let (delta_b, mark_dirty_b) = plan_pg_write_reservation(
+        "files",
+        "acme",
+        quota,
+        table.row(),
+        0,
+        0,
+        None,
+        Some(10),
+        10,
+        false,
+    )
+    .ok()
+    .expect("replica B serialized overwrite should succeed");
+    assert_eq!(delta_b.settle_bytes_delta, 0);
+    let res_b = table.insert_reservation("files", "acme", "a.bin", delta_b, mark_dirty_b, 2001);
+    assert!(table.settle_by_id(&res_b, delta_b, false));
+    assert_eq!(
+        table.row().bytes,
+        10,
+        "serialized same-key overwrites must never double-subtract 90B"
+    );
+    assert_eq!(table.row().objects, 1);
+    assert!(!table.row().dirty);
+
+    // 2. Contested fallback (retry budget exhausted while key_active remained true):
+    //    settling a contested reservation MUST force dirty = true so the next
+    //    check reconciles authoritative S3 state instead of keeping drift.
+    let (delta_contested, mark_dirty_c) = plan_pg_write_reservation(
+        "files",
+        "acme",
+        quota,
+        table.row(),
+        0,
+        0,
+        None,
+        Some(10),
+        10,
+        true,
+    )
+    .ok()
+    .expect("contested reservation should plan");
+    assert!(mark_dirty_c, "contested reservation must mark partition dirty");
+    let res_c =
+        table.insert_reservation("files", "acme", "a.bin", delta_contested, mark_dirty_c, 2002);
+    assert!(table.settle_by_id(&res_c, delta_contested, true));
+    assert!(
+        table.row().dirty,
+        "settling a contested same-key mutation must keep dirty = true"
+    );
+
+    // Releasing a failed reservation deletes only that reservation id and marks dirty = true.
+    let (delta_fail, _) = plan_pg_write_reservation(
+        "files",
+        "acme",
+        quota,
+        PgQuotaUsageRow {
+            dirty: false,
+            ..table.row()
+        },
+        0,
+        0,
+        None,
+        None,
+        20,
+        false,
+    )
+    .ok()
+    .unwrap();
+    table.usage = Some(PgQuotaUsageRow {
+        dirty: false,
+        ..table.row()
+    });
+    let res_fail = table.insert_reservation("files", "acme", "fail.bin", delta_fail, false, 2003);
+    table.release_dirty_by_id(&res_fail);
+    assert!(table.row().dirty);
+    assert!(table.reservations.is_empty());
+}
+
+#[test]
+fn pg_quota_version_guarded_rescan_rejects_stale_listing_after_concurrent_settle() {
+    let initial = PgQuotaUsageRow {
+        bytes: 100,
+        objects: 1,
+        dirty: true,
+        version: 5,
+    };
+
+    // Replica A captures scan_start_version = 5 and lists S3 (observing 100B, 1 object).
+    let scan_start_version = initial.version;
+    let stale_scanned = crate::storage::TenantUsage {
+        bytes: 100,
+        objects: 1,
+    };
+
+    // While Replica A is listing S3, Replica B settles a new 80B object write,
+    // advancing version 5 -> 6 and updating usage to 180B / 2 objects.
+    let after_replica_b = apply_pg_settle_outcome(
+        initial,
+        true,
+        QuotaReservationDelta {
+            reserve_bytes: 80,
+            reserve_objects: 1,
+            settle_bytes_delta: 80,
+            settle_objects_delta: 1,
+        },
+        false,
+    );
+    assert_eq!(after_replica_b.bytes, 180);
+    assert_eq!(after_replica_b.objects, 2);
+    assert_eq!(after_replica_b.version, 6);
+
+    // Replica A attempts to apply its stale scan (start version 5 != current version 6):
+    // MUST be rejected, preserving Replica B's newer settled counters and keeping dirty = true!
+    let (after_rejected_scan, applied) =
+        try_apply_pg_rescan(after_replica_b, scan_start_version, 0, stale_scanned);
+    assert!(
+        !applied,
+        "stale rescan with mismatched version must be rejected"
+    );
+    assert_eq!(after_rejected_scan.bytes, 180);
+    assert_eq!(after_rejected_scan.objects, 2);
+    assert!(after_rejected_scan.dirty);
+    assert_eq!(after_rejected_scan.version, 6);
+
+    // Even when version matches, an active reservation blocks clearing dirty.
+    let (after_active_reject, applied_active) =
+        try_apply_pg_rescan(initial, scan_start_version, 1, stale_scanned);
+    assert!(
+        !applied_active,
+        "rescan must not clear dirty while another reservation is active"
+    );
+    assert!(after_active_reject.dirty);
+
+    // When version matches AND no active reservations exist, rescan succeeds cleanly.
+    let fresh_scanned = crate::storage::TenantUsage {
+        bytes: 180,
+        objects: 2,
+    };
+    let (after_fresh_scan, applied_fresh) =
+        try_apply_pg_rescan(after_replica_b, after_replica_b.version, 0, fresh_scanned);
+    assert!(applied_fresh);
+    assert_eq!(after_fresh_scan.bytes, 180);
+    assert_eq!(after_fresh_scan.objects, 2);
+    assert!(!after_fresh_scan.dirty);
+    assert_eq!(after_fresh_scan.version, 7);
+
+    // Verify SQL schema and queries enforce explicit reservations, TTL reaping,
+    // same-key coordination, and version-guarded rescans.
+    assert!(PG_QUOTA_SCHEMA_SQL.contains("scenery_storage_quota_reservations"));
+    assert!(PG_QUOTA_SCHEMA_SQL.contains("version BIGINT NOT NULL DEFAULT 0"));
+    assert!(PG_QUOTA_SCHEMA_SQL.contains("expires_at TIMESTAMPTZ NOT NULL"));
     assert!(PG_QUOTA_LOCK_ROW_SQL.contains("FOR UPDATE"));
-    assert!(PG_QUOTA_SETTLE_SUCCESS_SQL.contains("reserved_bytes - $4"));
+    assert!(PG_QUOTA_REAP_EXPIRED_SQL.contains("expires_at <= now()"));
+    assert!(PG_QUOTA_ACTIVE_RESERVATIONS_SQL.contains("BOOL_OR(object_key = $4)"));
+    assert!(PG_QUOTA_APPLY_SCAN_SQL.contains("AND version = $4"));
+    assert!(PG_QUOTA_APPLY_SCAN_SQL.contains("AND NOT EXISTS"));
+    assert!(PG_QUOTA_SETTLE_SUCCESS_SQL.contains("version = version + 1"));
     assert!(PG_QUOTA_APPLY_DELETE_DELTA_SQL.contains("GREATEST(0, bytes - $2)"));
     assert!(PG_QUOTA_APPLY_DELETE_DELTA_SQL.contains("GREATEST(0, objects - $3)"));
+}
+
+#[tokio::test]
+async fn staging_writer_finish_lost_response_enqueues_staged_object_cleanup() {
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Mock S3 server that simulates a lost/failed response AFTER S3 persists
+    // the object on BOTH single PUT and CompleteMultipartUpload, then records
+    // whether automatic background cleanup deletes the orphaned staged key
+    // (and aborts the multipart upload).
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+
+    let deleted_keys = Arc::new(Mutex::new(Vec::<String>::new()));
+    let aborted_uploads = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let fail_single_put = Arc::new(AtomicBool::new(true));
+    let fail_complete_mp = Arc::new(AtomicBool::new(true));
+
+    let del_keys = deleted_keys.clone();
+    let abt_ups = aborted_uploads.clone();
+    let fail_put = fail_single_put.clone();
+    let fail_mp = fail_complete_mp.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let del_keys = del_keys.clone();
+            let abt_ups = abt_ups.clone();
+            let fail_put = fail_put.clone();
+            let fail_mp = fail_mp.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let del_keys = del_keys.clone();
+                    let abt_ups = abt_ups.clone();
+                    let fail_put = fail_put.clone();
+                    let fail_mp = fail_mp.clone();
+                    async move {
+                        let method = req.method().clone();
+                        let path = req.uri().path().to_owned();
+                        let query = req.uri().query().unwrap_or_default().to_owned();
+                        let _ = req.into_body().collect().await;
+
+                        if method == Method::POST && query == "uploads=" || (method == Method::POST && query == "uploads") {
+                            let xml = "<InitiateMultipartUploadResult><UploadId>up-lost-1</UploadId></InitiateMultipartUploadResult>";
+                            return Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from(xml)))
+                                    .unwrap(),
+                            );
+                        }
+                        if method == Method::PUT && query.contains("partNumber=") {
+                            return Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .header("etag", "\"part-etag\"")
+                                .body(Full::new(Bytes::new()))
+                                .unwrap());
+                        }
+                        if method == Method::POST && query.contains("uploadId=") {
+                            if fail_mp.swap(false, Ordering::SeqCst) {
+                                // Simulate lost/failed CompleteMultipartUpload response after S3 may have completed.
+                                return Ok(Response::builder()
+                                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                                    .body(Full::new(Bytes::from(
+                                        "<Error><Code>InternalError</Code></Error>",
+                                    )))
+                                    .unwrap());
+                            }
+                        }
+                        if method == Method::PUT && query.is_empty() {
+                            if fail_put.swap(false, Ordering::SeqCst) {
+                                // Simulate lost/failed single PUT response after S3 may have persisted object.
+                                return Ok(Response::builder()
+                                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                                    .body(Full::new(Bytes::from(
+                                        "<Error><Code>InternalError</Code></Error>",
+                                    )))
+                                    .unwrap());
+                            }
+                        }
+                        if method == Method::DELETE {
+                            if let Some(uid) = query.strip_prefix("uploadId=") {
+                                abt_ups.lock().unwrap().push((path, uid.to_owned()));
+                            } else {
+                                del_keys.lock().unwrap().push(path);
+                            }
+                            return Ok(Response::builder()
+                                .status(StatusCode::NO_CONTENT)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap());
+                        }
+                        Ok(Response::builder()
+                            .status(StatusCode::OK)
+                            .body(Full::new(Bytes::new()))
+                            .unwrap())
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let store = Store::new(&endpoint, json!({}));
+    let bucket = Arc::new(Bucket::from_config(&store.store, &|_: &str| None).unwrap());
+
+    // 1. Single-PUT failure in finish() MUST enqueue DeleteObject on the staged key.
+    let single_key = bucket.staging_object_key("lost-single-put");
+    let mut single_writer = S3StagingWriter::with_part_size(
+        bucket.clone(),
+        single_key.clone(),
+        "application/octet-stream".into(),
+        64,
+    );
+    single_writer.write_chunk(b"small-body").await.ok().unwrap();
+    let err = single_writer
+        .finish()
+        .await
+        .err()
+        .expect("single PUT 500 must fail");
+    assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+
+    for _ in 0..80 {
+        if deleted_keys
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.ends_with(&single_key))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        deleted_keys
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.ends_with(&single_key)),
+        "lost/failed single PUT in S3StagingWriter::finish must enqueue DeleteObject for staged key"
+    );
+
+    // 2. CompleteMultipartUpload failure in finish() MUST enqueue BOTH
+    //    AbortMultipartUpload AND DeleteObject on the staged key.
+    let mp_key = bucket.staging_object_key("lost-complete-mp");
+    let mut mp_writer = S3StagingWriter::with_part_size(
+        bucket.clone(),
+        mp_key.clone(),
+        "application/octet-stream".into(),
+        4,
+    );
+    mp_writer.write_chunk(b"0123456789").await.ok().unwrap();
+    let err = mp_writer
+        .finish()
+        .await
+        .err()
+        .expect("CompleteMultipartUpload 500 must fail");
+    assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+
+    for _ in 0..80 {
+        let has_del = deleted_keys
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.ends_with(&mp_key));
+        let has_abt = aborted_uploads
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(p, uid)| p.ends_with(&mp_key) && uid == "up-lost-1");
+        if has_del && has_abt {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        deleted_keys
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.ends_with(&mp_key)),
+        "lost/failed CompleteMultipartUpload must enqueue DeleteObject for staged key"
+    );
+    assert!(
+        aborted_uploads
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(p, uid)| p.ends_with(&mp_key) && uid == "up-lost-1"),
+        "lost/failed CompleteMultipartUpload must also enqueue AbortMultipartUpload"
+    );
+
+    server.abort();
 }

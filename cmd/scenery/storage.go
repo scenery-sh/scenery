@@ -13,6 +13,7 @@ import (
 	"syscall"
 
 	appcfg "scenery.sh/internal/app"
+	"scenery.sh/internal/compiler"
 	"scenery.sh/internal/contract"
 	"scenery.sh/internal/storagefs"
 	publicstorage "scenery.sh/storage"
@@ -226,7 +227,27 @@ func storageStoreForCLI(ctx context.Context, cfg appcfg.Config, plan *storageNam
 	return store, owner, err
 }
 
+// mergeCLIStorageQuotas compiles the app at root when present and merges
+// `.scn` object data-source per-tenant quotas into cfg.Storage (preserving
+// `.scenery.json` precedence). If root does not contain a compilable `.scn`
+// project, cfg is returned unchanged.
+func mergeCLIStorageQuotas(ctx context.Context, root string, cfg appcfg.Config) (appcfg.Config, error) {
+	if root == "" || len(cfg.Storage.Stores) == 0 {
+		return cfg, nil
+	}
+	compiled, err := compiler.CompileContext(ctx, root)
+	if err != nil || compiled == nil || compiled.Manifest == nil {
+		return cfg, nil
+	}
+	return mergeStorageConfigQuotas(cfg, compiled.Manifest)
+}
+
 func runStoragePut(ctx context.Context, stdin io.Reader, stdout io.Writer, cfg appcfg.Config, plan *storageNamespacePlan, opts storageCLIOptions) error {
+	var err error
+	cfg, err = mergeCLIStorageQuotas(ctx, plan.Binding.AppRoot, cfg)
+	if err != nil {
+		return err
+	}
 	var metadata map[string]string
 	if opts.Metadata != "" {
 		file, err := os.Open(opts.Metadata)

@@ -414,6 +414,15 @@ impl S3StagingWriter {
             let mut headers = HeaderMap::new();
             header(&mut headers, "content-type", "application/xml");
             header(&mut headers, "content-length", &xml_bytes.len().to_string());
+            // Arm a DeleteObject cleanup guard BEFORE sending CompleteMultipartUpload.
+            // If the response is lost, fails, or the future is cancelled mid-await,
+            // S3 may or may not have completed the upload: Drop on this guard
+            // enqueues DeleteObject for the staged key while Drop on S3StagingWriter
+            // (with self.upload_id still set) also enqueues AbortMultipartUpload.
+            let mut staged_delete_guard = PendingS3CleanupGuard::new(S3CleanupTask::DeleteObject {
+                bucket: self.bucket.clone(),
+                object_key: self.object_key.clone(),
+            });
             let response = self
                 .bucket
                 .send(
@@ -428,9 +437,9 @@ impl S3StagingWriter {
                 return Err(failure(response).await);
             }
             // Per AWS S3 API docs, CompleteMultipartUpload can return HTTP 200
-            // with an XML <Error> body. Keep `self.upload_id` set until the XML
-            // response is strictly parsed and contains a valid <ETag> so any
-            // failure or cancellation still aborts the multipart upload on drop.
+            // with an XML <Error> body. Keep `self.upload_id` and
+            // `staged_delete_guard` armed until the XML response is strictly
+            // parsed and contains a valid <ETag>.
             let body_xml = read_text(response, 64 << 10).await?;
             parse_s3_200_etag(
                 &body_xml,
@@ -438,6 +447,7 @@ impl S3StagingWriter {
                 "CompleteMultipartUploadResult",
             )?;
             self.upload_id = None;
+            staged_delete_guard.disarm();
         } else {
             let data = std::mem::take(&mut self.part_buf);
             let mut headers = HeaderMap::new();
@@ -445,6 +455,13 @@ impl S3StagingWriter {
             header(&mut headers, "content-length", &data.len().to_string());
             header(&mut headers, SHA256_HEADER, &digest);
             let url = self.bucket.url(Some(&self.object_key), &[]);
+            // Arm a DeleteObject cleanup guard BEFORE sending the final single PUT
+            // so a lost response or mid-await cancellation cleans up any object
+            // that S3 already persisted in `_staging/`.
+            let mut staged_delete_guard = PendingS3CleanupGuard::new(S3CleanupTask::DeleteObject {
+                bucket: self.bucket.clone(),
+                object_key: self.object_key.clone(),
+            });
             let response = self
                 .bucket
                 .send(
@@ -458,6 +475,7 @@ impl S3StagingWriter {
             if !response.status().is_success() {
                 return Err(failure(response).await);
             }
+            staged_delete_guard.disarm();
         }
         self.finished = true;
         Ok((self.size, digest, self.bucket.clone(), self.object_key.clone()))
@@ -1355,17 +1373,16 @@ pub(crate) async fn commit_staged(
 
     if let Some(pool) = pg_pool {
         if quota.is_enabled() {
-            let old_size = partition
-                .check_write_preconditions(key, if_match.as_ref(), opts.if_none_match)
-                .await?;
             pg_reservation = Some(
                 partition
                     .pg_reserve_write(
                         quota_tracker,
                         pool,
                         &quota_key,
+                        key,
+                        if_match.as_ref(),
+                        opts.if_none_match,
                         quota,
-                        old_size,
                         staged.size,
                     )
                     .await?,
@@ -1524,84 +1541,159 @@ CREATE TABLE IF NOT EXISTS scenery.scenery_storage_quota_usage (
     partition_key TEXT PRIMARY KEY,
     bytes BIGINT NOT NULL DEFAULT 0,
     objects BIGINT NOT NULL DEFAULT 0,
-    reserved_bytes BIGINT NOT NULL DEFAULT 0,
-    reserved_objects BIGINT NOT NULL DEFAULT 0,
     dirty BOOLEAN NOT NULL DEFAULT TRUE,
+    version BIGINT NOT NULL DEFAULT 0,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ALTER TABLE scenery.scenery_storage_quota_usage
-    ADD COLUMN IF NOT EXISTS reserved_bytes BIGINT NOT NULL DEFAULT 0,
-    ADD COLUMN IF NOT EXISTS reserved_objects BIGINT NOT NULL DEFAULT 0;
+    ADD COLUMN IF NOT EXISTS version BIGINT NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS scenery.scenery_storage_quota_reservations (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    partition_key TEXT NOT NULL,
+    store TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    object_key TEXT NOT NULL,
+    reserved_bytes BIGINT NOT NULL,
+    reserved_objects BIGINT NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS scenery_storage_quota_reservations_partition_idx
+    ON scenery.scenery_storage_quota_reservations (partition_key, store, tenant_id, expires_at);
+CREATE INDEX IF NOT EXISTS scenery_storage_quota_reservations_key_idx
+    ON scenery.scenery_storage_quota_reservations (partition_key, store, tenant_id, object_key, expires_at);
 ";
 
 const PG_QUOTA_ENSURE_ROW_SQL: &str = "
 INSERT INTO scenery.scenery_storage_quota_usage
-    (partition_key, bytes, objects, reserved_bytes, reserved_objects, dirty, updated_at)
-VALUES ($1, 0, 0, 0, 0, TRUE, now())
+    (partition_key, bytes, objects, dirty, version, updated_at)
+VALUES ($1, 0, 0, TRUE, 0, now())
 ON CONFLICT (partition_key) DO NOTHING;
 ";
 
 const PG_QUOTA_LOCK_ROW_SQL: &str = "
-SELECT bytes, objects, reserved_bytes, reserved_objects, dirty,
-       (updated_at < now() - interval '5 minutes') AS stale
+SELECT bytes, objects, dirty, version
 FROM scenery.scenery_storage_quota_usage
 WHERE partition_key = $1
 FOR UPDATE;
 ";
 
-const PG_QUOTA_UPDATE_RESERVATION_SQL: &str = "
+const PG_QUOTA_REAP_EXPIRED_SQL: &str = "
+DELETE FROM scenery.scenery_storage_quota_reservations
+WHERE partition_key = $1
+  AND store = $2
+  AND tenant_id = $3
+  AND expires_at <= now()
+RETURNING id::text;
+";
+
+const PG_QUOTA_MARK_DIRTY_EXISTING_SQL: &str = "
+UPDATE scenery.scenery_storage_quota_usage
+SET dirty = TRUE,
+    version = version + 1,
+    updated_at = now()
+WHERE partition_key = $1;
+";
+
+const PG_QUOTA_ACTIVE_RESERVATIONS_SQL: &str = "
+SELECT COALESCE(SUM(reserved_bytes), 0)::bigint,
+       COALESCE(SUM(reserved_objects), 0)::bigint,
+       COUNT(*)::bigint,
+       COALESCE(BOOL_OR(object_key = $4), FALSE)
+FROM scenery.scenery_storage_quota_reservations
+WHERE partition_key = $1
+  AND store = $2
+  AND tenant_id = $3
+  AND expires_at > now();
+";
+
+const PG_QUOTA_APPLY_SCAN_SQL: &str = "
 UPDATE scenery.scenery_storage_quota_usage
 SET bytes = $2,
     objects = $3,
-    reserved_bytes = $4,
-    reserved_objects = $5,
-    dirty = $6,
+    dirty = FALSE,
+    version = version + 1,
+    updated_at = now()
+WHERE partition_key = $1
+  AND version = $4
+  AND NOT EXISTS (
+      SELECT 1
+      FROM scenery.scenery_storage_quota_reservations
+      WHERE partition_key = $1
+        AND store = $5
+        AND tenant_id = $6
+        AND expires_at > now()
+  );
+";
+
+const PG_QUOTA_INSERT_RESERVATION_SQL: &str = "
+INSERT INTO scenery.scenery_storage_quota_reservations
+    (id, partition_key, store, tenant_id, object_key, reserved_bytes, reserved_objects, expires_at)
+VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, now() + interval '5 minutes')
+RETURNING id::text;
+";
+
+const PG_QUOTA_TOUCH_ON_RESERVE_SQL: &str = "
+UPDATE scenery.scenery_storage_quota_usage
+SET dirty = dirty OR $2,
+    version = version + 1,
     updated_at = now()
 WHERE partition_key = $1;
+";
+
+const PG_QUOTA_DELETE_RESERVATION_BY_ID_SQL: &str = "
+DELETE FROM scenery.scenery_storage_quota_reservations
+WHERE id = $1::text::uuid
+RETURNING id::text;
 ";
 
 const PG_QUOTA_SETTLE_SUCCESS_SQL: &str = "
 UPDATE scenery.scenery_storage_quota_usage
 SET bytes = GREATEST(0, bytes + $2),
     objects = GREATEST(0, objects + $3),
-    reserved_bytes = GREATEST(0, reserved_bytes - $4),
-    reserved_objects = GREATEST(0, reserved_objects - $5),
-    updated_at = now()
-WHERE partition_key = $1;
-";
-
-const PG_QUOTA_RELEASE_DIRTY_SQL: &str = "
-UPDATE scenery.scenery_storage_quota_usage
-SET reserved_bytes = GREATEST(0, reserved_bytes - $2),
-    reserved_objects = GREATEST(0, reserved_objects - $3),
-    dirty = TRUE,
+    dirty = dirty OR $4,
+    version = version + 1,
     updated_at = now()
 WHERE partition_key = $1;
 ";
 
 const PG_QUOTA_MARK_DIRTY_SQL: &str = "
 INSERT INTO scenery.scenery_storage_quota_usage
-    (partition_key, bytes, objects, reserved_bytes, reserved_objects, dirty, updated_at)
-VALUES ($1, 0, 0, 0, 0, TRUE, now())
-ON CONFLICT (partition_key) DO UPDATE SET dirty = TRUE, updated_at = now();
+    (partition_key, bytes, objects, dirty, version, updated_at)
+VALUES ($1, 0, 0, TRUE, 1, now())
+ON CONFLICT (partition_key) DO UPDATE
+SET dirty = TRUE,
+    version = scenery.scenery_storage_quota_usage.version + 1,
+    updated_at = now();
 ";
 
 const PG_QUOTA_APPLY_DELETE_DELTA_SQL: &str = "
 UPDATE scenery.scenery_storage_quota_usage
 SET bytes = GREATEST(0, bytes - $2),
     objects = GREATEST(0, objects - $3),
+    version = version + 1,
     updated_at = now()
-WHERE partition_key = $1;
+WHERE partition_key = $1
+  AND version = $4
+  AND NOT dirty
+  AND NOT EXISTS (
+      SELECT 1
+      FROM scenery.scenery_storage_quota_reservations
+      WHERE partition_key = $1
+        AND store = $5
+        AND tenant_id = $6
+        AND expires_at > now()
+  );
 ";
 
+const PG_QUOTA_MAX_RETRIES: usize = 8;
+const PG_QUOTA_MAX_RESCANS: usize = 3;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PgQuotaRow {
+struct PgQuotaUsageRow {
     bytes: u64,
     objects: u64,
-    reserved_bytes: u64,
-    reserved_objects: u64,
     dirty: bool,
-    stale_reservation: bool,
+    version: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1612,43 +1704,81 @@ struct QuotaReservationDelta {
     settle_objects_delta: i64,
 }
 
-/// Computes the atomic reservation transition for a write against the locked
-/// Postgres quota row. Never holds DB locks across S3 I/O: concurrent replicas
-/// see in-flight `reserved_bytes` / `reserved_objects` under `SELECT ... FOR UPDATE`.
-fn plan_pg_reservation(
+/// Applies the state transition after reaping expired reservations: whenever
+/// at least one abandoned reservation was reaped, marks the partition dirty and
+/// bumps its monotonic version so the next check reconciles against S3.
+fn apply_pg_reap_expired(row: PgQuotaUsageRow, reaped_count: usize) -> PgQuotaUsageRow {
+    if reaped_count > 0 {
+        PgQuotaUsageRow {
+            dirty: true,
+            version: row.version.saturating_add(1),
+            ..row
+        }
+    } else {
+        row
+    }
+}
+
+/// Version-guarded application of an S3 `ListObjectsV2` rescan result.
+/// Only overwrites `bytes`/`objects` and clears `dirty` if the partition
+/// version has NOT advanced since the scan began AND no active reservations
+/// exist; otherwise preserves newer settled writes and keeps `dirty = true`.
+fn try_apply_pg_rescan(
+    row: PgQuotaUsageRow,
+    scan_start_version: u64,
+    active_reservation_count: u64,
+    scanned: crate::storage::TenantUsage,
+) -> (PgQuotaUsageRow, bool) {
+    if row.version == scan_start_version && active_reservation_count == 0 {
+        (
+            PgQuotaUsageRow {
+                bytes: scanned.bytes,
+                objects: scanned.objects,
+                dirty: false,
+                version: row.version.saturating_add(1),
+            },
+            true,
+        )
+    } else {
+        (PgQuotaUsageRow { dirty: true, ..row }, false)
+    }
+}
+
+/// Computes the quota check and reservation delta for a write against the
+/// locked Postgres usage row and summed active reservations. Returns the delta
+/// plus whether the partition must remain/become `dirty` on reservation.
+#[allow(clippy::too_many_arguments)]
+fn plan_pg_write_reservation(
     store: &str,
     tenant: &str,
     quota: crate::plan::StorageQuota,
-    row: PgQuotaRow,
-    scanned: Option<crate::storage::TenantUsage>,
+    row: PgQuotaUsageRow,
+    active_reserved_bytes: u64,
+    active_reserved_objects: u64,
+    scanned_fallback: Option<crate::storage::TenantUsage>,
     old_size: Option<u64>,
     new_size: u64,
-) -> Result<(PgQuotaRow, QuotaReservationDelta), Fault> {
-    let (base, eff_reserved_bytes, eff_reserved_objects, next_dirty) = if row.dirty {
-        let base = scanned.ok_or_else(unavailable)?;
-        if row.stale_reservation || (row.reserved_bytes == 0 && row.reserved_objects == 0) {
-            (base, 0u64, 0u64, false)
-        } else {
-            // Another replica holds an active in-flight reservation while the
-            // row is dirty; keep its reservation and keep dirty = true so the
-            // next idle write reconciles once reservations drain.
-            (base, row.reserved_bytes, row.reserved_objects, true)
+    contested: bool,
+) -> Result<(QuotaReservationDelta, bool), Fault> {
+    let base = if row.dirty {
+        let scanned = scanned_fallback.ok_or_else(unavailable)?;
+        // When a scan could not be committed because of concurrent activity,
+        // enforce quota conservatively against the larger of the row and scan
+        // without clobbering newer settled counters in Postgres.
+        crate::storage::TenantUsage {
+            bytes: row.bytes.max(scanned.bytes),
+            objects: row.objects.max(scanned.objects),
         }
     } else {
-        (
-            crate::storage::TenantUsage {
-                bytes: row.bytes,
-                objects: row.objects,
-            },
-            row.reserved_bytes,
-            row.reserved_objects,
-            false,
-        )
+        crate::storage::TenantUsage {
+            bytes: row.bytes,
+            objects: row.objects,
+        }
     };
 
     let effective_usage = crate::storage::TenantUsage {
-        bytes: base.bytes.saturating_add(eff_reserved_bytes),
-        objects: base.objects.saturating_add(eff_reserved_objects),
+        bytes: base.bytes.saturating_add(active_reserved_bytes),
+        objects: base.objects.saturating_add(active_reserved_objects),
     };
     if quota.is_enabled() {
         crate::storage::QuotaTracker::check_write(
@@ -1683,19 +1813,25 @@ fn plan_pg_reservation(
         },
     };
 
-    let next_row = PgQuotaRow {
-        bytes: base.bytes,
-        objects: base.objects,
-        reserved_bytes: eff_reserved_bytes.saturating_add(delta.reserve_bytes),
-        reserved_objects: eff_reserved_objects.saturating_add(delta.reserve_objects),
-        dirty: next_dirty,
-        stale_reservation: false,
-    };
-    Ok((next_row, delta))
+    Ok((delta, row.dirty || contested))
 }
 
 #[cfg(test)]
-fn apply_pg_settle_success(row: PgQuotaRow, delta: QuotaReservationDelta) -> PgQuotaRow {
+fn apply_pg_settle_outcome(
+    row: PgQuotaUsageRow,
+    reservation_existed: bool,
+    delta: QuotaReservationDelta,
+    contested: bool,
+) -> PgQuotaUsageRow {
+    if !reservation_existed {
+        // Reservation already expired and was reaped while S3 I/O stalled:
+        // do not double-apply the delta; mark dirty so the next check rescans.
+        return PgQuotaUsageRow {
+            dirty: true,
+            version: row.version.saturating_add(1),
+            ..row
+        };
+    }
     let bytes = if delta.settle_bytes_delta >= 0 {
         row.bytes.saturating_add(delta.settle_bytes_delta as u64)
     } else {
@@ -1709,37 +1845,20 @@ fn apply_pg_settle_success(row: PgQuotaRow, delta: QuotaReservationDelta) -> PgQ
         row.objects
             .saturating_sub(delta.settle_objects_delta.unsigned_abs())
     };
-    PgQuotaRow {
+    PgQuotaUsageRow {
         bytes,
         objects,
-        reserved_bytes: row.reserved_bytes.saturating_sub(delta.reserve_bytes),
-        reserved_objects: row.reserved_objects.saturating_sub(delta.reserve_objects),
-        dirty: row.dirty,
-        stale_reservation: false,
+        dirty: row.dirty || contested,
+        version: row.version.saturating_add(1),
     }
 }
 
 #[cfg(test)]
-fn apply_pg_release_dirty(row: PgQuotaRow, delta: QuotaReservationDelta) -> PgQuotaRow {
-    PgQuotaRow {
-        bytes: row.bytes,
-        objects: row.objects,
-        reserved_bytes: row.reserved_bytes.saturating_sub(delta.reserve_bytes),
-        reserved_objects: row.reserved_objects.saturating_sub(delta.reserve_objects),
+fn apply_pg_release_dirty_row(row: PgQuotaUsageRow) -> PgQuotaUsageRow {
+    PgQuotaUsageRow {
         dirty: true,
-        stale_reservation: false,
-    }
-}
-
-#[cfg(test)]
-fn apply_pg_delete_delta_row(row: PgQuotaRow, deleted_bytes: u64, deleted_objects: u64) -> PgQuotaRow {
-    PgQuotaRow {
-        bytes: row.bytes.saturating_sub(deleted_bytes),
-        objects: row.objects.saturating_sub(deleted_objects),
-        reserved_bytes: row.reserved_bytes,
-        reserved_objects: row.reserved_objects,
-        dirty: row.dirty,
-        stale_reservation: false,
+        version: row.version.saturating_add(1),
+        ..row
     }
 }
 
@@ -1756,8 +1875,7 @@ async fn pg_mark_partition_dirty(pool: &crate::database::Pool, quota_key: &str) 
 async fn pg_release_reservation_dirty(
     pool: crate::database::Pool,
     quota_key: String,
-    reserve_bytes: i64,
-    reserve_objects: i64,
+    reservation_id: String,
 ) -> bool {
     let Ok(mut conn) = pool.acquire().await else {
         return false;
@@ -1766,10 +1884,28 @@ async fn pg_release_reservation_dirty(
         return false;
     };
     if tx
-        .execute(
-            PG_QUOTA_RELEASE_DIRTY_SQL,
-            &[&quota_key, &reserve_bytes, &reserve_objects],
-        )
+        .execute(PG_QUOTA_ENSURE_ROW_SQL, &[&quota_key])
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    if tx
+        .query_one(PG_QUOTA_LOCK_ROW_SQL, &[&quota_key])
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    if tx
+        .query(PG_QUOTA_DELETE_RESERVATION_BY_ID_SQL, &[&reservation_id])
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    if tx
+        .execute(PG_QUOTA_MARK_DIRTY_EXISTING_SQL, &[&quota_key])
         .await
         .is_err()
     {
@@ -1778,14 +1914,18 @@ async fn pg_release_reservation_dirty(
     tx.commit().await.is_ok()
 }
 
-/// RAII guard for an in-flight Postgres S3 quota reservation. On verified S3
-/// success, `settle_success` moves the reservation into `bytes`/`objects`.
-/// On error or cancellation (future drop), the reservation is released and the
-/// partition is marked `dirty = TRUE` so the next check reconciles against S3.
+/// RAII guard for an explicit per-mutation Postgres S3 quota reservation row.
+/// On verified S3 success, `settle_success` deletes the reservation by `id` and
+/// applies its delta (or marks `dirty = TRUE` if the reservation had already
+/// expired/been reaped or the object key was contested). On error or
+/// cancellation (future drop), deletes the reservation by `id` and marks the
+/// partition `dirty = TRUE` with an incremented version.
 struct PgQuotaReservationGuard {
     pool: crate::database::Pool,
     quota_key: String,
+    reservation_id: String,
     delta: QuotaReservationDelta,
+    contested: bool,
     settled: bool,
 }
 
@@ -1797,35 +1937,55 @@ impl PgQuotaReservationGuard {
         let Ok(tx) = conn.transaction().await else {
             return;
         };
-        let reserve_bytes = i64::try_from(self.delta.reserve_bytes).unwrap_or(i64::MAX);
-        let reserve_objects = i64::try_from(self.delta.reserve_objects).unwrap_or(i64::MAX);
         if tx
-            .execute(
+            .execute(PG_QUOTA_ENSURE_ROW_SQL, &[&self.quota_key])
+            .await
+            .is_err()
+        {
+            return;
+        }
+        if tx
+            .query_one(PG_QUOTA_LOCK_ROW_SQL, &[&self.quota_key])
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let Ok(deleted) = tx
+            .query(PG_QUOTA_DELETE_RESERVATION_BY_ID_SQL, &[&self.reservation_id])
+            .await
+        else {
+            return;
+        };
+        let update_ok = if !deleted.is_empty() {
+            tx.execute(
                 PG_QUOTA_SETTLE_SUCCESS_SQL,
                 &[
                     &self.quota_key,
                     &self.delta.settle_bytes_delta,
                     &self.delta.settle_objects_delta,
-                    &reserve_bytes,
-                    &reserve_objects,
+                    &self.contested,
                 ],
             )
             .await
             .is_ok()
-            && tx.commit().await.is_ok()
-        {
+        } else {
+            // Reservation expired and was reaped before settlement; force a
+            // fresh rescan instead of applying a potentially stale delta.
+            tx.execute(PG_QUOTA_MARK_DIRTY_EXISTING_SQL, &[&self.quota_key])
+                .await
+                .is_ok()
+        };
+        if update_ok && tx.commit().await.is_ok() {
             self.settled = true;
         }
     }
 
     async fn release_dirty(mut self) {
-        let reserve_bytes = i64::try_from(self.delta.reserve_bytes).unwrap_or(i64::MAX);
-        let reserve_objects = i64::try_from(self.delta.reserve_objects).unwrap_or(i64::MAX);
         if pg_release_reservation_dirty(
             self.pool.clone(),
             self.quota_key.clone(),
-            reserve_bytes,
-            reserve_objects,
+            self.reservation_id.clone(),
         )
         .await
         {
@@ -1841,11 +2001,9 @@ impl Drop for PgQuotaReservationGuard {
         {
             let pool = self.pool.clone();
             let quota_key = self.quota_key.clone();
-            let reserve_bytes = i64::try_from(self.delta.reserve_bytes).unwrap_or(i64::MAX);
-            let reserve_objects = i64::try_from(self.delta.reserve_objects).unwrap_or(i64::MAX);
+            let reservation_id = self.reservation_id.clone();
             handle.spawn(async move {
-                let _ = pg_release_reservation_dirty(pool, quota_key, reserve_bytes, reserve_objects)
-                    .await;
+                let _ = pg_release_reservation_dirty(pool, quota_key, reservation_id).await;
             });
         }
     }
@@ -2012,38 +2170,123 @@ impl<'a> Partition<'a> {
         pg_mark_partition_dirty(pool, quota_key).await
     }
 
-    async fn pg_apply_delete_delta(
+    async fn pg_snapshot_version(
         &self,
         quota_tracker: Option<&crate::storage::QuotaTracker>,
         pool: &crate::database::Pool,
         quota_key: &str,
+    ) -> Result<u64, Fault> {
+        Self::pg_ensure_schema(quota_tracker, pool).await?;
+        let mut conn = pool.acquire().await.map_err(|_| unavailable())?;
+        let tx = conn.transaction().await.map_err(|_| unavailable())?;
+        tx.execute(PG_QUOTA_ENSURE_ROW_SQL, &[&quota_key])
+            .await
+            .map_err(|_| unavailable())?;
+        let row = tx
+            .query_one(PG_QUOTA_LOCK_ROW_SQL, &[&quota_key])
+            .await
+            .map_err(|_| unavailable())?;
+        let mut state = PgQuotaUsageRow {
+            bytes: row.get::<_, i64>(0).max(0) as u64,
+            objects: row.get::<_, i64>(1).max(0) as u64,
+            dirty: row.get(2),
+            version: row.get::<_, i64>(3).max(0) as u64,
+        };
+        let reaped = tx
+            .query(
+                PG_QUOTA_REAP_EXPIRED_SQL,
+                &[&quota_key, &self.name, &self.tenant],
+            )
+            .await
+            .map_err(|_| unavailable())?;
+        if !reaped.is_empty() {
+            state = apply_pg_reap_expired(state, reaped.len());
+            tx.execute(PG_QUOTA_MARK_DIRTY_EXISTING_SQL, &[&quota_key])
+                .await
+                .map_err(|_| unavailable())?;
+        }
+        tx.commit().await.map_err(|_| unavailable())?;
+        Ok(state.version)
+    }
+
+    async fn pg_apply_prefix_delete_delta(
+        &self,
+        quota_tracker: Option<&crate::storage::QuotaTracker>,
+        pool: &crate::database::Pool,
+        quota_key: &str,
+        start_version: u64,
         deleted_bytes: u64,
         deleted_objects: u64,
     ) -> Result<(), Fault> {
         Self::pg_ensure_schema(quota_tracker, pool).await?;
         let mut conn = pool.acquire().await.map_err(|_| unavailable())?;
         let tx = conn.transaction().await.map_err(|_| unavailable())?;
-        let d_bytes = i64::try_from(deleted_bytes).unwrap_or(i64::MAX);
-        let d_objects = i64::try_from(deleted_objects).unwrap_or(i64::MAX);
-        tx.execute(PG_QUOTA_APPLY_DELETE_DELTA_SQL, &[&quota_key, &d_bytes, &d_objects])
+        tx.execute(PG_QUOTA_ENSURE_ROW_SQL, &[&quota_key])
             .await
             .map_err(|_| unavailable())?;
+        let _ = tx
+            .query_one(PG_QUOTA_LOCK_ROW_SQL, &[&quota_key])
+            .await
+            .map_err(|_| unavailable())?;
+        let reaped = tx
+            .query(
+                PG_QUOTA_REAP_EXPIRED_SQL,
+                &[&quota_key, &self.name, &self.tenant],
+            )
+            .await
+            .map_err(|_| unavailable())?;
+        if !reaped.is_empty() {
+            tx.execute(PG_QUOTA_MARK_DIRTY_EXISTING_SQL, &[&quota_key])
+                .await
+                .map_err(|_| unavailable())?;
+            tx.commit().await.map_err(|_| unavailable())?;
+            return Ok(());
+        }
+        let d_bytes = i64::try_from(deleted_bytes).unwrap_or(i64::MAX);
+        let d_objects = i64::try_from(deleted_objects).unwrap_or(i64::MAX);
+        let expected_version = i64::try_from(start_version).unwrap_or(i64::MAX);
+        let updated = tx
+            .execute(
+                PG_QUOTA_APPLY_DELETE_DELTA_SQL,
+                &[
+                    &quota_key,
+                    &d_bytes,
+                    &d_objects,
+                    &expected_version,
+                    &self.name,
+                    &self.tenant,
+                ],
+            )
+            .await
+            .map_err(|_| unavailable())?;
+        if updated == 0 {
+            tx.execute(PG_QUOTA_MARK_DIRTY_EXISTING_SQL, &[&quota_key])
+                .await
+                .map_err(|_| unavailable())?;
+        }
         tx.commit().await.map_err(|_| unavailable())?;
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn pg_reserve_write(
         &self,
         quota_tracker: Option<&crate::storage::QuotaTracker>,
         pool: &crate::database::Pool,
         quota_key: &str,
+        key: &str,
+        if_match: Option<&HeaderValue>,
+        absent: bool,
         quota: crate::plan::StorageQuota,
-        old_size: Option<u64>,
         new_size: u64,
     ) -> Result<PgQuotaReservationGuard, Fault> {
         Self::pg_ensure_schema(quota_tracker, pool).await?;
-        let mut scanned: Option<crate::storage::TenantUsage> = None;
-        for _ in 0..2 {
+        let mut scanned: Option<(u64, crate::storage::TenantUsage)> = None;
+        let mut rescan_attempts = 0usize;
+        let mut cached_head: Option<(u64, Option<u64>)> = None;
+        let mut contention_attempts = 0usize;
+
+        loop {
             let mut conn = pool.acquire().await.map_err(|_| unavailable())?;
             let tx = conn.transaction().await.map_err(|_| unavailable())?;
             tx.execute(PG_QUOTA_ENSURE_ROW_SQL, &[&quota_key])
@@ -2053,55 +2296,309 @@ impl<'a> Partition<'a> {
                 .query_one(PG_QUOTA_LOCK_ROW_SQL, &[&quota_key])
                 .await
                 .map_err(|_| unavailable())?;
-            let state = PgQuotaRow {
+            let mut state = PgQuotaUsageRow {
                 bytes: row.get::<_, i64>(0).max(0) as u64,
                 objects: row.get::<_, i64>(1).max(0) as u64,
-                reserved_bytes: row.get::<_, i64>(2).max(0) as u64,
-                reserved_objects: row.get::<_, i64>(3).max(0) as u64,
-                dirty: row.get(4),
-                stale_reservation: row.get(5),
+                dirty: row.get(2),
+                version: row.get::<_, i64>(3).max(0) as u64,
             };
-            if state.dirty && scanned.is_none() {
+
+            // Reap expired reservations first; any reaped reservation marks the
+            // partition dirty and increments version so S3 truth is reconciled.
+            let reaped = tx
+                .query(
+                    PG_QUOTA_REAP_EXPIRED_SQL,
+                    &[&quota_key, &self.name, &self.tenant],
+                )
+                .await
+                .map_err(|_| unavailable())?;
+            if !reaped.is_empty() {
+                state = apply_pg_reap_expired(state, reaped.len());
+                tx.execute(PG_QUOTA_MARK_DIRTY_EXISTING_SQL, &[&quota_key])
+                    .await
+                    .map_err(|_| unavailable())?;
+            }
+
+            let active_row = tx
+                .query_one(
+                    PG_QUOTA_ACTIVE_RESERVATIONS_SQL,
+                    &[&quota_key, &self.name, &self.tenant, &key],
+                )
+                .await
+                .map_err(|_| unavailable())?;
+            let active_reserved_bytes = active_row.get::<_, i64>(0).max(0) as u64;
+            let active_reserved_objects = active_row.get::<_, i64>(1).max(0) as u64;
+            let active_count = active_row.get::<_, i64>(2).max(0) as u64;
+            let key_active: bool = active_row.get(3);
+
+            // Version-guarded application of a completed S3 rescan: only apply
+            // if version matches scan_start_version AND no active reservations exist.
+            let mut scanned_fallback = None;
+            if let Some((scan_start_version, scanned_usage)) = scanned {
+                if state.dirty {
+                    let (next_state, applied) = try_apply_pg_rescan(
+                        state,
+                        scan_start_version,
+                        active_count,
+                        scanned_usage,
+                    );
+                    if applied {
+                        let b = i64::try_from(next_state.bytes).unwrap_or(i64::MAX);
+                        let o = i64::try_from(next_state.objects).unwrap_or(i64::MAX);
+                        let expected_v = i64::try_from(scan_start_version).unwrap_or(i64::MAX);
+                        let updated = tx
+                            .execute(
+                                PG_QUOTA_APPLY_SCAN_SQL,
+                                &[&quota_key, &b, &o, &expected_v, &self.name, &self.tenant],
+                            )
+                            .await
+                            .map_err(|_| unavailable())?;
+                        if updated > 0 {
+                            state = next_state;
+                            scanned = None;
+                        } else {
+                            scanned_fallback = Some(scanned_usage);
+                        }
+                    } else {
+                        scanned_fallback = Some(scanned_usage);
+                    }
+                } else {
+                    scanned = None;
+                }
+            }
+
+            if state.dirty
+                && (scanned.is_none()
+                    || (active_count == 0 && rescan_attempts < PG_QUOTA_MAX_RESCANS))
+                && rescan_attempts < PG_QUOTA_MAX_RESCANS
+            {
+                let scan_start_version = state.version;
                 tx.commit().await.map_err(|_| unavailable())?;
                 drop(conn);
-                scanned = Some(self.scan_usage().await?);
+                rescan_attempts += 1;
+                let usage = self.scan_usage().await?;
+                scanned = Some((scan_start_version, usage));
                 continue;
             }
-            let (next_row, delta) = plan_pg_reservation(
+
+            // Serialize concurrent mutations targeting the same object_key so
+            // overlapping overwrites/deletes cannot double-subtract old sizes.
+            if key_active && contention_attempts < PG_QUOTA_MAX_RETRIES {
+                tx.commit().await.map_err(|_| unavailable())?;
+                drop(conn);
+                cached_head = None;
+                contention_attempts += 1;
+                tokio::time::sleep(Duration::from_millis(15 * contention_attempts as u64)).await;
+                continue;
+            }
+
+            let old_size = match cached_head {
+                Some((head_version, size)) if head_version == state.version => size,
+                Some((_, size)) if contention_attempts >= PG_QUOTA_MAX_RETRIES => size,
+                _ => {
+                    let head_version = state.version;
+                    tx.commit().await.map_err(|_| unavailable())?;
+                    drop(conn);
+                    if cached_head.is_some() {
+                        contention_attempts += 1;
+                    }
+                    let size = self
+                        .check_write_preconditions(key, if_match, absent)
+                        .await?;
+                    cached_head = Some((head_version, size));
+                    continue;
+                }
+            };
+
+            let head_stale = cached_head.is_some_and(|(v, _)| v != state.version);
+            let contested = key_active || head_stale;
+
+            let (delta, mark_dirty) = plan_pg_write_reservation(
                 self.name,
                 self.tenant,
                 quota,
                 state,
-                scanned,
+                active_reserved_bytes,
+                active_reserved_objects,
+                scanned_fallback,
                 old_size,
                 new_size,
+                contested,
             )?;
-            let bytes = i64::try_from(next_row.bytes).unwrap_or(i64::MAX);
-            let objects = i64::try_from(next_row.objects).unwrap_or(i64::MAX);
-            let reserved_bytes = i64::try_from(next_row.reserved_bytes).unwrap_or(i64::MAX);
-            let reserved_objects = i64::try_from(next_row.reserved_objects).unwrap_or(i64::MAX);
-            tx.execute(
-                PG_QUOTA_UPDATE_RESERVATION_SQL,
-                &[
-                    &quota_key,
-                    &bytes,
-                    &objects,
-                    &reserved_bytes,
-                    &reserved_objects,
-                    &next_row.dirty,
-                ],
-            )
-            .await
-            .map_err(|_| unavailable())?;
+
+            let reserve_bytes = i64::try_from(delta.reserve_bytes).unwrap_or(i64::MAX);
+            let reserve_objects = i64::try_from(delta.reserve_objects).unwrap_or(i64::MAX);
+            let reservation_id: String = tx
+                .query_one(
+                    PG_QUOTA_INSERT_RESERVATION_SQL,
+                    &[
+                        &quota_key,
+                        &self.name,
+                        &self.tenant,
+                        &key,
+                        &reserve_bytes,
+                        &reserve_objects,
+                    ],
+                )
+                .await
+                .map_err(|_| unavailable())?
+                .get(0);
+            tx.execute(PG_QUOTA_TOUCH_ON_RESERVE_SQL, &[&quota_key, &mark_dirty])
+                .await
+                .map_err(|_| unavailable())?;
             tx.commit().await.map_err(|_| unavailable())?;
+
             return Ok(PgQuotaReservationGuard {
                 pool: pool.clone(),
                 quota_key: quota_key.to_owned(),
+                reservation_id,
                 delta,
+                contested,
                 settled: false,
             });
         }
-        Err(unavailable())
+    }
+
+    async fn pg_reserve_delete(
+        &self,
+        quota_tracker: Option<&crate::storage::QuotaTracker>,
+        pool: &crate::database::Pool,
+        quota_key: &str,
+        key: &str,
+        if_match: Option<&HeaderValue>,
+        absent: bool,
+    ) -> Result<Option<PgQuotaReservationGuard>, Fault> {
+        Self::pg_ensure_schema(quota_tracker, pool).await?;
+        let object = self.object(key);
+        let mut cached_head: Option<(u64, Option<u64>)> = None;
+        let mut contention_attempts = 0usize;
+
+        loop {
+            let mut conn = pool.acquire().await.map_err(|_| unavailable())?;
+            let tx = conn.transaction().await.map_err(|_| unavailable())?;
+            tx.execute(PG_QUOTA_ENSURE_ROW_SQL, &[&quota_key])
+                .await
+                .map_err(|_| unavailable())?;
+            let row = tx
+                .query_one(PG_QUOTA_LOCK_ROW_SQL, &[&quota_key])
+                .await
+                .map_err(|_| unavailable())?;
+            let mut state = PgQuotaUsageRow {
+                bytes: row.get::<_, i64>(0).max(0) as u64,
+                objects: row.get::<_, i64>(1).max(0) as u64,
+                dirty: row.get(2),
+                version: row.get::<_, i64>(3).max(0) as u64,
+            };
+
+            let reaped = tx
+                .query(
+                    PG_QUOTA_REAP_EXPIRED_SQL,
+                    &[&quota_key, &self.name, &self.tenant],
+                )
+                .await
+                .map_err(|_| unavailable())?;
+            if !reaped.is_empty() {
+                state = apply_pg_reap_expired(state, reaped.len());
+                tx.execute(PG_QUOTA_MARK_DIRTY_EXISTING_SQL, &[&quota_key])
+                    .await
+                    .map_err(|_| unavailable())?;
+            }
+
+            let active_row = tx
+                .query_one(
+                    PG_QUOTA_ACTIVE_RESERVATIONS_SQL,
+                    &[&quota_key, &self.name, &self.tenant, &key],
+                )
+                .await
+                .map_err(|_| unavailable())?;
+            let key_active: bool = active_row.get(3);
+
+            if key_active && contention_attempts < PG_QUOTA_MAX_RETRIES {
+                tx.commit().await.map_err(|_| unavailable())?;
+                drop(conn);
+                cached_head = None;
+                contention_attempts += 1;
+                tokio::time::sleep(Duration::from_millis(15 * contention_attempts as u64)).await;
+                continue;
+            }
+
+            let deleted_size = match cached_head {
+                Some((head_version, size)) if head_version == state.version => size,
+                Some((_, size)) if contention_attempts >= PG_QUOTA_MAX_RETRIES => size,
+                _ => {
+                    let head_version = state.version;
+                    tx.commit().await.map_err(|_| unavailable())?;
+                    drop(conn);
+                    if cached_head.is_some() {
+                        contention_attempts += 1;
+                    }
+                    let current = self.bucket.head(&object).await?;
+                    if if_match.is_some() || absent {
+                        let matches = match (&current, if_match) {
+                            (Some(_), None) => false,
+                            (None, None) => true,
+                            (Some(headers), Some(expected)) => headers.get("etag") == Some(expected),
+                            (None, Some(_)) => false,
+                        };
+                        if !matches {
+                            return Err(precondition_failed());
+                        }
+                    }
+                    if current.is_none() {
+                        return Ok(None);
+                    }
+                    let size = current.as_ref().and_then(|headers| {
+                        headers
+                            .get("content-length")
+                            .and_then(|value| value.to_str().ok())
+                            .and_then(|value| value.parse::<u64>().ok())
+                    });
+                    cached_head = Some((head_version, size));
+                    continue;
+                }
+            };
+
+            let head_stale = cached_head.is_some_and(|(v, _)| v != state.version);
+            let contested = key_active || head_stale || deleted_size.is_none();
+            let delta = match deleted_size {
+                Some(prev) => QuotaReservationDelta {
+                    reserve_bytes: 0,
+                    reserve_objects: 0,
+                    settle_bytes_delta: -(i64::try_from(prev).unwrap_or(i64::MAX)),
+                    settle_objects_delta: -1,
+                },
+                None => QuotaReservationDelta {
+                    reserve_bytes: 0,
+                    reserve_objects: 0,
+                    settle_bytes_delta: 0,
+                    settle_objects_delta: 0,
+                },
+            };
+
+            let zero = 0i64;
+            let reservation_id: String = tx
+                .query_one(
+                    PG_QUOTA_INSERT_RESERVATION_SQL,
+                    &[&quota_key, &self.name, &self.tenant, &key, &zero, &zero],
+                )
+                .await
+                .map_err(|_| unavailable())?
+                .get(0);
+            let mark_dirty = state.dirty || contested;
+            tx.execute(PG_QUOTA_TOUCH_ON_RESERVE_SQL, &[&quota_key, &mark_dirty])
+                .await
+                .map_err(|_| unavailable())?;
+            tx.commit().await.map_err(|_| unavailable())?;
+
+            return Ok(Some(PgQuotaReservationGuard {
+                pool: pool.clone(),
+                quota_key: quota_key.to_owned(),
+                reservation_id,
+                delta,
+                contested,
+                settled: false,
+            }));
+        }
     }
 
     async fn check_write_preconditions(
@@ -2307,12 +2804,18 @@ impl<'a> Partition<'a> {
 
         if let Some(pool) = pg_pool {
             if quota.is_enabled() {
-                let old_size = self
-                    .check_write_preconditions(key, if_match.as_ref(), absent)
-                    .await?;
                 pg_reservation = Some(
-                    self.pg_reserve_write(quota_tracker, pool, &quota_key, quota, old_size, size)
-                        .await?,
+                    self.pg_reserve_write(
+                        quota_tracker,
+                        pool,
+                        &quota_key,
+                        key,
+                        if_match.as_ref(),
+                        absent,
+                        quota,
+                        size,
+                    )
+                    .await?,
                 );
             } else if track_quota {
                 self.pg_mark_dirty(quota_tracker, pool, &quota_key).await?;
@@ -2433,7 +2936,23 @@ impl<'a> Partition<'a> {
         };
         let base_usage = usage_guard.as_deref().copied().flatten().map(|c| c.usage);
         let mut deleted_size: Option<u64> = None;
-        if if_match.is_some() || absent || base_usage.is_some() || (use_pg && track_quota) {
+        let mut pg_reservation: Option<PgQuotaReservationGuard> = None;
+        if let Some(pool) = pg_pool.filter(|_| track_quota) {
+            let Some(reservation) = self
+                .pg_reserve_delete(
+                    quota_tracker,
+                    pool,
+                    &quota_key,
+                    key,
+                    if_match.as_ref(),
+                    absent,
+                )
+                .await?
+            else {
+                return Ok(empty(StatusCode::NO_CONTENT));
+            };
+            pg_reservation = Some(reservation);
+        } else if if_match.is_some() || absent || base_usage.is_some() {
             let current = self.bucket.head(&object).await?;
             if if_match.is_some() || absent {
                 let matches = match (&current, &if_match) {
@@ -2461,9 +2980,6 @@ impl<'a> Partition<'a> {
         if let Some(slot) = usage_guard.as_deref_mut() {
             *slot = None;
         }
-        let mut pg_dirty_guard = pg_pool
-            .filter(|_| track_quota)
-            .map(|pool| PgDirtyOnDropGuard::new(pool.clone(), quota_key.clone()));
         let mut headers = HeaderMap::new();
         if let Some(expected) = &if_match {
             headers.insert(hyper::header::IF_MATCH, expected.clone());
@@ -2478,37 +2994,25 @@ impl<'a> Partition<'a> {
                 resp
             }
             Ok(resp) => {
-                if let Some(guard) = pg_dirty_guard.take() {
-                    guard.mark_dirty_now().await;
+                if let Some(reservation) = pg_reservation.take() {
+                    reservation.release_dirty().await;
                 }
                 return Err(failure(resp).await);
             }
             Err(err) => {
-                if let Some(guard) = pg_dirty_guard.take() {
-                    guard.mark_dirty_now().await;
+                if let Some(reservation) = pg_reservation.take() {
+                    reservation.release_dirty().await;
                 }
                 return Err(err);
             }
         };
-        if let Some(pool) = pg_pool.filter(|_| track_quota) {
+        if let Some(reservation) = pg_reservation.take() {
             if response.status() == StatusCode::NOT_FOUND {
-                if let Some(guard) = pg_dirty_guard.take() {
-                    guard.disarm();
-                }
-            } else if let Some(prev_size) = deleted_size {
-                if self
-                    .pg_apply_delete_delta(quota_tracker, pool, &quota_key, prev_size, 1)
-                    .await
-                    .is_ok()
-                {
-                    if let Some(guard) = pg_dirty_guard.take() {
-                        guard.disarm();
-                    }
-                } else if let Some(guard) = pg_dirty_guard.take() {
-                    guard.mark_dirty_now().await;
-                }
-            } else if let Some(guard) = pg_dirty_guard.take() {
-                guard.mark_dirty_now().await;
+                // Object disappeared between HEAD and DELETE; mark dirty so the
+                // next check reconciles against S3 instead of subtracting blindly.
+                reservation.release_dirty().await;
+            } else {
+                reservation.settle_success().await;
             }
         } else if let Some(mut usage) = base_usage {
             if response.status() != StatusCode::NOT_FOUND
@@ -2555,6 +3059,14 @@ impl<'a> Partition<'a> {
         if let Some(slot) = usage_guard.as_deref_mut() {
             *slot = None;
         }
+        let pg_start_version = if let Some(pool) = pg_pool.filter(|_| track_quota) {
+            Some(
+                self.pg_snapshot_version(quota_tracker, pool, &quota_key)
+                    .await?,
+            )
+        } else {
+            None
+        };
         let mut pg_dirty_guard = pg_pool
             .filter(|_| track_quota)
             .map(|pool| PgDirtyOnDropGuard::new(pool.clone(), quota_key.clone()));
@@ -2646,16 +3158,18 @@ impl<'a> Partition<'a> {
                 if let Some(guard) = pg_dirty_guard.take() {
                     guard.disarm();
                 }
-            } else if self
-                .pg_apply_delete_delta(
-                    quota_tracker,
-                    pool,
-                    &quota_key,
-                    deleted_bytes,
-                    deleted_objects,
-                )
-                .await
-                .is_ok()
+            } else if let Some(start_version) = pg_start_version
+                && self
+                    .pg_apply_prefix_delete_delta(
+                        quota_tracker,
+                        pool,
+                        &quota_key,
+                        start_version,
+                        deleted_bytes,
+                        deleted_objects,
+                    )
+                    .await
+                    .is_ok()
             {
                 if let Some(guard) = pg_dirty_guard.take() {
                     guard.disarm();

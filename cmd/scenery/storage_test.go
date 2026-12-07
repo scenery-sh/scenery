@@ -3,9 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +21,7 @@ import (
 	appcfg "scenery.sh/internal/app"
 	"scenery.sh/internal/compiler"
 	"scenery.sh/internal/graph"
+	"scenery.sh/internal/machine"
 	"scenery.sh/internal/storageconfig"
 	"scenery.sh/internal/storagefs"
 	publicstorage "scenery.sh/storage"
@@ -498,6 +502,137 @@ func TestStorageCLIRunStoragePutEnforcesTenantQuotas(t *testing.T) {
 	// Overwrite a.bin with 8 bytes hits max_tenant_bytes = 6.
 	if err := runStoragePut(context.Background(), strings.NewReader("12345678"), &out, cfg, plan, opts); !errors.Is(err, storagefs.ErrQuotaExceeded) {
 		t.Fatalf("expected storagefs.ErrQuotaExceeded for CLI byte quota, got %v", err)
+	}
+}
+
+func TestStorageCLIPutEnforcesSCNOnlyTenantQuotas(t *testing.T) {
+	home := t.TempDir()
+	_ = isolateCommandAgentHomeAt(t, home)
+	appRoot := t.TempDir()
+	if err := os.Chmod(appRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// .scenery.json configures a tenant-scoped store WITHOUT any quota fields;
+	// quotas come ONLY from the .scn object data_source below.
+	writeTestAppFile(t, appRoot, ".scenery.json", `{
+  "name": "scn-only-quota-app",
+  "storage": {
+    "stores": {
+      "uploads": {
+        "kind": "local",
+        "tenant_scoped": true,
+        "max_object_bytes": 1024
+      }
+    }
+  }
+}`)
+
+	// Create an immutable cached provider descriptor supporting object
+	// storage quota fields so app.scn compiles cleanly.
+	const providerSchemaDescriptor = `{"kind":"scenery.provider-descriptor","schema_revision":"digest","spec_revision":"digest","producer":"producer","source":"string","capabilities":["string"],"config_schema":"object","instance_kinds":{"*":{"capabilities":["string"],"lifecycles":["string"]}},"runtime_abi":"string","deployment_abi":"string","migration_abi":"optional_string"}`
+	field := func(typeName string, required, deploymentBindable bool) map[string]any {
+		return map[string]any{"type": typeName, "required": required, "deployment_bindable": deploymentBindable}
+	}
+	descriptor := compiler.ProviderDescriptor{
+		ArtifactIdentity: machine.NewArtifactIdentity("scenery.provider-descriptor", providerSchemaDescriptor),
+		Source:           "registry.example.test/acme/storage",
+		ConfigSchema: map[string]any{
+			"bucket":             field("string", true, true),
+			"max_tenant_bytes":   field("int64", false, true),
+			"max_tenant_objects": field("int64", false, true),
+		},
+		InstanceKinds: map[string]compiler.ProviderInstanceDescriptor{
+			"data_source": {
+				Capabilities: []string{"object.delete/v1", "object.read/v1", "object.write/v1"},
+				Lifecycles:   []string{"managed", "external", "attached", "ephemeral"},
+			},
+		},
+		RuntimeABI:    "scenery.object/v1",
+		DeploymentABI: "scenery.deployment-provider/v1",
+	}
+	descriptorBytes, err := json.Marshal(descriptor)
+	if err != nil {
+		t.Fatalf("marshal provider descriptor: %v", err)
+	}
+	fileSum := sha256.Sum256(descriptorBytes)
+	integrity := graph.RevisionHash("scenery.registry-content\x00", map[string]string{
+		"scenery.provider.json": "sha256:" + hex.EncodeToString(fileSum[:]),
+	})
+	cacheDir := filepath.Join(appRoot, ".scenery", "cache", "providers", "sha256", strings.TrimPrefix(integrity, "sha256:"))
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatalf("mkdir provider cache: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(cacheDir, "scenery.provider.json"), descriptorBytes, 0o644); err != nil {
+		t.Fatalf("write provider descriptor: %v", err)
+	}
+	lockfile := fmt.Sprintf(`lock {}
+provider "storage" {
+  source         = %q
+  integrity      = %q
+  runtime_abi    = "scenery.object/v1"
+  deployment_abi = "scenery.deployment-provider/v1"
+}
+`, descriptor.Source, integrity)
+	writeTestAppFile(t, appRoot, "app.lock.scn", lockfile)
+	writeTestAppFile(t, appRoot, "app.scn", `
+application "scn_only_quota_app" {}
+
+provider "storage" {
+  source = "registry.example.test/acme/storage"
+}
+
+data_source "uploads" {
+  provider             = provider.storage
+  lifecycle            = "managed"
+  require_capabilities = ["object.read/v1", "object.write/v1"]
+  config = {
+    bucket             = "uploads"
+    max_tenant_bytes   = 6
+    max_tenant_objects = 1
+  }
+}
+`)
+
+	compiled, err := compiler.Compile(appRoot)
+	if err != nil || !compiled.Valid() {
+		t.Fatalf("expected app.scn fixture to compile cleanly, err=%v diagnostics=%+v", err, compiled.Diagnostics)
+	}
+
+	// 1. First 4-byte upload via `scenery storage put` succeeds.
+	var out bytes.Buffer
+	err = runStorageCommandContext(
+		context.Background(),
+		[]string{"put", "uploads", "a.bin", "-", "--tenant", "tenant-a", "--app-root", appRoot, "-o", "json"},
+		strings.NewReader("abcd"),
+		&out,
+	)
+	if err != nil {
+		t.Fatalf("first CLI put failed: %v", err)
+	}
+
+	// 2. Second object hits max_tenant_objects = 1 declared ONLY in app.scn.
+	out.Reset()
+	err = runStorageCommandContext(
+		context.Background(),
+		[]string{"put", "uploads", "b.bin", "-", "--tenant", "tenant-a", "--app-root", appRoot, "-o", "json"},
+		strings.NewReader("e"),
+		&out,
+	)
+	if !errors.Is(err, storagefs.ErrQuotaExceeded) {
+		t.Fatalf("expected storagefs.ErrQuotaExceeded from .scn-only max_tenant_objects, got %v", err)
+	}
+
+	// 3. Overwriting a.bin with 8 bytes hits max_tenant_bytes = 6 declared ONLY in app.scn.
+	out.Reset()
+	err = runStorageCommandContext(
+		context.Background(),
+		[]string{"put", "uploads", "a.bin", "-", "--tenant", "tenant-a", "--app-root", appRoot, "-o", "json"},
+		strings.NewReader("12345678"),
+		&out,
+	)
+	if !errors.Is(err, storagefs.ErrQuotaExceeded) {
+		t.Fatalf("expected storagefs.ErrQuotaExceeded from .scn-only max_tenant_bytes, got %v", err)
 	}
 }
 
