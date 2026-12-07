@@ -169,7 +169,7 @@ func compileResultWithMode(root string, declarationsOnly bool) (*Result, error) 
 		}
 		result.FrameworkResources = standardAuthProjectionResources(authConfig, manifest.Resources)
 		var requirementDiagnostics []Diagnostic
-		result.SQLRequirements, requirementDiagnostics = ProjectSQLRequirements(manifest.Resources, authConfig.Enabled)
+		result.SQLRequirements, requirementDiagnostics = ProjectSQLRequirementsWithSourceMap(manifest.Resources, manifest.SourceMap, authConfig.Enabled)
 		result.Diagnostics = append(result.Diagnostics, requirementDiagnostics...)
 		if hasErrors(requirementDiagnostics) {
 			manifest.Diagnostics = append([]Diagnostic{}, result.Diagnostics...)
@@ -376,11 +376,17 @@ func compileSources(root string, sources []*Source, lockfile *Lockfile) (*Manife
 	if moduleDefaults != nil && precompiled == nil {
 		precompiled = precompiledPackages{}
 	}
+	var autoDatabases map[string]string
+	if moduleDefaults != nil {
+		var autoDBDiagnostics []Diagnostic
+		resources, autoDatabases, autoDBDiagnostics = synthesizeModuleDefaultDatabases(root, validModules, moduleDefaults, resources, lockfile, precompiled)
+		diagnostics = append(diagnostics, autoDBDiagnostics...)
+	}
 	for len(pendingModules) > 0 {
 		progress := false
 		remaining := make([]*Block, 0, len(pendingModules))
 		for _, module := range pendingModules {
-			effectiveModule := applyRootModuleDefaults(root, module, moduleDefaults, lockfile, precompiled)
+			effectiveModule := applyRootModuleDefaults(root, module, moduleDefaults, autoDatabases, lockfile, precompiled)
 			prepared, unresolved := prepareNestedModuleBlock(effectiveModule, nil, rootModuleExports)
 			if len(unresolved) > 0 {
 				remaining = append(remaining, module)

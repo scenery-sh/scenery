@@ -40,7 +40,10 @@ func readSQLCInputSnapshot(root string, spec *sqlcGeneratorPlan) (*sqlcInputSnap
 	if err != nil {
 		return nil, err
 	}
-	snapshot := &sqlcInputSnapshot{excluded: map[string]bool{}, selections: []compiler.InputSelection{{Path: firstNonEmpty(spec.ConfigPath, "sqlc.yaml")}}}
+	snapshot := &sqlcInputSnapshot{excluded: map[string]bool{}}
+	if !spec.SynthesizedConfig {
+		snapshot.selections = append(snapshot.selections, compiler.InputSelection{Path: firstNonEmpty(spec.ConfigPath, "sqlc.yaml")})
+	}
 	for path := range receipt.Files {
 		if sqlcPathInRoots(path, managed) {
 			snapshot.excluded[path] = true
@@ -78,9 +81,11 @@ func readSQLCInputSnapshot(root string, spec *sqlcGeneratorPlan) (*sqlcInputSnap
 	if err := validateSQLCPluginExecutables(root, spec.Config, spec.InputSnapshot != nil); err != nil {
 		return nil, err
 	}
-	configPath := filepath.ToSlash(filepath.Clean(firstNonEmpty(spec.ConfigPath, "sqlc.yaml")))
-	if !bytes.Equal(snapshot.capture.Files[configPath], spec.ConfigBytes) {
-		return nil, fmt.Errorf("revision_conflict: SQLC configuration changed after planning; retry the command")
+	if !spec.SynthesizedConfig {
+		configPath := filepath.ToSlash(filepath.Clean(firstNonEmpty(spec.ConfigPath, "sqlc.yaml")))
+		if !bytes.Equal(snapshot.capture.Files[configPath], spec.ConfigBytes) {
+			return nil, fmt.Errorf("revision_conflict: SQLC configuration changed after planning; retry the command")
+		}
 	}
 	return snapshot, nil
 }

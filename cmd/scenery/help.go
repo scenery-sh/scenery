@@ -384,18 +384,19 @@ var helpCommands = []helpCommandEntry{
 	{
 		Command: "framework",
 		Group:   "Workspace",
-		Summary: "Prepare, link, unlink, or inspect a content-bound framework snapshot and matching local CLI.",
+		Summary: "Prepare, link, unlink, inspect, or generate a thin wrapper for a coherent Scenery producer.",
 		Usage: []string{
 			"scenery framework use [--source <checkout>] [--app-root <path>] [-o human|json]",
 			"scenery framework link <checkout> [--app-root <path>] [-o human|json]",
 			"scenery framework unlink [--app-root <path>] [-o human|json]",
 			"scenery framework inspect [--runtime] [--app-root <path>] [-o human|json]",
+			"scenery framework wrapper [--output <path>] [--check] [--app-root <path>] [-o human|json]",
 		},
-		Subcommands: []string{"use", "link", "unlink", "inspect"},
-		Flags:       []string{"--source <checkout>", "--runtime", "--app-root <path>", "-o human|json"},
+		Subcommands: []string{"use", "link", "unlink", "inspect", "wrapper"},
+		Flags:       []string{"--source <checkout>", "--runtime", "--output <path>", "--check", "--app-root <path>", "-o human|json"},
 		JSON:        true,
 		Stability:   "stable",
-		Notes:       []string{"`scenery framework link <checkout>` binds a local Scenery checkout under .scenery/framework/link.json without editing go.mod; `scenery up` watches the linked checkout and hands off automatically when its sources change."},
+		Notes:       []string{"`scenery framework link <checkout>` binds a local Scenery checkout under .scenery/framework/link.json without editing go.mod; `scenery up` watches the linked checkout and hands off automatically when its sources change.", "`scenery framework wrapper` generates or verifies a zero-dependency POSIX-sh scripts/scenery thin wrapper supporting prebuilt framework_version releases, local links, and pinned go.mod modules."},
 	},
 	{
 		Command:     "provider",

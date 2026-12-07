@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://scenery.sh/schemas/scenery.framework.wrapper.schema.json",
+  "title": "Scenery Framework Wrapper",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["kind", "schema_revision", "ok", "app_root", "path", "status", "sha256"],
+  "properties": {
+    "kind": { "const": "scenery.framework.wrapper" },
+    "schema_revision": { "const": "sha256:290eeaa48558e3c1567280b23b1529163df6425254413d7b02a0cc516994fefe" },
+    "ok": { "type": "boolean" },
+    "app_root": { "type": "string", "minLength": 1 },
+    "path": { "type": "string", "minLength": 1 },
+    "status": { "enum": ["written", "current", "drifted", "missing"] },
+    "sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+  }
+}

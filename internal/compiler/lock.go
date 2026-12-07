@@ -292,12 +292,29 @@ func enrichProviderInstances(resources []Resource) ([]Resource, []Diagnostic) {
 			diagnostics = append(diagnostics, Diagnostic{Code: "SCN3105", Severity: "error", Message: "provider does not support instance kind " + kindName, Address: instance.Address})
 			continue
 		}
+		instance.Spec = cloneMapValue(instance.Spec)
+		if instance.Origin.FieldProvenance == nil {
+			instance.Origin.FieldProvenance = map[string]FieldProvenance{}
+		}
+		providerSource := stringValue(provider.Spec["source"])
 		lifecycle := stringValue(instance.Spec["lifecycle"])
 		if lifecycle == "" {
-			lifecycle = "external"
+			if kindName == "data_source" && containsExactString(stringValues(kind["lifecycles"]), "managed") {
+				lifecycle = "managed"
+			} else {
+				lifecycle = "external"
+			}
+			instance.Spec["lifecycle"] = lifecycle
+			instance.Origin.FieldProvenance["/spec/lifecycle"] = FieldProvenance{
+				Kind: "default", ProvidedBy: provider.Address, SourceAddress: provider.Address,
+				Transformations: []string{"provider_instance_default"},
+			}
 		}
 		if !containsExactString(stringValues(kind["lifecycles"]), lifecycle) {
 			diagnostics = append(diagnostics, Diagnostic{Code: "SCN3105", Severity: "error", Message: "provider does not support lifecycle " + lifecycle, Address: instance.Address})
+		}
+		if kindName == "data_source" {
+			applyBuiltinDataSourceShorthand(instance, provider, providerSource)
 		}
 		capabilities := canonicalStrings(append(stringValues(provider.Spec["capabilities"]), stringValues(kind["capabilities"])...))
 		available := stringSliceSet(capabilities)
@@ -307,17 +324,47 @@ func enrichProviderInstances(resources []Resource) ([]Resource, []Diagnostic) {
 			}
 		}
 		diagnostics = append(diagnostics, validateProviderConfig(*instance, provider.Spec["config_schema"])...)
-		instance.Spec = cloneMapValue(instance.Spec)
 		instance.Spec["effective_capabilities"] = stringsToAny(capabilities)
 		instance.Spec["provider_descriptor_digest"] = provider.Spec["compile_descriptor_digest"]
-		if instance.Origin.FieldProvenance == nil {
-			instance.Origin.FieldProvenance = map[string]FieldProvenance{}
-		}
 		field := FieldProvenance{Kind: "provider_descriptor", ProvidedBy: provider.Address, SourceAddress: provider.Address, Transformations: []string{"provider_instance_resolution"}}
 		instance.Origin.FieldProvenance["/spec/effective_capabilities"] = field
 		instance.Origin.FieldProvenance["/spec/provider_descriptor_digest"] = field
 	}
 	return resolved, diagnostics
+}
+
+func applyBuiltinDataSourceShorthand(instance *Resource, provider Resource, providerSource string) {
+	defaultProvenance := FieldProvenance{
+		Kind: "default", ProvidedBy: provider.Address, SourceAddress: provider.Address,
+		Transformations: []string{"provider_instance_default"},
+	}
+	switch providerSource {
+	case "registry.scenery.dev/core/postgres":
+		if len(stringValues(instance.Spec["require_capabilities"])) == 0 {
+			instance.Spec["require_capabilities"] = stringsToAny([]string{"sql.query/v1", "sql.transaction/v1"})
+			instance.Origin.FieldProvenance["/spec/require_capabilities"] = defaultProvenance
+		}
+		config := cloneMapValue(instance.Spec["config"])
+		if stringValue(config["database"]) == "" {
+			config["database"] = inferPostgresDatabaseName(instance.Name)
+			instance.Spec["config"] = config
+			instance.Origin.FieldProvenance["/spec/config/database"] = defaultProvenance
+		}
+	case "registry.scenery.dev/core/storage":
+		if len(stringValues(instance.Spec["require_capabilities"])) == 0 {
+			instance.Spec["require_capabilities"] = stringsToAny([]string{"object.read/v1", "object.write/v1", "object.delete/v1"})
+			instance.Origin.FieldProvenance["/spec/require_capabilities"] = defaultProvenance
+		}
+	}
+}
+
+func inferPostgresDatabaseName(dataSourceLabel string) string {
+	for _, suffix := range []string{"_database", "_db"} {
+		if trimmed := strings.TrimSuffix(dataSourceLabel, suffix); trimmed != "" && trimmed != dataSourceLabel {
+			return trimmed
+		}
+	}
+	return dataSourceLabel
 }
 
 func validateProviderConfig(instance Resource, rawSchema any) []Diagnostic {

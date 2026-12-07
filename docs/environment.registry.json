@@ -2069,6 +2069,46 @@
       "replacement": "",
       "sunset": "",
       "docs": []
+    },
+    {
+      "name": "SCENERY_KERNEL_BIN",
+      "match": "exact",
+      "scope": "runtime",
+      "direction": "user_input",
+      "category": "toolchain",
+      "stability": "stable",
+      "secret": false,
+      "allowed_in": [
+        "code",
+        "docs",
+        "tests"
+      ],
+      "owner": "scenery runtime / rustbuild",
+      "rationale": "Explicit path to a prebuilt scenery-kernel executable, bypassing local Cargo host compilation.",
+      "preferred_surface": "framework_version in .scenery.json with prebuilt release artifacts",
+      "replacement": "",
+      "sunset": "",
+      "docs": []
+    },
+    {
+      "name": "SCENERY_RELEASE_BASE_URL",
+      "match": "exact",
+      "scope": "runtime",
+      "direction": "user_input",
+      "category": "toolchain",
+      "stability": "stable",
+      "secret": false,
+      "allowed_in": [
+        "code",
+        "docs",
+        "tests"
+      ],
+      "owner": "scenery cli / framework",
+      "rationale": "Optional mirror or local HTTP base URL for checksum-verified prebuilt scenery and scenery-kernel release archives.",
+      "preferred_surface": "framework_version in .scenery.json",
+      "replacement": "",
+      "sunset": "",
+      "docs": []
     }
   ]
 }

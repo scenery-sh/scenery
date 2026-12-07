@@ -87,13 +87,16 @@ func (requirements SQLRequirements) Bindings() []SQLBinding {
 	return bindings
 }
 
-func resourceSourceDir(resource Resource) string {
+func resourceSourceDir(resource Resource, sourceMap map[string]SourceRecord) string {
 	sourceID := strings.TrimSpace(resource.Origin.SourceID)
 	if sourceID == "" && resource.Origin.DeclarationRange != nil {
 		sourceID = strings.TrimSpace(resource.Origin.DeclarationRange.SourceID)
 	}
 	if sourceID == "" {
 		return ""
+	}
+	if record, ok := sourceMap[sourceID]; ok && strings.TrimSpace(record.URI) != "" {
+		sourceID = strings.TrimSpace(record.URI)
 	}
 	dir := filepath.ToSlash(filepath.Dir(filepath.FromSlash(sourceID)))
 	if dir == "" || dir == "." || strings.HasPrefix(dir, "..") || filepath.IsAbs(dir) {
@@ -106,6 +109,13 @@ func resourceSourceDir(resource Resource) string {
 // registration projections as generation. authEnabled is the existing selected
 // standard-auth registration flag, not an inferred Go import or SQL file.
 func ProjectSQLRequirements(resources []Resource, authEnabled bool) (SQLRequirements, []Diagnostic) {
+	return ProjectSQLRequirementsWithSourceMap(resources, nil, authEnabled)
+}
+
+// ProjectSQLRequirementsWithSourceMap projects SQL requirements while resolving
+// hashed resource SourceIDs through manifest.SourceMap so nested module
+// directories (such as solar/tariffs) populate ConsumerDirs accurately.
+func ProjectSQLRequirementsWithSourceMap(resources []Resource, sourceMap map[string]SourceRecord, authEnabled bool) (SQLRequirements, []Diagnostic) {
 	byAddress := resourcesByAddress(&Manifest{Resources: resources})
 	byRequirement := map[string]*SQLRequirement{}
 	var diagnostics []Diagnostic
@@ -133,7 +143,7 @@ func ProjectSQLRequirements(resources []Resource, authEnabled bool) (SQLRequirem
 				byRequirement[instance.Address] = requirement
 			}
 			requirement.Consumers = append(requirement.Consumers, service.Address)
-			if dir := resourceSourceDir(service); dir != "" {
+			if dir := resourceSourceDir(service, sourceMap); dir != "" {
 				requirement.ConsumerDirs = append(requirement.ConsumerDirs, dir)
 			}
 		}

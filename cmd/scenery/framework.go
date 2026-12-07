@@ -22,6 +22,8 @@ type frameworkOptions struct {
 	Command string
 	AppRoot string
 	Source  string
+	Output  string
+	Check   bool
 	Runtime bool
 	JSON    bool
 }
@@ -52,6 +54,8 @@ func parseFrameworkArgs(args []string) (frameworkOptions, error) {
 	flags := newCLIFlagSet("framework")
 	flags.StringVar(&opts.AppRoot, "app-root", "", "")
 	flags.StringVar(&opts.Source, "source", "", "")
+	flags.StringVar(&opts.Output, "output", "", "")
+	flags.BoolVar(&opts.Check, "check", false, "")
 	flags.BoolVar(&opts.Runtime, "runtime", false, "")
 	registerJSONOutput(flags, &opts.JSON)
 	positionals, err := parseCLIFlags(flags, args)
@@ -59,13 +63,13 @@ func parseFrameworkArgs(args []string) (frameworkOptions, error) {
 		return opts, err
 	}
 	if len(positionals) == 0 {
-		return opts, usageErrorf("usage: scenery framework use|link|unlink|inspect [<checkout>] [--source <checkout>] [--runtime] [--app-root <path>] [-o json]")
+		return opts, usageErrorf("usage: scenery framework use|link|unlink|inspect|wrapper [<checkout>] [--source <checkout>] [--runtime] [--output <path>] [--check] [--app-root <path>] [-o json]")
 	}
 	opts.Command = positionals[0]
 	switch opts.Command {
-	case "use", "inspect", "unlink":
+	case "use", "inspect", "unlink", "wrapper":
 		if len(positionals) != 1 {
-			return opts, usageErrorf("usage: scenery framework use|link|unlink|inspect [<checkout>] [--source <checkout>] [--runtime] [--app-root <path>] [-o json]")
+			return opts, usageErrorf("usage: scenery framework use|link|unlink|inspect|wrapper [<checkout>] [--source <checkout>] [--runtime] [--output <path>] [--check] [--app-root <path>] [-o json]")
 		}
 	case "link":
 		if len(positionals) != 2 || strings.TrimSpace(positionals[1]) == "" {
@@ -76,13 +80,16 @@ func parseFrameworkArgs(args []string) (frameworkOptions, error) {
 		}
 		opts.Source = positionals[1]
 	default:
-		return opts, usageErrorf("unknown framework subcommand %q; expected use, link, unlink, or inspect", opts.Command)
+		return opts, usageErrorf("unknown framework subcommand %q; expected use, link, unlink, inspect, or wrapper", opts.Command)
 	}
 	if opts.Command != "use" && opts.Command != "link" && opts.Source != "" {
 		return opts, usageErrorf("--source belongs only to scenery framework use")
 	}
 	if opts.Command != "inspect" && opts.Runtime {
 		return opts, usageErrorf("--runtime belongs only to scenery framework inspect")
+	}
+	if opts.Command != "wrapper" && (opts.Output != "" || opts.Check) {
+		return opts, usageErrorf("--output and --check belong only to scenery framework wrapper")
 	}
 	return opts, nil
 }
@@ -100,6 +107,9 @@ func runFrameworkCommand(ctx context.Context, stdout io.Writer, args []string) e
 	if err != nil {
 		return err
 	}
+	if opts.Command == "wrapper" {
+		return runFrameworkWrapper(stdout, root, opts)
+	}
 	if !opts.Runtime {
 		pinned, pinErr := appcfg.ReadFrameworkVersion(root)
 		if pinErr != nil {
@@ -111,7 +121,7 @@ func runFrameworkCommand(ctx context.Context, stdout io.Writer, args []string) e
 					return &codedCLIError{err: err, code: 3}
 				}
 			}
-			return reportPrebuiltFramework(stdout, opts, root, pinned)
+			return reportPrebuiltFramework(ctx, stdout, opts, root, pinned)
 		}
 	}
 	var selection build.FrameworkSelection
@@ -266,9 +276,25 @@ func frameworkNextCommand(executable, command, root string) string {
 	return quote(executable) + " " + command + " --app-root " + quote(root)
 }
 
-func reportPrebuiltFramework(stdout io.Writer, opts frameworkOptions, root, pinned string) error {
+func reportPrebuiltFramework(ctx context.Context, stdout io.Writer, opts frameworkOptions, root, pinned string) error {
 	if opts.Source != "" || opts.Command == "link" {
 		return &codedCLIError{err: fmt.Errorf("framework_version selects a prebuilt executable; remove the pin to select a local source snapshot or link"), code: 3}
+	}
+	if opts.Command == "use" && pinned != runningFrameworkVersion() {
+		release, err := build.EnsurePrebuiltRelease(ctx, pinned, build.PrebuiltReleaseOptions{})
+		if err != nil {
+			return &codedCLIError{err: err, code: 3}
+		}
+		result := frameworkResult{
+			cliPayloadIdentity: newCLIPayloadIdentity("scenery.framework"), OK: true, AppRoot: root,
+			Mode: "prebuilt", FrameworkVersion: pinned, Executable: release.Executable, ExecutableDigest: release.ExecutableDigest,
+			SelectionPath: appcfg.ConfigPath(root), NextCommand: frameworkNextCommand(release.Executable, "up", root),
+		}
+		if opts.JSON {
+			return writeCLIJSON(stdout, result)
+		}
+		_, err = fmt.Fprintf(stdout, "framework prebuilt %s\nexecutable: %s\nnext: %s\n", pinned, release.Executable, result.NextCommand)
+		return err
 	}
 	if err := build.VerifyPrebuiltFramework(root, pinned, runningFrameworkVersion()); err != nil {
 		return &codedCLIError{err: err, code: 3}

@@ -117,6 +117,9 @@ func copyWorkerAssets(assets []workerAsset, bundleRoot string, forbiddenOutputs 
 		checkPaths = append(checkPaths, filepath.Clean(abs))
 	}
 	for _, asset := range assets {
+		if strings.TrimSpace(asset.Source) == "" {
+			continue
+		}
 		dest := filepath.Join(bundleRoot, filepath.FromSlash(asset.Target))
 		info, err := os.Lstat(asset.Source)
 		if err != nil {

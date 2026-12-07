@@ -143,6 +143,202 @@ func ociPythonEnvSlug(workspace, version string) string {
 	return out.String()
 }
 
+// ociAssetBuild declares one cross-platform native asset builder stage
+// synthesized into the OCI Dockerfile (for C++/CMake/Rust/shared-lib assets
+// that cannot be copied from a macOS host into a Linux distroless image).
+type ociAssetBuild struct {
+	Name       string
+	Stage      string
+	Image      string
+	ContextDir string
+	ContextRel string
+	Exclude    []string
+	Commands   []string
+	Output     string
+	Target     string
+}
+
+const ociDefaultAssetBuilderImage = "debian:bookworm-slim"
+
+func collectOCIWorkerAssets(appRoot string, cfg app.Config) ([]workerAsset, []ociAssetBuild, error) {
+	if len(cfg.Assets) == 0 {
+		return nil, nil, nil
+	}
+	var staticCfg app.Config
+	var ociBuilds []ociAssetBuild
+	var manifestAssets []workerAsset
+	usedStages := map[string]bool{}
+	for _, asset := range cfg.Assets {
+		if !asset.Bundle {
+			continue
+		}
+		if asset.OCIBuild == nil {
+			staticCfg.Assets = append(staticCfg.Assets, asset)
+			continue
+		}
+		relCtx, ok := lexicalWorkspacePath(asset.OCIBuild.Context)
+		if !ok {
+			return nil, nil, preconditionErrorf("asset %q oci_build.context %q is invalid", asset.Name, asset.OCIBuild.Context)
+		}
+		if rejectDBSeedSymlinkPath(appRoot, relCtx) != nil {
+			return nil, nil, preconditionErrorf("asset %q oci_build.context %q traverses a symlink", asset.Name, asset.OCIBuild.Context)
+		}
+		absCtx := filepath.Join(appRoot, relCtx)
+		info, err := os.Lstat(absCtx)
+		if err != nil {
+			if os.IsNotExist(err) && asset.Optional {
+				continue
+			}
+			return nil, nil, preconditionErrorf("asset %q oci_build.context %q is unavailable: %v", asset.Name, asset.OCIBuild.Context, err)
+		}
+		if !info.IsDir() {
+			return nil, nil, preconditionErrorf("asset %q oci_build.context %q must be a directory", asset.Name, asset.OCIBuild.Context)
+		}
+		target := strings.TrimSpace(asset.Target)
+		if target == "" {
+			relSrc, ok := lexicalWorkspacePath(asset.Source)
+			if !ok {
+				return nil, nil, preconditionErrorf("asset %q has invalid source path %q", asset.Name, asset.Source)
+			}
+			target = filepath.ToSlash(relSrc)
+		}
+		relTarget, ok := lexicalWorkspacePath(target)
+		if !ok {
+			return nil, nil, preconditionErrorf("asset %q has invalid target path %q", asset.Name, target)
+		}
+		slug := ociAssetSlug(asset.Name)
+		stage := "asset-" + slug
+		if usedStages[stage] {
+			return nil, nil, preconditionErrorf("asset %q collides with another oci_build stage name %q", asset.Name, stage)
+		}
+		usedStages[stage] = true
+		image := strings.TrimSpace(asset.OCIBuild.Image)
+		if image == "" {
+			image = ociDefaultAssetBuilderImage
+		}
+		output := strings.TrimSpace(asset.OCIBuild.Output)
+		if output == "" {
+			output = "/out"
+		}
+		targetPath := filepath.ToSlash(filepath.Join("assets", relTarget))
+		manifestAssets = append(manifestAssets, workerAsset{
+			Name:   asset.Name,
+			Target: targetPath,
+		})
+		ociBuilds = append(ociBuilds, ociAssetBuild{
+			Name:       asset.Name,
+			Stage:      stage,
+			Image:      image,
+			ContextDir: absCtx,
+			ContextRel: "oci-assets/" + slug,
+			Exclude:    append([]string(nil), asset.OCIBuild.Exclude...),
+			Commands:   append([]string(nil), asset.OCIBuild.Commands...),
+			Output:     output,
+			Target:     targetPath,
+		})
+	}
+	staticAssets, err := collectWorkerAssets(appRoot, staticCfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	allAssets := append(staticAssets, manifestAssets...)
+	slices.SortFunc(ociBuilds, func(a, b ociAssetBuild) int { return strings.Compare(a.Name, b.Name) })
+	return allAssets, ociBuilds, nil
+}
+
+func ociAssetSlug(name string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(name)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	out := strings.Trim(b.String(), "-_")
+	if out == "" {
+		return "asset"
+	}
+	return out
+}
+
+func exportOCIAssetContext(asset ociAssetBuild, stagingRoot string, forbiddenOutputs ...string) error {
+	dest := filepath.Join(stagingRoot, filepath.FromSlash(asset.ContextRel))
+	absSrc, err := filepath.Abs(asset.ContextDir)
+	if err != nil {
+		return err
+	}
+	if resolved, err := filepath.EvalSymlinks(absSrc); err == nil {
+		absSrc = resolved
+	}
+	absSrc = filepath.Clean(absSrc)
+	for _, forbidden := range append([]string{stagingRoot}, forbiddenOutputs...) {
+		if strings.TrimSpace(forbidden) == "" {
+			continue
+		}
+		absForbidden, err := filepath.Abs(forbidden)
+		if err != nil {
+			return err
+		}
+		if resolved, err := filepath.EvalSymlinks(absForbidden); err == nil {
+			absForbidden = resolved
+		}
+		rel, relErr := filepath.Rel(absSrc, filepath.Clean(absForbidden))
+		if relErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return preconditionErrorf("asset %q oci_build.context %q contains OCI output path %q", asset.Name, asset.ContextDir, forbidden)
+		}
+	}
+	excludes := make([]string, 0, len(asset.Exclude))
+	for _, ex := range asset.Exclude {
+		cleaned := filepath.ToSlash(filepath.Clean(strings.TrimSpace(ex)))
+		if cleaned != "" && cleaned != "." {
+			excludes = append(excludes, cleaned)
+		}
+	}
+	if err := os.MkdirAll(dest, 0o755); err != nil {
+		return err
+	}
+	return filepath.WalkDir(asset.ContextDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(asset.ContextDir, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		slashRel := filepath.ToSlash(rel)
+		if d.Name() == ".git" || ociAssetExcluded(slashRel, excludes) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		targetPath := filepath.Join(dest, rel)
+		if d.IsDir() {
+			return os.MkdirAll(targetPath, 0o755)
+		}
+		if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
+			return err
+		}
+		return copyRegularFile(path, targetPath)
+	})
+}
+
+func ociAssetExcluded(slashRel string, excludes []string) bool {
+	for _, ex := range excludes {
+		if slashRel == ex || strings.HasPrefix(slashRel, ex+"/") {
+			return true
+		}
+	}
+	return false
+}
+
 // buildOCICommand builds the application's workers for a Linux platform and
 // writes a self-contained Docker build context, then builds the image
 // unless the context is the requested output.
@@ -160,7 +356,8 @@ func buildOCICommand(ctx context.Context, out io.Writer, compiled *compiler.Resu
 			return err
 		}
 	}
-	bundle.Assets, err = collectWorkerAssets(appRoot, cfg)
+	var ociAssets []ociAssetBuild
+	bundle.Assets, ociAssets, err = collectOCIWorkerAssets(appRoot, cfg)
 	if err != nil {
 		return err
 	}
@@ -179,7 +376,7 @@ func buildOCICommand(ctx context.Context, out io.Writer, compiled *compiler.Resu
 	exportPython := func(directory string, exclude ...string) error {
 		return pythonbuild.ExportWorkerSources(compiled.Root, pyServices, directory, exclude...)
 	}
-	if err := writeOCIContext(bundle, rustWorkers, pyWorkers, exportRust, exportPython, destination, request.Platform); err != nil {
+	if err := writeOCIContext(bundle, rustWorkers, pyWorkers, exportRust, exportPython, destination, request.Platform, ociAssets...); err != nil {
 		return err
 	}
 	image := map[string]any{"image": request.Image, "platform": request.Platform.Name, "built": false}
@@ -334,7 +531,7 @@ func (bundle *workerBundle) addOCIRustWorkers(result *compiler.Result, selection
 // Python workers' sources, and the Dockerfile. Modes and modification times
 // are normalized, so the same inputs produce the same bytes. A previous
 // context at destination is replaced; any other existing entry is refused.
-func writeOCIContext(bundle workerBundle, rustWorkers []ociRustWorker, pyWorkers []ociPythonWorker, exportRust, exportPython func(string, ...string) error, destination string, platform ociPlatform) error {
+func writeOCIContext(bundle workerBundle, rustWorkers []ociRustWorker, pyWorkers []ociPythonWorker, exportRust, exportPython func(string, ...string) error, destination string, platform ociPlatform, ociAssets ...ociAssetBuild) error {
 	parent := filepath.Dir(destination)
 	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return err
@@ -394,7 +591,12 @@ func writeOCIContext(bundle workerBundle, rustWorkers []ociRustWorker, pyWorkers
 			return err
 		}
 	}
-	dockerfile := renderOCIDockerfile(platform, rustbuild.HostToolchain, rustWorkers, pyWorkers)
+	for _, asset := range ociAssets {
+		if err := exportOCIAssetContext(asset, staging, destination); err != nil {
+			return err
+		}
+	}
+	dockerfile := renderOCIDockerfile(platform, rustbuild.HostToolchain, rustWorkers, pyWorkers, ociAssets...)
 	if err := os.WriteFile(filepath.Join(staging, "Dockerfile"), []byte(dockerfile), 0o644); err != nil {
 		return err
 	}
@@ -491,7 +693,7 @@ func ociContextExists(destination string) (bool, error) {
 // compiles the Host, every Rust worker, and every Python worker for the
 // target platform and seals their digests into the manifest; the runtime
 // stage holds the bundle and runs the Host as an unprivileged user on port 4000.
-func renderOCIDockerfile(platform ociPlatform, hostToolchain string, rustWorkers []ociRustWorker, pyWorkers []ociPythonWorker) string {
+func renderOCIDockerfile(platform ociPlatform, hostToolchain string, rustWorkers []ociRustWorker, pyWorkers []ociPythonWorker, ociAssets ...ociAssetBuild) string {
 	var file strings.Builder
 	write := func(format string, args ...any) { fmt.Fprintf(&file, format, args...) }
 	write("# syntax=docker/dockerfile:1\n")
@@ -577,6 +779,18 @@ func renderOCIDockerfile(platform ociPlatform, hostToolchain string, rustWorkers
 			write(" && sed -i \"s|%s|sha256:$(sha256sum %s | cut -d ' ' -f 1)|g\" /out/manifest.json\n", worker.Placeholder, executable)
 		}
 	}
+	if len(ociAssets) > 0 {
+		ociAssets = slices.Clone(ociAssets)
+		slices.SortFunc(ociAssets, func(a, b ociAssetBuild) int { return strings.Compare(a.Name, b.Name) })
+		for _, asset := range ociAssets {
+			write("\nFROM %s AS %s\n", asset.Image, asset.Stage)
+			write("WORKDIR /src\n")
+			write("COPY %s/ /src/\n", asset.ContextRel)
+			for _, cmd := range asset.Commands {
+				write("RUN %s\n", cmd)
+			}
+		}
+	}
 	write("\nFROM %s\n", ociRuntimeImage)
 	write("WORKDIR /app\n")
 	write("COPY bundle/ /app/\n")
@@ -585,6 +799,11 @@ func renderOCIDockerfile(platform ociPlatform, hostToolchain string, rustWorkers
 		if hasPythonEnvs {
 			write("COPY --from=build /opt/scenery-python-envs /opt/scenery-python-envs\n")
 		}
+	}
+	for _, asset := range ociAssets {
+		outSrc := strings.TrimRight(asset.Output, "/") + "/"
+		outDst := "/app/" + strings.TrimRight(asset.Target, "/") + "/"
+		write("COPY --from=%s %s %s\n", asset.Stage, outSrc, outDst)
 	}
 	write("COPY --from=build /out/ /app/\n")
 	write("USER 65532:65532\n")

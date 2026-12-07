@@ -12,11 +12,13 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"scenery.sh/internal/devcache"
 	"scenery.sh/internal/devprocess"
+	"scenery.sh/internal/envpolicy"
 	sdksource "scenery.sh/sdk/rust"
 )
 
@@ -43,21 +45,43 @@ var hostSourceDigest = sync.OnceValues(func() (string, error) {
 	return fmt.Sprintf("%x", hash.Sum(nil)), nil
 })
 
-// Host builds the framework-owned worker Host only on cache miss.
+// HostSourceDigest returns the deterministic SHA-256 hex digest of the embedded
+// scenery-kernel sources for the current OS, architecture, and HostToolchain.
+// Prebuilt release archives ship a `scenery-kernel.digest` file containing this
+// value so released CLI binaries can skip Cargo compilation safely.
+func HostSourceDigest() (string, error) {
+	return hostSourceDigest()
+}
+
+// PrebuiltHostPath returns the cache path where a prebuilt scenery-kernel
+// matching digest is stored under cacheRoot.
+func PrebuiltHostPath(cacheRoot, digest string) string {
+	return filepath.Join(cacheRoot, "worker-host", "prebuilt", digest, "scenery-kernel")
+}
+
+// Host resolves a prebuilt scenery-kernel when available (via SCENERY_KERNEL_BIN,
+// a digest-matched sibling binary beside os.Executable(), or a cached prebuilt
+// release), and falls back to compiling the embedded Cargo sources only on
+// cache miss.
 func Host(ctx context.Context) (string, error) {
-	cache, err := devcache.Root()
+	cacheRoot, err := devcache.Root()
 	if err != nil {
 		return "", err
 	}
-	cache, err = filepath.Abs(cache)
+	cacheRoot, err = filepath.Abs(cacheRoot)
 	if err != nil {
 		return "", err
 	}
-	cache = filepath.Join(cache, "worker-host")
 	digest, err := hostSourceDigest()
 	if err != nil {
 		return "", err
 	}
+	if prebuilt, err := resolvePrebuiltHost(cacheRoot, digest, os.Executable); err != nil {
+		return "", err
+	} else if prebuilt != "" {
+		return prebuilt, nil
+	}
+	cache := filepath.Join(cacheRoot, "worker-host")
 	root := filepath.Join(cache, digest)
 	executable := filepath.Join(root, "scenery-kernel")
 	if info, err := os.Stat(executable); err == nil && info.Mode().IsRegular() && info.Mode()&0o100 != 0 {
@@ -146,6 +170,51 @@ func pruneOldHostDigests(cache, activeDigest string, keepCount int) {
 	for _, old := range candidates[keepOthers:] {
 		_ = os.RemoveAll(filepath.Join(cache, old.name))
 	}
+}
+
+func resolvePrebuiltHost(cacheRoot, expectedDigest string, selfExecutable func() (string, error)) (string, error) {
+	if explicit := strings.TrimSpace(envpolicy.Get("SCENERY_KERNEL_BIN")); explicit != "" {
+		if !filepath.IsAbs(explicit) {
+			return "", fmt.Errorf("SCENERY_KERNEL_BIN must be an absolute path: %q", explicit)
+		}
+		info, err := os.Lstat(explicit)
+		if err != nil {
+			return "", fmt.Errorf("SCENERY_KERNEL_BIN %q is unavailable: %w", explicit, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Mode()&0o100 == 0 {
+			return "", fmt.Errorf("SCENERY_KERNEL_BIN %q must be a regular non-symlink executable", explicit)
+		}
+		return filepath.Clean(explicit), nil
+	}
+	if selfExecutable != nil {
+		if exe, err := selfExecutable(); err == nil && exe != "" {
+			if resolved, evalErr := filepath.EvalSymlinks(exe); evalErr == nil {
+				exe = resolved
+			}
+			sibling := filepath.Join(filepath.Dir(exe), "scenery-kernel")
+			digestFile := filepath.Join(filepath.Dir(exe), "scenery-kernel.digest")
+			if matchesPrebuiltHost(sibling, digestFile, expectedDigest) {
+				return sibling, nil
+			}
+		}
+	}
+	cached := PrebuiltHostPath(cacheRoot, expectedDigest)
+	if info, err := os.Lstat(cached); err == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular() && info.Mode()&0o100 != 0 {
+		return cached, nil
+	}
+	return "", nil
+}
+
+func matchesPrebuiltHost(binaryPath, digestPath, expectedDigest string) bool {
+	info, err := os.Lstat(binaryPath)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Mode()&0o100 == 0 {
+		return false
+	}
+	raw, err := os.ReadFile(digestPath)
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(string(raw)) == expectedDigest
 }
 
 // ExportHostSources writes the Host's Cargo sources beneath root:

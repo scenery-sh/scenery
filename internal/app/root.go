@@ -49,18 +49,6 @@ type Config struct {
 	Assets           []AssetConfig             `json:"assets,omitempty"`
 }
 
-// AssetConfig declares a workspace-relative native data file or directory
-// (e.g., ML models, weather packs, geospatial fixtures) packaged into bundles,
-// OCI images, and/or cloned into linked worktrees.
-type AssetConfig struct {
-	Name          string `json:"name"`
-	Source        string `json:"source"`
-	Target        string `json:"target,omitempty"`
-	WorktreeClone bool   `json:"worktree_clone,omitempty"`
-	Bundle        bool   `json:"bundle,omitempty"`
-	Optional      bool   `json:"optional,omitempty"`
-}
-
 // MarshalJSON omits optional object sections when they are not configured.
 // A zero struct cannot be omitted by encoding/json's omitempty handling.
 func (c Config) MarshalJSON() ([]byte, error) {
@@ -301,16 +289,6 @@ type StorageStoreConfig struct {
 	MaxObjectBytes int64  `json:"max_object_bytes,omitempty"`
 }
 
-type GeneratorsConfig struct {
-	SQLC SQLCGeneratorConfig `json:"sqlc"`
-}
-
-type SQLCGeneratorConfig struct {
-	Provider                string `json:"provider"`
-	Config                  string `json:"config"`
-	ProjectMigrationSchemas bool   `json:"project_migration_schemas,omitempty"`
-}
-
 type DatabaseConfig struct {
 	Apply                  DatabaseApplyConfig       `json:"apply"`
 	Seed                   DatabaseSeedConfig        `json:"seed"`
@@ -541,6 +519,9 @@ func (c Config) Validate() error {
 	if err := validateAssetsConfig(c.Assets); err != nil {
 		return err
 	}
+	if err := validateSQLCConfig(c.Generators.SQLC); err != nil {
+		return err
+	}
 	if c.Database.MaxConnections < 0 || c.Database.MaxConnections > 4096 {
 		return fmt.Errorf("database.max_connections must be between 0 and 4096")
 	}
@@ -633,46 +614,6 @@ func validateAuthDeliveryConfig(auth AuthConfig) error {
 		}
 	default:
 		return fmt.Errorf("auth.delivery.mode %q must be \"webhook\" or \"copyable_link\"", cfg.Mode)
-	}
-	return nil
-}
-
-func validateAssetsConfig(assets []AssetConfig) error {
-	seenNames := map[string]bool{}
-	seenTargets := map[string]bool{}
-	for i, asset := range assets {
-		name := strings.TrimSpace(asset.Name)
-		if name == "" || name != asset.Name {
-			return fmt.Errorf("assets[%d].name must be a non-empty trimmed identifier", i)
-		}
-		if seenNames[name] {
-			return fmt.Errorf("assets contains duplicate name %q", name)
-		}
-		seenNames[name] = true
-		src := strings.TrimSpace(asset.Source)
-		if src == "" || filepath.IsAbs(src) {
-			return fmt.Errorf("assets.%s.source must be a workspace-relative path", name)
-		}
-		cleanSrc := filepath.Clean(filepath.FromSlash(src))
-		if cleanSrc == "." || cleanSrc == ".." || strings.HasPrefix(cleanSrc, ".."+string(filepath.Separator)) {
-			return fmt.Errorf("assets.%s.source must stay within the workspace", name)
-		}
-		target := strings.TrimSpace(asset.Target)
-		if target == "" {
-			target = filepath.ToSlash(cleanSrc)
-		}
-		if filepath.IsAbs(target) {
-			return fmt.Errorf("assets.%s.target must be a relative path", name)
-		}
-		cleanTarget := filepath.Clean(filepath.FromSlash(target))
-		if cleanTarget == "." || cleanTarget == ".." || strings.HasPrefix(cleanTarget, ".."+string(filepath.Separator)) {
-			return fmt.Errorf("assets.%s.target must stay within the assets directory", name)
-		}
-		slashTarget := filepath.ToSlash(cleanTarget)
-		if seenTargets[slashTarget] {
-			return fmt.Errorf("assets contains duplicate target path %q", slashTarget)
-		}
-		seenTargets[slashTarget] = true
 	}
 	return nil
 }

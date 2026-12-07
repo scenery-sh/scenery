@@ -165,8 +165,11 @@ func authoredAttributeType(revision, name string) (map[string]any, string) {
 			return map[string]any{"canonical_only": true}, "exact"
 		}
 	case "scenery.source.module_defaults":
-		if name == "inputs" {
+		switch name {
+		case "inputs":
 			return object("typed_module_inputs")
+		case "database_provider":
+			return resourceRef("provider")
 		}
 	case "scenery.source.record":
 		if name == "unknown_fields" {

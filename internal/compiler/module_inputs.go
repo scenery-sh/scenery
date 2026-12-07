@@ -367,20 +367,130 @@ func cloneStringAnyMap(value map[string]any) map[string]any {
 	return result
 }
 
+// synthesizeModuleDefaultDatabases creates managed Postgres data_source
+// resources for root modules that declare an `input "database"` without an
+// explicit binding when `module_defaults { database_provider = provider.postgres }`
+// is configured. Modules that explicitly supply `database` (or share another
+// module's database) keep their explicit binding unchanged.
+func synthesizeModuleDefaultDatabases(root string, validModules []*Block, moduleDefaults *Block, resources []Resource, lockfile *Lockfile, precompiled precompiledPackages) ([]Resource, map[string]string, []Diagnostic) {
+	if moduleDefaults == nil {
+		return resources, nil, nil
+	}
+	providerExpr, ok := moduleDefaults.Attributes["database_provider"]
+	if !ok {
+		return resources, nil, nil
+	}
+	providerRef := refString(expressionValue(providerExpr))
+	if providerRef == "" {
+		rng := providerExpr.Range
+		return resources, nil, []Diagnostic{{Code: "SCN3008", Severity: "error", Message: "module_defaults.database_provider must reference a provider resource", Range: &rng}}
+	}
+	byAddress := resourcesByAddress(&Manifest{Resources: resources})
+	providerAddress := resolveResourceRef(Resource{Module: "app"}, providerRef, "provider")
+	provider, exists := byAddress[providerAddress]
+	if !exists || provider.Kind != "scenery.provider" {
+		rng := providerExpr.Range
+		return resources, nil, []Diagnostic{{Code: "SCN3008", Severity: "error", Message: "module_defaults.database_provider references unknown provider " + providerRef, Range: &rng}}
+	}
+	if stringValue(provider.Spec["source"]) != "registry.scenery.dev/core/postgres" {
+		rng := providerExpr.Range
+		return resources, nil, []Diagnostic{{Code: "SCN3008", Severity: "error", Message: "module_defaults.database_provider requires a registry.scenery.dev/core/postgres provider", Range: &rng}}
+	}
+
+	defaultsHasDB := false
+	if defaultsExpr, ok := moduleDefaults.Attributes["inputs"]; ok {
+		if defaultsMap, ok := expressionValue(defaultsExpr).(map[string]any); ok {
+			_, defaultsHasDB = defaultsMap["database"]
+		}
+	}
+
+	autoDatabases := map[string]string{}
+	var synthesized []Resource
+	for _, module := range validModules {
+		if len(module.Labels) != 1 || defaultsHasDB {
+			continue
+		}
+		if expr, hasInputs := module.Attributes["inputs"]; hasInputs {
+			if values, ok := expressionValue(expr).(map[string]any); ok {
+				if _, explicit := values["database"]; explicit {
+					continue
+				}
+			}
+		}
+		sourcePath, err := requireLiteralString(module, "source")
+		if err != nil {
+			continue
+		}
+		location, err := resolveModuleLocation(root, root, sourcePath, lockfile)
+		if err != nil {
+			continue
+		}
+		packageSources := precompiled.peekSources(root, location.Directory, module.Labels[0], location.LogicalBase)
+		declarations := packageInputDeclarations(packageSources)
+		dbInput, declaresDB := declarations["database"]
+		if !declaresDB {
+			continue
+		}
+		if strings.TrimSpace(dbInput.Type) != `resource_ref("data_source")` {
+			continue
+		}
+		moduleName := module.Labels[0]
+		dsName := moduleName + "_database"
+		dsAddr := "app/data_source/" + dsName
+		autoDatabases[moduleName] = "data_source." + dsName
+		if _, alreadyExists := byAddress[dsAddr]; alreadyExists {
+			continue
+		}
+		modRange := module.Range
+		ds := Resource{
+			Address: dsAddr,
+			Module:  "app",
+			Kind:    "scenery.data-source",
+			Name:    dsName,
+			Origin: Origin{
+				Kind:             "expanded",
+				SourceID:         modRange.SourceID,
+				DeclarationRange: &modRange,
+				ModuleChain:      []string{"app"},
+				ExpansionLineage: []ExpansionStep{{
+					Generator:               "app/module_defaults",
+					GeneratorSchemaRevision: "scenery.source.module_defaults",
+					Key:                     "database_provider:" + moduleName,
+					SourceRange:             &modRange,
+					ParentAddress:           "app/module/" + moduleName,
+					Output:                  dsAddr,
+				}},
+			},
+			Spec: map[string]any{
+				"provider":             map[string]any{"$ref": providerRef},
+				"lifecycle":            "managed",
+				"require_capabilities": stringsToAny([]string{"sql.query/v1", "sql.transaction/v1"}),
+				"config":               map[string]any{"database": moduleName},
+			},
+		}
+		byAddress[dsAddr] = ds
+		synthesized = append(synthesized, ds)
+	}
+	if len(synthesized) == 0 {
+		return resources, autoDatabases, nil
+	}
+	combined := append(append([]Resource(nil), resources...), synthesized...)
+	enriched, diags := enrichProviderInstances(combined)
+	return enriched, autoDatabases, diags
+}
+
 // applyRootModuleDefaults overlays matching entries from the optional root
 // `module_defaults { inputs = { ... } }` block onto a root module block.
 // Defaults are applied only for input names declared by the target package and
 // never override an input explicitly authored on the module block.
-func applyRootModuleDefaults(root string, module, moduleDefaults *Block, lockfile *Lockfile, precompiled precompiledPackages) *Block {
+func applyRootModuleDefaults(root string, module, moduleDefaults *Block, autoDatabases map[string]string, lockfile *Lockfile, precompiled precompiledPackages) *Block {
 	if module == nil || moduleDefaults == nil || len(module.Labels) != 1 {
 		return module
 	}
-	defaultsExpr, ok := moduleDefaults.Attributes["inputs"]
-	if !ok {
-		return module
-	}
-	defaultsMap, ok := expressionValue(defaultsExpr).(map[string]any)
-	if !ok || len(defaultsMap) == 0 {
+	autoDBRef := autoDatabases[module.Labels[0]]
+	defaultsExpr, hasDefaultsInputs := moduleDefaults.Attributes["inputs"]
+	defaultsMap, _ := expressionValue(defaultsExpr).(map[string]any)
+	if (!hasDefaultsInputs || len(defaultsMap) == 0) && autoDBRef == "" {
 		return module
 	}
 	sourcePath, err := requireLiteralString(module, "source")
@@ -400,6 +510,9 @@ func applyRootModuleDefaults(root string, module, moduleDefaults *Block, lockfil
 	explicit := map[string]any{}
 	explicitRanges := map[string]Range{}
 	inputsRange := defaultsExpr.Range
+	if !hasDefaultsInputs {
+		inputsRange = moduleDefaults.Range
+	}
 	if expr, exists := module.Attributes["inputs"]; exists {
 		inputsRange = expr.Range
 		if values, ok := expressionValue(expr).(map[string]any); ok {
@@ -421,6 +534,13 @@ func applyRootModuleDefaults(root string, module, moduleDefaults *Block, lockfil
 			explicitRanges["/"+escapeJSONPointer(name)] = rng
 		}
 		added = true
+	}
+	if autoDBRef != "" {
+		if _, alreadySet := explicit["database"]; !alreadySet {
+			explicit["database"] = map[string]any{"$ref": autoDBRef}
+			explicitRanges["/database"] = moduleDefaults.Range
+			added = true
+		}
 	}
 	if !added {
 		return module

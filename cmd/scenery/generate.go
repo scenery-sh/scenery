@@ -49,16 +49,17 @@ type generatorRecord struct {
 }
 
 type sqlcGeneratorPlan struct {
-	Record           generatorRecord
-	ConfigPath       string
-	Schemas          []sqlcSchemaPlan
-	MigrationSchemas map[string]string
-	Queries          []string
-	ConfigBytes      []byte
-	Config           sqlcConfigFile
-	Contract         *compiler.Result
-	InputRevision    string
-	InputSnapshot    *sqlcInputSnapshot
+	Record            generatorRecord
+	ConfigPath        string
+	SynthesizedConfig bool
+	Schemas           []sqlcSchemaPlan
+	MigrationSchemas  map[string]string
+	Queries           []string
+	ConfigBytes       []byte
+	Config            sqlcConfigFile
+	Contract          *compiler.Result
+	InputRevision     string
+	InputSnapshot     *sqlcInputSnapshot
 }
 
 type sqlcSchemaPlan struct {
@@ -261,30 +262,9 @@ func buildSQLCGeneratorPlanWithRequirements(appRoot string, cfg appcfg.Config, r
 	if conf.Provider != "" && conf.Provider != "sqlc" {
 		return nil, false, fmt.Errorf("unsupported sqlc generator provider %q", conf.Provider)
 	}
-	configRel := firstNonEmpty(conf.Config, "sqlc.yaml")
-	configPath := configRel
-	if !filepath.IsAbs(configPath) {
-		configPath = filepath.Join(appRoot, configPath)
-	}
-	configExists := pathExists(configPath)
-	if !configExists && conf.Provider == "" {
-		return nil, false, nil
-	}
-	if !configExists {
-		return nil, false, fmt.Errorf("sqlc config %s does not exist", configPath)
-	}
-
-	sqlcCfg, configBytes, err := readSQLCConfigBytes(configPath)
-	if err != nil {
-		return nil, false, err
-	}
-	resolveSQLCConfigReferences(&sqlcCfg, configRel)
-	if err := validateSQLCCodegenRoots(sqlcCfg); err != nil {
-		return nil, false, err
-	}
 	migrationByProjectedSchema := map[string]string{}
 	ambiguousProjectedSchemas := map[string][]string{}
-	for _, entry := range cfg.Database.Migrations {
+	for _, entry := range effectiveDatabaseMigrations(appRoot, cfg, requirements) {
 		dir := filepath.ToSlash(filepath.Clean(strings.TrimSpace(entry.Directory)))
 		if !safeSQLCRelative(dir) {
 			continue
@@ -299,6 +279,46 @@ func buildSQLCGeneratorPlanWithRequirements(appRoot string, cfg appcfg.Config, r
 		}
 		migrationByProjectedSchema[projected] = dir
 	}
+
+	var (
+		configRel         string
+		sqlcCfg           sqlcConfigFile
+		configBytes       []byte
+		synthesizedConfig bool
+		err               error
+	)
+	if conf.AutoDiscover {
+		configRel = "sqlc.yaml"
+		synthesizedConfig = true
+		sqlcCfg, configBytes, err = synthesizeSQLCConfig(appRoot, conf, migrationByProjectedSchema)
+		if err != nil {
+			return nil, false, err
+		}
+		if len(sqlcCfg.SQL) == 0 {
+			return nil, false, nil
+		}
+	} else {
+		configRel = firstNonEmpty(conf.Config, "sqlc.yaml")
+		configPath := configRel
+		if !filepath.IsAbs(configPath) {
+			configPath = filepath.Join(appRoot, configPath)
+		}
+		configExists := pathExists(configPath)
+		if !configExists && conf.Provider == "" {
+			return nil, false, nil
+		}
+		if !configExists {
+			return nil, false, fmt.Errorf("sqlc config %s does not exist", configPath)
+		}
+		sqlcCfg, configBytes, err = readSQLCConfigBytes(configPath)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	resolveSQLCConfigReferences(&sqlcCfg, configRel)
+	if err := validateSQLCCodegenRoots(sqlcCfg); err != nil {
+		return nil, false, err
+	}
 	migrationSchemas := map[string]string{}
 	var schemaPlans []sqlcSchemaPlan
 	knownSchemas := map[string]bool{}
@@ -306,7 +326,11 @@ func buildSQLCGeneratorPlanWithRequirements(appRoot string, cfg appcfg.Config, r
 	var inputs []string
 	outputs := sqlcOutputRoots(sqlcCfg)
 	var queries []string
-	inputs = append(inputs, filepath.ToSlash(configRel))
+	if synthesizedConfig {
+		inputs = append(inputs, ".scenery.json")
+	} else {
+		inputs = append(inputs, filepath.ToSlash(configRel))
+	}
 	inputs = append(inputs, sqlcLocalPluginInputs(sqlcCfg)...)
 	receipt, _ := compiler.ReadSQLCArtifactReceipt(appRoot)
 	for _, block := range sqlcCfg.SQL {
@@ -357,13 +381,14 @@ func buildSQLCGeneratorPlanWithRequirements(appRoot string, cfg appcfg.Config, r
 		Tool:    "sqlc",
 	}
 	return &sqlcGeneratorPlan{
-		Record:           record,
-		ConfigPath:       filepath.ToSlash(configRel),
-		Schemas:          schemaPlans,
-		MigrationSchemas: migrationSchemas,
-		Queries:          uniqueSorted(queries),
-		ConfigBytes:      configBytes,
-		Config:           sqlcCfg,
+		Record:            record,
+		ConfigPath:        filepath.ToSlash(configRel),
+		SynthesizedConfig: synthesizedConfig,
+		Schemas:           schemaPlans,
+		MigrationSchemas:  migrationSchemas,
+		Queries:           uniqueSorted(queries),
+		ConfigBytes:       configBytes,
+		Config:            sqlcCfg,
 	}, true, nil
 }
 
@@ -618,14 +643,22 @@ func readSQLCConfigBytes(path string) (sqlcConfigFile, []byte, error) {
 	if err != nil {
 		return sqlcConfigFile{}, nil, err
 	}
-	var cfg sqlcConfigFile
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
-		return sqlcConfigFile{}, nil, fmt.Errorf("parse %s: %w", path, err)
-	}
-	if cfg.Version != "2" {
-		return sqlcConfigFile{}, nil, fmt.Errorf("invalid_request: sqlc configuration must use version 2")
+	cfg, err := parseSQLCConfigBytes(path, data)
+	if err != nil {
+		return sqlcConfigFile{}, nil, err
 	}
 	return cfg, data, nil
+}
+
+func parseSQLCConfigBytes(label string, data []byte) (sqlcConfigFile, error) {
+	var cfg sqlcConfigFile
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return sqlcConfigFile{}, fmt.Errorf("parse %s: %w", label, err)
+	}
+	if cfg.Version != "2" {
+		return sqlcConfigFile{}, fmt.Errorf("invalid_request: sqlc configuration must use version 2")
+	}
+	return cfg, nil
 }
 
 func executeGeneratorPlan(ctx context.Context, stdout io.Writer, appRoot string, opts generateOptions, plan generatorExecutionPlan, hooks lifecycleHooks) error {

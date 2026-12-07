@@ -185,6 +185,12 @@
         }
       },
       "additionalProperties": false
+    },
+    "assets": {
+      "type": ["array", "null"],
+      "items": {
+        "$ref": "#/$defs/asset"
+      }
     }
   },
   "anyOf": [
@@ -361,6 +367,39 @@
       },
       "additionalProperties": false
     },
+    "asset": {
+      "type": "object",
+      "required": ["name", "source"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "source": { "type": "string", "minLength": 1 },
+        "target": { "type": "string" },
+        "worktree_clone": { "type": "boolean" },
+        "bundle": { "type": "boolean" },
+        "optional": { "type": "boolean" },
+        "oci_build": { "$ref": "#/$defs/assetOCIBuild" }
+      },
+      "additionalProperties": false
+    },
+    "assetOCIBuild": {
+      "type": "object",
+      "required": ["context", "commands"],
+      "properties": {
+        "image": { "type": "string", "minLength": 1 },
+        "context": { "type": "string", "minLength": 1 },
+        "exclude": {
+          "type": ["array", "null"],
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "commands": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "output": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    },
     "sqlcGenerator": {
       "type": "object",
       "properties": {
@@ -376,6 +415,59 @@
         },
         "project_migration_schemas": {
           "type": "boolean"
+        },
+        "auto_discover": {
+          "type": "boolean"
+        },
+        "engine": {
+          "type": "string",
+          "enum": ["", "postgresql", "postgres"]
+        },
+        "go": {
+          "type": "object",
+          "properties": {
+            "package_suffix": { "type": "string" },
+            "out_subpath": { "type": "string" },
+            "sql_package": { "type": "string" },
+            "emit_json_tags": { "type": "boolean" },
+            "emit_interface": { "type": "boolean" },
+            "emit_exact_table_names": { "type": "boolean" },
+            "emit_empty_slices": { "type": "boolean" },
+            "emit_pointers_for_null_types": { "type": "boolean" },
+            "overrides": {
+              "type": ["array", "null"],
+              "items": {
+                "type": "object",
+                "required": ["go_type"],
+                "properties": {
+                  "db_type": { "type": "string" },
+                  "column": { "type": "string" },
+                  "nullable": { "type": "boolean" },
+                  "unsigned": { "type": "boolean" },
+                  "go_type": {}
+                },
+                "additionalProperties": false
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "packages": {
+          "type": ["object", "null"],
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "package": { "type": "string" },
+              "out": { "type": "string" },
+              "schema": { "type": "array", "items": { "type": "string" } },
+              "queries": { "type": "array", "items": { "type": "string" } }
+            },
+            "additionalProperties": false
+          }
+        },
+        "exclude": {
+          "type": ["array", "null"],
+          "items": { "type": "string", "minLength": 1 }
         }
       },
       "additionalProperties": false

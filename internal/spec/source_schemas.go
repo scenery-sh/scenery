@@ -280,7 +280,7 @@ var authoredResourceChildren = map[string]map[string]authoredChildSchema{
 var authoredStructuralSchemas = map[string]*authoredBlockSchema{
 	"workspace": sourceSchema("scenery.source.workspace", 0, []string{"managed_generated_roots"}, nil,
 		map[string]authoredChildSchema{"implementation_root": repeated(implementationRootSourceSchema), "revision_input": repeated(revisionInputSourceSchema)}),
-	"module_defaults": sourceSchema("scenery.source.module_defaults", 0, []string{"inputs"}, nil, nil),
+	"module_defaults": sourceSchema("scenery.source.module_defaults", 0, []string{"inputs", "database_provider"}, nil, nil),
 	"application":     sourceSchema("scenery.source.application", 1, nil, nil, map[string]authoredChildSchema{"go_contract": singleton(goContractSourceSchema)}),
 	"module":          sourceSchema("scenery.source.module", 1, []string{"source", "inputs"}, []string{"source"}, nil),
 	"package": sourceSchema("scenery.source.package", 1, nil, nil, map[string]authoredChildSchema{
@@ -308,6 +308,9 @@ func buildAuthoredResourceSchemas() map[string]*authoredBlockSchema {
 		}
 		if kind == "scenery.go-target" {
 			required = []string{"role", "toolchain", "module"}
+		}
+		if kind == "scenery.data-source" {
+			required = []string{"provider"}
 		}
 		schemas[blockType] = sourceSchema(
 			"scenery.source."+blockType,

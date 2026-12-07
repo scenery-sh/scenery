@@ -135,19 +135,25 @@ func newSQLCOperation(root string, spec *sqlcGeneratorPlan, hooks lifecycleHooks
 	if !contract.Valid() {
 		return nil, fmt.Errorf("failed_precondition: current application contract is invalid")
 	}
-	configPath := filepath.Join(root, filepath.FromSlash(firstNonEmpty(spec.ConfigPath, "sqlc.yaml")))
-	config, data, err := readSQLCConfigBytes(configPath)
-	if err != nil {
-		return nil, err
+	var config sqlcConfigFile
+	if spec.SynthesizedConfig {
+		config = spec.Config
+	} else {
+		configPath := filepath.Join(root, filepath.FromSlash(firstNonEmpty(spec.ConfigPath, "sqlc.yaml")))
+		var data []byte
+		config, data, err = readSQLCConfigBytes(configPath)
+		if err != nil {
+			return nil, err
+		}
+		resolveSQLCConfigReferences(&config, firstNonEmpty(spec.ConfigPath, "sqlc.yaml"))
+		if len(spec.ConfigBytes) > 0 && !bytes.Equal(data, spec.ConfigBytes) {
+			return nil, fmt.Errorf("revision_conflict: SQLC configuration changed after planning; retry generation")
+		}
+		if len(spec.ConfigBytes) == 0 {
+			spec.ConfigBytes = bytes.Clone(data)
+		}
+		spec.Config = config
 	}
-	resolveSQLCConfigReferences(&config, firstNonEmpty(spec.ConfigPath, "sqlc.yaml"))
-	if len(spec.ConfigBytes) > 0 && !bytes.Equal(data, spec.ConfigBytes) {
-		return nil, fmt.Errorf("revision_conflict: SQLC configuration changed after planning; retry generation")
-	}
-	if len(spec.ConfigBytes) == 0 {
-		spec.ConfigBytes = bytes.Clone(data)
-	}
-	spec.Config = config
 	if err := validateSQLCOutputRoots(contract, config, spec); err != nil {
 		return nil, err
 	}
@@ -189,15 +195,17 @@ func (op *sqlcOperation) capture(ctx context.Context) error {
 	op.spec.InputSnapshot = snapshot
 	op.spec.InputRevision = inputs.Digest
 	configPath := filepath.ToSlash(filepath.Clean(firstNonEmpty(op.spec.ConfigPath, "sqlc.yaml")))
-	if len(op.spec.ConfigBytes) > 0 && !bytes.Equal(inputs.Files[configPath], op.spec.ConfigBytes) {
-		return fmt.Errorf("revision_conflict: SQLC configuration changed after planning; retry generation")
-	}
-	data, err := os.ReadFile(filepath.Join(op.root, filepath.FromSlash(configPath)))
-	if err != nil {
-		return err
-	}
-	if !bytes.Equal(data, inputs.Files[configPath]) {
-		return fmt.Errorf("revision_conflict: SQLC configuration changed while capturing inputs")
+	if !op.spec.SynthesizedConfig {
+		if len(op.spec.ConfigBytes) > 0 && !bytes.Equal(inputs.Files[configPath], op.spec.ConfigBytes) {
+			return fmt.Errorf("revision_conflict: SQLC configuration changed after planning; retry generation")
+		}
+		data, err := os.ReadFile(filepath.Join(op.root, filepath.FromSlash(configPath)))
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(data, inputs.Files[configPath]) {
+			return fmt.Errorf("revision_conflict: SQLC configuration changed while capturing inputs")
+		}
 	}
 	programs := []string{"sqlc"}
 	for _, plugin := range selectedSQLCPlugins(op.config) {
@@ -230,6 +238,11 @@ func (op *sqlcOperation) capture(ctx context.Context) error {
 	}
 	for relative, data := range inputs.Files {
 		if err := op.writeStage(relative, data); err != nil {
+			return err
+		}
+	}
+	if op.spec.SynthesizedConfig {
+		if err := op.writeStage(configPath, op.spec.ConfigBytes); err != nil {
 			return err
 		}
 	}
