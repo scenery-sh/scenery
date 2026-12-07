@@ -29,16 +29,18 @@ use crate::{transport, values};
 
 const SCHEMA: &str = include_str!("durable_schema.sql");
 const SCHEMA_V6_VERSION: i32 = 6;
+const SCHEMA_V6_NAME: &str = "staged_durable_dispatch";
 const SCHEMA_V6_CHECKSUM: &str = "durable-postgres-v6";
 const SCHEMA_VERSION: i32 = 7;
 const SCHEMA_NAME: &str = "multi_replica_state";
-const SCHEMA_CHECKSUM: &str = "durable-postgres-v7";
 const SCHEMA_LOCK_TIMEOUT_SQL: &str = "SET LOCAL lock_timeout = '5s'";
 const DEFAULT_STAGE_TTL_SECS: u32 = 60;
 const MAX_STAGE_TTL_SECS: u32 = 300;
 
 /// Incremental schema v7 DDL applied on top of a verified v6 database without
 /// re-executing v1..v6 DDL or acquiring exclusive locks on live durable tables.
+/// Every statement is strictly idempotent (`IF NOT EXISTS`) so repeated runs
+/// and upgrades from earlier v7 drafts converge cleanly.
 pub(crate) const DURABLE_SCHEMA_V7_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS scenery.live_events (
   seq BIGSERIAL PRIMARY KEY,
@@ -49,6 +51,9 @@ CREATE TABLE IF NOT EXISTS scenery.live_events (
 
 CREATE INDEX IF NOT EXISTS live_events_created_at_idx
 ON scenery.live_events(created_at);
+
+CREATE INDEX IF NOT EXISTS live_events_created_at_seq_idx
+ON scenery.live_events(created_at, seq);
 
 CREATE TABLE IF NOT EXISTS scenery.assistant_conversations (
   conversation_digest TEXT PRIMARY KEY,
@@ -70,12 +75,16 @@ CREATE TABLE IF NOT EXISTS scenery.assistant_runs (
   conversation_digest TEXT NOT NULL,
   run_id TEXT NOT NULL,
   owner_replica TEXT NOT NULL DEFAULT '',
+  generation_digest TEXT NOT NULL DEFAULT '',
   principal_json JSONB,
   traceparent TEXT,
   started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   last_active_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   PRIMARY KEY (assistant_address, principal_id, tenant_id, conversation_digest, run_id)
 );
+
+ALTER TABLE scenery.assistant_runs
+  ADD COLUMN IF NOT EXISTS generation_digest TEXT NOT NULL DEFAULT '';
 
 CREATE INDEX IF NOT EXISTS assistant_runs_last_active_idx
 ON scenery.assistant_runs(last_active_at);
@@ -95,6 +104,7 @@ CREATE TABLE IF NOT EXISTS scenery.assistant_approvals (
   input_json JSONB,
   local_tool BOOLEAN NOT NULL DEFAULT false,
   decision TEXT NOT NULL CHECK (decision IN ('pending', 'resolving_approve', 'resolving_deny', 'approved', 'consumed', 'denied')),
+  delivery_claimed_at TIMESTAMPTZ,
   delivered_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -103,6 +113,9 @@ CREATE TABLE IF NOT EXISTS scenery.assistant_approvals (
     REFERENCES scenery.assistant_runs(assistant_address, principal_id, tenant_id, conversation_digest, run_id)
     ON DELETE CASCADE
 );
+
+ALTER TABLE scenery.assistant_approvals
+  ADD COLUMN IF NOT EXISTS delivery_claimed_at TIMESTAMPTZ;
 
 CREATE INDEX IF NOT EXISTS assistant_approvals_run_decision_idx
 ON scenery.assistant_approvals(assistant_address, principal_id, tenant_id, conversation_digest, run_id, decision);
@@ -144,6 +157,12 @@ CREATE INDEX IF NOT EXISTS rate_limit_buckets_route_full_at_idx
 ON scenery.rate_limit_buckets(route_key, full_at);
 "#;
 
+/// Deterministic SHA-256 checksum for `DURABLE_SCHEMA_V7_SQL`.
+pub(crate) fn durable_schema_v7_checksum() -> String {
+    let digest = Sha256::digest(DURABLE_SCHEMA_V7_SQL.as_bytes());
+    format!("durable-postgres-v7:{}", crate::process::hex(&digest))
+}
+
 type ActiveCancelMap = std::sync::Mutex<std::collections::HashMap<(String, String), Call>>;
 
 pub(crate) struct Engine {
@@ -157,10 +176,14 @@ pub(crate) struct Engine {
 
 impl Engine {
     pub(crate) fn new() -> Self {
+        Self::with_tx_capacity(crate::events::MAX_TX_CONNECTIONS)
+    }
+
+    pub(crate) fn with_tx_capacity(tx_capacity: usize) -> Self {
         Self {
             client: std::sync::Mutex::new(None),
             connect_gate: tokio::sync::Mutex::new(()),
-            tx_pool: crate::events::TxPool::new(),
+            tx_pool: crate::events::TxPool::with_capacity(tx_capacity),
             wake: Notify::new(),
             active_cancels: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             schema_installed: tokio::sync::OnceCell::new(),
@@ -785,31 +808,79 @@ pub(crate) async fn connect() -> Result<(Client, tokio::task::JoinHandle<()>)> {
     Ok((client, driver))
 }
 
-/// Connects to PostgreSQL and forwards asynchronous `NOTIFY` messages to a
-/// bounded channel until the connection closes.
+/// Non-blocking coalescing wakeup signal driven by PostgreSQL `LISTEN`/`NOTIFY`.
+/// The connection driver calls `signal()` without awaiting channel capacity, so
+/// burst notifications can never deadlock SQL queries issued on the same client.
+#[derive(Clone)]
+pub(crate) struct NotificationWakeup {
+    notify: Arc<Notify>,
+    closed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl NotificationWakeup {
+    pub(crate) fn new() -> Self {
+        Self {
+            notify: Arc::new(Notify::new()),
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    /// Signals a wakeup without blocking; rapid notifications coalesce into one permit.
+    pub(crate) fn signal(&self) {
+        self.notify.notify_one();
+    }
+
+    /// Marks the listener connection closed and wakes any waiter.
+    pub(crate) fn close(&self) {
+        self.closed.store(true, std::sync::atomic::Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    /// Waits for the next notification wakeup. Returns `false` once the
+    /// underlying PostgreSQL connection has closed.
+    pub(crate) async fn notified(&self) -> bool {
+        let fut = self.notify.notified();
+        tokio::pin!(fut);
+        fut.as_mut().enable();
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        fut.await;
+        !self.closed.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+struct WakeupCloseGuard(NotificationWakeup);
+
+impl Drop for WakeupCloseGuard {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// Connects to PostgreSQL and drives asynchronous `NOTIFY` frames into a
+/// non-blocking coalescing `NotificationWakeup` until the connection closes.
 pub(crate) async fn connect_with_notifications() -> Result<(
     Client,
-    tokio::sync::mpsc::Receiver<tokio_postgres::Notification>,
+    NotificationWakeup,
     tokio::task::JoinHandle<()>,
 )> {
     use futures_util::future::poll_fn;
     use tokio_postgres::AsyncMessage;
 
     let config = build_pg_config()?;
-    let (tx, rx) = tokio::sync::mpsc::channel(256);
+    let wakeup = NotificationWakeup::new();
+    let driver_wakeup = wakeup.clone();
     if config.get_ssl_mode() == tokio_postgres::config::SslMode::Disable {
         let (client, mut connection) = config
             .connect(NoTls)
             .await
             .context("connect application database listener")?;
         let driver = tokio::spawn(async move {
+            let _close = WakeupCloseGuard(driver_wakeup.clone());
             while let Some(message) = poll_fn(|cx| connection.poll_message(cx)).await {
                 match message {
-                    Ok(AsyncMessage::Notification(notification)) => {
-                        if tx.send(notification).await.is_err() {
-                            break;
-                        }
-                    }
+                    Ok(AsyncMessage::Notification(_)) => driver_wakeup.signal(),
                     Ok(_) => {}
                     Err(error) => {
                         eprintln!("application database listener connection closed: {error}");
@@ -818,7 +889,7 @@ pub(crate) async fn connect_with_notifications() -> Result<(
                 }
             }
         });
-        return Ok((client, rx, driver));
+        return Ok((client, wakeup, driver));
     }
     let tls = tokio_postgres_rustls::MakeRustlsConnect::with_native_certs()
         .map(|(connector, _)| connector)
@@ -828,13 +899,10 @@ pub(crate) async fn connect_with_notifications() -> Result<(
         .await
         .context("connect application database listener")?;
     let driver = tokio::spawn(async move {
+        let _close = WakeupCloseGuard(driver_wakeup.clone());
         while let Some(message) = poll_fn(|cx| connection.poll_message(cx)).await {
             match message {
-                Ok(AsyncMessage::Notification(notification)) => {
-                    if tx.send(notification).await.is_err() {
-                        break;
-                    }
-                }
+                Ok(AsyncMessage::Notification(_)) => driver_wakeup.signal(),
                 Ok(_) => {}
                 Err(error) => {
                     eprintln!("application database listener connection closed: {error}");
@@ -843,7 +911,7 @@ pub(crate) async fn connect_with_notifications() -> Result<(
             }
         }
     });
-    Ok((client, rx, driver))
+    Ok((client, wakeup, driver))
 }
 
 fn ms(nanoseconds: i64) -> i64 {
@@ -1115,6 +1183,7 @@ pub(crate) async fn install_schema(client: &mut Client) -> Result<()> {
         .await
         .context("initialize durable schema")?
         .get(0);
+    let v7_checksum = durable_schema_v7_checksum();
     let mut verified_v6 = false;
     if ledger_exists {
         let installed: bool = tx
@@ -1123,7 +1192,7 @@ pub(crate) async fn install_schema(client: &mut Client) -> Result<()> {
                     SELECT 1 FROM scenery.durable_schema_migrations
                     WHERE version = $1 AND checksum = $2
                 )",
-                &[&SCHEMA_VERSION, &SCHEMA_CHECKSUM],
+                &[&SCHEMA_VERSION, &v7_checksum],
             )
             .await
             .context("initialize durable schema")?
@@ -1148,14 +1217,25 @@ pub(crate) async fn install_schema(client: &mut Client) -> Result<()> {
         tx.batch_execute(SCHEMA)
             .await
             .context("initialize durable schema")?;
+        tx.execute(
+            "INSERT INTO scenery.durable_schema_migrations(version,name,checksum)
+             VALUES($1,$2,$3) ON CONFLICT(version) DO NOTHING",
+            &[&SCHEMA_V6_VERSION, &SCHEMA_V6_NAME, &SCHEMA_V6_CHECKSUM],
+        )
+        .await
+        .context("initialize durable schema")?;
     }
     tx.batch_execute(DURABLE_SCHEMA_V7_SQL)
         .await
         .context("initialize durable schema v7")?;
     tx.execute(
         "INSERT INTO scenery.durable_schema_migrations(version,name,checksum)
-         VALUES($1,$2,$3) ON CONFLICT(version) DO NOTHING",
-        &[&SCHEMA_VERSION, &SCHEMA_NAME, &SCHEMA_CHECKSUM],
+         VALUES($1,$2,$3)
+         ON CONFLICT(version) DO UPDATE
+           SET name = excluded.name,
+               checksum = excluded.checksum,
+               applied_at = now()",
+        &[&SCHEMA_VERSION, &SCHEMA_NAME, &v7_checksum],
     )
     .await
     .context("initialize durable schema")?;

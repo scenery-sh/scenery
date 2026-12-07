@@ -25,8 +25,12 @@ pub(crate) struct Pool {
 
 impl Pool {
     pub(crate) fn new() -> Self {
+        Self::with_capacity(SESSIONS)
+    }
+
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
         Self {
-            permits: Arc::new(Semaphore::new(SESSIONS)),
+            permits: Arc::new(Semaphore::new(capacity.max(1))),
             idle: Idle::default(),
         }
     }
@@ -72,10 +76,16 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    /// Marks session-level state, such as an advisory lock. A request that
-    /// is dropped while holding it closes the session to release it.
+    /// Marks session-level state, such as an advisory lock or in-flight
+    /// transaction. A request that is dropped while holding it closes the
+    /// session instead of returning it to the idle pool.
     pub(crate) fn hold_session_state(&mut self) {
         self.reusable = false;
+    }
+
+    /// Marks the session clean again after a transaction commits cleanly.
+    pub(crate) fn mark_reusable(&mut self) {
+        self.reusable = true;
     }
 
     /// Releases every session-level lock so the session can be reused. A

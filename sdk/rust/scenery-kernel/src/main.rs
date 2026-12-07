@@ -324,17 +324,22 @@ async fn run(mut input: Input) -> Result<()> {
     } else {
         None
     };
+    let db_budget = input.bundle.db_pool_budget_for_replicas(input.replicas)?;
     let plan = if let Some(watcher) = &watcher {
         watcher.initial(revision.clone())
     } else {
         let selected = input.bundle.select_programs(&resolved);
-        let db_budget = input.bundle.db_pool_budget_for_replicas(input.replicas)?;
+        let worker_limits = db_budget.worker_limits();
         LaunchPlan {
             contract_revision: revision.clone(),
             programs: selected
                 .into_iter()
                 .map(|program| {
-                    program.program_with_db_budget(&input.root, &input.snapshot, Some(db_budget))
+                    program.program_with_db_budget(
+                        &input.root,
+                        &input.snapshot,
+                        Some(worker_limits),
+                    )
                 })
                 .collect::<Result<_>>()?,
         }
@@ -356,7 +361,8 @@ async fn run(mut input: Input) -> Result<()> {
             publication.clone(),
         )?
         .with_event_target(host_events)
-        .with_role(input.role, resolved.claimed_services),
+        .with_role(input.role, resolved.claimed_services)
+        .with_db_pool_limits(db_budget.host_sessions_max, db_budget.host_tx_max),
     );
     host.engine.prepare(&host).await?;
     let control_listener = UnixListener::bind(directory.join("control.sock"))?;

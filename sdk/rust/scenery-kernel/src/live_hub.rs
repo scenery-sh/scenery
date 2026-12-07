@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use futures_util::stream;
@@ -26,9 +26,28 @@ const LIVE_EVENTS_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 const LIVE_EVENTS_PRUNE_BATCH: i64 = 5_000;
 const LIVE_EVENTS_CATCHUP_BATCH: i64 = 500;
 const LIVE_EVENTS_SAFETY_POLL: Duration = Duration::from_secs(2);
-const LIVE_CURSOR_LOOKBACK: i64 = 64;
-const LIVE_CURSOR_MAX_SEEN: usize = 4096;
+#[cfg(test)]
+const LIVE_CURSOR_TIME_LOOKBACK: Duration = Duration::from_secs(10);
+const LIVE_CURSOR_MAX_SEEN: usize = 65_536;
 const MAX_STORED_META_BYTES: usize = 64 << 10;
+
+const LIVE_EVENTS_INIT_SQL: &str =
+    "SELECT clock_timestamp(), COALESCE(MAX(seq), 0) FROM scenery.live_events";
+
+const LIVE_EVENTS_CATCHUP_SQL: &str = "
+SELECT seq, origin, payload, created_at
+FROM scenery.live_events
+WHERE created_at >= $1 - interval '10 seconds' OR seq > $2
+ORDER BY created_at ASC, seq ASC
+LIMIT $3";
+
+const LIVE_EVENTS_CATCHUP_PAGE_SQL: &str = "
+SELECT seq, origin, payload, created_at
+FROM scenery.live_events
+WHERE (created_at >= $1 - interval '10 seconds' OR seq > $2)
+  AND (created_at, seq) > ($3, $4)
+ORDER BY created_at ASC, seq ASC
+LIMIT $5";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
@@ -163,34 +182,50 @@ impl RelayQueue {
     }
 }
 
-/// Monotonic cursor over `scenery.live_events.seq` with a bounded lookback
-/// window and seen-set deduplication so out-of-order PostgreSQL MVCC commits
-/// and reconnect gaps never drop or duplicate live events.
+/// Commit-safe cursor over `scenery.live_events` combining a 10-second
+/// `created_at` lookback window with monotonic `last_seq` tracking and a
+/// bounded seen-set ring so out-of-order PostgreSQL `BIGSERIAL` MVCC commits
+/// (even lagging >64 sequence numbers behind) and reconnect gaps never drop
+/// or duplicate live events.
 #[derive(Default)]
 struct LiveCursor {
     initial_floor: Option<i64>,
-    high_water: i64,
+    watermark: Option<SystemTime>,
+    last_seq: i64,
     seen_order: VecDeque<i64>,
     seen_set: HashSet<i64>,
 }
 
 impl LiveCursor {
-    fn initialize_if_needed(&mut self, current_max_seq: i64) {
-        if self.initial_floor.is_none() {
+    fn is_initialized(&self) -> bool {
+        self.initial_floor.is_some() && self.watermark.is_some()
+    }
+
+    fn initialize_if_needed(&mut self, startup_ts: SystemTime, current_max_seq: i64) {
+        if !self.is_initialized() {
             let floor = current_max_seq.max(0);
             self.initial_floor = Some(floor);
-            self.high_water = floor;
+            self.watermark = Some(startup_ts);
+            self.last_seq = floor;
         }
     }
 
-    fn query_after(&self) -> i64 {
-        let floor = self.initial_floor.unwrap_or(0);
-        self.high_water
-            .saturating_sub(LIVE_CURSOR_LOOKBACK)
-            .max(floor)
+    fn watermark(&self) -> SystemTime {
+        self.watermark.unwrap_or(SystemTime::UNIX_EPOCH)
     }
 
-    fn accept(&mut self, seq: i64) -> bool {
+    fn last_seq(&self) -> i64 {
+        self.last_seq
+    }
+
+    #[cfg(test)]
+    fn lookback_floor(&self) -> SystemTime {
+        self.watermark()
+            .checked_sub(LIVE_CURSOR_TIME_LOOKBACK)
+            .unwrap_or(SystemTime::UNIX_EPOCH)
+    }
+
+    fn accept(&mut self, seq: i64, created_at: SystemTime) -> bool {
         let floor = self.initial_floor.unwrap_or(0);
         if seq <= floor || self.seen_set.contains(&seq) {
             return false;
@@ -202,9 +237,13 @@ impl LiveCursor {
                 self.seen_set.remove(&oldest);
             }
         }
-        if seq > self.high_water {
-            self.high_water = seq;
+        if seq > self.last_seq {
+            self.last_seq = seq;
         }
+        self.watermark = Some(
+            self.watermark
+                .map_or(created_at, |current| current.max(created_at)),
+        );
         true
     }
 }
@@ -552,7 +591,7 @@ async fn run_relay_listener(host: Arc<Host>, stop: CancellationToken) {
             () = stop.cancelled() => break,
             result = crate::durable::connect_with_notifications() => result,
         };
-        let (client, mut notifications, driver) = match connected {
+        let (client, wakeup, driver) = match connected {
             Ok(parts) => parts,
             Err(error) => {
                 eprintln!("live hub listener connect failed: {error:#}");
@@ -564,36 +603,35 @@ async fn run_relay_listener(host: Arc<Host>, stop: CancellationToken) {
                 continue;
             }
         };
-        let listen_sql = format!("LISTEN {RELAY_CHANNEL}");
-        let listen_result = tokio::select! {
-            () = stop.cancelled() => {
-                driver.abort();
-                break;
-            }
-            result = client.batch_execute(&listen_sql) => result,
-        };
-        if let Err(error) = listen_result {
-            eprintln!("live hub LISTEN failed: {error}");
-            driver.abort();
-            tokio::select! {
-                () = stop.cancelled() => break,
-                () = sleep(backoff) => {}
-            }
-            backoff = (backoff * 2).min(MAX_BACKOFF);
-            continue;
-        }
-        if cursor.initial_floor.is_none() {
-            let max_seq = tokio::select! {
+        // Establish initial (clock_timestamp(), MAX(seq)) watermark BEFORE LISTEN
+        // so events committed between startup and LISTEN completion are caught up
+        // rather than skipped.
+        if !cursor.is_initialized() {
+            let init_row = tokio::select! {
                 () = stop.cancelled() => {
                     driver.abort();
                     break;
                 }
-                result = client.query_one("SELECT COALESCE(MAX(seq), 0) FROM scenery.live_events", &[]) => result,
+                result = timeout(Duration::from_secs(5), client.query_one(LIVE_EVENTS_INIT_SQL, &[])) => result,
             };
-            match max_seq {
-                Ok(row) => cursor.initialize_if_needed(row.get(0)),
-                Err(error) => {
+            match init_row {
+                Ok(Ok(row)) => {
+                    let startup_ts: SystemTime = row.get(0);
+                    let max_seq: i64 = row.get(1);
+                    cursor.initialize_if_needed(startup_ts, max_seq);
+                }
+                Ok(Err(error)) => {
                     eprintln!("live hub cursor init failed: {error}");
+                    driver.abort();
+                    tokio::select! {
+                        () = stop.cancelled() => break,
+                        () = sleep(backoff) => {}
+                    }
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                    continue;
+                }
+                Err(_) => {
+                    eprintln!("live hub cursor init timed out");
                     driver.abort();
                     tokio::select! {
                         () = stop.cancelled() => break,
@@ -604,7 +642,38 @@ async fn run_relay_listener(host: Arc<Host>, stop: CancellationToken) {
                 }
             }
         }
-        // Catch up any events persisted while disconnected or before LISTEN completed.
+        let listen_sql = format!("LISTEN {RELAY_CHANNEL}");
+        let listen_result = tokio::select! {
+            () = stop.cancelled() => {
+                driver.abort();
+                break;
+            }
+            result = timeout(Duration::from_secs(5), client.batch_execute(&listen_sql)) => result,
+        };
+        match listen_result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                eprintln!("live hub LISTEN failed: {error}");
+                driver.abort();
+                tokio::select! {
+                    () = stop.cancelled() => break,
+                    () = sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+                continue;
+            }
+            Err(_) => {
+                eprintln!("live hub LISTEN timed out");
+                driver.abort();
+                tokio::select! {
+                    () = stop.cancelled() => break,
+                    () = sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+                continue;
+            }
+        }
+        // Catch up any events persisted while disconnected or between watermark init and LISTEN.
         if let Err(error) = catch_up_live_events(&host, &client, &mut cursor).await {
             eprintln!("live hub initial catch-up failed: {error:#}");
             driver.abort();
@@ -626,19 +695,15 @@ async fn run_relay_listener(host: Arc<Host>, stop: CancellationToken) {
                     driver.abort();
                     return;
                 }
-                msg = notifications.recv() => match msg {
-                    Some(notification) => {
-                        if notification.channel() == RELAY_CHANNEL {
-                            // Drain burst notifications before running one cursor catch-up.
-                            while notifications.try_recv().is_ok() {}
-                            if let Err(error) = catch_up_live_events(&host, &client, &mut cursor).await {
-                                eprintln!("live hub catch-up failed: {error:#}");
-                                break;
-                            }
-                        }
+                active = wakeup.notified() => {
+                    if !active {
+                        break;
                     }
-                    None => break,
-                },
+                    if let Err(error) = catch_up_live_events(&host, &client, &mut cursor).await {
+                        eprintln!("live hub catch-up failed: {error:#}");
+                        break;
+                    }
+                }
                 _ = safety_poll.tick() => {
                     if let Err(error) = catch_up_live_events(&host, &client, &mut cursor).await {
                         eprintln!("live hub safety catch-up failed: {error:#}");
@@ -662,29 +727,46 @@ async fn catch_up_live_events(
     cursor: &mut LiveCursor,
 ) -> anyhow::Result<()> {
     const CATCHUP_TIMEOUT: Duration = Duration::from_secs(5);
+    let sweep_watermark = cursor.watermark();
+    let sweep_last_seq = cursor.last_seq();
+    let mut page_after: Option<(SystemTime, i64)> = None;
     loop {
-        let after = cursor.query_after();
-        let rows = timeout(
-            CATCHUP_TIMEOUT,
-            client.query(
-                "SELECT seq, origin, payload
-                 FROM scenery.live_events
-                 WHERE seq > $1
-                 ORDER BY seq ASC
-                 LIMIT $2",
-                &[&after, &LIVE_EVENTS_CATCHUP_BATCH],
-            ),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("live events catch-up timed out"))??;
+        let rows = match page_after {
+            None => timeout(
+                CATCHUP_TIMEOUT,
+                client.query(
+                    LIVE_EVENTS_CATCHUP_SQL,
+                    &[&sweep_watermark, &sweep_last_seq, &LIVE_EVENTS_CATCHUP_BATCH],
+                ),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("live events catch-up timed out"))??,
+            Some((page_ts, page_seq)) => timeout(
+                CATCHUP_TIMEOUT,
+                client.query(
+                    LIVE_EVENTS_CATCHUP_PAGE_SQL,
+                    &[
+                        &sweep_watermark,
+                        &sweep_last_seq,
+                        &page_ts,
+                        &page_seq,
+                        &LIVE_EVENTS_CATCHUP_BATCH,
+                    ],
+                ),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("live events catch-up timed out"))??,
+        };
         let count = rows.len() as i64;
         for row in rows {
             let seq: i64 = row.get(0);
-            if !cursor.accept(seq) {
-                continue;
-            }
             let origin: String = row.get(1);
             let payload: Value = row.get(2);
+            let created_at: SystemTime = row.get(3);
+            page_after = Some((created_at, seq));
+            if !cursor.accept(seq, created_at) {
+                continue;
+            }
             host.live_hub.apply_remote_payload(&origin, payload);
         }
         if count < LIVE_EVENTS_CATCHUP_BATCH {
@@ -1322,20 +1404,48 @@ mod tests {
         assert_eq!(received.state, "succeeded");
         assert!(received.meta.is_none());
 
-        // LiveCursor skips pre-startup rows, catches out-of-order MVCC commits,
+        // LiveCursor skips pre-startup rows, catches out-of-order MVCC commits
+        // even >64 BIGSERIAL positions behind last_seq via the 10s time lookback,
         // deduplicates re-scanned rows, and preserves progress across reconnects.
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         let mut cursor = LiveCursor::default();
-        cursor.initialize_if_needed(100);
-        assert!(!cursor.accept(99));
-        assert!(!cursor.accept(100));
-        assert!(cursor.accept(102)); // committed before seq 101
-        assert_eq!(cursor.query_after(), 100); // lookback still covers 101
-        assert!(cursor.accept(101)); // late MVCC commit caught up cleanly
-        assert!(!cursor.accept(101)); // deduplicated
-        assert!(!cursor.accept(102)); // deduplicated
-        cursor.initialize_if_needed(500); // reconnect must NOT advance initial_floor
-        assert!(cursor.accept(103));
-        assert!(cursor.accept(250));
+        cursor.initialize_if_needed(t0, 100);
+        assert!(!cursor.accept(99, t0));
+        assert!(!cursor.accept(100, t0));
+
+        // 200 faster transactions (seq 102..=301) commit before slow seq 101.
+        for offset in 0..200_i64 {
+            let ts = t0 + Duration::from_millis((offset as u64 + 1) * 10);
+            assert!(cursor.accept(102 + offset, ts));
+        }
+        assert_eq!(cursor.last_seq(), 301);
+        let late_commit_ts = t0 + Duration::from_millis(200);
+        assert!(
+            late_commit_ts >= cursor.lookback_floor(),
+            "10s lookback window must still cover late-committing transaction"
+        );
+        assert!(
+            cursor.accept(101, late_commit_ts),
+            "out-of-order BIGSERIAL commit >64 positions behind must be delivered"
+        );
+        // Re-scanning already-dispatched rows in the 10s window deduplicates cleanly.
+        assert!(!cursor.accept(101, late_commit_ts));
+        assert!(!cursor.accept(102, t0 + Duration::from_millis(10)));
+        assert!(!cursor.accept(301, t0 + Duration::from_secs(2)));
+        // Reconnect must NOT advance initial_floor or reset watermark/last_seq.
+        cursor.initialize_if_needed(t0 + Duration::from_secs(60), 999);
+        assert_eq!(cursor.last_seq(), 301);
+        assert!(cursor.accept(302, t0 + Duration::from_secs(3)));
+
+        // Verify startup init + commit-safe catch-up SQL clauses.
+        assert!(LIVE_EVENTS_INIT_SQL.contains("clock_timestamp()"));
+        assert!(LIVE_EVENTS_INIT_SQL.contains("COALESCE(MAX(seq), 0)"));
+        assert!(
+            LIVE_EVENTS_CATCHUP_SQL
+                .contains("WHERE created_at >= $1 - interval '10 seconds' OR seq > $2")
+        );
+        assert!(LIVE_EVENTS_CATCHUP_SQL.contains("ORDER BY created_at ASC, seq ASC"));
+        assert!(LIVE_EVENTS_CATCHUP_PAGE_SQL.contains("AND (created_at, seq) > ($3, $4)"));
     }
 
     #[test]

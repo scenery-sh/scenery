@@ -605,6 +605,15 @@ impl Host {
         self
     }
 
+    /// Applies per-replica PostgreSQL pool ceilings computed from
+    /// `database.max_connections` and `--replicas` so the host's own session
+    /// and event-tx pools never exceed the deployment connection budget.
+    pub(crate) fn with_db_pool_limits(mut self, sessions_max: usize, tx_max: usize) -> Self {
+        self.sessions = crate::database::Pool::with_capacity(sessions_max);
+        self.engine = Engine::with_tx_capacity(tx_max);
+        self
+    }
+
     /// Returns true when the given service address is active in this replica.
     pub(crate) fn service_active(&self, address: &str) -> bool {
         self.active_services.contains(address)

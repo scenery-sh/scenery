@@ -609,12 +609,16 @@ fn staged_helpers_hash_tokens_and_bound_ttl() {
 
 #[test]
 fn incremental_v7_schema_does_not_touch_live_durable_tables() {
+    assert_eq!(SCHEMA_VERSION, 7);
     assert_eq!(SCHEMA_LOCK_TIMEOUT_SQL, "SET LOCAL lock_timeout = '5s'");
     for expected in [
         "scenery.live_events",
+        "live_events_created_at_seq_idx",
         "scenery.assistant_conversations",
         "scenery.assistant_runs",
+        "generation_digest",
         "scenery.assistant_approvals",
+        "delivery_claimed_at",
         "scenery.assistant_commands",
         "scenery.rate_limit_buckets",
     ] {
@@ -624,7 +628,7 @@ fn incremental_v7_schema_does_not_touch_live_durable_tables() {
         );
         assert!(
             !SCHEMA.contains(expected),
-            "base v1..v6 SCHEMA must not contain v7 table {expected}"
+            "base v1..v6 SCHEMA must not contain v7 object {expected}"
         );
     }
     for live_table in [
@@ -640,6 +644,59 @@ fn incremental_v7_schema_does_not_touch_live_durable_tables() {
             "incremental v7 migration must not touch live table {live_table}"
         );
     }
+    // Every statement in DURABLE_SCHEMA_V7_SQL must be strictly idempotent.
+    let statements: Vec<String> = DURABLE_SCHEMA_V7_SQL
+        .split(';')
+        .map(|stmt| stmt.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|stmt| !stmt.is_empty())
+        .collect();
+    assert!(!statements.is_empty());
+    for stmt in &statements {
+        let idempotent = stmt.starts_with("CREATE TABLE IF NOT EXISTS ")
+            || stmt.starts_with("CREATE INDEX IF NOT EXISTS ")
+            || (stmt.starts_with("ALTER TABLE ") && stmt.contains("ADD COLUMN IF NOT EXISTS "));
+        assert!(
+            idempotent,
+            "v7 DDL statement is not strictly idempotent: {stmt}"
+        );
+    }
+    // Checksum must be deterministic and content-addressed to DURABLE_SCHEMA_V7_SQL.
+    let checksum = durable_schema_v7_checksum();
+    assert_eq!(checksum, durable_schema_v7_checksum());
+    let hex_digest = checksum
+        .strip_prefix("durable-postgres-v7:")
+        .expect("v7 checksum prefix");
+    assert_eq!(hex_digest.len(), 64);
+    assert!(hex_digest.bytes().all(|b| b.is_ascii_hexdigit()));
+}
+
+#[tokio::test]
+async fn notification_wakeup_coalesces_high_volume_signals_without_blocking() {
+    let wakeup = NotificationWakeup::new();
+    // Burst of 10,000 rapid NOTIFY signals must never block or deadlock even with no active waiter.
+    for _ in 0..10_000 {
+        wakeup.signal();
+    }
+    // All 10,000 signals coalesce into a single pending wakeup permit.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), wakeup.notified())
+            .await
+            .expect("coalesced wakeup must fire immediately")
+    );
+    // No queued backlog remains after the single coalesced wakeup.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), wakeup.notified())
+            .await
+            .is_err(),
+        "signals must coalesce instead of queuing"
+    );
+    // Closing wakes a blocked consumer with `false` and stays closed for future calls.
+    let closer = wakeup.clone();
+    let waiter = tokio::spawn(async move { wakeup.notified().await });
+    tokio::task::yield_now().await;
+    closer.close();
+    assert!(!waiter.await.unwrap());
+    assert!(!closer.notified().await);
 }
 
 #[tokio::test]

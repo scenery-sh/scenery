@@ -507,7 +507,14 @@ async fn invoke(
             &assertion.run_id,
         )
         .await
-        .ok_or_else(Fault::forbidden)?;
+        .map_err(|error| match error {
+            crate::assistant::McpRunError::NotFound => Fault::forbidden(),
+            crate::assistant::McpRunError::GenerationMismatch => Fault::new(
+                409,
+                "generation_mismatch",
+                "assistant run belongs to a retired host generation",
+            ),
+        })?;
     let (service, binding) = host
         .binding(&cap.origin.address)
         .ok_or_else(|| Fault::internal("missing tool binding"))?;

@@ -8,6 +8,7 @@ use hyper::body::Incoming;
 use hyper::{Method, Request, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -27,6 +28,81 @@ const RUN_IDLE_EVICT: Duration = Duration::from_secs(30);
 const RUN_SWEEP_TTL: Duration = Duration::from_secs(900);
 const ASSISTANT_COMMAND_CHANNEL: &str = "scenery_assistant_commands";
 const REMOTE_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+const APPROVAL_DELIVERY_LEASE: Duration = Duration::from_secs(15);
+const COMMAND_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum McpRunError {
+    NotFound,
+    GenerationMismatch,
+}
+
+/// Computes a deterministic digest binding an assistant run to the active
+/// build generation and assistant plan revisions. Two replicas running the
+/// same deployment compute the same digest; reloading a host to a new
+/// generation changes it so stale DB runs cannot execute on a newer generation.
+pub(crate) fn run_generation_digest(generation: &Generation, plan: Option<&Plan>) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"scenery.assistant-generation\0");
+    for part in [
+        generation.identity.contract_revision.as_str(),
+        generation.identity.implementation_revision.as_str(),
+        generation.identity.build_input_digest.as_str(),
+        generation.identity.go_target.as_str(),
+        plan.map_or("", |p| p.runtime_revision.as_str()),
+        plan.map_or("", |p| p.capability_revision.as_str()),
+    ] {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+        hasher.update(b"\0");
+    }
+    format!("sha256:{}", crate::process::hex(&hasher.finalize()))
+}
+
+fn reconstruct_db_run(
+    generation: Option<Arc<Generation>>,
+    plan: Option<&Plan>,
+    stored_generation_digest: &str,
+    principal_json: Option<Value>,
+    traceparent: Option<String>,
+) -> Result<Run, McpRunError> {
+    let generation = generation
+        .filter(|current| !current.retired.is_cancelled())
+        .ok_or(McpRunError::GenerationMismatch)?;
+    let expected_digest = run_generation_digest(&generation, plan);
+    if stored_generation_digest.is_empty() || stored_generation_digest != expected_digest {
+        return Err(McpRunError::GenerationMismatch);
+    }
+    let principal_claims = match principal_json {
+        Some(value) => Some(
+            serde_json::from_value::<StoredPrincipal>(value)
+                .map_err(|_| McpRunError::NotFound)?
+                .into_claims(),
+        ),
+        None => None,
+    };
+    let now = Instant::now();
+    Ok(Run {
+        generation,
+        principal: principal_claims,
+        traceparent,
+        started: now,
+        last_active: now,
+    })
+}
+
+pub(super) fn ensure_local_conversation_owner(
+    local_replica_id: &str,
+    owner_replica: Option<&str>,
+) -> Result<(), Error> {
+    if let Some(owner) = owner_replica
+        && !owner.is_empty()
+        && owner != local_replica_id
+    {
+        return Err(Error::ReplicaMismatch);
+    }
+    Ok(())
+}
 
 #[derive(Deserialize)]
 pub(crate) struct Plan {
@@ -198,7 +274,13 @@ pub(crate) struct Run {
 #[derive(Default)]
 struct ConversationState {
     continuation: String,
+    owner_replica: String,
     updated: Option<Instant>,
+}
+
+struct StoredConversation {
+    continuation_token: String,
+    owner_replica: String,
 }
 
 #[derive(Clone)]
@@ -208,6 +290,7 @@ struct PendingApproval {
     input: Option<Value>,
     local_tool: bool,
     decision: Decision,
+    delivery_claimed_at: Option<Instant>,
     delivered_at: Option<Instant>,
 }
 
@@ -443,7 +526,9 @@ impl Gateway {
     }
 
     /// Looks up an active assistant run for an MCP tool assertion, returning
-    /// both the tenant-scoped `RunKey` and the `Run` metadata.
+    /// both the tenant-scoped `RunKey` and the `Run` metadata. Rejects runs
+    /// reconstructed from Postgres when the host has reloaded to a different
+    /// generation.
     pub(crate) async fn run_for_mcp(
         &self,
         host: &Host,
@@ -451,7 +536,7 @@ impl Gateway {
         principal: &str,
         conversation: &str,
         run_id: &str,
-    ) -> Option<(RunKey, Run)> {
+    ) -> Result<(RunKey, Run), McpRunError> {
         match crate::plan::host_database_configured() {
             Ok(false) => {
                 let mut state = self.state.lock().expect("assistant state");
@@ -465,24 +550,47 @@ impl Gateway {
                             && key.principal == principal
                             && key.conversation == conversation
                             && key.run == run_id
-                            && !run.generation.retired.is_cancelled()
                             && run.started.elapsed() < Duration::from_secs(3600)
                             && (has_active_approval(approvals, key)
                                 || run.last_active.elapsed() < RUN_SWEEP_TTL)
                     })
-                    .map(|(key, _)| key.clone())?;
-                let run = runs.get_mut(&found_key)?;
+                    .map(|(key, _)| key.clone())
+                    .ok_or(McpRunError::NotFound)?;
+                let run = runs.get_mut(&found_key).ok_or(McpRunError::NotFound)?;
+                if run.generation.retired.is_cancelled() {
+                    return Err(McpRunError::GenerationMismatch);
+                }
                 run.last_active = Instant::now();
-                return Some((found_key, run.clone()));
+                return Ok((found_key, run.clone()));
             }
-            Err(_) => return None,
+            Err(_) => return Err(McpRunError::NotFound),
             Ok(true) => {}
         }
-        let db = assistant_db(host).await.ok().flatten()?;
+        let db = assistant_db(host)
+            .await
+            .ok()
+            .flatten()
+            .ok_or(McpRunError::NotFound)?;
+        let plan = host
+            .bundle
+            .host
+            .assistants
+            .iter()
+            .find(|plan| plan.address == assistant);
+        let current_generation = host
+            .generation()
+            .filter(|current| !current.retired.is_cancelled());
+        let expected_digest = current_generation
+            .as_ref()
+            .map(|generation| run_generation_digest(generation, plan))
+            .unwrap_or_default();
         let row = db
             .query_opt(
                 "UPDATE scenery.assistant_runs r
-                 SET last_active_at = now()
+                 SET last_active_at = CASE
+                     WHEN r.generation_digest = $5 AND $5 <> '' THEN now()
+                     ELSE r.last_active_at
+                 END
                  WHERE r.assistant_address = $1
                    AND r.principal_id = $2
                    AND r.conversation_digest = $3
@@ -500,37 +608,26 @@ impl Gateway {
                          AND a.decision IN ('pending', 'resolving_approve', 'resolving_deny')
                      )
                    )
-                 RETURNING r.tenant_id, r.principal_json, r.traceparent",
-                &[&assistant, &principal, &conversation, &run_id],
+                 RETURNING r.tenant_id, r.principal_json, r.traceparent, r.generation_digest",
+                &[&assistant, &principal, &conversation, &run_id, &expected_digest],
             )
             .await
-            .ok()??;
-        let generation = host
-            .generation()
-            .filter(|current| !current.retired.is_cancelled())?;
+            .ok()
+            .flatten()
+            .ok_or(McpRunError::NotFound)?;
         let tenant: String = row.get(0);
         let principal_json: Option<Value> = row.get(1);
-        let principal_claims = match principal_json {
-            Some(value) => Some(
-                serde_json::from_value::<StoredPrincipal>(value)
-                    .ok()?
-                    .into_claims(),
-            ),
-            None => None,
-        };
         let traceparent: Option<String> = row.get(2);
-        let now = Instant::now();
+        let stored_generation_digest: String = row.get(3);
+        let run = reconstruct_db_run(
+            current_generation,
+            plan,
+            &stored_generation_digest,
+            principal_json,
+            traceparent,
+        )?;
         let key = RunKey::new(assistant, principal, &tenant, conversation, run_id);
-        Some((
-            key,
-            Run {
-                generation,
-                principal: principal_claims,
-                traceparent,
-                started: now,
-                last_active: now,
-            },
-        ))
+        Ok((key, run))
     }
 
     pub(crate) fn touch(&self, key: &RunKey) {
@@ -859,16 +956,25 @@ impl Gateway {
             .key
             .as_ref()
             .ok_or(Error::Unavailable)?
-            .open::<Conversation>(conversation_id, &plan.address, &owner)
-            .ok_or(Error::NotFound)?;
-        if let Some(continuation) = self
-            .load_continuation_for(host, conversation_id, principal, tenant_id)
-            .await?
+            .open_checked::<Conversation>(conversation_id, &plan.address, &owner)
+            .map_err(|err| match err {
+                token::OpenError::UnsupportedVersion(_) => Error::TokenExpired,
+                token::OpenError::Invalid => Error::NotFound,
+            })?;
+        let stored_conversation = self
+            .load_conversation_for(host, conversation_id, principal, tenant_id)
+            .await?;
+        let stored_owner = stored_conversation
+            .as_ref()
+            .map(|entry| entry.owner_replica.as_str());
+        if let Some(stored) = stored_conversation.as_ref()
+            && !stored.continuation_token.is_empty()
         {
-            claims.data.continuation_token = continuation;
+            claims.data.continuation_token = stored.continuation_token.clone();
         }
         match route {
             Route::Turn(_) => {
+                ensure_local_conversation_owner(&self.replica_id, stored_owner)?;
                 let message = read_message(request).await?;
                 let (run, _, response) = self
                     .start_with_host(Some(host), plan, &call, Some(&claims), message)
@@ -906,6 +1012,7 @@ impl Gateway {
                     conversation_id,
                     principal,
                     tenant_id,
+                    stored_owner,
                     after,
                     sse,
                 )
@@ -916,11 +1023,14 @@ impl Gateway {
                     .key
                     .as_ref()
                     .ok_or(Error::Unavailable)?
-                    .open::<Approval>(id, &plan.address, &owner)
-                    .filter(|approval| {
-                        approval.conversation_digest == token::conversation(conversation_id)
-                    })
-                    .ok_or(Error::NotFound)?;
+                    .open_checked::<Approval>(id, &plan.address, &owner)
+                    .map_err(|err| match err {
+                        token::OpenError::UnsupportedVersion(_) => Error::TokenExpired,
+                        token::OpenError::Invalid => Error::NotFound,
+                    })?;
+                if approval.conversation_digest != token::conversation(conversation_id) {
+                    return Err(Error::NotFound);
+                }
                 let input = read_request(request).await?;
                 let allow = match input
                     .get("decision")
@@ -1088,6 +1198,7 @@ impl Gateway {
         if let Some(host) = host
             && let Some(db) = assistant_db(host).await?
         {
+            let generation_digest = run_generation_digest(&call.generation, Some(plan));
             let principal_json = stored_principal
                 .as_ref()
                 .map(|p| serde_json::to_value(StoredPrincipal::from_claims(p)))
@@ -1096,10 +1207,11 @@ impl Gateway {
             db.execute(
                 "INSERT INTO scenery.assistant_runs (
                     assistant_address, principal_id, tenant_id, conversation_digest, run_id,
-                    owner_replica, principal_json, traceparent, started_at, last_active_at
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now(), now())
+                    owner_replica, generation_digest, principal_json, traceparent, started_at, last_active_at
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now(), now())
                  ON CONFLICT (assistant_address, principal_id, tenant_id, conversation_digest, run_id)
                  DO UPDATE SET owner_replica = excluded.owner_replica,
+                               generation_digest = excluded.generation_digest,
                                principal_json = excluded.principal_json,
                                traceparent = excluded.traceparent,
                                last_active_at = now()",
@@ -1110,6 +1222,7 @@ impl Gateway {
                     &run_key.conversation,
                     &run_key.run,
                     &self.replica_id,
+                    &generation_digest,
                     &principal_json,
                     &traceparent,
                 ],
@@ -1161,18 +1274,18 @@ impl Gateway {
         Ok((run, digest, response))
     }
 
-    async fn load_continuation_for(
+    async fn load_conversation_for(
         &self,
         host: &Host,
         conversation_id: &str,
         principal: &str,
         tenant_id: &str,
-    ) -> Result<Option<String>, Error> {
+    ) -> Result<Option<StoredConversation>, Error> {
         if let Some(db) = assistant_db(host).await? {
             let digest = token::conversation(conversation_id);
             let row = db
                 .query_opt(
-                    "SELECT continuation_token FROM scenery.assistant_conversations
+                    "SELECT continuation_token, owner_replica FROM scenery.assistant_conversations
                      WHERE conversation_digest = $1
                        AND principal_id = $2
                        AND tenant_id = $3",
@@ -1181,7 +1294,10 @@ impl Gateway {
                 .await
                 .map_err(|_| Error::Unavailable)?;
             if let Some(row) = row {
-                return Ok(Some(row.get(0)));
+                return Ok(Some(StoredConversation {
+                    continuation_token: row.get(0),
+                    owner_replica: row.get(1),
+                }));
             }
             return Ok(None);
         }
@@ -1191,13 +1307,24 @@ impl Gateway {
             .expect("assistant state")
             .conversations
             .get(conversation_id)
-            .map(|state| state.continuation.clone()))
+            .map(|state| StoredConversation {
+                continuation_token: state.continuation.clone(),
+                owner_replica: state.owner_replica.clone(),
+            }))
     }
 
     fn remember_continuation(&self, id: &str, continuation: String) {
         let mut state = self.state.lock().expect("assistant state");
-        if !state.conversations.contains_key(id)
-            && state.conversations.len() >= MAX_CONVERSATIONS
+        if let Some(existing) = state.conversations.get_mut(id) {
+            if !existing.owner_replica.is_empty() && existing.owner_replica != self.replica_id {
+                return;
+            }
+            existing.continuation = continuation;
+            existing.owner_replica = self.replica_id.clone();
+            existing.updated = Some(Instant::now());
+            return;
+        }
+        if state.conversations.len() >= MAX_CONVERSATIONS
             && let Some(oldest) = state
                 .conversations
                 .iter()
@@ -1210,6 +1337,7 @@ impl Gateway {
             id.into(),
             ConversationState {
                 continuation,
+                owner_replica: self.replica_id.clone(),
                 updated: Some(Instant::now()),
             },
         );
@@ -1224,32 +1352,40 @@ impl Gateway {
         id: &str,
         continuation: String,
     ) -> Result<(), Error> {
-        self.remember_continuation(id, continuation.clone());
         if let Some(db) = assistant_db(host).await? {
             let digest = token::conversation(id);
-            db.execute(
-                "INSERT INTO scenery.assistant_conversations (
-                    conversation_digest, assistant_address, principal_id, tenant_id,
-                    owner_replica, continuation_token, updated_at
-                 ) VALUES ($1, $2, $3, $4, $5, $6, now())
-                 ON CONFLICT (conversation_digest)
-                 DO UPDATE SET owner_replica = excluded.owner_replica,
-                               continuation_token = excluded.continuation_token,
-                               updated_at = now()
-                 WHERE scenery.assistant_conversations.principal_id = excluded.principal_id
-                   AND scenery.assistant_conversations.tenant_id = excluded.tenant_id",
-                &[
-                    &digest,
-                    &assistant_address,
-                    &principal,
-                    &tenant_id,
-                    &self.replica_id,
-                    &continuation,
-                ],
-            )
-            .await
-            .map_err(|_| Error::Unavailable)?;
+            let affected = db
+                .execute(
+                    "INSERT INTO scenery.assistant_conversations (
+                        conversation_digest, assistant_address, principal_id, tenant_id,
+                        owner_replica, continuation_token, updated_at
+                     ) VALUES ($1, $2, $3, $4, $5, $6, now())
+                     ON CONFLICT (conversation_digest)
+                     DO UPDATE SET owner_replica = excluded.owner_replica,
+                                   continuation_token = excluded.continuation_token,
+                                   updated_at = now()
+                     WHERE scenery.assistant_conversations.principal_id = excluded.principal_id
+                       AND scenery.assistant_conversations.tenant_id = excluded.tenant_id
+                       AND (
+                         scenery.assistant_conversations.owner_replica = ''
+                         OR scenery.assistant_conversations.owner_replica = excluded.owner_replica
+                       )",
+                    &[
+                        &digest,
+                        &assistant_address,
+                        &principal,
+                        &tenant_id,
+                        &self.replica_id,
+                        &continuation,
+                    ],
+                )
+                .await
+                .map_err(|_| Error::Unavailable)?;
+            if affected == 0 {
+                return Err(Error::ReplicaMismatch);
+            }
         }
+        self.remember_continuation(id, continuation);
         Ok(())
     }
 
@@ -1315,24 +1451,28 @@ impl Gateway {
         };
         let cmd_id = crate::process::random_hex::<16>().map_err(|_| Error::Internal)?;
         let payload_json = serde_json::to_value(payload).map_err(|_| Error::Internal)?;
-        db.execute(
-            "WITH inserted AS (
-                INSERT INTO scenery.assistant_commands (
-                    id, target_replica, assistant_address, command_type, payload_json
-                ) VALUES ($1, $2, $3, $4, $5)
-                RETURNING target_replica
-             )
-             SELECT pg_notify($6, target_replica) FROM inserted",
-            &[
-                &cmd_id,
-                &target_replica,
-                &assistant_address,
-                &command_type,
-                &payload_json,
-                &ASSISTANT_COMMAND_CHANNEL,
-            ],
+        tokio::time::timeout(
+            COMMAND_QUERY_TIMEOUT,
+            db.execute(
+                "WITH inserted AS (
+                    INSERT INTO scenery.assistant_commands (
+                        id, target_replica, assistant_address, command_type, payload_json
+                    ) VALUES ($1, $2, $3, $4, $5)
+                    RETURNING target_replica
+                 )
+                 SELECT pg_notify($6, target_replica) FROM inserted",
+                &[
+                    &cmd_id,
+                    &target_replica,
+                    &assistant_address,
+                    &command_type,
+                    &payload_json,
+                    &ASSISTANT_COMMAND_CHANNEL,
+                ],
+            ),
         )
         .await
+        .map_err(|_| Error::Unavailable)?
         .map_err(|_| Error::Unavailable)?;
         drop(db);
 
@@ -1341,14 +1481,16 @@ impl Gateway {
         loop {
             if tokio::time::Instant::now() >= deadline {
                 if let Ok(Some(db)) = assistant_db(host).await {
-                    let _ = db
-                        .execute(
+                    let _ = tokio::time::timeout(
+                        COMMAND_QUERY_TIMEOUT,
+                        db.execute(
                             "UPDATE scenery.assistant_commands
                              SET status = 'failed', error_code = 'unavailable', completed_at = now()
                              WHERE id = $1 AND status = 'pending'",
                             &[&cmd_id],
-                        )
-                        .await;
+                        ),
+                    )
+                    .await;
                 }
                 return Err(Error::Unavailable);
             }
@@ -1360,13 +1502,16 @@ impl Gateway {
             let Some(db) = assistant_db(host).await? else {
                 return Err(Error::Unavailable);
             };
-            let Some(row) = db
-                .query_opt(
+            let Some(row) = tokio::time::timeout(
+                COMMAND_QUERY_TIMEOUT,
+                db.query_opt(
                     "SELECT status, error_code FROM scenery.assistant_commands WHERE id = $1",
                     &[&cmd_id],
-                )
-                .await
-                .map_err(|_| Error::Unavailable)?
+                ),
+            )
+            .await
+            .map_err(|_| Error::Unavailable)?
+            .map_err(|_| Error::Unavailable)?
             else {
                 return Err(Error::Unavailable);
             };
@@ -1504,6 +1649,7 @@ impl Gateway {
             "resolving_deny"
         };
         let local_tool: bool;
+        let is_retry: bool;
         let mut owner_replica: Option<String> = None;
         let db_session = match host {
             Some(host) => assistant_db(host).await?,
@@ -1537,26 +1683,47 @@ impl Gateway {
                     owner_replica = Some(replica);
                 }
             }
-            // Idempotent transition into intermediate `resolving_*` state:
-            // retrying the SAME decision while `delivered_at IS NULL` re-dispatches
-            // `approval.resolve` to the owning helper; conflicting or delivered
-            // approvals return 409 Conflict.
+            // Atomically claim delivery with a 15-second `delivery_claimed_at` lease
+            // so concurrent identical approval requests can NEVER dispatch duplicate
+            // helper calls simultaneously, while sequential retries or crashed claims
+            // recover cleanly once released or expired.
             let row = db
                 .query_opt(
-                    "UPDATE scenery.assistant_approvals
-                     SET decision = $7, updated_at = now()
-                     WHERE assistant_address = $1
-                       AND principal_id = $2
-                       AND tenant_id = $3
-                       AND conversation_digest = $4
-                       AND run_id = $5
-                       AND approval_id = $6
+                    "WITH prev AS (
+                       SELECT decision AS prev_decision
+                       FROM scenery.assistant_approvals
+                       WHERE assistant_address = $1
+                         AND principal_id = $2
+                         AND tenant_id = $3
+                         AND conversation_digest = $4
+                         AND run_id = $5
+                         AND approval_id = $6
+                       FOR UPDATE
+                     )
+                     UPDATE scenery.assistant_approvals a
+                     SET decision = $7,
+                         delivery_claimed_at = clock_timestamp(),
+                         updated_at = now()
+                     FROM prev
+                     WHERE a.assistant_address = $1
+                       AND a.principal_id = $2
+                       AND a.tenant_id = $3
+                       AND a.conversation_digest = $4
+                       AND a.run_id = $5
+                       AND a.approval_id = $6
                        AND (
-                         decision = 'pending'
-                         OR (decision = $7 AND delivered_at IS NULL)
+                         a.decision = 'pending'
+                         OR (
+                           a.decision = $7
+                           AND a.delivered_at IS NULL
+                           AND (
+                             a.delivery_claimed_at IS NULL
+                             OR a.delivery_claimed_at < clock_timestamp() - interval '15 seconds'
+                           )
+                         )
                        )
-                       AND (NOT $8 OR NOT local_tool OR input_json IS NOT NULL)
-                     RETURNING local_tool",
+                       AND (NOT $8 OR NOT a.local_tool OR a.input_json IS NOT NULL)
+                     RETURNING a.local_tool, (prev.prev_decision = $7)",
                     &[
                         &key.0.assistant,
                         &key.0.principal,
@@ -1574,10 +1741,12 @@ impl Gateway {
                 return Err(Error::Conflict);
             };
             local_tool = row.get(0);
+            is_retry = row.get(1);
             if let Ok(mut state) = self.state.lock()
                 && let Some(pending) = state.approvals.get_mut(&key)
             {
                 pending.decision = resolving_decision;
+                pending.delivery_claimed_at = Some(Instant::now());
             }
         } else {
             let mut state = self.state.lock().expect("assistant state");
@@ -1590,14 +1759,19 @@ impl Gateway {
                 .filter(|pending| {
                     pending.decision == Decision::Pending
                         || (pending.decision == resolving_decision
-                            && pending.delivered_at.is_none())
+                            && pending.delivered_at.is_none()
+                            && pending
+                                .delivery_claimed_at
+                                .is_none_or(|claimed| claimed.elapsed() >= APPROVAL_DELIVERY_LEASE))
                 })
                 .ok_or(Error::Conflict)?;
             local_tool = pending.local_tool;
             if allow && local_tool && pending.input.is_none() {
                 return Err(Error::Conflict);
             }
+            is_retry = pending.decision == resolving_decision;
             pending.decision = resolving_decision;
+            pending.delivery_claimed_at = Some(Instant::now());
         }
 
         let decision = if allow { "allow" } else { "deny" };
@@ -1631,28 +1805,52 @@ impl Gateway {
                 "approval.resolve",
                 principal,
                 &claims.conversation_digest,
-            )?;
-            let response = control
-                .session(claims)
-                .field("run_id", json!(approval.data.run_id))
-                .field("approval_id", json!(approval.data.approval_id))
-                .field("decision", json!(decision))
-                .send("approval.resolved")
-                .await?;
-            if response.run_id == approval.data.run_id
-                && response.approval_id == approval.data.approval_id
-                && response.private_session_id == claims.data.private_session_id
-                && response.decision == decision
-            {
-                Ok(())
-            } else {
-                Err(Error::Internal)
+            );
+            match control {
+                Ok(control) => {
+                    match control
+                        .session(claims)
+                        .field("run_id", json!(approval.data.run_id))
+                        .field("approval_id", json!(approval.data.approval_id))
+                        .field("decision", json!(decision))
+                        .send("approval.resolved")
+                        .await
+                    {
+                        Ok(response) => {
+                            if response.run_id == approval.data.run_id
+                                && response.approval_id == approval.data.approval_id
+                                && response.private_session_id == claims.data.private_session_id
+                                && response.decision == decision
+                            {
+                                Ok(())
+                            } else {
+                                Err(Error::Internal)
+                            }
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+                Err(err) => Err(err),
             }
         };
 
-        delivery?;
+        // When re-delivering a `resolving_*` approval after a lost ack, Eve may
+        // report `approval_not_found` because it already resolved the approval
+        // locally; treat that exact retry case idempotently rather than failing.
+        let delivery = match delivery {
+            Ok(()) => Ok(()),
+            Err(Error::ApprovalNotFound) if is_retry => Ok(()),
+            Err(err) => Err(err),
+        };
 
-        // Helper confirmed delivery: finalize approval state and stamp `delivered_at`.
+        if let Err(err) = delivery {
+            self.release_approval_claim(host, use_db, &key, resolving_sql)
+                .await;
+            return Err(err);
+        }
+
+        // Helper confirmed delivery: finalize approval state and persist `delivered_at`.
+        // Propagate DB write failures instead of discarding them.
         let final_decision = match (allow, local_tool) {
             (true, true) => Decision::Approved,
             (true, false) => Decision::Consumed,
@@ -1665,13 +1863,21 @@ impl Gateway {
         };
         if let Some(host) = host
             && use_db
-            && let Ok(Some(db)) = assistant_db(host).await
         {
-            let _ = db
+            let db = match assistant_db(host).await {
+                Ok(Some(db)) => db,
+                _ => {
+                    self.release_approval_claim(Some(host), false, &key, resolving_sql)
+                        .await;
+                    return Err(Error::Unavailable);
+                }
+            };
+            if db
                 .execute(
                     "UPDATE scenery.assistant_approvals
                      SET decision = $7,
                          delivered_at = COALESCE(delivered_at, now()),
+                         delivery_claimed_at = NULL,
                          updated_at = now()
                      WHERE assistant_address = $1
                        AND principal_id = $2
@@ -1691,16 +1897,68 @@ impl Gateway {
                         &resolving_sql,
                     ],
                 )
-                .await;
+                .await
+                .is_err()
+            {
+                self.release_approval_claim(Some(host), false, &key, resolving_sql)
+                    .await;
+                return Err(Error::Unavailable);
+            }
         }
         let mut state = self.state.lock().expect("assistant state");
         if let Some(pending) = state.approvals.get_mut(&key)
             && pending.decision == resolving_decision
         {
             pending.decision = final_decision;
+            pending.delivery_claimed_at = None;
             pending.delivered_at = Some(Instant::now());
         }
         Ok(())
+    }
+
+    async fn release_approval_claim(
+        &self,
+        host: Option<&Arc<Host>>,
+        use_db: bool,
+        key: &(RunKey, String),
+        resolving_sql: &str,
+    ) {
+        if let Ok(mut state) = self.state.lock()
+            && let Some(pending) = state.approvals.get_mut(key)
+            && pending.delivered_at.is_none()
+        {
+            pending.delivery_claimed_at = None;
+        }
+        if let Some(host) = host
+            && use_db
+            && let Ok(Some(db)) = assistant_db(host).await
+        {
+            let _ = tokio::time::timeout(
+                COMMAND_QUERY_TIMEOUT,
+                db.execute(
+                    "UPDATE scenery.assistant_approvals
+                     SET delivery_claimed_at = NULL, updated_at = now()
+                     WHERE assistant_address = $1
+                       AND principal_id = $2
+                       AND tenant_id = $3
+                       AND conversation_digest = $4
+                       AND run_id = $5
+                       AND approval_id = $6
+                       AND decision = $7
+                       AND delivered_at IS NULL",
+                    &[
+                        &key.0.assistant,
+                        &key.0.principal,
+                        &key.0.tenant,
+                        &key.0.conversation,
+                        &key.0.run,
+                        &key.1,
+                        &resolving_sql,
+                    ],
+                ),
+            )
+            .await;
+        }
     }
 
     fn control<'a>(
@@ -1822,6 +2080,7 @@ impl Control<'_> {
         }
         if output.typ == "error" {
             return Err(match output.error["code"].as_str() {
+                Some("approval_not_found") => Error::ApprovalNotFound,
                 Some(code) if code.ends_with("_not_found") => Error::NotFound,
                 Some("cancelled") => Error::Cancelled,
                 Some("conflict") => Error::Conflict,
@@ -1905,9 +2164,12 @@ fn has_active_approval(
 fn error_to_remote_code(error: &Error) -> &'static str {
     match error {
         Error::NotFound => "not_found",
+        Error::ApprovalNotFound => "approval_not_found",
         Error::Conflict => "conflict",
         Error::Cancelled => "cancelled",
         Error::Invalid => "invalid",
+        Error::TokenExpired => "token_expired",
+        Error::ReplicaMismatch => "assistant_replica_mismatch",
         Error::Forbidden => "forbidden",
         Error::Unauthorized => "unauthorized",
         Error::HeaderTooLarge => "header_too_large",
@@ -1919,9 +2181,12 @@ fn error_to_remote_code(error: &Error) -> &'static str {
 fn error_from_remote_code(code: Option<&str>) -> Error {
     match code {
         Some("not_found") => Error::NotFound,
+        Some("approval_not_found") => Error::ApprovalNotFound,
         Some("conflict") => Error::Conflict,
         Some("cancelled") => Error::Cancelled,
         Some("invalid") => Error::Invalid,
+        Some("token_expired") => Error::TokenExpired,
+        Some("assistant_replica_mismatch") => Error::ReplicaMismatch,
         Some("forbidden") => Error::Forbidden,
         Some("unauthorized") => Error::Unauthorized,
         Some("header_too_large") => Error::HeaderTooLarge,
@@ -1959,7 +2224,7 @@ async fn run_command_listener(host: Arc<Host>, stop: CancellationToken) {
             () = stop.cancelled() => break,
             result = crate::durable::connect_with_notifications() => result,
         };
-        let (client, mut notifications, driver) = match connected {
+        let (client, wakeup, driver) = match connected {
             Ok(parts) => parts,
             Err(error) => {
                 eprintln!("assistant command listener connect failed: {error:#}");
@@ -1977,10 +2242,34 @@ async fn run_command_listener(host: Arc<Host>, stop: CancellationToken) {
                 driver.abort();
                 break;
             }
-            result = client.batch_execute(&listen_sql) => result,
+            result = tokio::time::timeout(COMMAND_QUERY_TIMEOUT, client.batch_execute(&listen_sql)) => result,
         };
-        if let Err(error) = listen_result {
-            eprintln!("assistant command LISTEN failed: {error}");
+        match listen_result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                eprintln!("assistant command LISTEN failed: {error}");
+                driver.abort();
+                tokio::select! {
+                    () = stop.cancelled() => break,
+                    () = tokio::time::sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+                continue;
+            }
+            Err(_) => {
+                eprintln!("assistant command LISTEN timed out");
+                driver.abort();
+                tokio::select! {
+                    () = stop.cancelled() => break,
+                    () = tokio::time::sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+                continue;
+            }
+        }
+        backoff = INITIAL_BACKOFF;
+        if let Err(error) = process_pending_commands(&host, &client).await {
+            eprintln!("assistant command initial processing failed: {error:#}");
             driver.abort();
             tokio::select! {
                 () = stop.cancelled() => break,
@@ -1989,8 +2278,6 @@ async fn run_command_listener(host: Arc<Host>, stop: CancellationToken) {
             backoff = (backoff * 2).min(MAX_BACKOFF);
             continue;
         }
-        backoff = INITIAL_BACKOFF;
-        let _ = process_pending_commands(&host, &client).await;
         let mut poll = tokio::time::interval(POLL_INTERVAL);
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         poll.tick().await;
@@ -2001,18 +2288,15 @@ async fn run_command_listener(host: Arc<Host>, stop: CancellationToken) {
                     driver.abort();
                     return;
                 }
-                msg = notifications.recv() => match msg {
-                    Some(notification) => {
-                        if notification.channel() == ASSISTANT_COMMAND_CHANNEL {
-                            while notifications.try_recv().is_ok() {}
-                            if let Err(error) = process_pending_commands(&host, &client).await {
-                                eprintln!("assistant command processing failed: {error:#}");
-                                break;
-                            }
-                        }
+                active = wakeup.notified() => {
+                    if !active {
+                        break;
                     }
-                    None => break,
-                },
+                    if let Err(error) = process_pending_commands(&host, &client).await {
+                        eprintln!("assistant command processing failed: {error:#}");
+                        break;
+                    }
+                }
                 _ = poll.tick() => {
                     if let Err(error) = process_pending_commands(&host, &client).await {
                         eprintln!("assistant command poll failed: {error:#}");
@@ -2034,16 +2318,19 @@ async fn process_pending_commands(
     host: &Host,
     client: &tokio_postgres::Client,
 ) -> anyhow::Result<()> {
-    let rows = client
-        .query(
+    let rows = tokio::time::timeout(
+        COMMAND_QUERY_TIMEOUT,
+        client.query(
             "SELECT id, assistant_address, command_type, payload_json
              FROM scenery.assistant_commands
              WHERE target_replica = $1 AND status = 'pending'
              ORDER BY created_at ASC
              LIMIT 16",
             &[&host.assistants.replica_id],
-        )
-        .await?;
+        ),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("assistant command query timed out"))??;
     for row in rows {
         let id: String = row.get(0);
         let assistant_address: String = row.get(1);
@@ -2059,25 +2346,31 @@ async fn process_pending_commands(
         };
         match result {
             Ok(()) => {
-                let _ = client
-                    .execute(
+                tokio::time::timeout(
+                    COMMAND_QUERY_TIMEOUT,
+                    client.execute(
                         "UPDATE scenery.assistant_commands
                          SET status = 'completed', completed_at = now()
                          WHERE id = $1 AND status = 'pending'",
                         &[&id],
-                    )
-                    .await;
+                    ),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("assistant command completion update timed out"))??;
             }
             Err(error) => {
                 let code = error_to_remote_code(&error);
-                let _ = client
-                    .execute(
+                tokio::time::timeout(
+                    COMMAND_QUERY_TIMEOUT,
+                    client.execute(
                         "UPDATE scenery.assistant_commands
                          SET status = 'failed', error_code = $2, completed_at = now()
                          WHERE id = $1 AND status = 'pending'",
                         &[&id, &code],
-                    )
-                    .await;
+                    ),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("assistant command failure update timed out"))??;
             }
         }
     }

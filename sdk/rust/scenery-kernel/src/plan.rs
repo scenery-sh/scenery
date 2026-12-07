@@ -730,19 +730,47 @@ pub(crate) fn bundle_path(root: &Path, relative: &Path) -> Result<PathBuf> {
 }
 
 /// Fixed host PostgreSQL connections beyond the session and event-tx pools:
-/// durable shared client, LiveHub LISTEN, readiness probe, and assistant/cleanup.
+/// durable shared client, LiveHub LISTEN, assistant command LISTEN, and
+/// readiness/maintenance probe.
 pub(crate) const HOST_CONTROL_CONNECTIONS: usize = 4;
+const MIN_HOST_SESSIONS: usize = 1;
+const MIN_HOST_TX_CONNECTIONS: usize = 1;
+pub(crate) const MIN_HOST_CONNECTIONS: usize =
+    HOST_CONTROL_CONNECTIONS + MIN_HOST_SESSIONS + MIN_HOST_TX_CONNECTIONS;
 
-/// Computes per-pool `(max_open_conns, max_idle_conns)` from a deployment-wide
-/// PostgreSQL connection budget so worker pools cannot exceed PostgreSQL
-/// `max_connections` across `replicas` replicas. Rejects an explicit
-/// `max_connections` budget that is too small to give every pool at least 1
-/// connection.
+/// Per-replica PostgreSQL connection limits derived from `database.max_connections`
+/// and `--replicas` so `replicas * (host_max_conns() + total_pools * worker_max_open)`
+/// can never exceed `database.max_connections`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DbPoolBudget {
+    pub worker_max_open: usize,
+    pub worker_max_idle: usize,
+    pub host_sessions_max: usize,
+    pub host_tx_max: usize,
+}
+
+impl DbPoolBudget {
+    /// Maximum PostgreSQL connections this host process itself may open:
+    /// session pool + event transaction pool + fixed control/LISTEN/probe connections.
+    #[cfg(test)]
+    pub(crate) const fn host_max_conns(&self) -> usize {
+        self.host_sessions_max + self.host_tx_max + HOST_CONTROL_CONNECTIONS
+    }
+
+    pub(crate) const fn worker_limits(&self) -> (usize, usize) {
+        (self.worker_max_open, self.worker_max_idle)
+    }
+}
+
+/// Computes per-replica worker and host PostgreSQL connection limits from a
+/// deployment-wide connection budget so `replicas * (host_max_conns + sum(worker_pools))`
+/// never exceeds PostgreSQL `max_connections`. Rejects budgets that cannot
+/// satisfy the minimum required host + worker connections per replica.
 #[cfg(test)]
 pub(crate) fn compute_db_pool_budget(
     max_connections: usize,
     total_pools: usize,
-) -> Result<(usize, usize)> {
+) -> Result<DbPoolBudget> {
     compute_db_pool_budget_with_replicas(max_connections, total_pools, 1)
 }
 
@@ -750,27 +778,61 @@ pub(crate) fn compute_db_pool_budget_with_replicas(
     max_connections: usize,
     total_pools: usize,
     replicas: usize,
-) -> Result<(usize, usize)> {
-    if total_pools == 0 {
-        return Ok((10, 2));
-    }
+) -> Result<DbPoolBudget> {
     let replicas = replicas.max(1);
     let explicit = max_connections > 0;
     let total_budget = if explicit { max_connections } else { 80 };
     let replica_budget = total_budget / replicas;
-    let host_max =
-        crate::database::SESSIONS + crate::events::MAX_TX_CONNECTIONS + HOST_CONTROL_CONNECTIONS;
-    let host_reserved = host_max.min(replica_budget / 2);
-    let worker_budget = replica_budget.saturating_sub(host_reserved);
-    let pools = total_pools;
-    if explicit && worker_budget < pools {
-        anyhow::bail!(
-            "database.max_connections ({total_budget}) across {replicas} replica(s) leaves {worker_budget} worker connections per replica for {pools} pools; increase max_connections, lower --replicas, or co-locate services with worker_group"
-        );
+    let default_host_pools = crate::database::SESSIONS + crate::events::MAX_TX_CONNECTIONS;
+    let default_host_max = default_host_pools + HOST_CONTROL_CONNECTIONS;
+    let min_required = MIN_HOST_CONNECTIONS + total_pools;
+
+    if replica_budget < min_required {
+        if explicit || replicas > 1 {
+            anyhow::bail!(
+                "database.max_connections ({total_budget}) across {replicas} replica(s) gives {replica_budget} connections per replica, below the minimum {min_required} ({MIN_HOST_CONNECTIONS} host + {total_pools} worker pools); increase database.max_connections, lower --replicas, or co-locate services with worker_group"
+            );
+        }
+        return Ok(DbPoolBudget {
+            worker_max_open: if total_pools == 0 { 10 } else { 1 },
+            worker_max_idle: if total_pools == 0 { 2 } else { 0 },
+            host_sessions_max: MIN_HOST_SESSIONS,
+            host_tx_max: MIN_HOST_TX_CONNECTIONS,
+        });
     }
-    let max_open = (worker_budget / pools).clamp(1, 10);
-    let max_idle = (max_open / 2).min(2).clamp(0, max_open);
-    Ok((max_open, max_idle))
+
+    // Reserve full host pool ceilings when they fit alongside at least 1
+    // connection per worker pool; otherwise scale host session and event-tx
+    // pools proportionally so the actual host + worker ceiling fits strictly
+    // inside `replica_budget`.
+    let (host_sessions_max, host_tx_max) = if replica_budget >= default_host_max + total_pools {
+        (crate::database::SESSIONS, crate::events::MAX_TX_CONNECTIONS)
+    } else {
+        let available_host_pools = replica_budget - HOST_CONTROL_CONNECTIONS - total_pools;
+        let max_sessions = crate::database::SESSIONS.min(available_host_pools - MIN_HOST_TX_CONNECTIONS);
+        let sessions = ((available_host_pools * crate::database::SESSIONS) / default_host_pools)
+            .clamp(MIN_HOST_SESSIONS, max_sessions);
+        let tx = (available_host_pools - sessions)
+            .clamp(MIN_HOST_TX_CONNECTIONS, crate::events::MAX_TX_CONNECTIONS);
+        (sessions, tx)
+    };
+
+    let host_reserved = HOST_CONTROL_CONNECTIONS + host_sessions_max + host_tx_max;
+    let worker_budget = replica_budget.saturating_sub(host_reserved);
+    let (worker_max_open, worker_max_idle) = match worker_budget.checked_div(total_pools) {
+        None => (10, 2),
+        Some(per_pool) => {
+            let max_open = per_pool.clamp(1, 10);
+            let max_idle = (max_open / 2).min(2).clamp(0, max_open);
+            (max_open, max_idle)
+        }
+    };
+    Ok(DbPoolBudget {
+        worker_max_open,
+        worker_max_idle,
+        host_sessions_max,
+        host_tx_max,
+    })
 }
 
 /// Service partition resolved for a replica from its `role` and optional `--services`.
@@ -791,14 +853,14 @@ fn is_durable_delivery(service: &Service, binding: &Binding) -> bool {
 }
 
 impl Bundle {
-    pub(crate) fn db_pool_budget(&self) -> Result<(usize, usize)> {
+    pub(crate) fn db_pool_budget(&self) -> Result<DbPoolBudget> {
         self.db_pool_budget_for_replicas(1)
     }
 
-    /// Computes per-pool database limits against the full bundle's pool count
+    /// Computes per-replica database limits against the full bundle's pool count
     /// (divided across `replicas`) so splitting roles or filtering `--services`
     /// never inflates per-service `max_open_conns` above the `all`-role value.
-    pub(crate) fn db_pool_budget_for_replicas(&self, replicas: usize) -> Result<(usize, usize)> {
+    pub(crate) fn db_pool_budget_for_replicas(&self, replicas: usize) -> Result<DbPoolBudget> {
         let configured = std::env::var("SCENERY_DB_MAX_CONNECTIONS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
@@ -811,7 +873,7 @@ impl Bundle {
         &self,
         max_connections: usize,
         replicas: usize,
-    ) -> Result<(usize, usize)> {
+    ) -> Result<DbPoolBudget> {
         let standard_auth_pool = usize::from(self.auth.is_some());
         let go_pools = self
             .programs
@@ -1306,19 +1368,64 @@ mod tests {
 
     #[test]
     fn db_pool_budget_scales_down_for_many_workers_and_keeps_defaults_for_few() {
-        assert_eq!(compute_db_pool_budget(80, 4).unwrap(), (10, 2));
-        assert_eq!(compute_db_pool_budget(80, 28).unwrap(), (2, 1));
+        assert_eq!(compute_db_pool_budget(80, 4).unwrap().worker_limits(), (10, 2));
+        assert_eq!(compute_db_pool_budget(80, 28).unwrap().worker_limits(), (2, 1));
         // Host reserves 10 (sessions) + 8 (event tx) + 4 (control/LISTEN/probe) = 22.
         // Budget 120 leaves 98 worker connections across 10 pools -> (9, 2); 130 leaves 108 -> (10, 2).
-        assert_eq!(compute_db_pool_budget(120, 10).unwrap(), (9, 2));
-        assert_eq!(compute_db_pool_budget(130, 10).unwrap(), (10, 2));
-        // Budget 40 caps host reservation at budget/2 = 20, leaving 20 worker connections.
-        assert_eq!(compute_db_pool_budget(40, 20).unwrap(), (1, 0));
-        assert!(compute_db_pool_budget(40, 21).is_err());
+        assert_eq!(compute_db_pool_budget(120, 10).unwrap().worker_limits(), (9, 2));
+        assert_eq!(compute_db_pool_budget(130, 10).unwrap().worker_limits(), (10, 2));
+        // Tight budget (40, 20 pools) scales down host session/tx pools proportionally so total <= 40.
+        let tight = compute_db_pool_budget(40, 20).unwrap();
+        assert_eq!(tight.worker_limits(), (1, 0));
+        assert!(tight.host_max_conns() + 20 * tight.worker_max_open <= 40);
+        // 40 connections cannot fit MIN_HOST_CONNECTIONS (6) + 35 worker pools -> startup error.
+        assert!(compute_db_pool_budget(40, 35).is_err());
+        // Zero worker pools still rejects budgets smaller than MIN_HOST_CONNECTIONS.
+        assert!(compute_db_pool_budget_with_replicas(10, 0, 2).is_err());
         // Replica divisor scales down per-replica budget so multi-replica pools stay within max_connections.
-        assert_eq!(compute_db_pool_budget_with_replicas(80, 8, 1).unwrap(), (7, 2));
-        assert_eq!(compute_db_pool_budget_with_replicas(80, 8, 2).unwrap(), (2, 1));
-        assert!(compute_db_pool_budget_with_replicas(40, 12, 2).is_err());
+        assert_eq!(
+            compute_db_pool_budget_with_replicas(80, 8, 1)
+                .unwrap()
+                .worker_limits(),
+            (7, 2)
+        );
+        assert_eq!(
+            compute_db_pool_budget_with_replicas(80, 8, 2)
+                .unwrap()
+                .worker_limits(),
+            (2, 1)
+        );
+        // 40 / 2 = 20 per replica, min required = 6 + 15 = 21 -> startup error.
+        assert!(compute_db_pool_budget_with_replicas(40, 15, 2).is_err());
+        // Exhaustive invariant check across replicas, pools, and connection ceilings:
+        // replicas * (host_max_conns + total_pools * worker_max_open) <= max_connections ALWAYS.
+        for max_conns in [12, 20, 30, 40, 60, 80, 100, 120, 200] {
+            for replicas in [1, 2, 3, 4, 8] {
+                for pools in [0, 1, 4, 8, 10, 16, 24] {
+                    match compute_db_pool_budget_with_replicas(max_conns, pools, replicas) {
+                        Ok(budget) => {
+                            let worker_total = pools * budget.worker_max_open;
+                            let per_replica = budget.host_max_conns() + worker_total;
+                            assert!(
+                                replicas * per_replica <= max_conns,
+                                "exceeded max_connections={max_conns} for replicas={replicas} pools={pools}: {budget:?}"
+                            );
+                            assert!(budget.host_sessions_max >= MIN_HOST_SESSIONS);
+                            assert!(budget.host_tx_max >= MIN_HOST_TX_CONNECTIONS);
+                            if pools > 0 {
+                                assert!(budget.worker_max_open >= 1);
+                            }
+                        }
+                        Err(_) => {
+                            assert!(
+                                max_conns / replicas < MIN_HOST_CONNECTIONS + pools,
+                                "unexpected rejection for max_conns={max_conns} replicas={replicas} pools={pools}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1342,11 +1449,14 @@ mod tests {
         .unwrap();
         let all_budget = bundle.db_pool_budget_with(80, 1).unwrap();
         // 80 total - 22 host reserved = 58 worker connections across 10 pools -> max 5 per pool.
-        assert_eq!(all_budget, (5, 2));
-        // Even with 2 replicas (e.g. ingress + worker or 2 scaled replicas), per-service max_open never inflates above `all`.
+        assert_eq!(all_budget.worker_limits(), (5, 2));
+        assert!(all_budget.host_max_conns() + 10 * all_budget.worker_max_open <= 80);
+        // With 2 replicas: 40 per replica - 22 host reserved = 18 across 10 pools -> max 1 per pool,
+        // so 2 * (22 + 10) = 64 <= 80 and per-service max_open never inflates above `all`.
         let split_budget = bundle.db_pool_budget_with(80, 2).unwrap();
-        assert!(split_budget.0 <= all_budget.0);
-        assert_eq!(split_budget, (2, 1));
+        assert!(split_budget.worker_max_open <= all_budget.worker_max_open);
+        assert_eq!(split_budget.worker_limits(), (1, 0));
+        assert!(2 * (split_budget.host_max_conns() + 10 * split_budget.worker_max_open) <= 80);
     }
 
     #[test]
