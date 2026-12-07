@@ -216,6 +216,9 @@ func executeDBQuery(ctx context.Context, opts dbQueryOptions, databaseURL, schem
 		return result, preconditionErrorf("cannot connect to the selected Postgres database")
 	}
 	defer func() { _ = conn.Close(context.Background()) }()
+	if err := postgresdb.VerifyConnVersion(ctx, conn); err != nil {
+		return result, preconditionErrorf("%v", err)
+	}
 	var current *string
 	if err := conn.QueryRow(ctx, "SELECT current_schema()").Scan(&current); err != nil || current == nil || *current != schema {
 		return result, preconditionErrorf("Postgres schema %q is missing or inaccessible", schema)

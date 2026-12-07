@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"scenery.sh/internal/postgresdb"
 )
 
 // Every transition that lets a task loop or a waiting caller make progress
@@ -160,6 +162,9 @@ func listenNotifications(ctx context.Context, databaseURL string, channels []str
 		defer cancel()
 		_ = conn.Close(closeCtx)
 	}()
+	if err := postgresdb.VerifyConnVersion(ctx, conn); err != nil {
+		return err
+	}
 	for _, channel := range channels {
 		if _, err := conn.Exec(ctx, "LISTEN "+pgx.Identifier{channel}.Sanitize()); err != nil {
 			return err

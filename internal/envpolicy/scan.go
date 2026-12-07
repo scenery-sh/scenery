@@ -134,7 +134,8 @@ func fileScope(rel string) string {
 	if strings.HasPrefix(rel, "docs/") || rel == "README.md" || rel == "AGENTS.md" || rel == "SKILL.md" || rel == "PLANS.md" || rel == "PLAN.md" {
 		return "docs"
 	}
-	if strings.HasSuffix(rel, "_test.go") || strings.Contains(rel, "_test.") {
+	if strings.HasSuffix(rel, "_test.go") || strings.Contains(rel, "_test.") ||
+		(strings.HasPrefix(rel, "scripts/") && strings.HasPrefix(filepath.Base(rel), "test-")) {
 		return "test"
 	}
 	if strings.HasPrefix(rel, "testdata/") || strings.HasPrefix(rel, "benchmarks/") {

@@ -3,6 +3,7 @@ package postgresdb
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
@@ -17,14 +18,47 @@ import (
 )
 
 const (
-	DriverName          = "pgx"
-	MaxOpenConnsEnv     = "SCENERY_DB_MAX_OPEN_CONNS"
-	MaxIdleConnsEnv     = "SCENERY_DB_MAX_IDLE_CONNS"
-	ConnMaxIdleSecsEnv  = "SCENERY_DB_CONN_MAX_IDLE_SECONDS"
-	defaultMaxOpenConns = 10
-	defaultMaxIdleConns = 2
-	maxAllowedOpenConns = 100
+	DriverName               = "pgx"
+	MinSupportedMajorVersion = 19
+	minSupportedVersionNum   = MinSupportedMajorVersion * 10000
+	MaxOpenConnsEnv          = "SCENERY_DB_MAX_OPEN_CONNS"
+	MaxIdleConnsEnv          = "SCENERY_DB_MAX_IDLE_CONNS"
+	ConnMaxIdleSecsEnv       = "SCENERY_DB_CONN_MAX_IDLE_SECONDS"
+	defaultMaxOpenConns      = 10
+	defaultMaxIdleConns      = 2
+	maxAllowedOpenConns      = 100
 )
+
+// ErrUnsupportedVersion is returned when the connected PostgreSQL server is
+// older than MinSupportedMajorVersion.
+var ErrUnsupportedVersion = errors.New("unsupported PostgreSQL server version")
+
+// ValidateServerVersionNum enforces Scenery's minimum supported PostgreSQL
+// major version against the server's `server_version_num` parameter.
+func ValidateServerVersionNum(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	versionNum, err := strconv.Atoi(trimmed)
+	if err != nil || versionNum <= 0 {
+		return fmt.Errorf("%w: invalid server_version_num %q (minimum supported is %d)", ErrUnsupportedVersion, trimmed, MinSupportedMajorVersion)
+	}
+	if versionNum < minSupportedVersionNum {
+		return fmt.Errorf("%w %d (minimum supported is %d)", ErrUnsupportedVersion, versionNum/10000, MinSupportedMajorVersion)
+	}
+	return nil
+}
+
+// VerifyConnVersion validates the connected PostgreSQL server's major version
+// against MinSupportedMajorVersion using `SHOW server_version_num`.
+func VerifyConnVersion(ctx context.Context, conn *pgx.Conn) error {
+	if conn == nil {
+		return fmt.Errorf("postgres connection is nil")
+	}
+	var raw string
+	if err := conn.QueryRow(ctx, "SHOW server_version_num").Scan(&raw); err != nil {
+		return fmt.Errorf("verify PostgreSQL server version: %w", err)
+	}
+	return ValidateServerVersionNum(raw)
+}
 
 // PoolLimitsFromEnv resolves per-pool PostgreSQL connection limits supplied by
 // the Scenery Host's deployment-wide connection budget (or explicit overrides).
@@ -59,7 +93,7 @@ func Open(ctx context.Context, rawURL string) (*sql.DB, error) {
 		return nil, err
 	}
 	maxOpen, maxIdle, maxIdleTime := PoolLimitsFromEnv()
-	db := stdlib.OpenDB(*config)
+	db := stdlib.OpenDB(*config, stdlib.OptionAfterConnect(VerifyConnVersion))
 	db.SetMaxOpenConns(maxOpen)
 	db.SetMaxIdleConns(maxIdle)
 	db.SetConnMaxLifetime(30 * time.Minute)

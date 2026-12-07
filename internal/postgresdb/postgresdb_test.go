@@ -117,3 +117,19 @@ func TestResolveServiceEndpointSelectsPreparedInputs(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateServerVersionNum(t *testing.T) {
+	if MinSupportedMajorVersion != 19 {
+		t.Fatalf("MinSupportedMajorVersion = %d, want 19", MinSupportedMajorVersion)
+	}
+	for _, valid := range []string{"190000", "190001", "200000", " 190005 "} {
+		if err := ValidateServerVersionNum(valid); err != nil {
+			t.Fatalf("ValidateServerVersionNum(%q) unexpected error: %v", valid, err)
+		}
+	}
+	for _, invalid := range []string{"", " ", "abc", "0", "-190000", "140020", "170005", "180004", "189999"} {
+		if err := ValidateServerVersionNum(invalid); err == nil {
+			t.Fatalf("ValidateServerVersionNum(%q) succeeded, want error", invalid)
+		}
+	}
+}

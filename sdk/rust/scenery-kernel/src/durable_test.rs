@@ -1053,3 +1053,20 @@ fn durable_v6_and_v7_to_v8_upgrades_use_concurrent_index_without_alter_table() {
         ActiveStateIndexAction::Create
     );
 }
+
+#[test]
+fn postgres_server_version_enforces_minimum_major_19() {
+    assert_eq!(MIN_POSTGRES_MAJOR, 19);
+    for valid in ["190000", "190001", "200000", " 190005 "] {
+        assert!(
+            validate_postgres_server_version_num(valid).is_ok(),
+            "expected {valid:?} to pass"
+        );
+    }
+    for invalid in ["", " ", "abc", "0", "140020", "170005", "180004", "189999"] {
+        assert!(
+            validate_postgres_server_version_num(invalid).is_err(),
+            "expected {invalid:?} to fail"
+        );
+    }
+}

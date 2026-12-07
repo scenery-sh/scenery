@@ -159,6 +159,9 @@ func executeAuthSuperadmin(ctx context.Context, opts authSuperadminOptions, data
 		return result, preconditionErrorf("cannot connect to standard auth Postgres database")
 	}
 	defer func() { _ = conn.Close(context.Background()) }()
+	if err := postgresdb.VerifyConnVersion(ctx, conn); err != nil {
+		return result, preconditionErrorf("%v", err)
+	}
 
 	switch opts.action {
 	case "list":

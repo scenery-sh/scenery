@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"net/url"
 	"os"
 	"strings"
@@ -79,6 +80,9 @@ func liveWorkerDatabaseURL(t *testing.T) string {
 	}
 	admin, err := postgresdb.Open(context.Background(), adminURL)
 	if err != nil {
+		if errors.Is(err, postgresdb.ErrUnsupportedVersion) {
+			t.Fatalf("SCENERY_TEST_DATABASE_URL points to an unsupported PostgreSQL version: %v", err)
+		}
 		t.Skipf("SCENERY_TEST_DATABASE_URL is not reachable for live Postgres worker CLI tests: %v", err)
 	}
 	name := "scenery_worker_durable_test_" + randomWorkerHex(t, 8)

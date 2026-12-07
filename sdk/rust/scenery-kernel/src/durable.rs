@@ -1051,34 +1051,71 @@ fn build_pg_config() -> Result<tokio_postgres::Config> {
     Ok(config)
 }
 
+pub(crate) const MIN_POSTGRES_MAJOR: u32 = 19;
+pub(crate) const MIN_POSTGRES_VERSION_NUM: u32 = MIN_POSTGRES_MAJOR * 10_000;
+
+/// Enforces Scenery's minimum supported PostgreSQL major version against the
+/// server's `server_version_num` value.
+pub(crate) fn validate_postgres_server_version_num(raw: &str) -> Result<()> {
+    let trimmed = raw.trim();
+    let version_num: u32 = trimmed.parse().map_err(|_| {
+        anyhow::anyhow!(
+            "invalid PostgreSQL server_version_num {:?} (minimum supported major version is {})",
+            trimmed,
+            MIN_POSTGRES_MAJOR
+        )
+    })?;
+    if version_num < MIN_POSTGRES_VERSION_NUM {
+        anyhow::bail!(
+            "unsupported PostgreSQL server version {} (minimum supported is {})",
+            version_num / 10_000,
+            MIN_POSTGRES_MAJOR
+        );
+    }
+    Ok(())
+}
+
+async fn verify_postgres_server_version(client: &Client) -> Result<()> {
+    let raw: String = client
+        .query_one("SHOW server_version_num", &[])
+        .await
+        .context("verify PostgreSQL server version")?
+        .get(0);
+    validate_postgres_server_version_num(&raw)
+}
+
 pub(crate) async fn connect() -> Result<(Client, tokio::task::JoinHandle<()>)> {
     let config = build_pg_config()?;
-    if config.get_ssl_mode() == tokio_postgres::config::SslMode::Disable {
+    let (client, driver) = if config.get_ssl_mode() == tokio_postgres::config::SslMode::Disable {
         let (client, connection) = config
             .connect(NoTls)
             .await
             .context("connect application database")?;
-        return Ok((
-            client,
-            tokio::spawn(async move {
-                if let Err(error) = connection.await {
-                    eprintln!("application database connection closed: {error}");
-                }
-            }),
-        ));
+        let driver = tokio::spawn(async move {
+            if let Err(error) = connection.await {
+                eprintln!("application database connection closed: {error}");
+            }
+        });
+        (client, driver)
+    } else {
+        let tls = tokio_postgres_rustls::MakeRustlsConnect::with_native_certs()
+            .map(|(connector, _)| connector)
+            .unwrap_or_else(|_| tokio_postgres_rustls::MakeRustlsConnect::with_webpki_roots());
+        let (client, connection) = config
+            .connect(tls)
+            .await
+            .context("connect application database")?;
+        let driver = tokio::spawn(async move {
+            if let Err(error) = connection.await {
+                eprintln!("application database connection closed: {error}");
+            }
+        });
+        (client, driver)
+    };
+    if let Err(error) = verify_postgres_server_version(&client).await {
+        driver.abort();
+        return Err(error);
     }
-    let tls = tokio_postgres_rustls::MakeRustlsConnect::with_native_certs()
-        .map(|(connector, _)| connector)
-        .unwrap_or_else(|_| tokio_postgres_rustls::MakeRustlsConnect::with_webpki_roots());
-    let (client, connection) = config
-        .connect(tls)
-        .await
-        .context("connect application database")?;
-    let driver = tokio::spawn(async move {
-        if let Err(error) = connection.await {
-            eprintln!("application database connection closed: {error}");
-        }
-    });
     Ok((client, driver))
 }
 
@@ -1145,7 +1182,7 @@ pub(crate) async fn connect_with_notifications() -> Result<(
     let config = build_pg_config()?;
     let wakeup = NotificationWakeup::new();
     let driver_wakeup = wakeup.clone();
-    if config.get_ssl_mode() == tokio_postgres::config::SslMode::Disable {
+    let (client, driver) = if config.get_ssl_mode() == tokio_postgres::config::SslMode::Disable {
         let (client, mut connection) = config
             .connect(NoTls)
             .await
@@ -1163,28 +1200,34 @@ pub(crate) async fn connect_with_notifications() -> Result<(
                 }
             }
         });
-        return Ok((client, wakeup, driver));
-    }
-    let tls = tokio_postgres_rustls::MakeRustlsConnect::with_native_certs()
-        .map(|(connector, _)| connector)
-        .unwrap_or_else(|_| tokio_postgres_rustls::MakeRustlsConnect::with_webpki_roots());
-    let (client, mut connection) = config
-        .connect(tls)
-        .await
-        .context("connect application database listener")?;
-    let driver = tokio::spawn(async move {
-        let _close = WakeupCloseGuard(driver_wakeup.clone());
-        while let Some(message) = poll_fn(|cx| connection.poll_message(cx)).await {
-            match message {
-                Ok(AsyncMessage::Notification(_)) => driver_wakeup.signal(),
-                Ok(_) => {}
-                Err(error) => {
-                    eprintln!("application database listener connection closed: {error}");
-                    break;
+        (client, driver)
+    } else {
+        let tls = tokio_postgres_rustls::MakeRustlsConnect::with_native_certs()
+            .map(|(connector, _)| connector)
+            .unwrap_or_else(|_| tokio_postgres_rustls::MakeRustlsConnect::with_webpki_roots());
+        let (client, mut connection) = config
+            .connect(tls)
+            .await
+            .context("connect application database listener")?;
+        let driver = tokio::spawn(async move {
+            let _close = WakeupCloseGuard(driver_wakeup.clone());
+            while let Some(message) = poll_fn(|cx| connection.poll_message(cx)).await {
+                match message {
+                    Ok(AsyncMessage::Notification(_)) => driver_wakeup.signal(),
+                    Ok(_) => {}
+                    Err(error) => {
+                        eprintln!("application database listener connection closed: {error}");
+                        break;
+                    }
                 }
             }
-        }
-    });
+        });
+        (client, driver)
+    };
+    if let Err(error) = verify_postgres_server_version(&client).await {
+        driver.abort();
+        return Err(error);
+    }
     Ok((client, wakeup, driver))
 }
 

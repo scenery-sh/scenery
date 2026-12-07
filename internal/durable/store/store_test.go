@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -471,6 +472,9 @@ func createLiveTestDatabase(t *testing.T, raw string) (string, func()) {
 	}
 	admin, err := postgresdb.Open(context.Background(), adminURL)
 	if err != nil {
+		if errors.Is(err, postgresdb.ErrUnsupportedVersion) {
+			t.Fatalf("SCENERY_TEST_DATABASE_URL points to an unsupported PostgreSQL version: %v", err)
+		}
 		t.Skipf("SCENERY_TEST_DATABASE_URL is not reachable for live Postgres tests: %v", err)
 	}
 	name := "scenery_durable_test_" + randomHex(t, 8)
