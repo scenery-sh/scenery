@@ -31,9 +31,11 @@ func storageCapabilityEnv(ctx context.Context, appRoot string, cfg appcfg.Config
 	proxySocket := storageProxySocketPath(session)
 	for name, store := range cfg.Storage.Stores {
 		storeRuntime := storageconfig.RuntimeStoreConfig{
-			Access:         strings.TrimSpace(store.Access),
-			TenantScoped:   store.TenantScoped,
-			MaxObjectBytes: store.MaxObjectBytes,
+			Access:           strings.TrimSpace(store.Access),
+			TenantScoped:     store.TenantScoped,
+			MaxObjectBytes:   store.MaxObjectBytes,
+			MaxTenantBytes:   store.MaxTenantBytes,
+			MaxTenantObjects: store.MaxTenantObjects,
 		}
 		if proxySocket != "" {
 			storeRuntime.Kind = "proxy"
@@ -99,6 +101,9 @@ func validateHeadlessStorageRuntimeConfig(raw string) error {
 		return fmt.Errorf("headless storage cannot acquire managed worktree authority; use scenery up or an explicit external root")
 	}
 	for name, store := range cfg.Stores {
+		if (store.MaxTenantBytes > 0 || store.MaxTenantObjects > 0) && !store.TenantScoped {
+			return fmt.Errorf("headless storage store %q defines per-tenant quotas but is not tenant_scoped", name)
+		}
 		switch strings.TrimSpace(store.Kind) {
 		case "local":
 			root := strings.TrimSpace(store.Root)

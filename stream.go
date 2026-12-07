@@ -16,6 +16,16 @@ type ByteStream = shared.ByteStream
 // ETag/304 and HTTP Range (206) support.
 type ObjectRef = shared.ObjectRef
 
+// StagedObjectRef describes an HTTP upload body streamed directly into Host
+// staging storage without buffering its bytes in RAM.
+type StagedObjectRef = shared.StagedObjectRef
+
+// StagedUpload returns the Host-staged upload reference attached to the
+// current invocation context, if present.
+func StagedUpload(ctx context.Context) (StagedObjectRef, bool) {
+	return shared.StagedUpload(ctx)
+}
+
 // ObjectStreamOption customizes a Host-served ObjectStream.
 type ObjectStreamOption func(*ObjectRef)
 

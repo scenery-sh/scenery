@@ -283,10 +283,12 @@ func (c StorageConfig) IsZero() bool {
 }
 
 type StorageStoreConfig struct {
-	Kind           string `json:"kind"`
-	Access         string `json:"access,omitempty"`
-	TenantScoped   bool   `json:"tenant_scoped,omitempty"`
-	MaxObjectBytes int64  `json:"max_object_bytes,omitempty"`
+	Kind             string `json:"kind"`
+	Access           string `json:"access,omitempty"`
+	TenantScoped     bool   `json:"tenant_scoped,omitempty"`
+	MaxObjectBytes   int64  `json:"max_object_bytes,omitempty"`
+	MaxTenantBytes   int64  `json:"max_tenant_bytes,omitempty"`
+	MaxTenantObjects int64  `json:"max_tenant_objects,omitempty"`
 }
 
 type DatabaseConfig struct {
@@ -675,6 +677,18 @@ func (c Config) validateStorage() error {
 		}
 		if store.MaxObjectBytes < 0 {
 			return fmt.Errorf("storage.stores.%s.max_object_bytes must be >= 0", name)
+		}
+		if store.MaxTenantBytes < 0 {
+			return fmt.Errorf("storage.stores.%s.max_tenant_bytes must be >= 0", name)
+		}
+		if store.MaxTenantObjects < 0 {
+			return fmt.Errorf("storage.stores.%s.max_tenant_objects must be >= 0", name)
+		}
+		if store.MaxTenantBytes > 0 && !store.TenantScoped {
+			return fmt.Errorf("storage.stores.%s.max_tenant_bytes requires tenant_scoped to be true", name)
+		}
+		if store.MaxTenantObjects > 0 && !store.TenantScoped {
+			return fmt.Errorf("storage.stores.%s.max_tenant_objects requires tenant_scoped to be true", name)
 		}
 	}
 	if def := strings.TrimSpace(cfg.Default); def != "" {

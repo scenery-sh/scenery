@@ -89,3 +89,56 @@ func TestServeStreamedInvocationAndObjectResponse(t *testing.T) {
 		t.Fatalf("unexpected object ref: %+v", objReply.Object)
 	}
 }
+
+func TestServeStagedUploadInvocationContext(t *testing.T) {
+	launch := Launch{
+		Token: "0123456789abcdef0123456789abcdef",
+		Identity: Identity{
+			ABI:                    Version,
+			Service:                "drive/service/drive",
+			ContractRevision:       "rev-1",
+			ImplementationRevision: "impl-1",
+		},
+	}
+	wantStaged := &StagedObjectRef{
+		StagingID:   "0123456789abcdef0123456789abcdef",
+		Store:       "files",
+		TenantID:    "tenant-1",
+		Size:        1048576,
+		SHA256:      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		ContentType: "model/gltf-binary",
+		Filename:    "scene.glb",
+	}
+	var gotStaged *StagedObjectRef
+	handler := launch.Handler(func(_ context.Context, inv Invocation) (Result, error) {
+		gotStaged = inv.Context.StagedObject
+		return Result{Outcome: json.RawMessage(`{"kind":"result","name":"ok","value":{}}`)}, nil
+	})
+	body, err := json.Marshal(Invocation{
+		Service:   "drive/service/drive",
+		Operation: "drive/operation/upload",
+		Mode:      "direct",
+		Context: InvocationContext{
+			InvocationID:     "inv-staged",
+			Scope:            "scope-staged",
+			Generation:       1,
+			ContractRevision: "rev-1",
+			StagedObject:     wantStaged,
+		},
+		Input: json.RawMessage(`{"content":""}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, InvokePath, bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+launch.Token)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if gotStaged == nil || *gotStaged != *wantStaged {
+		t.Fatalf("got staged = %+v, want %+v", gotStaged, wantStaged)
+	}
+}

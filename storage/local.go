@@ -12,18 +12,22 @@ import (
 )
 
 type localRuntimeStore struct {
-	name           string
-	root           string
-	maxObjectBytes int64
-	tenantScoped   bool
-	mu             sync.Mutex
-	namespace      *storagefs.Namespace
-	resolve        func(context.Context, storagefs.Scope, bool) (Store, error)
+	name             string
+	root             string
+	maxObjectBytes   int64
+	maxTenantBytes   int64
+	maxTenantObjects int64
+	tenantScoped     bool
+	mu               sync.Mutex
+	namespace        *storagefs.Namespace
+	resolve          func(context.Context, storagefs.Scope, bool) (Store, error)
 }
 
 type LocalStoreOptions struct {
-	MaxObjectBytes int64
-	TenantScoped   bool
+	MaxObjectBytes   int64
+	MaxTenantBytes   int64
+	MaxTenantObjects int64
+	TenantScoped     bool
 }
 
 // NewLocalStore selects an explicit external namespace, not a development
@@ -32,7 +36,14 @@ func NewLocalStore(name, root string) Store {
 	return NewLocalStoreWithOptions(name, root, LocalStoreOptions{})
 }
 func NewLocalStoreWithOptions(name, root string, opts LocalStoreOptions) Store {
-	return &localRuntimeStore{name: name, root: root, maxObjectBytes: opts.MaxObjectBytes, tenantScoped: opts.TenantScoped}
+	return &localRuntimeStore{
+		name:             name,
+		root:             root,
+		maxObjectBytes:   opts.MaxObjectBytes,
+		maxTenantBytes:   opts.MaxTenantBytes,
+		maxTenantObjects: opts.MaxTenantObjects,
+		tenantScoped:     opts.TenantScoped,
+	}
 }
 
 func (s *localRuntimeStore) backend(ctx context.Context, write bool) (Store, error) {
@@ -64,7 +75,7 @@ func (s *localRuntimeStore) backend(ctx context.Context, write bool) (Store, err
 		}
 		s.namespace = n
 	}
-	return s.namespace.Store(scope, s.maxObjectBytes)
+	return s.namespace.StoreWithQuota(scope, s.maxObjectBytes, s.maxTenantBytes, s.maxTenantObjects)
 }
 
 func canonicalExternalRoot(root string) (string, error) {

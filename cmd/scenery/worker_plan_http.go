@@ -108,6 +108,7 @@ func (p workerPlanProjection) httpRequest(spec map[string]any, operation graph.R
 	mapping := &workerplan.ContractBodyMapping{
 		Codec: cp.StringValue(body["codec"]), Type: cp.TypeExpression(operation.Spec["input"]),
 		AcceptedMediaTypes: workerStrings(body["accepted_media_types"]), SupportedContentEncoding: workerStrings(body["content_encodings"]),
+		Staged: body["staged"] == true,
 	}
 	if workerRefText(body["to"]) != "operation."+operation.Name+".input" {
 		field, ok := fieldTarget(body["to"])

@@ -363,6 +363,14 @@
         "max_object_bytes": {
           "type": "integer",
           "minimum": 0
+        },
+        "max_tenant_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_tenant_objects": {
+          "type": "integer",
+          "minimum": 0
         }
       },
       "additionalProperties": false

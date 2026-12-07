@@ -2114,6 +2114,7 @@ mod tests {
         let mut call = guard.scope.call.clone();
         call.principal = claims;
         Scope {
+            id: "test-scope".into(),
             call,
             service: "orders/service/orders".into(),
             operation: "orders/operation/create".into(),

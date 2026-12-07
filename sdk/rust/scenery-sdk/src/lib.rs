@@ -31,13 +31,14 @@ use tokio::task::JoinSet;
 use tokio_util::io::ReaderStream;
 
 mod storage;
-pub use storage::{StorageRead, StorageWriteOptions};
+pub use storage::{StorageError, StorageQuotaExceeded, StorageRead, StorageWriteOptions};
 
 pub use scenery_wire::{
     BindingFailure, ConfigSnapshot, ContractBytes, Decimal, DispatchReceipt, Duration, Error,
     EventReceipt, Float32, Float64, Identity, Int64, Invocation, InvocationContext, Launch, Result,
-    StartupConfig, TelemetryRecord, Timestamp, UInt64, Unit, decode_outcome, encode_outcome, present, put_field,
-    record_object, serde, serde_json, take_field, take_optional_field, unknown_fields,
+    StagedObjectRef, StartupConfig, TelemetryRecord, Timestamp, UInt64, Unit, decode_outcome,
+    encode_outcome, present, put_field, record_object, serde, serde_json, take_field,
+    take_optional_field, unknown_fields,
 };
 pub use tokio::time::sleep;
 
@@ -211,6 +212,7 @@ impl Context {
                 locale: None,
                 execution_id: None,
                 metadata: None,
+                staged_object: None,
             },
             host: Host {
                 socket: Arc::new(PathBuf::new()),
@@ -225,6 +227,22 @@ impl Context {
     pub fn with_execution_id(mut self, execution_id: impl Into<String>) -> Self {
         self.invocation.execution_id = Some(execution_id.into());
         self
+    }
+
+    pub fn staged_upload(&self) -> Option<&StagedObjectRef> {
+        self.invocation.staged_object.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_with_host(socket: &std::path::Path, token: &str, scope: &str) -> Self {
+        let mut ctx = Self::standalone();
+        ctx.invocation.scope = scope.to_owned();
+        ctx.host = Host {
+            socket: Arc::new(socket.to_path_buf()),
+            token: Arc::from(token),
+            sender: Arc::new(Mutex::new(None)),
+        };
+        ctx
     }
 
     pub async fn canceled(&mut self) {

@@ -516,3 +516,111 @@ func TestHTTPValidationRejectsNonStreamedBodyLimitsAboveWorkerEnvelope(t *testin
 		t.Fatal("bodyless binding should not fail request body envelope check")
 	}
 }
+
+func TestValidateHTTPStagedBody(t *testing.T) {
+	makeResources := func(delivery, runtime string, authRes *Resource, body map[string]any) []Resource {
+		httpSpec := map[string]any{
+			"method": "POST",
+			"path":   "/upload",
+			"request_limit": map[string]any{
+				"body_bytes":              exactNumericScalar("104857600"),
+				"decompressed_body_bytes": exactNumericScalar("104857600"),
+				"multipart_body_bytes":    exactNumericScalar("16777216"),
+			},
+			"response_limit": map[string]any{"body_bytes": exactNumericScalar("1048576")},
+			"timeouts":       map[string]any{},
+			"body":           body,
+		}
+		authRef := "std.authorization.public"
+		if authRes != nil {
+			authRef = "authorization." + authRes.Name
+		}
+		res := []Resource{
+			{
+				Address: "app/http_gateway/api",
+				Kind:    "scenery.http-gateway",
+				Name:    "api",
+				Module:  "app",
+				Spec: map[string]any{
+					"base_path": "/api",
+					"request_limit": map[string]any{
+						"body_bytes":              exactNumericScalar("104857600"),
+						"decompressed_body_bytes": exactNumericScalar("104857600"),
+						"multipart_body_bytes":    exactNumericScalar("16777216"),
+					},
+					"response_limit": map[string]any{"body_bytes": exactNumericScalar("1048576")},
+					"timeouts":       map[string]any{},
+				},
+			},
+			{
+				Address: "app/service/files",
+				Kind:    "scenery.service",
+				Name:    "files",
+				Module:  "app",
+				Spec:    map[string]any{"runtime": runtime},
+			},
+			{
+				Address: "app/operation/upload",
+				Kind:    "scenery.operation",
+				Name:    "upload",
+				Module:  "app",
+				Spec: map[string]any{
+					"service": map[string]any{"$ref": "service.files"},
+					"input":   "bytes",
+				},
+			},
+			{
+				Address: "app/binding/upload",
+				Kind:    "scenery.binding",
+				Name:    "upload",
+				Module:  "app",
+				Spec: map[string]any{
+					"protocol":      "http",
+					"gateway":       map[string]any{"$ref": "http_gateway.api"},
+					"operation":     map[string]any{"$ref": "operation.upload"},
+					"delivery":      delivery,
+					"authorization": map[string]any{"$ref": authRef},
+					"http":          httpSpec,
+				},
+			},
+		}
+		if authRes != nil {
+			res = append(res, *authRes)
+		}
+		return res
+	}
+
+	// Direct Go bytes route with staged = true passes cleanly.
+	if diags := validateHTTPResources(makeResources("call", "go", nil, map[string]any{"codec": "bytes", "staged": true})); hasDiagnostic(diags, "SCN2120") {
+		t.Fatalf("expected valid staged bytes route to pass, got %+v", diags)
+	}
+	// JSON codec with staged = true is rejected.
+	if diags := validateHTTPResources(makeResources("call", "go", nil, map[string]any{"codec": "json", "staged": true})); !hasDiagnostic(diags, "SCN2120") {
+		t.Fatal("expected SCN2120 for staged = true on json codec")
+	}
+	// Multipart codec with staged = true is rejected.
+	if diags := validateHTTPResources(makeResources("call", "go", nil, map[string]any{"codec": "multipart", "staged": true})); !hasDiagnostic(diags, "SCN2120") {
+		t.Fatal("expected SCN2120 for staged = true on multipart codec")
+	}
+	// Durable enqueue delivery with staged = true is rejected.
+	if diags := validateHTTPResources(makeResources("enqueue", "go", nil, map[string]any{"codec": "bytes", "staged": true})); !hasDiagnostic(diags, "SCN2120") {
+		t.Fatal("expected SCN2120 for staged = true on enqueue delivery")
+	}
+	// Body-dependent authorization rule with staged = true is rejected.
+	bodyAuth := Resource{
+		Address: "app/authorization/inspect_body",
+		Kind:    "scenery.authorization",
+		Name:    "inspect_body",
+		Module:  "app",
+		Spec: map[string]any{
+			"rule": []any{
+				map[string]any{
+					"allow": map[string]any{"$expression": "input != \"\""},
+				},
+			},
+		},
+	}
+	if diags := validateHTTPResources(makeResources("call", "go", &bodyAuth, map[string]any{"codec": "bytes", "staged": true})); !hasDiagnostic(diags, "SCN2120") {
+		t.Fatal("expected SCN2120 for staged = true with body-dependent authorization")
+	}
+}

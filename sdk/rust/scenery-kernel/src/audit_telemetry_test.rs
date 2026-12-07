@@ -73,6 +73,7 @@ fn make_host(service: Service, generation: Arc<Generation>) -> Arc<Host> {
             observability: Default::default(),
             security_headers: Default::default(),
             database_max_connections: 0,
+            storage_quotas: Default::default(),
             mcp_servers: Default::default(),
             assistants: vec![],
         },
@@ -299,6 +300,7 @@ async fn capability_endpoints_enforce_tenant_isolation_and_operator_telemetry_ga
         host.insert_test_scope(
             scope_id.into(),
             Arc::new(Scope {
+                id: scope_id.into(),
                 call,
                 service: "projects/service/projects".into(),
                 operation: "projects/operation/delete".into(),
@@ -517,6 +519,7 @@ async fn capability_endpoints_enforce_tenant_isolation_and_operator_telemetry_ga
     host.insert_test_scope(
         "scope-anon-public".into(),
         Arc::new(Scope {
+            id: "scope-anon-public".into(),
             call: anon_call,
             service: "projects/service/projects".into(),
             operation: "projects/operation/delete".into(),
@@ -1129,6 +1132,7 @@ async fn mcp_pre_dispatch_approval_denial_is_audited() {
             observability: Default::default(),
             security_headers: Default::default(),
             database_max_connections: 0,
+            storage_quotas: Default::default(),
             mcp_servers: Default::default(),
             assistants: vec![assistant_plan],
         },

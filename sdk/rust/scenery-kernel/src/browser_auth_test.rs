@@ -967,6 +967,7 @@ async fn sso_tenant_scope_global_connections_oidc_link_and_unix_ip_bucket() -> R
     )?;
     call.principal = Some(sso_claims.clone());
     let scope = crate::host::Scope {
+        id: "test-scope".into(),
         call,
         service: "svc".into(),
         operation: "op".into(),

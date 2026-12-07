@@ -37,6 +37,15 @@ pub(crate) struct Selection<'a> {
     pub key: Option<&'a str>,
     pub recursive: bool,
     pub query: &'a BTreeMap<String, Vec<String>>,
+    pub quota: crate::plan::StorageQuota,
+    pub quota_tracker: Option<&'a crate::storage::QuotaTracker>,
+    pub db: Option<&'a crate::database::Pool>,
+}
+
+/// Shared `maintenance.lock` lease held for the lifetime of an active local
+/// staged upload so crash-recovery reclamation cannot race with live uploads.
+pub(crate) struct StagingLease {
+    _maintenance: File,
 }
 
 /// Atomically reads a local storage object's metadata and, when needed by the
@@ -133,6 +142,9 @@ pub(crate) async fn serve(
         key,
         recursive,
         query,
+        quota,
+        quota_tracker,
+        ..
     } = selection;
     if tenant.len() > 256
         || tenant.chars().any(char::is_control)
@@ -144,6 +156,7 @@ pub(crate) async fn serve(
         .await
         .map_err(Fault::internal)?;
     let partition = Partition::new(&owner, name, tenant);
+    let quota_key = partition.quota_key(store);
     let is_mutation = matches!(*request.method(), Method::PUT | Method::DELETE);
     if is_mutation && store["access"] == "read_only" {
         return Err(Fault::forbidden());
@@ -203,25 +216,63 @@ pub(crate) async fn serve(
                 key,
                 &reference,
                 store["max_object_bytes"].as_u64(),
+                quota,
+                quota_tracker,
+                &quota_key,
             )
             .await
         }
-        Method::DELETE if recursive => delete_prefix(request.headers(), &partition, key).await,
+        Method::DELETE if recursive => {
+            delete_prefix(request.headers(), &partition, key, quota_tracker, &quota_key).await
+        }
         Method::DELETE => {
-            let _lock = owner.lock(true).await.map_err(Fault::internal)?;
+            let partition_lock = quota_tracker.map(|tracker| tracker.partition_lock(&quota_key));
+            let mut usage_guard = match &partition_lock {
+                Some(lock) => Some(lock.lock().await),
+                None => None,
+            };
+            let mutation_lock = owner.lock(true).await.map_err(Fault::internal)?;
+            let current_seq = read_mutation_seq(&mutation_lock);
             let current = partition
                 .current(&reference, key)
                 .map_err(Fault::internal)?;
             precondition(request.headers(), current.as_ref())?;
-            if let Some(parent) = current.and_then(|_| reference.parent()) {
-                let dir = directory(&owner.generation, parent, false).map_err(Fault::internal)?;
-                fs::unlinkat(
-                    &dir,
-                    reference.file_name().expect("reference has a name"),
-                    AtFlags::empty(),
-                )
-                .map_err(Fault::internal)?;
-                dir.sync_all().map_err(Fault::internal)?;
+            if let Some(existing) = current {
+                let prev_size = existing["object"]["size_bytes"].as_u64().unwrap_or(0);
+                let next_usage = usage_guard
+                    .as_deref()
+                    .copied()
+                    .flatten()
+                    .filter(|cached| cached.version == current_seq && current_seq != 0)
+                    .map(|cached| crate::storage::TenantUsage {
+                        bytes: cached.usage.bytes.saturating_sub(prev_size),
+                        objects: cached.usage.objects.saturating_sub(1),
+                    });
+                // Invalidate in-process cache and bump cross-process mutation
+                // sequence BEFORE unlinking so any failure or concurrent process
+                // forces an authoritative rescan.
+                if let Some(slot) = usage_guard.as_deref_mut() {
+                    *slot = None;
+                }
+                let next_seq = bump_mutation_seq(&mutation_lock, current_seq)
+                    .map_err(Fault::internal)?;
+                if let Some(parent) = reference.parent() {
+                    let dir =
+                        directory(&owner.generation, parent, false).map_err(Fault::internal)?;
+                    fs::unlinkat(
+                        &dir,
+                        reference.file_name().expect("reference has a name"),
+                        AtFlags::empty(),
+                    )
+                    .map_err(Fault::internal)?;
+                    dir.sync_all().map_err(Fault::internal)?;
+                }
+                if let (Some(slot), Some(updated)) = (usage_guard.as_deref_mut(), next_usage) {
+                    *slot = Some(crate::storage::CachedTenantUsage {
+                        usage: updated,
+                        version: next_seq,
+                    });
+                }
             }
             Ok(empty(StatusCode::NO_CONTENT))
         }
@@ -378,6 +429,46 @@ impl<'a> Partition<'a> {
         );
         Ok(())
     }
+
+    fn quota_key(&self, store: &Value) -> String {
+        let root = store["root"].as_str().unwrap_or_default();
+        format!(
+            "local:{root}:{}:{}:{}",
+            self.owner.generation_id, self.name, self.tenant
+        )
+    }
+
+    fn scan_usage(&self) -> Result<crate::storage::TenantUsage> {
+        let path = Path::new("refs").join(&self.path);
+        let dir = match directory(&self.owner.generation, &path, false) {
+            Ok(dir) => dir,
+            Err(error) if missing(&error) => return Ok(crate::storage::TenantUsage::default()),
+            Err(error) => return Err(error),
+        };
+        let mut usage = crate::storage::TenantUsage::default();
+        for shard in Dir::read_from(&dir)? {
+            let shard = shard?;
+            let shard_name = shard.file_name().to_str()?;
+            if matches!(shard_name, "." | "..") {
+                continue;
+            }
+            let shard_dir = directory(&dir, Path::new(shard_name), false)?;
+            for item in Dir::read_from(&shard_dir)? {
+                let item = item?;
+                let item_name = item.file_name().to_str()?;
+                if matches!(item_name, "." | "..") {
+                    continue;
+                }
+                let value = record(&shard_dir, Path::new(item_name))?;
+                self.check_reference(&value)?;
+                usage.objects = usage.objects.saturating_add(1);
+                usage.bytes = usage
+                    .bytes
+                    .saturating_add(value["object"]["size_bytes"].as_u64().unwrap_or(0));
+            }
+        }
+        Ok(usage)
+    }
 }
 
 fn valid_id(value: &str) -> bool {
@@ -528,15 +619,23 @@ fn precondition(headers: &HeaderMap, current: Option<&Value>) -> Result<(), Faul
     let expected = headers
         .get("if-match")
         .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
+        .filter(|value| !value.is_empty());
     let absent = headers
         .get("if-none-match")
         .is_some_and(|value| value == "*");
-    if absent && !expected.is_empty() {
+    precondition_values(expected, absent, current)
+}
+
+fn precondition_values(
+    expected: Option<&str>,
+    absent: bool,
+    current: Option<&Value>,
+) -> Result<(), Fault> {
+    if absent && expected.is_some() {
         return Err(Fault::invalid());
     }
     if absent && current.is_some()
-        || !expected.is_empty() && current.is_none_or(|value| value["object"]["etag"] != expected)
+        || expected.is_some_and(|etag| current.is_none_or(|value| value["object"]["etag"] != etag))
     {
         return Err(Fault::new(
             412,
@@ -547,12 +646,219 @@ fn precondition(headers: &HeaderMap, current: Option<&Value>) -> Result<(), Faul
     Ok(())
 }
 
+/// Opens a private `0600` staging file directly inside a local store's
+/// `<generation>/staging/` directory using the 32-hex naming convention
+/// expected by `internal/storagefs/reclaim_scan.go` and holds a shared
+/// `maintenance.lock` lease until the staged upload is committed or removed.
+pub(crate) async fn open_staging_file(
+    store: &Value,
+    namespace: &Value,
+    staging_id: &str,
+) -> Result<(
+    tokio::fs::File,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    String,
+    String,
+    StagingLease,
+)> {
+    ensure!(valid_id(staging_id), "staging upload id must be 32 lowercase hex characters");
+    let owner = Namespace::open(store, namespace).await?;
+    let root = std::path::PathBuf::from(store["root"].as_str().context("missing storage root")?);
+    let staging = directory(&owner.generation, Path::new("staging"), false)?;
+    let name = staging_id.to_owned();
+    let file = tokio::fs::File::from_std(create(&staging, &name)?);
+    let full_path = root
+        .join("generations")
+        .join(&owner.generation_id)
+        .join("staging")
+        .join(&name);
+    let lease = StagingLease {
+        _maintenance: owner._maintenance,
+    };
+    Ok((file, full_path, root, owner.generation_id, name, lease))
+}
+
+/// Reads the monotonic cross-process mutation sequence stored inside `mutation.lock`.
+fn read_mutation_seq(lock_file: &File) -> u64 {
+    let mut buf = [0u8; 8];
+    match rustix::io::pread(lock_file, &mut buf, 0) {
+        Ok(8) => u64::from_be_bytes(buf),
+        _ => 0,
+    }
+}
+
+/// Bumps the monotonic cross-process mutation sequence stored inside `mutation.lock`
+/// while the caller holds the exclusive flock.
+fn bump_mutation_seq(lock_file: &File, current: u64) -> Result<u64> {
+    let next = current.saturating_add(1).max(1);
+    let bytes = next.to_be_bytes();
+    let written = rustix::io::pwrite(lock_file, &bytes, 0)?;
+    ensure!(written == 8, "short write updating storage mutation sequence");
+    Ok(next)
+}
+
+/// Commits a Host-staged upload into a local store, performing a zero-copy
+/// `renameat` when the staged file is already in the same store generation's
+/// staging directory and streaming-copying otherwise. Returns `(reply, consumed)`
+/// where `consumed` indicates whether the original staged file was moved away.
+pub(crate) async fn commit_staged(
+    selection: Selection<'_>,
+    staged: &scenery_wire::StagedObjectRef,
+    backend: &crate::storage::StagedBackend,
+    opts: &crate::storage::CommitOptions,
+) -> Result<(Reply, bool), Fault> {
+    let Selection {
+        config,
+        store,
+        name,
+        tenant,
+        key,
+        quota,
+        quota_tracker,
+        ..
+    } = selection;
+    if tenant.len() > 256
+        || tenant.chars().any(char::is_control)
+        || key.is_none_or(|key| !path_valid(key, false))
+    {
+        return Err(Fault::invalid());
+    }
+    if store["access"] == "read_only" {
+        return Err(Fault::forbidden());
+    }
+    let key = key.expect("validated key");
+    let limit = store["max_object_bytes"].as_u64();
+    if limit.is_some_and(|limit| limit > 0 && staged.size > limit) {
+        return Err(Fault::new(
+            413,
+            "resource_exhausted",
+            "storage object exceeds size limit",
+        ));
+    }
+    let owner = Namespace::open(store, &config["namespace"])
+        .await
+        .map_err(Fault::internal)?;
+    let partition = Partition::new(&owner, name, tenant);
+    let quota_key = partition.quota_key(store);
+    let reference = partition.reference_path(key);
+    let staging =
+        directory(&owner.generation, Path::new("staging"), false).map_err(Fault::internal)?;
+    let store_root = Path::new(store["root"].as_str().unwrap_or_default());
+    let media_type = opts
+        .content_type
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .or_else(|| (!staged.content_type.is_empty()).then_some(staged.content_type.as_str()))
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            mime_guess::from_path(key)
+                .first_or_octet_stream()
+                .to_string()
+        });
+    if media_type.len() > 255 {
+        return Err(Fault::invalid());
+    }
+
+    let version = random_hex::<16>().map_err(Fault::internal)?;
+    let mut owned_stage: Option<Stage<'_>> = None;
+    let (staged_name, moved_in_place) = match backend {
+        crate::storage::StagedBackend::LocalFile {
+            path,
+            store_root: Some(src_root),
+            generation_id: Some(src_gen),
+            staging_name: Some(src_name),
+            ..
+        } if src_root == store_root && src_gen == &owner.generation_id => {
+            let _ = path;
+            (src_name.clone(), true)
+        }
+        crate::storage::StagedBackend::LocalFile { path, .. } => {
+            let mut src = tokio::fs::File::open(path)
+                .await
+                .map_err(|_| Fault::new(404, "not_found", "staged upload is unavailable"))?;
+            let mut dst =
+                tokio::fs::File::from_std(create(&staging, &version).map_err(Fault::internal)?);
+            owned_stage = Some(Stage {
+                directory: &staging,
+                name: version.clone(),
+            });
+            let mut buf = vec![0u8; 64 << 10];
+            let mut copied = 0u64;
+            loop {
+                let n = src.read(&mut buf).await.map_err(Fault::internal)?;
+                if n == 0 {
+                    break;
+                }
+                copied = copied.checked_add(n as u64).ok_or_else(Fault::invalid)?;
+                dst.write_all(&buf[..n]).await.map_err(Fault::internal)?;
+            }
+            if copied != staged.size {
+                return Err(Fault::internal("staged upload size mismatch"));
+            }
+            finalize_staged_file(&mut dst, staged.size).await?;
+            drop(dst);
+            (version.clone(), false)
+        }
+        crate::storage::StagedBackend::S3Object { bucket, object_key } => {
+            let mut stream = bucket.read_raw_stream(object_key).await?;
+            let mut dst =
+                tokio::fs::File::from_std(create(&staging, &version).map_err(Fault::internal)?);
+            owned_stage = Some(Stage {
+                directory: &staging,
+                name: version.clone(),
+            });
+            let mut copied = 0u64;
+            while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+                let bytes = chunk.map_err(Fault::internal)?;
+                copied = copied
+                    .checked_add(bytes.len() as u64)
+                    .ok_or_else(Fault::invalid)?;
+                dst.write_all(&bytes).await.map_err(Fault::internal)?;
+            }
+            if copied != staged.size {
+                return Err(Fault::internal("staged upload size mismatch"));
+            }
+            finalize_staged_file(&mut dst, staged.size).await?;
+            drop(dst);
+            (version.clone(), false)
+        }
+    };
+
+    let reply = publish_staged_object(
+        &partition,
+        &staging,
+        &staged_name,
+        &version,
+        key,
+        &reference,
+        staged.size,
+        &staged.sha256,
+        media_type,
+        opts.metadata.clone(),
+        opts.if_match.as_deref(),
+        opts.if_none_match,
+        quota,
+        quota_tracker,
+        &quota_key,
+    )
+    .await?;
+    // If publish succeeded, `staged_name` was atomically moved into `versions/`;
+    // disarm `owned_stage` if present (unlinkat on ENOENT is a no-op anyway).
+    drop(owned_stage);
+    Ok((reply, moved_in_place))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn put(
     request: Request<Incoming>,
     partition: &Partition<'_>,
     key: &str,
     reference: &Path,
     limit: Option<u64>,
+    quota: crate::plan::StorageQuota,
+    quota_tracker: Option<&crate::storage::QuotaTracker>,
+    quota_key: &str,
 ) -> Result<Reply, Fault> {
     let owner = partition.owner;
     let version = random_hex::<16>().map_err(Fault::internal)?;
@@ -578,6 +884,15 @@ async fn put(
         return Err(Fault::invalid());
     }
     let metadata = user_metadata(&parts.headers)?;
+    let if_match = parts
+        .headers
+        .get("if-match")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty());
+    let if_none_match = parts
+        .headers
+        .get("if-none-match")
+        .is_some_and(|value| value == "*");
     let mut hash = Sha256::new();
     let mut size = 0_u64;
     while let Some(frame) = data.frame().await {
@@ -598,10 +913,52 @@ async fn put(
     }
     finalize_staged_file(&mut file, size).await?;
     drop(file);
+    let sha256 = hex(&hash.finalize());
 
+    let reply = publish_staged_object(
+        partition,
+        &staging,
+        stage.name.as_str(),
+        &version,
+        key,
+        reference,
+        size,
+        &sha256,
+        media_type,
+        metadata,
+        if_match,
+        if_none_match,
+        quota,
+        quota_tracker,
+        quota_key,
+    )
+    .await?;
+    drop(stage);
+    Ok(reply)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn publish_staged_object(
+    partition: &Partition<'_>,
+    staging: &File,
+    staged_payload_name: &str,
+    version: &str,
+    key: &str,
+    reference: &Path,
+    size: u64,
+    sha256: &str,
+    media_type: String,
+    metadata: Option<Value>,
+    if_match: Option<&str>,
+    if_none_match: bool,
+    quota: crate::plan::StorageQuota,
+    quota_tracker: Option<&crate::storage::QuotaTracker>,
+    quota_key: &str,
+) -> Result<Reply, Fault> {
+    let owner = partition.owner;
     let etag = random_hex::<16>().map_err(Fault::internal)?;
     let mut object = json!({"store": partition.name, "key": key, "size_bytes": size, "content_type": media_type,
-        "etag": format!("\"{etag}\""), "sha256": hex(&hash.finalize()), "modified_at": stamp(OffsetDateTime::now_utc())});
+        "etag": format!("\"{etag}\""), "sha256": sha256, "modified_at": stamp(OffsetDateTime::now_utc())});
     if !partition.tenant.is_empty() {
         object["tenant"] = json!(partition.tenant);
     }
@@ -612,7 +969,7 @@ async fn put(
         &json!({"kind": "scenery.storage.reference", "schema_revision": reference_revision(),
         "spec_revision": owner.identity["spec_revision"], "producer": owner.identity["producer"], "object": object, "version_id": version}),
     )?;
-    let payload = partition.version_path(key, &version);
+    let payload = partition.version_path(key, version);
     let payload_dir = directory(
         &owner.generation,
         payload.parent().expect("payload parent"),
@@ -625,34 +982,92 @@ async fn put(
         true,
     )
     .map_err(Fault::internal)?;
-    let mut file = create(&staging, &format!("{version}.ref")).map_err(Fault::internal)?;
+    let mut file = create(staging, &format!("{version}.ref")).map_err(Fault::internal)?;
     let staged_ref = Stage {
-        directory: &staging,
+        directory: staging,
         name: format!("{version}.ref"),
     };
     file.write_all(record.as_bytes()).map_err(Fault::internal)?;
     file.sync_all().map_err(Fault::internal)?;
     drop(file);
-    let _lock = owner.lock(true).await.map_err(Fault::internal)?;
+
+    let partition_lock = quota_tracker.map(|tracker| tracker.partition_lock(quota_key));
+    let mut usage_guard = match &partition_lock {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
+    let mutation_lock = owner.lock(true).await.map_err(Fault::internal)?;
+    let current_seq = read_mutation_seq(&mutation_lock);
     let current = partition.current(reference, key).map_err(Fault::internal)?;
-    precondition(&parts.headers, current.as_ref())?;
+    precondition_values(if_match, if_none_match, current.as_ref())?;
+    let old_size = current
+        .as_ref()
+        .and_then(|value| value["object"]["size_bytes"].as_u64());
+    let cached_valid = usage_guard
+        .as_deref()
+        .copied()
+        .flatten()
+        .filter(|cached| cached.version == current_seq && current_seq != 0)
+        .map(|cached| cached.usage);
+    let next_usage = if quota.is_enabled() {
+        let base_usage = match cached_valid {
+            Some(cached) => cached,
+            None => partition.scan_usage().map_err(Fault::internal)?,
+        };
+        if let Some(slot) = usage_guard.as_deref_mut()
+            && current_seq != 0
+        {
+            *slot = Some(crate::storage::CachedTenantUsage {
+                usage: base_usage,
+                version: current_seq,
+            });
+        }
+        Some(crate::storage::QuotaTracker::check_write(
+            partition.name,
+            partition.tenant,
+            quota,
+            base_usage,
+            old_size,
+            size,
+        )?)
+    } else if let Some(cached) = cached_valid {
+        Some(crate::storage::QuotaTracker::apply_write(
+            cached, old_size, size,
+        ))
+    } else {
+        None
+    };
+
     let payload_name = payload.file_name().expect("payload name");
     match fs::statat(&payload_dir, payload_name, AtFlags::SYMLINK_NOFOLLOW) {
         Err(Errno::NOENT) => {}
         _ => return Err(Fault::internal("immutable storage version already exists")),
     }
-    fs::renameat(&staging, stage.name.as_str(), &payload_dir, payload_name)
+    // Invalidate in-process cache and bump cross-process mutation sequence
+    // BEFORE renaming payload/reference so any partial failure or concurrent
+    // host process forces an authoritative rescan on the next check.
+    if let Some(slot) = usage_guard.as_deref_mut() {
+        *slot = None;
+    }
+    let next_seq = bump_mutation_seq(&mutation_lock, current_seq).map_err(Fault::internal)?;
+    fs::renameat(staging, staged_payload_name, &payload_dir, payload_name)
         .map_err(Fault::internal)?;
     payload_dir.sync_all().map_err(Fault::internal)?;
     staging.sync_all().map_err(Fault::internal)?;
     fs::renameat(
-        &staging,
+        staging,
         staged_ref.name.as_str(),
         &ref_dir,
         reference.file_name().expect("reference name"),
     )
     .map_err(Fault::internal)?;
     ref_dir.sync_all().map_err(Fault::internal)?;
+    if let (Some(slot), Some(updated)) = (usage_guard.as_deref_mut(), next_usage) {
+        *slot = Some(crate::storage::CachedTenantUsage {
+            usage: updated,
+            version: next_seq,
+        });
+    }
     Ok(json_reply(StatusCode::CREATED, &object))
 }
 
@@ -879,12 +1294,26 @@ async fn delete_prefix(
     headers: &HeaderMap,
     partition: &Partition<'_>,
     prefix: &str,
+    quota_tracker: Option<&crate::storage::QuotaTracker>,
+    quota_key: &str,
 ) -> Result<Reply, Fault> {
     if headers.contains_key("if-match") || headers.contains_key("if-none-match") {
         return Err(Fault::invalid());
     }
     let owner = partition.owner;
-    let _lock = owner.lock(true).await.map_err(Fault::internal)?;
+    let partition_lock = quota_tracker.map(|tracker| tracker.partition_lock(quota_key));
+    let mut usage_guard = match &partition_lock {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
+    let mutation_lock = owner.lock(true).await.map_err(Fault::internal)?;
+    let current_seq = read_mutation_seq(&mutation_lock);
+    let base_usage = usage_guard
+        .as_deref()
+        .copied()
+        .flatten()
+        .filter(|cached| cached.version == current_seq && current_seq != 0)
+        .map(|cached| cached.usage);
     let refs_dir = match directory(
         &owner.generation,
         &Path::new("refs").join(&partition.path),
@@ -918,7 +1347,8 @@ async fn delete_prefix(
                 .expect("validated key")
                 .to_owned();
             if key.starts_with(prefix) {
-                matches.push((key, shard_name.to_owned(), item_name.to_owned()));
+                let size_bytes = value["object"]["size_bytes"].as_u64().unwrap_or(0);
+                matches.push((key, shard_name.to_owned(), item_name.to_owned(), size_bytes));
             }
             seen += 1;
             if seen % 64 == 0 {
@@ -927,19 +1357,40 @@ async fn delete_prefix(
         }
         shards.insert(shard_name.to_owned(), shard_dir);
     }
+    if matches.is_empty() {
+        return Ok(empty(StatusCode::NO_CONTENT));
+    }
     matches.sort_by(|a, b| {
         a.0.cmp(&b.0)
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| a.2.cmp(&b.2))
     });
+    // Invalidate cached usage and bump cross-process mutation sequence BEFORE
+    // unlinking any reference.
+    if let Some(slot) = usage_guard.as_deref_mut() {
+        *slot = None;
+    }
+    let next_seq = bump_mutation_seq(&mutation_lock, current_seq).map_err(Fault::internal)?;
     let mut touched = BTreeSet::new();
-    for (_, shard_name, item_name) in matches {
+    let mut deleted_bytes = 0u64;
+    let mut deleted_objects = 0u64;
+    for (_, shard_name, item_name, size_bytes) in matches {
         let shard_dir = &shards[&shard_name];
         fs::unlinkat(shard_dir, item_name.as_str(), AtFlags::empty()).map_err(Fault::internal)?;
+        deleted_bytes = deleted_bytes.saturating_add(size_bytes);
+        deleted_objects = deleted_objects.saturating_add(1);
         touched.insert(shard_name);
     }
     for shard_name in touched {
         shards[&shard_name].sync_all().map_err(Fault::internal)?;
+    }
+    if let (Some(slot), Some(mut usage)) = (usage_guard.as_deref_mut(), base_usage) {
+        usage.bytes = usage.bytes.saturating_sub(deleted_bytes);
+        usage.objects = usage.objects.saturating_sub(deleted_objects);
+        *slot = Some(crate::storage::CachedTenantUsage {
+            usage,
+            version: next_seq,
+        });
     }
     Ok(empty(StatusCode::NO_CONTENT))
 }

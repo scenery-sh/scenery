@@ -776,6 +776,7 @@ mod tests {
                 })));
             }
             Scope {
+                id: "test-scope".into(),
                 call,
                 service: "ops/service/ops".into(),
                 operation: "ops/operation/summary".into(),
@@ -841,6 +842,7 @@ mod tests {
         let mut restored_public = ScopeGuard::test().scope.call.clone();
         crate::durable::restore_call_from_memo(&mut restored_public, &public_memo);
         let restored_public_scope = Scope {
+            id: "test-scope".into(),
             call: restored_public,
             service: "ops/service/ops".into(),
             operation: "ops/operation/summary".into(),
@@ -870,6 +872,7 @@ mod tests {
         assert!(restored_sched.principal.is_none());
         assert!(restored_sched.workload.is_some());
         let restored_sched_scope = Scope {
+            id: "test-scope".into(),
             call: restored_sched,
             service: "ops/service/ops".into(),
             operation: "ops/operation/summary".into(),
@@ -883,6 +886,7 @@ mod tests {
         let mut legacy_call = ScopeGuard::test().scope.call.clone();
         crate::durable::restore_call_from_memo(&mut legacy_call, &json!({}));
         let legacy_scope = Scope {
+            id: "test-scope".into(),
             call: legacy_call,
             service: "ops/service/ops".into(),
             operation: "ops/operation/summary".into(),
@@ -902,6 +906,7 @@ mod tests {
         let mut restored_internal = ScopeGuard::test().scope.call.clone();
         crate::durable::restore_call_from_memo(&mut restored_internal, &internal_memo);
         let restored_internal_scope = Scope {
+            id: "test-scope".into(),
             call: restored_internal,
             service: "ops/service/ops".into(),
             operation: "ops/operation/summary".into(),

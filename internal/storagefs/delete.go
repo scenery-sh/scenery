@@ -29,6 +29,7 @@ func (s *Store) Delete(ctx context.Context, key string, opts DeleteOptions) erro
 	if errors.Is(readErr, ErrNotFound) {
 		return nil
 	}
+	mutation.bumpMutationSeq()
 	return s.deleteHeld(ctx, lease, key)
 }
 

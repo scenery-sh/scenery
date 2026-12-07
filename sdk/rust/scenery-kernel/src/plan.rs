@@ -45,10 +45,28 @@ pub(crate) struct HostPlan {
     pub security_headers: BTreeMap<String, String>,
     #[serde(default)]
     pub database_max_connections: usize,
+    #[serde(default)]
+    pub storage_quotas: BTreeMap<String, StorageQuota>,
     #[serde(rename = "MCPServers", default)]
     pub mcp_servers: BTreeMap<String, crate::mcp::Manifest>,
     #[serde(default)]
     pub assistants: Vec<crate::assistant::Plan>,
+}
+
+/// Declarative per-tenant storage quotas projected from application configuration.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct StorageQuota {
+    #[serde(default)]
+    pub max_tenant_bytes: u64,
+    #[serde(default)]
+    pub max_tenant_objects: u64,
+}
+
+impl StorageQuota {
+    pub(crate) fn is_enabled(self) -> bool {
+        self.max_tenant_bytes > 0 || self.max_tenant_objects > 0
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -713,6 +731,8 @@ pub(crate) struct BodyPlan {
     #[serde(deserialize_with = "nullable")]
     pub multipart_parts: Vec<MultipartPart>,
     pub max_multipart_parts: usize,
+    #[serde(default)]
+    pub staged: bool,
 }
 
 #[derive(Deserialize)]

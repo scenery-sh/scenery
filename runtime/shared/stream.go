@@ -16,6 +16,42 @@ type ObjectRef struct {
 	ContentType        string `json:"content_type,omitempty"`
 }
 
+// StagedObjectRef describes an HTTP upload body streamed directly into Host
+// staging storage without buffering its bytes in RAM or copying them through
+// the Worker ABI JSON envelope.
+type StagedObjectRef struct {
+	StagingID   string `json:"staging_id"`
+	Store       string `json:"store,omitempty"`
+	TenantID    string `json:"tenant_id,omitempty"`
+	Size        int64  `json:"size"`
+	SHA256      string `json:"sha256"`
+	ContentType string `json:"content_type"`
+	Filename    string `json:"filename,omitempty"`
+}
+
+type stagedUploadContextKey struct{}
+
+// WithStagedUpload attaches a Host-staged upload reference to ctx.
+func WithStagedUpload(ctx context.Context, ref StagedObjectRef) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, stagedUploadContextKey{}, ref)
+}
+
+// StagedUpload returns the Host-staged upload reference for the active
+// invocation, if the Host streamed the HTTP request body to staging storage.
+func StagedUpload(ctx context.Context) (StagedObjectRef, bool) {
+	if ctx == nil {
+		return StagedObjectRef{}, false
+	}
+	ref, ok := ctx.Value(stagedUploadContextKey{}).(StagedObjectRef)
+	if !ok || ref.StagingID == "" {
+		return StagedObjectRef{}, false
+	}
+	return ref, true
+}
+
 // ByteStream is an exact-length response body whose reader ownership
 // transfers to Scenery after a successful streaming handler return, or a
 // Host-served ObjectRef for zero-copy streaming with native ETag/Range.

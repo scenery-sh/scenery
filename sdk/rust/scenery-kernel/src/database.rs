@@ -33,6 +33,15 @@ pub(crate) struct Pool<C: PoolClient = Client> {
     idle: Idle<C>,
 }
 
+impl<C: PoolClient> Clone for Pool<C> {
+    fn clone(&self) -> Self {
+        Self {
+            permits: Arc::clone(&self.permits),
+            idle: Arc::clone(&self.idle),
+        }
+    }
+}
+
 impl Pool<Client> {
     pub(crate) fn new() -> Self {
         Self::with_capacity(SESSIONS)

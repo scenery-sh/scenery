@@ -8,13 +8,14 @@ import (
 )
 
 var (
-	ErrInvalidInput = storagefs.ErrInvalid
-	ErrPrecondition = storagefs.ErrPrecondition
-	ErrCorrupt      = storagefs.ErrCorrupt
-	ErrOwnership    = storagefs.ErrOwnership
-	ErrRetired      = storagefs.ErrRetired
-	ErrRecovery     = storagefs.ErrRecovery
-	ErrMigration    = storagefs.ErrMigration
+	ErrInvalidInput  = storagefs.ErrInvalid
+	ErrPrecondition  = storagefs.ErrPrecondition
+	ErrCorrupt       = storagefs.ErrCorrupt
+	ErrOwnership     = storagefs.ErrOwnership
+	ErrRetired       = storagefs.ErrRetired
+	ErrRecovery      = storagefs.ErrRecovery
+	ErrMigration     = storagefs.ErrMigration
+	ErrQuotaExceeded = errors.New("storage tenant quota exceeded")
 )
 
 type UncertainOutcomeError = atomicfile.PublicationError
@@ -40,6 +41,19 @@ func adaptError(err error, store, key string, ifAbsent bool) error {
 		}
 		return &PreconditionError{Store: store, Key: key}
 	}
+	var quotaErr *storagefs.QuotaExceededError
+	if errors.As(err, &quotaErr) {
+		return &QuotaExceededError{
+			Store:     quotaErr.Store,
+			TenantID:  quotaErr.TenantID,
+			Resource:  quotaErr.Resource,
+			Quota:     quotaErr.Resource,
+			Limit:     quotaErr.Limit,
+			Current:   quotaErr.Current,
+			Requested: quotaErr.Requested,
+			Message:   quotaErr.Error(),
+		}
+	}
 	return err
 }
 
@@ -48,6 +62,7 @@ func (e *AlreadyExistsError) Unwrap() error  { return ErrPrecondition }
 func (e *NotFoundError) Unwrap() error       { return storagefs.ErrNotFound }
 func (e *NotConfiguredError) Unwrap() error  { return storagefs.ErrNotConfigured }
 func (e *TenantRequiredError) Unwrap() error { return storagefs.ErrTenantRequired }
+func (e *QuotaExceededError) Unwrap() error  { return ErrQuotaExceeded }
 
 type InvalidKeyError struct {
 	Key    string
@@ -114,4 +129,28 @@ func (e *TenantRequiredError) Error() string {
 		return "scenery storage tenant is required"
 	}
 	return fmt.Sprintf("scenery storage store %q requires a tenant", e.Store)
+}
+
+type QuotaExceededError struct {
+	Store     string
+	TenantID  string
+	Resource  string
+	Quota     string
+	Limit     int64
+	Current   int64
+	Requested int64
+	Message   string
+}
+
+func (e *QuotaExceededError) Error() string {
+	if e == nil {
+		return "storage tenant quota exceeded"
+	}
+	if e.Message != "" {
+		return e.Message
+	}
+	if e.Store != "" {
+		return fmt.Sprintf("storage tenant quota exceeded for store %q", e.Store)
+	}
+	return "storage tenant quota exceeded"
 }

@@ -82,15 +82,9 @@ func (s *Store) Put(ctx context.Context, key string, body io.Reader, opts PutOpt
 	if err := validateListDescriptor(ref.Object); err != nil {
 		return nil, err
 	}
-	payload := s.scope.versionPath(lease.owner.Generation, key, version)
-	if err := s.namespace.io.makeParents(lease.root, payload); err != nil {
-		return nil, err
-	}
-	if err := s.publishPayload(ctx, lease, stage, payload); err != nil {
-		return nil, err
-	}
-	// The immutable version is now durable. Even a failed condition leaves it
-	// for explicit reclamation; no error path guesses publication ownership.
+	// Serialize preconditions, quota checks, version publication, and reference
+	// replacement under mutation.lock so rejected writes never orphan files in
+	// versions/ while upload streaming remains unlocked.
 	mutation, err := lockFile(ctx, lease.root, "mutation.lock", true)
 	if err != nil {
 		return nil, err
@@ -103,6 +97,51 @@ func (s *Store) Put(ctx context.Context, key string, body io.Reader, opts PutOpt
 	if err := checkCondition(current, readErr, opts.IfNoneMatch, opts.IfMatch); err != nil {
 		return nil, err
 	}
+	if s.maxTenantBytes > 0 || s.maxTenantObjects > 0 {
+		var curBytes, curObjects int64
+		if err := scanReferences(ctx, lease, s.scope, func(existing reference) error {
+			curObjects++
+			curBytes += existing.Object.SizeBytes
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		var nextObjects, nextBytes int64
+		if readErr == nil {
+			nextObjects = curObjects
+			nextBytes = max(curBytes-current.Object.SizeBytes, 0) + size
+		} else {
+			nextObjects = curObjects + 1
+			nextBytes = curBytes + size
+		}
+		if s.maxTenantObjects > 0 && nextObjects > s.maxTenantObjects {
+			return nil, &QuotaExceededError{
+				Store:     s.scope.Store,
+				TenantID:  s.scope.Tenant,
+				Resource:  "objects",
+				Limit:     s.maxTenantObjects,
+				Current:   curObjects,
+				Requested: nextObjects,
+			}
+		}
+		if s.maxTenantBytes > 0 && nextBytes > s.maxTenantBytes {
+			return nil, &QuotaExceededError{
+				Store:     s.scope.Store,
+				TenantID:  s.scope.Tenant,
+				Resource:  "bytes",
+				Limit:     s.maxTenantBytes,
+				Current:   curBytes,
+				Requested: nextBytes,
+			}
+		}
+	}
+	payload := s.scope.versionPath(lease.owner.Generation, key, version)
+	if err := s.namespace.io.makeParents(lease.root, payload); err != nil {
+		return nil, err
+	}
+	if err := s.publishPayloadLocked(lease, stage, payload); err != nil {
+		return nil, err
+	}
 	refPath := s.scope.refPath(lease.owner.Generation, key)
 	if err := s.namespace.io.makeParents(lease.root, refPath); err != nil {
 		return nil, err
@@ -110,20 +149,16 @@ func (s *Store) Put(ctx context.Context, key string, body io.Reader, opts PutOpt
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	mutation.bumpMutationSeq()
 	if err := s.namespace.io.writeRecord(lease.root, refPath, ref); err != nil {
 		return nil, err
 	}
 	return &ref.Object, nil
 }
 
-// Serialize only the no-reuse check and rename, not the upload. All namespace
-// writers use this same stable lock; a nonce collision never overwrites bytes.
-func (s *Store) publishPayload(ctx context.Context, lease *namespaceLease, stage, payload string) error {
-	mutation, err := lockFile(ctx, lease.root, "mutation.lock", true)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = mutation.Close() }()
+// Publishes the staged payload into versions/ while the caller holds
+// mutation.lock; a nonce collision never overwrites existing immutable bytes.
+func (s *Store) publishPayloadLocked(lease *namespaceLease, stage, payload string) error {
 	if _, err := lease.root.Lstat(payload); err == nil {
 		return fmt.Errorf("%w: immutable version already exists", ErrCorrupt)
 	} else if !errors.Is(err, os.ErrNotExist) {

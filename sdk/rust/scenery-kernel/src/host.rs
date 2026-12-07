@@ -476,6 +476,20 @@ impl Call {
     }
 }
 
+fn extract_resource_key(input: &Value, key: &str) -> Option<String> {
+    let mut cursor = input;
+    for part in key.split('.') {
+        if part.is_empty() {
+            continue;
+        }
+        cursor = cursor.get(part)?;
+    }
+    cursor
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 fn trace_parent(source: &str) -> Option<(&str, &str)> {
     let mut parts = source.split('-');
     let (version, trace, span, flags) =
@@ -497,6 +511,7 @@ pub(crate) fn stamp(at: OffsetDateTime) -> String {
 }
 
 pub(crate) struct Scope {
+    pub id: String,
     pub call: Call,
     pub service: String,
     pub operation: String,
@@ -509,6 +524,19 @@ pub(crate) struct ScopeGuard {
     scopes: Scopes,
     id: String,
     pub scope: Arc<Scope>,
+    staged_upload: Option<crate::storage::StagedUploadGuard>,
+}
+
+impl ScopeGuard {
+    /// Ends the capability scope and awaits cleanup of any uncommitted staged
+    /// upload bound to this scope (used for non-streamed responses).
+    pub(crate) async fn finish(mut self) {
+        self.scope.cancel.cancel();
+        self.scopes.lock().expect("scope mutex").remove(&self.id);
+        if let Some(staged) = self.staged_upload.take() {
+            staged.cleanup().await;
+        }
+    }
 }
 
 impl Drop for ScopeGuard {
@@ -544,6 +572,7 @@ impl ScopeGuard {
             scopes: Arc::new(Mutex::new(HashMap::new())),
             id: "test".into(),
             scope: Arc::new(Scope {
+                id: "test".into(),
                 call,
                 service: String::new(),
                 operation: String::new(),
@@ -551,6 +580,7 @@ impl ScopeGuard {
                 token: String::new(),
                 cancel: CancellationToken::new(),
             }),
+            staged_upload: None,
         }
     }
 }
@@ -582,6 +612,9 @@ pub(crate) struct Host {
     pub db_readiness: crate::gateway::ReadinessProbe,
     pub rate_limiter: crate::rate_limit::RateLimiter,
     pub body_budget: crate::http_codec::BodyBudget,
+    pub staging_budget: crate::storage::StagingBudget,
+    pub storage_quotas: crate::storage::QuotaTracker,
+    pub staged_uploads: crate::storage::StagedUploads,
     pub api_key_auth_permits: Arc<tokio::sync::Semaphore>,
     pub auth_delivery_notify: Arc<tokio::sync::Notify>,
     pub dev_auth_deliveries: Arc<Mutex<Vec<crate::auth_delivery::CapturedDelivery>>>,
@@ -652,6 +685,9 @@ impl Host {
             db_readiness: crate::gateway::ReadinessProbe::new(),
             rate_limiter: crate::rate_limit::RateLimiter::default(),
             body_budget: crate::http_codec::BodyBudget::from_env(),
+            staging_budget: crate::storage::StagingBudget::from_env(),
+            storage_quotas: crate::storage::QuotaTracker::default(),
+            staged_uploads: crate::storage::StagedUploads::default(),
             api_key_auth_permits: Arc::new(tokio::sync::Semaphore::new(4)),
             auth_delivery_notify: Arc::new(tokio::sync::Notify::new()),
             dev_auth_deliveries: Arc::new(Mutex::new(Vec::new())),
@@ -1244,18 +1280,8 @@ impl Host {
         if principal.user.is_empty() || principal.tenant.is_empty() {
             return Err(Fault::forbidden());
         }
-        let mut cursor = input;
-        for part in check.resource_key.split('.') {
-            if part.is_empty() {
-                continue;
-            }
-            cursor = cursor.get(part).ok_or_else(Fault::forbidden)?;
-        }
-        // Preserve the exact string passed to the target operation (no trimming).
-        let resource_id = cursor
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(Fault::forbidden)?;
+        let resource_id =
+            extract_resource_key(input, &check.resource_key).ok_or_else(Fault::forbidden)?;
         let mut scopes = principal.scopes.clone();
         scopes.sort();
         scopes.dedup();
@@ -1434,7 +1460,7 @@ impl Host {
         binding: &Binding,
         input: Value,
     ) -> Result<Outcome, Fault> {
-        self.dispatch_with_binary(call, service, binding, input, None)
+        self.dispatch_with_upload(call, service, binding, input, None, None)
             .await
     }
 
@@ -1520,29 +1546,88 @@ impl Host {
         outcome
     }
 
-    pub(crate) async fn dispatch_with_binary(
+    /// Performs body-independent binding authorization (strategy, policy rules,
+    /// and non-body `authz_check`) before opening a staged upload writer so
+    /// unauthorized callers cannot consume Host staging disk/S3/budget.
+    /// Dispatch still runs the full `authz_check` post-upload so revocations
+    /// that happen during the upload are strictly enforced.
+    pub(crate) async fn pre_authorize_http(
         &self,
         call: &Call,
-        service: &Service,
         binding: &Binding,
-        input: Value,
-        binary: Option<(String, Vec<Bytes>, usize)>,
-    ) -> Result<Outcome, Fault> {
-        self.dispatch_with_binary_and_audit_slot(call, service, binding, input, binary, None)
-            .await
+        pre_input: &Value,
+        allow_authz_check: bool,
+    ) -> Result<(), Fault> {
+        Self::authorize(call, &binding.policy, pre_input)?;
+        if allow_authz_check && let Some(check) = &binding.policy.authz_check {
+            self.evaluate_authz_check(call, &binding.address, check, pre_input)
+                .await?;
+        }
+        Ok(())
     }
 
-    /// Dispatches a binding invocation. When `deferred_audit` is `Some`, the
-    /// audit record payload is written synchronously into the slot instead of
-    /// awaiting the database inside the caller's request deadline, allowing
-    /// `gateway::ingress` to persist it safely after `bounded(...)` finishes.
-    pub(crate) async fn dispatch_with_binary_and_audit_slot(
+    pub(crate) async fn dispatch_with_upload(
         &self,
         call: &Call,
         service: &Service,
         binding: &Binding,
         input: Value,
         binary: Option<(String, Vec<Bytes>, usize)>,
+        staged_upload: Option<crate::storage::StagedUploadGuard>,
+    ) -> Result<Outcome, Fault> {
+        self.dispatch_with_upload_and_audit_slot(
+            call,
+            service,
+            binding,
+            input,
+            binary,
+            staged_upload,
+            None,
+        )
+        .await
+    }
+
+    /// Dispatches a binding invocation with optional Host-staged upload guard
+    /// and deferred audit slot. Always cleans up any unconsumed staged upload
+    /// guard before returning. When `deferred_audit` is `Some`, the audit
+    /// record payload is written synchronously into the slot instead of
+    /// awaiting the database inside the caller's request deadline, allowing
+    /// `gateway::ingress` to persist it safely after `bounded(...)` finishes.
+    pub(crate) async fn dispatch_with_upload_and_audit_slot(
+        &self,
+        call: &Call,
+        service: &Service,
+        binding: &Binding,
+        input: Value,
+        binary: Option<(String, Vec<Bytes>, usize)>,
+        mut staged_upload: Option<crate::storage::StagedUploadGuard>,
+        deferred_audit: Option<&Arc<Mutex<crate::audit::PendingAuditState>>>,
+    ) -> Result<Outcome, Fault> {
+        let result = self
+            .dispatch_with_upload_inner(
+                call,
+                service,
+                binding,
+                input,
+                binary,
+                &mut staged_upload,
+                deferred_audit,
+            )
+            .await;
+        if let Some(guard) = staged_upload.take() {
+            guard.cleanup().await;
+        }
+        result
+    }
+
+    async fn dispatch_with_upload_inner(
+        &self,
+        call: &Call,
+        service: &Service,
+        binding: &Binding,
+        input: Value,
+        binary: Option<(String, Vec<Bytes>, usize)>,
+        staged_upload: &mut Option<crate::storage::StagedUploadGuard>,
         deferred_audit: Option<&Arc<Mutex<crate::audit::PendingAuditState>>>,
     ) -> Result<Outcome, Fault> {
         let operation = service
@@ -1583,7 +1668,7 @@ impl Host {
             let mut child = call.descend(&binding.address, Some(&binding.policy))?;
             child.caller.clone_from(&binding.address);
             if is_durable {
-                if binary.is_some() {
+                if binary.is_some() || staged_upload.is_some() {
                     return Err(Fault::new(
                         413,
                         "transport.payload_too_large",
@@ -1626,7 +1711,7 @@ impl Host {
                 }
                 return result;
             }
-            self.invoke_with_binary(
+            self.invoke_with_upload(
                 &child,
                 service,
                 &binding.operation,
@@ -1634,6 +1719,7 @@ impl Host {
                 "direct",
                 &input,
                 binary,
+                staged_upload,
             )
             .await
         }
@@ -1690,12 +1776,22 @@ impl Host {
         mode: &str,
         input: &Value,
     ) -> Result<Outcome, Fault> {
-        self.invoke_with_binary(call, service, address, binding, mode, input, None)
-            .await
+        let mut no_staged = None;
+        self.invoke_with_upload(
+            call,
+            service,
+            address,
+            binding,
+            mode,
+            input,
+            None,
+            &mut no_staged,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn invoke_with_binary(
+    pub(crate) async fn invoke_with_upload(
         &self,
         call: &Call,
         service: &Service,
@@ -1704,6 +1800,7 @@ impl Host {
         mode: &str,
         input: &Value,
         binary: Option<(String, Vec<Bytes>, usize)>,
+        staged_upload: &mut Option<crate::storage::StagedUploadGuard>,
     ) -> Result<Outcome, Fault> {
         if call.cancel.is_cancelled() || Instant::now() >= call.deadline {
             return Err(Fault::deadline());
@@ -1767,7 +1864,15 @@ impl Host {
             return Err(Fault::unavailable(Delivery::NotSent));
         }
         let scope_id = random_hex::<32>().map_err(Fault::internal)?;
+        let staged_object = if let Some(guard) = staged_upload.as_ref() {
+            self.staged_uploads
+                .bind_scope(&guard.meta.staging_id, &scope_id, &service.address)?;
+            Some(guard.meta.clone())
+        } else {
+            None
+        };
         let scope = Arc::new(Scope {
+            id: scope_id.clone(),
             call: call.clone(),
             service: service.address.clone(),
             operation: address.into(),
@@ -1783,6 +1888,7 @@ impl Host {
             scopes: self.capability_scopes.clone(),
             id: scope_id.clone(),
             scope: scope.clone(),
+            staged_upload: staged_upload.take(),
         };
         let metadata =
             worker_invocation_metadata(&self.telemetry, call, service, &scope.endpoint, mode);
@@ -1809,6 +1915,7 @@ impl Host {
                 metadata: Some(
                     serde_json::value::to_raw_value(&metadata).map_err(Fault::internal)?,
                 ),
+                staged_object,
             },
             input: RawValue::from_string(values::encode(input)).map_err(Fault::internal)?,
         };

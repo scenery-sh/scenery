@@ -703,11 +703,13 @@ func withTestStorageEnv(ctx context.Context, baseEnv []string, appRoot string, c
 	stores := make(map[string]storageconfig.RuntimeStoreConfig, len(storePolicies))
 	for name, store := range storePolicies {
 		stores[name] = storageconfig.RuntimeStoreConfig{
-			Kind:           "local",
-			Root:           namespace.Path,
-			Access:         strings.TrimSpace(store.Access),
-			TenantScoped:   store.TenantScoped,
-			MaxObjectBytes: store.MaxObjectBytes,
+			Kind:             "local",
+			Root:             namespace.Path,
+			Access:           strings.TrimSpace(store.Access),
+			TenantScoped:     store.TenantScoped,
+			MaxObjectBytes:   store.MaxObjectBytes,
+			MaxTenantBytes:   store.MaxTenantBytes,
+			MaxTenantObjects: store.MaxTenantObjects,
 		}
 	}
 	runtimeCfg := storageconfig.RuntimeConfig{

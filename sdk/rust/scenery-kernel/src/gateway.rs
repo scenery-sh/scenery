@@ -13,7 +13,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::abi::Outcome;
 use crate::host::{Call, Fault, Host, Reply, body, empty, header, json_reply};
-use crate::http_codec::{decode_piece, decode_request_with_budget, encode_response};
+use crate::http_codec::{
+    StagingOptions, decode_piece, decode_request_metadata, decode_request_with_staging,
+    encode_response,
+};
 use crate::plan::{Binding, Policy, Route, Service};
 use crate::supervisor::Generation;
 use crate::transport::read;
@@ -926,7 +929,7 @@ async fn serve_route(
         .as_ref()
         .map(|b| b.target.trim())
         .unwrap_or_default();
-    let authz_inspects_body = selected
+    let rule_inspects_body = selected
         .binding
         .policy
         .authorization_rules
@@ -938,31 +941,87 @@ async fn serve_route(
                 rule.expression.contains(&format!("input.{body_target}"))
             }
         });
+    let check_inspects_body = selected
+        .binding
+        .policy
+        .authz_check
+        .as_ref()
+        .is_some_and(|check| {
+            let key = check.resource_key.trim();
+            body_target.is_empty()
+                || key == body_target
+                || key.starts_with(&format!("{body_target}."))
+        });
+    let authz_inspects_body = rule_inspects_body || check_inspects_body;
+    // Direct HTTP routes always carry a compiled execution reference (for
+    // timeout/metadata) that is absent from `service.durable`. Match `host.rs`
+    // dispatch classification instead of requiring `binding.execution.is_empty()`.
+    let is_durable_binding = matches!(
+        selected.binding.delivery.as_str(),
+        "enqueue" | "wait" | "durable"
+    ) || selected
+        .service
+        .durable
+        .contains_key(&selected.binding.execution);
     let allow_streamed_bytes = (selected.service.runtime.is_empty()
-        || selected.service.runtime == "go")
-        && selected.binding.execution.is_empty()
-        && selected.binding.delivery != "durable"
+        || selected.service.runtime == "go"
+        || selected.service.runtime == "rust")
+        && !is_durable_binding
         && !authz_inspects_body;
-    let decoded = decode_request_with_budget(
+    let body_staged = selected
+        .route
+        .request
+        .body
+        .as_ref()
+        .is_some_and(|b| b.staged && b.codec == "bytes");
+    let staging_opts = (allow_streamed_bytes && body_staged).then(|| StagingOptions {
+        uploads: &host.staged_uploads,
+        budget: &host.staging_budget,
+        service: selected.service,
+        tenant_id: call
+            .principal
+            .as_ref()
+            .map(|p| p.tenant.clone())
+            .filter(|t| !t.is_empty()),
+    });
+    // Perform body-independent binding authorization BEFORE opening a staged
+    // upload writer or consuming Host staging budget. Dispatch still runs the
+    // full post-upload authz check so mid-upload permission revocations block
+    // worker execution.
+    if staging_opts.is_some() {
+        let pre_mapped =
+            decode_request_metadata(&request, &selected.path, &selected.route.request, call)?;
+        host.pre_authorize_http(
+            call,
+            selected.binding,
+            &Value::Object(pre_mapped),
+            !check_inspects_body,
+        )
+        .await?;
+    }
+    let decoded = decode_request_with_staging(
         request,
         &selected.path,
         &selected.route.request,
         call,
         &host.body_budget,
         allow_streamed_bytes,
+        staging_opts,
     )
     .await?;
-    let outcome = host
-        .dispatch_with_binary_and_audit_slot(
+    let dispatch_result = host
+        .dispatch_with_upload_and_audit_slot(
             call,
             selected.service,
             selected.binding,
             decoded.input,
             decoded.binary_stream,
+            decoded.staged_upload,
             deferred_audit,
         )
-        .await?;
+        .await;
     drop(decoded._budget);
+    let outcome = dispatch_result?;
     let key = if outcome.name == "dispatch.enqueued" {
         outcome.name.clone()
     } else {

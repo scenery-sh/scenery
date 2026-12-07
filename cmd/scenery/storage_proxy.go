@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -29,6 +30,30 @@ type managedStorageProxy struct {
 	server     *http.Server
 	listener   net.Listener
 	done       chan error
+	storesMu   sync.RWMutex
+	stores     map[string]appcfg.StorageStoreConfig
+}
+
+// UpdateStores refreshes the store policies enforced by the running dev storage
+// proxy (for example after compiling `.scn` object data-source quotas).
+func (p *managedStorageProxy) UpdateStores(stores map[string]appcfg.StorageStoreConfig) {
+	if p == nil {
+		return
+	}
+	cloned := make(map[string]appcfg.StorageStoreConfig, len(stores))
+	for name, cfg := range stores {
+		cloned[name] = cfg
+	}
+	p.storesMu.Lock()
+	p.stores = cloned
+	p.storesMu.Unlock()
+}
+
+func (p *managedStorageProxy) lookupStore(name string) (appcfg.StorageStoreConfig, bool) {
+	p.storesMu.RLock()
+	cfg, ok := p.stores[name]
+	p.storesMu.RUnlock()
+	return cfg, ok
 }
 
 func (s *devSupervisor) ensureManagedStorageProxy(ctx context.Context) error {
@@ -92,15 +117,26 @@ func startManagedStorageProxy(ctx context.Context, cfg appcfg.Config, session *l
 		return nil, err
 	}
 	descriptor := storageconfig.Namespace{Root: plan.Root, Binding: plan.Binding, Incarnation: namespace.Incarnation}
+	proxy := &managedStorageProxy{
+		socketPath: socketPath,
+		listener:   ln,
+		done:       make(chan error, 1),
+	}
+	proxy.UpdateStores(cfg.Storage.Stores)
 	mux := http.NewServeMux()
-	mux.Handle("/v1/stores/", storageProxyHandler(cfg.Storage.Stores, descriptor.ProxyBinding(), func(name, tenant string) (publicstorage.Store, error) {
-		return namespace.Store(storagefs.Scope{Store: name, Tenant: tenant}, cfg.Storage.Stores[name].MaxObjectBytes)
+	mux.Handle("/v1/stores/", storageProxyHandlerWithLookup(proxy.lookupStore, descriptor.ProxyBinding(), func(name, tenant string, storeCfg appcfg.StorageStoreConfig) (publicstorage.Store, error) {
+		return namespace.StoreWithQuota(
+			storagefs.Scope{Store: name, Tenant: tenant},
+			storeCfg.MaxObjectBytes,
+			storeCfg.MaxTenantBytes,
+			storeCfg.MaxTenantObjects,
+		)
 	}))
 	server := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
-	proxy := &managedStorageProxy{socketPath: socketPath, server: server, listener: ln, done: make(chan error, 1)}
+	proxy.server = server
 	go func() {
 		err := server.Serve(ln)
 		if errors.Is(err, http.ErrServerClosed) {
@@ -134,6 +170,23 @@ func storageProxySocketPath(session *localagent.Session) string {
 }
 
 func storageProxyHandler(stores map[string]appcfg.StorageStoreConfig, binding string, resolve func(string, string) (publicstorage.Store, error)) http.HandlerFunc {
+	return storageProxyHandlerWithLookup(
+		func(name string) (appcfg.StorageStoreConfig, bool) {
+			cfg, ok := stores[name]
+			return cfg, ok
+		},
+		binding,
+		func(name, tenant string, _ appcfg.StorageStoreConfig) (publicstorage.Store, error) {
+			return resolve(name, tenant)
+		},
+	)
+}
+
+func storageProxyHandlerWithLookup(
+	lookup func(string) (appcfg.StorageStoreConfig, bool),
+	binding string,
+	resolve func(string, string, appcfg.StorageStoreConfig) (publicstorage.Store, error),
+) http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
 		if binding == "" || req.Header.Get("X-Scenery-Storage-Namespace") != binding {
 			writeStorageProxyError(w, storagefs.ErrOwnership)
@@ -144,7 +197,7 @@ func storageProxyHandler(stores map[string]appcfg.StorageStoreConfig, binding st
 			http.NotFound(w, req)
 			return
 		}
-		policy, ok := stores[storeName]
+		policy, ok := lookup(storeName)
 		if !ok {
 			http.Error(w, "storage store is not configured", http.StatusNotFound)
 			return
@@ -167,7 +220,41 @@ func storageProxyHandler(stores map[string]appcfg.StorageStoreConfig, binding st
 			writeStorageProxyError(w, storagefs.ErrInvalid)
 			return
 		}
-		store, err := resolve(storeName, string(tenant))
+		// Apply Host-resolved per-tenant quotas (e.g. from `.scn` data-sources)
+		// when forwarded over the authenticated local proxy socket.
+		if hdrBytes := strings.TrimSpace(req.Header.Get("X-Scenery-Storage-Max-Tenant-Bytes")); hdrBytes != "" {
+			v, err := parseStorageProxyInt(hdrBytes)
+			if err != nil {
+				writeStorageProxyError(w, storagefs.ErrInvalid)
+				return
+			}
+			if v > 0 {
+				if !policy.TenantScoped {
+					writeStorageProxyError(w, storagefs.ErrInvalid)
+					return
+				}
+				if policy.MaxTenantBytes == 0 {
+					policy.MaxTenantBytes = v
+				}
+			}
+		}
+		if hdrObjects := strings.TrimSpace(req.Header.Get("X-Scenery-Storage-Max-Tenant-Objects")); hdrObjects != "" {
+			v, err := parseStorageProxyInt(hdrObjects)
+			if err != nil {
+				writeStorageProxyError(w, storagefs.ErrInvalid)
+				return
+			}
+			if v > 0 {
+				if !policy.TenantScoped {
+					writeStorageProxyError(w, storagefs.ErrInvalid)
+					return
+				}
+				if policy.MaxTenantObjects == 0 {
+					policy.MaxTenantObjects = v
+				}
+			}
+		}
+		store, err := resolve(storeName, string(tenant), policy)
 		if err != nil {
 			writeStorageProxyError(w, err)
 			return

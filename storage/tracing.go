@@ -63,3 +63,19 @@ func (s *tracedStore) DeletePrefix(ctx context.Context, prefix string) error {
 	end(0, err)
 	return err
 }
+func (s *tracedStore) CommitStaged(ctx context.Context, key string, staged StagedObjectRef, opts PutOptions) (*Object, error) {
+	ctx, end := s.begin(ctx, "commit")
+	obj, err := CommitStaged(ctx, s.Store, key, staged, opts)
+	var size int64
+	if obj != nil {
+		size = obj.SizeBytes
+	}
+	end(size, err)
+	return obj, err
+}
+func (s *tracedStore) DiscardStaged(ctx context.Context, staged StagedObjectRef) error {
+	ctx, end := s.begin(ctx, "discard")
+	err := DiscardStaged(ctx, s.Store, staged)
+	end(0, err)
+	return err
+}

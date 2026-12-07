@@ -3,13 +3,16 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 
 	"scenery.sh/auth"
 	"scenery.sh/internal/app"
 	"scenery.sh/internal/appconfig"
+	cp "scenery.sh/internal/clientprojection"
 	"scenery.sh/internal/compiler"
+	"scenery.sh/internal/graph"
 	"scenery.sh/internal/workerplan"
 	workerruntime "scenery.sh/runtime"
 )
@@ -24,6 +27,11 @@ func (bundle *workerBundle) projectConfig(result *compiler.Result, env *app.Reso
 		return err
 	}
 	bundle.Host.DatabaseMaxConnections = cfg.Database.MaxConnections
+	storageQuotas, err := projectStorageQuotas(cfg, result.Manifest)
+	if err != nil {
+		return err
+	}
+	bundle.Host.StorageQuotas = storageQuotas
 	bundle.Host.Observability = workerplan.ObservabilityConfig{
 		Logs:    workerplan.EndpointFilterConfig(cfg.Observability.Logs),
 		Tracing: workerplan.EndpointFilterConfig(cfg.Observability.Tracing),
@@ -208,4 +216,91 @@ func projectAPIKeyRateLimit(profile string, rl *app.AuthAPIKeyRateLimitConfig) *
 		out.PerMinute = limit
 	}
 	return out
+}
+
+func projectStorageQuotas(cfg app.Config, manifest *graph.Manifest) (map[string]workerplan.StorageQuota, error) {
+	quotas := make(map[string]workerplan.StorageQuota)
+	for name, store := range cfg.Storage.Stores {
+		if store.MaxTenantBytes > 0 || store.MaxTenantObjects > 0 {
+			if !store.TenantScoped {
+				return nil, fmt.Errorf("storage store %q defines per-tenant quotas but is not tenant_scoped", name)
+			}
+			quotas[name] = workerplan.StorageQuota{
+				MaxTenantBytes:   store.MaxTenantBytes,
+				MaxTenantObjects: store.MaxTenantObjects,
+			}
+		}
+	}
+	if manifest != nil {
+		for _, res := range manifest.Resources {
+			if res.Kind != "scenery.data-source" {
+				continue
+			}
+			isObject := false
+			if caps, ok := res.Spec["require_capabilities"].([]any); ok {
+				for _, rawCap := range caps {
+					if strings.HasPrefix(cp.StringValue(rawCap), "object.") {
+						isObject = true
+						break
+					}
+				}
+			}
+			if !isObject {
+				continue
+			}
+			config, _ := res.Spec["config"].(map[string]any)
+			if len(config) == 0 {
+				continue
+			}
+			storeName := strings.TrimSpace(cp.StringValue(config["bucket"]))
+			if storeName == "" {
+				storeName = res.Name
+			}
+			q := quotas[storeName]
+			if v, ok := cp.IntegerValue(config["max_tenant_bytes"]); ok && v > 0 && q.MaxTenantBytes == 0 {
+				q.MaxTenantBytes = int64(v)
+			}
+			if v, ok := cp.IntegerValue(config["max_tenant_objects"]); ok && v > 0 && q.MaxTenantObjects == 0 {
+				q.MaxTenantObjects = int64(v)
+			}
+			if q.MaxTenantBytes > 0 || q.MaxTenantObjects > 0 {
+				if store, ok := cfg.Storage.Stores[storeName]; ok && !store.TenantScoped {
+					return nil, fmt.Errorf("storage store %q defines per-tenant quotas but is not tenant_scoped", storeName)
+				}
+				quotas[storeName] = q
+			}
+		}
+	}
+	if len(quotas) == 0 {
+		return nil, nil
+	}
+	return quotas, nil
+}
+
+// mergeStorageConfigQuotas returns a shallow copy of cfg with per-tenant
+// storage quotas declared on `.scn` object data-sources merged into
+// cfg.Storage.Stores (preserving `.scenery.json` precedence).
+func mergeStorageConfigQuotas(cfg app.Config, manifest *graph.Manifest) (app.Config, error) {
+	quotas, err := projectStorageQuotas(cfg, manifest)
+	if err != nil {
+		return cfg, err
+	}
+	if len(quotas) == 0 || len(cfg.Storage.Stores) == 0 {
+		return cfg, nil
+	}
+	merged := cfg
+	stores := make(map[string]app.StorageStoreConfig, len(cfg.Storage.Stores))
+	for name, store := range cfg.Storage.Stores {
+		if q, ok := quotas[name]; ok {
+			if store.MaxTenantBytes == 0 && q.MaxTenantBytes > 0 {
+				store.MaxTenantBytes = q.MaxTenantBytes
+			}
+			if store.MaxTenantObjects == 0 && q.MaxTenantObjects > 0 {
+				store.MaxTenantObjects = q.MaxTenantObjects
+			}
+		}
+		stores[name] = store
+	}
+	merged.Storage.Stores = stores
+	return merged, nil
 }

@@ -32,18 +32,31 @@ type Identity struct {
 	ImplementationRevision string `json:"implementation_revision"`
 }
 
+// StagedObjectRef describes an HTTP upload body streamed directly into Host
+// staging storage rather than buffered in RAM and base64-encoded into JSON.
+type StagedObjectRef struct {
+	StagingID   string `json:"staging_id"`
+	Store       string `json:"store,omitempty"`
+	TenantID    string `json:"tenant_id,omitempty"`
+	Size        int64  `json:"size"`
+	SHA256      string `json:"sha256"`
+	ContentType string `json:"content_type"`
+	Filename    string `json:"filename,omitempty"`
+}
+
 type InvocationContext struct {
-	InvocationID     string          `json:"invocation_id"`
-	Scope            string          `json:"scope"`
-	Generation       uint64          `json:"generation"`
-	ContractRevision string          `json:"contract_revision"`
-	Principal        string          `json:"principal,omitempty"`
-	TenantID         string          `json:"tenant_id,omitempty"`
-	Traceparent      string          `json:"traceparent,omitempty"`
-	Deadline         *time.Time      `json:"deadline,omitempty"`
-	Locale           string          `json:"locale,omitempty"`
-	ExecutionID      string          `json:"execution_id,omitempty"`
-	Metadata         json.RawMessage `json:"metadata,omitempty"`
+	InvocationID     string           `json:"invocation_id"`
+	Scope            string           `json:"scope"`
+	Generation       uint64           `json:"generation"`
+	ContractRevision string           `json:"contract_revision"`
+	Principal        string           `json:"principal,omitempty"`
+	TenantID         string           `json:"tenant_id,omitempty"`
+	Traceparent      string           `json:"traceparent,omitempty"`
+	Deadline         *time.Time       `json:"deadline,omitempty"`
+	Locale           string           `json:"locale,omitempty"`
+	ExecutionID      string           `json:"execution_id,omitempty"`
+	Metadata         json.RawMessage  `json:"metadata,omitempty"`
+	StagedObject     *StagedObjectRef `json:"staged_object,omitempty"`
 }
 
 type Invocation struct {

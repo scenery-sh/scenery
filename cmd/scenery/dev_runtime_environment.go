@@ -19,7 +19,17 @@ func (s *devSupervisor) prepareRuntimeEnvironment(ctx context.Context, contract 
 	if err != nil {
 		return nil, err
 	}
-	storage, err := storageCapabilityEnv(ctx, s.root, s.cfg, s.currentAgentSession(), base, "")
+	mergedCfg, err := mergeStorageConfigQuotas(s.cfg, contract.Manifest)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	proxy := s.storageProxy
+	s.mu.Unlock()
+	if proxy != nil {
+		proxy.UpdateStores(mergedCfg.Storage.Stores)
+	}
+	storage, err := storageCapabilityEnv(ctx, s.root, mergedCfg, s.currentAgentSession(), base, "")
 	if err != nil {
 		return nil, err
 	}
