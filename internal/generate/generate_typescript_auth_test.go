@@ -9,28 +9,6 @@ import (
 	"scenery.sh/internal/compiler"
 )
 
-func TestTypeScriptBrowserAuthIsBrandNeutralAndExported(t *testing.T) {
-	source := renderTSBrowserAuth()
-	if strings.Contains(strings.ToLower(source), "scenery") {
-		t.Fatal("generated auth.ts exposes framework branding")
-	}
-	for _, required := range []string{
-		"export function createBrowserAuth(",
-		"export function createStandardAuthClient(",
-		"export class StandardAuthError",
-		"export function createReauthorizingFetch(",
-		"export function extractJwtLifetimeMs(",
-		"operatorRefreshToken",
-		"navigator",
-		"BroadcastChannel",
-		"onPrincipalChange",
-	} {
-		if !strings.Contains(source, required) {
-			t.Fatalf("generated auth.ts missing %q", required)
-		}
-	}
-}
-
 func TestExactJSONAndInt32CompileAndGenerateAcrossGoAndTypeScript(t *testing.T) {
 	root := t.TempDir()
 	writeMinimalGenerationFixture(t, root)

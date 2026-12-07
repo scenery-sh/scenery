@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
-	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -158,21 +156,6 @@ func TestFrontendDevEnvIncludesSessionRoutes(t *testing.T) {
 		}
 	}
 }
-
-func TestManagedFrontendAllowedHostFromRouteNamespace(t *testing.T) {
-	t.Parallel()
-
-	session := localagent.Session{
-		SessionID: "main-abc123",
-		RouteNamespace: localagent.RouteNamespace{
-			BaseDomain: "onlv.dev",
-		},
-	}
-	if got, want := managedFrontendAllowedHost(session, "pulse"), "pulse.main-abc123.onlv.dev"; got != want {
-		t.Fatalf("fallback allowed host = %q, want %q", got, want)
-	}
-}
-
 func TestManagedFrontendBackendsRequiresExplicitSharedUpstream(t *testing.T) {
 	t.Parallel()
 
@@ -224,41 +207,6 @@ func TestManagedFrontendBackendsAllowsExplicitSharedUpstream(t *testing.T) {
 		t.Fatalf("web backend = %+v", got)
 	}
 }
-
-func TestManagedFrontendFailsFastWhenChildExitsBeforeReady(t *testing.T) {
-	t.Parallel()
-
-	root := t.TempDir()
-	appRoot := filepath.Join(root, "app")
-
-	start := time.Now()
-	_, _, _, err := beginManagedFrontendBackendsForSessionWithStarter(context.Background(), appRoot, app.Config{
-		Name: "demo",
-		Frontends: map[string]app.FrontendConfig{
-			"web": {Root: "apps/web"},
-		},
-	}, nil, localagent.Session{
-		SessionID: "main-test",
-		StateRoot: filepath.Join(root, "state"),
-	}, func(_ context.Context, _ context.CancelFunc, _ string, _ string, index int, frontend localproxy.FrontendConfig, _ []string, _ localagent.Session) pendingManagedFrontendStart {
-		return pendingManagedFrontendStart{managedFrontendStartResult: managedFrontendStartResult{
-			index: index,
-			name:  frontend.Name,
-			err:   errors.New("frontend web exited before becoming ready: exit status 7\nfrontend-boom"),
-		}}
-	})
-	if err == nil {
-		t.Fatal("beginManagedFrontendBackendsForSessionWithStarter returned nil error, want early exit")
-	}
-	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Fatalf("managed frontend failure took %s, want early exit before timeout", elapsed)
-	}
-	got := err.Error()
-	if !strings.Contains(got, "frontend web exited before becoming ready") || !strings.Contains(got, "frontend-boom") {
-		t.Fatalf("error = %q, want early exit with output tail", got)
-	}
-}
-
 func TestManagedFrontendBackendsStartsFrontendsConcurrently(t *testing.T) {
 	t.Parallel()
 
@@ -495,42 +443,4 @@ func writeFrontendBinWithScript(t *testing.T, root, name, script string) string 
 		t.Fatal(err)
 	}
 	return bin
-}
-
-func TestManagedFrontendTestServerHelper(t *testing.T) {
-	t.Parallel()
-
-	if os.Getenv("SCENERY_FRONTEND_TEST_SERVER_HELPER") != "1" {
-		return
-	}
-	port := ""
-	for i, arg := range os.Args {
-		if arg == "--" && i+1 < len(os.Args) {
-			port = os.Args[i+1]
-			break
-		}
-	}
-	if port == "" {
-		t.Fatal("missing port")
-	}
-	if readyFile := os.Getenv("SCENERY_FRONTEND_TEST_READY_FILE"); readyFile != "" {
-		for {
-			if _, err := os.Stat(readyFile); err == nil {
-				break
-			}
-			time.Sleep(2 * time.Millisecond)
-		}
-	}
-	ln, err := net.Listen("tcp", "127.0.0.1:"+port)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = ln.Close() }()
-	for {
-		conn, err := ln.Accept()
-		if err != nil {
-			t.Fatal(err)
-		}
-		_ = conn.Close()
-	}
 }

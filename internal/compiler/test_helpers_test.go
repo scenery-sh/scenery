@@ -109,14 +109,6 @@ func resolveModuleInstanceInputsInScope(rootResources, packageResources []Resour
 	return resolved, diagnostics
 }
 
-func authoredAttributeDefinition(revision, name string) authoredAttributeSchema {
-	return spec.AuthoredAttributeDefinition(revision, name)
-}
-
-func authoredRevisionDomain(revision, name string) string {
-	return spec.AuthoredRevisionDomain(revision, name)
-}
-
 func resourceSchemaAllowedFields(kind string) []string {
 	return spec.ResourceSchemaAllowedFields(kind)
 }

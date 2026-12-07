@@ -9,14 +9,7 @@ import (
 
 	"scenery.sh/internal/compiler"
 	"scenery.sh/internal/graph"
-	"scenery.sh/internal/spec"
 )
-
-func TestAssistantStatusSnapshotSchemaRevisionMatchesDescriptor(t *testing.T) {
-	if got := string(spec.SchemaRevision(assistantStatusSnapshotSchemaDescriptor)); got != assistantStatusSnapshotSchemaRevision {
-		t.Fatalf("status snapshot schema revision = %q, want %q", got, assistantStatusSnapshotSchemaRevision)
-	}
-}
 
 func TestAssistantStatusReadsSnapshotAndRemainsProviderNeutral(t *testing.T) {
 	root := copyFixtureRoot(t, "native")

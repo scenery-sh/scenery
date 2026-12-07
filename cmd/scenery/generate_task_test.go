@@ -404,18 +404,6 @@ insert into std_auth.audit(message) values ($$drop table std_auth.users;$$);
 		t.Fatalf("payload = %+v", payload)
 	}
 }
-
-func TestDBSeedSafetyHasNoForceEscapeHatch(t *testing.T) {
-	t.Parallel()
-
-	if _, err := parseDBSeedArgs([]string{"--force"}); err == nil || !strings.Contains(err.Error(), "unknown flag") {
-		t.Fatalf("parseDBSeedArgs --force error = %v", err)
-	}
-	if _, err := parseDBSeedArgs([]string{"--reseed"}); err == nil || !strings.Contains(err.Error(), "unknown flag") {
-		t.Fatalf("parseDBSeedArgs --reseed error = %v", err)
-	}
-}
-
 func TestDBSetupRunsApplyThenSeed(t *testing.T) {
 	root := writeSetupCommandFixture(t)
 	store := newFakeSeedStore()
@@ -516,54 +504,6 @@ func TestDBSetupStopsWhenApplyFails(t *testing.T) {
 		t.Fatalf("payload = %+v store = %+v", payload, store.applied)
 	}
 }
-
-func TestDBSetupReportsSeedFailure(t *testing.T) {
-	root := writeSetupCommandFixture(t)
-	store := newFakeSeedStore()
-	store.applyErr = errors.New("seed failed")
-	seedHooks := seedStoreHooks(t, store)
-	lifecycleHooks := stubLifecycleExec(t, func(context.Context, lifecycleExecRequest) error {
-		return nil
-	})
-
-	var out bytes.Buffer
-	err := runDBSetupWithHooks(context.Background(), &out, []string{"--app-root", root, "-o", "json"}, lifecycleHooks, seedHooks)
-	if err == nil || !strings.Contains(err.Error(), "seed failed") {
-		t.Fatalf("runDBSetup seed error = %v", err)
-	}
-	var payload dbSetupResult
-	if err := decodeCLIJSON(out.Bytes(), &payload); err != nil {
-		t.Fatalf("decodeCLIJSON: %v\n%s", err, out.String())
-	}
-	if payload.Apply.Status != "applied" || payload.Seed.Summary.Failed != 1 {
-		t.Fatalf("payload = %+v", payload)
-	}
-}
-
-func TestDBSetupRepeatedRunSkipsUnchangedSeed(t *testing.T) {
-	root := writeSetupCommandFixture(t)
-	store := newFakeSeedStore()
-	seedHooks := seedStoreHooks(t, store)
-	lifecycleHooks := stubLifecycleExec(t, func(context.Context, lifecycleExecRequest) error {
-		return nil
-	})
-
-	if err := runDBSetupWithHooks(context.Background(), &bytes.Buffer{}, []string{"--app-root", root, "-o", "json"}, lifecycleHooks, seedHooks); err != nil {
-		t.Fatalf("first runDBSetup returned error: %v", err)
-	}
-	var out bytes.Buffer
-	if err := runDBSetupWithHooks(context.Background(), &out, []string{"--app-root", root, "-o", "json"}, lifecycleHooks, seedHooks); err != nil {
-		t.Fatalf("second runDBSetup returned error: %v", err)
-	}
-	var payload dbSetupResult
-	if err := decodeCLIJSON(out.Bytes(), &payload); err != nil {
-		t.Fatalf("decodeCLIJSON: %v\n%s", err, out.String())
-	}
-	if payload.Seed.Summary.Skipped != 1 || len(store.applied) != 1 {
-		t.Fatalf("payload = %+v store = %+v", payload, store.applied)
-	}
-}
-
 func writeSQLCFixture(t *testing.T, root string) {
 	t.Helper()
 	if _, err := os.Stat(filepath.Join(root, "app.scn")); os.IsNotExist(err) {

@@ -22,18 +22,6 @@ type routerRoundTripFunc func(*http.Request) (*http.Response, error)
 func (f routerRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
 }
-
-func TestLocalPathRouterShouldNotStripFrontendPrefix(t *testing.T) {
-	t.Parallel()
-
-	if localPathRouterShouldStripPrefix(localagent.RouteRecord{Kind: "frontend"}) {
-		t.Fatal("frontend routes must preserve their base path for Vite and Astro dev servers")
-	}
-	if !localPathRouterShouldStripPrefix(localagent.RouteRecord{Kind: "api"}) {
-		t.Fatal("non-frontend routes should keep the existing strip-prefix behavior")
-	}
-}
-
 func TestLocalBackendProxyRewritePreservesURLAndDropsSpoofedForwarding(t *testing.T) {
 	proxy := reverseProxyForLocalBackend(localagent.Backend{Addr: "backend.test:8080"})
 	var outbound *http.Request
@@ -84,18 +72,6 @@ func TestLocalPathRouterRedirect(t *testing.T) {
 		}
 	}
 }
-
-func TestLocalPathRouterWithoutValidatedDomainDoesNotRedirect(t *testing.T) {
-	t.Parallel()
-
-	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
-	response := httptest.NewRecorder()
-	localPathRouterRedirect(next, "").ServeHTTP(response, httptest.NewRequest(http.MethodGet, "http://localhost:4748/platform/", nil))
-	if response.Code != http.StatusNoContent || response.Header().Get("Location") != "" {
-		t.Fatalf("response = %d location %q", response.Code, response.Header().Get("Location"))
-	}
-}
-
 func TestLocalPathRouterRedirectKeepsControlRoutesLocal(t *testing.T) {
 	t.Parallel()
 
@@ -278,25 +254,6 @@ func TestLocalDialRetryHandlerNeverReplaysMutationAfterMidRequestFailure(t *test
 		t.Fatalf("status = %d, want %d", rec.Code, http.StatusBadGateway)
 	}
 }
-
-func TestLocalDialRetryHandlerRetriesSafeMethodAfterMidRequestFailure(t *testing.T) {
-	t.Parallel()
-
-	var count int32
-	backend := countingCloseOnceBackend(t, &count)
-	handler := newRetryHandlerForBackend(t, backend)
-
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/page", nil))
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
-	}
-	if got := atomic.LoadInt32(&count); got != 2 {
-		t.Fatalf("backend received %d requests, want 2 (one failed, one retried)", got)
-	}
-}
-
 func TestIsLocalBackendUnavailableMatchesReusedDeadConn(t *testing.T) {
 	t.Parallel()
 

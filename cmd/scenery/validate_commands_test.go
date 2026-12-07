@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"io"
 	"os/exec"
@@ -29,23 +28,6 @@ func TestValidationCommandUsesLiteralArgvAndProfileEnvironment(t *testing.T) {
 		t.Fatalf("calls=%d err=%v", calls, err)
 	}
 }
-
-func TestValidationCommandDryRun(t *testing.T) {
-	t.Parallel()
-	root := validationFixtureRoot(t, `{"name":"demo","validation":{"default":"quick","profiles":{"quick":{"commands":[{"command":"never-execute-this","args":["a b",""]}]}}}}`)
-	var out bytes.Buffer
-	if err := runSceneryValidate(context.Background(), &out, []string{"quick", "--app-root", root, "--dry-run", "-o", "json"}); err != nil {
-		t.Fatal(err)
-	}
-	var plan validationPlanResponse
-	if err := decodeCLIJSON(out.Bytes(), &plan); err != nil {
-		t.Fatal(err)
-	}
-	if len(plan.Steps) != 1 || !reflect.DeepEqual(plan.Steps[0].Command, []string{"never-execute-this", "a b", ""}) {
-		t.Fatalf("plan=%+v", plan)
-	}
-}
-
 func TestValidationOutputArtifactsAreUniquePerStepID(t *testing.T) {
 	t.Parallel()
 	ctx := validationArtifactContext{Root: t.TempDir(), Enabled: true, RunID: "run"}

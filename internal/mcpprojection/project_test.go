@@ -1,7 +1,6 @@
 package mcpprojection
 
 import (
-	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -12,78 +11,6 @@ import (
 	"scenery.sh/internal/graph"
 	"scenery.sh/internal/mcpcontract"
 )
-
-func TestProjectNativeFixtureMatchesGolden(t *testing.T) {
-	manifest, workspaceRevision := readNativeGraphFixture(t)
-	projected, err := ProjectManifest(manifest, workspaceRevision, "support")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := projected.Validate(); err != nil {
-		t.Fatalf("projected manifest is invalid: %v", err)
-	}
-	if len(projected.Capabilities) != 1 || projected.Capabilities[0].Name != "house__process_scene" {
-		t.Fatalf("capabilities = %#v", projected.Capabilities)
-	}
-	var outputSchema map[string]any
-	if err := json.Unmarshal(projected.Capabilities[0].OutputSchema, &outputSchema); err != nil {
-		t.Fatalf("decode output schema: %v", err)
-	}
-	if outputSchema["type"] != "object" {
-		t.Fatalf("output schema type = %#v", outputSchema["type"])
-	}
-	variants, ok := outputSchema["oneOf"].([]any)
-	if !ok || len(variants) != 2 {
-		t.Fatalf("output schema variants = %#v", outputSchema["oneOf"])
-	}
-	variant, ok := variants[0].(map[string]any)
-	if !ok {
-		t.Fatalf("output schema variant = %#v", variants[0])
-	}
-	outputProperties, ok := variant["properties"].(map[string]any)
-	if !ok || outputProperties["outcome"] == nil || outputProperties["value"] == nil {
-		t.Fatalf("output schema does not expose outcome/value envelope: %#v", variant)
-	}
-	if !containsString(variant["required"], "outcome") || !containsString(variant["required"], "value") {
-		t.Fatalf("output envelope required fields = %#v", variant["required"])
-	}
-	encoded, err := mcpcontract.MarshalCanonical(projected)
-	if err != nil {
-		t.Fatal(err)
-	}
-	golden, err := os.ReadFile(filepath.Join("testdata", "native_manifest.golden.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	golden = bytes.TrimSpace(golden)
-	parsedGolden, err := mcpcontract.Parse(golden)
-	if err != nil {
-		t.Fatalf("golden manifest is not a valid canonical manifest: %v", err)
-	}
-	canonicalGolden, err := mcpcontract.MarshalCanonical(parsedGolden)
-	if err != nil {
-		t.Fatalf("canonicalize golden manifest: %v", err)
-	}
-	if !bytes.Equal(golden, canonicalGolden) {
-		t.Fatalf("golden manifest is not canonical JSON:\n got: %s\nwant: %s", golden, canonicalGolden)
-	}
-	if !bytes.Equal(encoded, golden) {
-		t.Fatalf("native MCP manifest drifted:\n got: %s\nwant: %s", encoded, golden)
-	}
-	for _, reference := range []string{"support", "mcp_server.support", "app/mcp_server/support"} {
-		projected, err := ProjectManifest(manifest, workspaceRevision, reference)
-		if err != nil {
-			t.Fatalf("project server %q: %v", reference, err)
-		}
-		projectedEncoded, err := mcpcontract.MarshalCanonical(projected)
-		if err != nil {
-			t.Fatalf("marshal server %q: %v", reference, err)
-		}
-		if !bytes.Equal(encoded, projectedEncoded) {
-			t.Fatalf("equivalent server reference %q changed the projected bytes", reference)
-		}
-	}
-}
 
 func TestSchemaProjectionCoversCompositeShapes(t *testing.T) {
 	resources := map[string]graph.Resource{

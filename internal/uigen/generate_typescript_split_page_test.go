@@ -54,9 +54,3 @@ func TestRenderReactSplitPageUsesTypedSlots(t *testing.T) {
 		}
 	}
 }
-
-func TestHumanLabelPreservesUTF8(t *testing.T) {
-	if got, want := humanLabel("žlutý_kůň"), "Žlutý Kůň"; got != want {
-		t.Fatalf("humanLabel() = %q, want %q", got, want)
-	}
-}

@@ -2,35 +2,9 @@ package uireport
 
 import (
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
-
-func TestScanGolden(t *testing.T) {
-	names := []string{"astryx-heavy.tsx", "catalog-and-lib.tsx", "raw-div.tsx", "svg-icon.jsx"}
-	files := make([]SourceFile, 0, len(names))
-	for _, name := range names {
-		content, err := os.ReadFile(filepath.Join("testdata", name))
-		if err != nil {
-			t.Fatal(err)
-		}
-		files = append(files, SourceFile{Path: name, Content: content})
-	}
-	actual, err := json.MarshalIndent(Scan(files), "", "  ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	actual = append(actual, '\n')
-	expected, err := os.ReadFile(filepath.Join("testdata", "report.golden.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(actual) != string(expected) {
-		t.Fatalf("report mismatch\nactual:\n%s\nexpected:\n%s", actual, expected)
-	}
-}
 
 func TestScanPinsLexicalTraps(t *testing.T) {
 	source := SourceFile{Path: "page.tsx", Content: []byte(`

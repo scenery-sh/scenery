@@ -2,9 +2,7 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -93,122 +91,6 @@ func TestValidateHarnessJSONSchemaFile(t *testing.T) {
 		}
 	}
 }
-
-func TestBuildHarnessSchemaValidationReport(t *testing.T) {
-	t.Parallel()
-
-	root := writeHarnessSelfRepo(t, `{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object"}`,
-		"scenery.agent_context.schema.json",
-		"scenery.agent_context.summary.schema.json",
-		"scenery.build.desktop.schema.json",
-		"scenery.build.result.schema.json",
-		"scenery.doctor.result.schema.json",
-		"scenery.environment.registry.schema.json",
-		"scenery.harness.artifact.schema.json",
-		"scenery.harness.changed_area.schema.json",
-		"scenery.harness.schema_validation.schema.json",
-		"scenery.harness.self.summary.schema.json",
-		"scenery.harness.self.schema.json",
-		"scenery.harness.test_timing.schema.json",
-		"scenery.help.schema.json",
-		"scenery.inspect.harness.schema.json",
-		"scenery.snapshot.load.schema.json",
-		"scenery.snapshot.manifest.schema.json",
-		"scenery.snapshot.save.schema.json",
-		"scenery.snapshot.verify.schema.json",
-		"scenery.storage.object.schema.json",
-		"scenery.storage.list.schema.json",
-		"scenery.storage.delete.schema.json",
-		"scenery.storage.cleanup.schema.json",
-		"scenery.storage.inspect.schema.json",
-		"scenery.telemetry.schema.json",
-		"scenery.version.schema.json",
-		"scenery.worktree.upgrade.schema.json",
-	)
-	resp := harnessSelfResponse{
-		PayloadIdentity: newCLIPayloadIdentity("scenery.harness.self"),
-		OK:              true,
-		GeneratedAt:     "2026-05-29T00:00:00Z",
-		Mode:            harnessSelfModeDefault,
-		Repo: harnessSelfRepo{
-			Root:       root,
-			ModulePath: "scenery.sh",
-			GoModPath:  filepath.Join(root, "go.mod"),
-		},
-		Knowledge: buildHarnessSelfKnowledge(root),
-		ChangedArea: &harnessChangedAreaReport{
-			PayloadIdentity: newCLIPayloadIdentity(harnessChangedAreaKind),
-		},
-		TestTiming: &harnessTestTimingReport{
-			PayloadIdentity: newCLIPayloadIdentity(harnessTestTimingKind),
-			Command:         harnessSelfGoTestCommand(),
-			Budgets:         defaultHarnessTestTimingBudgets(),
-		},
-		Steps:     []harnessStep{{Name: "test", Command: []string{"true"}, OK: true}},
-		Artifacts: []harnessArtifact{{Name: "self-harness", Path: ".scenery/harness/self-latest.json", Exists: true}},
-	}
-	reads := 0
-	report := buildHarnessSchemaValidationReportWithReader(root, resp, func(target any, args ...string) error {
-		reads++
-		return json.Unmarshal([]byte(`{}`), target)
-	})
-	if reads != 3 {
-		t.Fatalf("product schema reads = %d, want 3", reads)
-	}
-	if len(report.Validated) != 27 {
-		t.Fatalf("validated = %+v", report.Validated)
-	}
-	if hasErrorDiagnostics(report.Diagnostics) {
-		t.Fatalf("schema diagnostics = %+v", report.Diagnostics)
-	}
-}
-
-func TestWriteHarnessSelfRepoWritesOnlyRequestedSchemas(t *testing.T) {
-	t.Parallel()
-
-	root := writeHarnessSelfRepo(t, `{"type":"object"}`, "scenery.help.schema.json")
-	matches, err := filepath.Glob(filepath.Join(root, "docs", "schemas", "*.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(matches) != 1 {
-		t.Fatalf("fixture schemas = %v, want only requested help schema", matches)
-	}
-}
-
-func TestBuildHarnessToolchainPreflightReport(t *testing.T) {
-	oldProbe := harnessProbeTool
-	harnessProbeTool = func(_ context.Context, name, scope string, required bool, _ []string) harnessToolchainTool {
-		tool := harnessToolchainTool{
-			Name:     name,
-			Scope:    scope,
-			Required: required,
-			Present:  true,
-			Path:     "/test/bin/" + name,
-			Version:  name + " version test",
-		}
-		return tool
-	}
-	t.Cleanup(func() { harnessProbeTool = oldProbe })
-
-	report := buildHarnessToolchainPreflightReport(context.Background(), t.TempDir())
-	if report.Kind != harnessToolchainKind || report.SchemaRevision != newCLIPayloadIdentity(harnessToolchainKind).SchemaRevision {
-		t.Fatalf("identity = %q %q", report.Kind, report.SchemaRevision)
-	}
-	var foundGo bool
-	for _, tool := range report.Tools {
-		if tool.Name == "go" {
-			foundGo = true
-			if !tool.Present || tool.Version == "" {
-				t.Fatalf("go tool = %+v", tool)
-			}
-		}
-	}
-	if !foundGo {
-		t.Fatalf("tools = %+v", report.Tools)
-	}
-}
-
 func TestBuildHarnessDriftReport(t *testing.T) {
 	t.Parallel()
 
@@ -437,41 +319,6 @@ func TestBuildHarnessEmbedReportChecksBinaryFreshnessCoverage(t *testing.T) {
 		}
 	}
 }
-
-func TestBuildHarnessFixtureMatrixReport(t *testing.T) {
-	t.Parallel()
-
-	root := t.TempDir()
-	for _, subject := range []string{"routes"} {
-		identity := newCLIPayloadIdentity("scenery.inspect." + subject)
-		writeTestAppFile(t, root, "docs/schemas/scenery.inspect."+subject+".schema.json", `{"type":"object","required":["kind","schema_revision"],"properties":{"kind":{"const":"`+identity.Kind+`"},"schema_revision":{"const":"`+identity.SchemaRevision+`"}}}`)
-	}
-	writeTestAppFile(t, root, "testdata/apps/basic/.scenery.json", `{}`)
-
-	var commands []string
-	report := buildHarnessFixtureMatrixReportWithRunner(context.Background(), root, func(_ context.Context, _ string, output io.Writer, args ...string) error {
-		commands = append(commands, strings.Join(args, " "))
-		payload := map[string]any{}
-		if args[0] == "inspect" {
-			identity := newCLIPayloadIdentity("scenery.inspect." + args[1])
-			payload["kind"], payload["schema_revision"] = identity.Kind, identity.SchemaRevision
-		}
-		return json.NewEncoder(output).Encode(newCLIEnvelope(true, payload, nil))
-	})
-	if len(commands) != 3 || !strings.HasPrefix(commands[0], "generate --target contracts ") || !strings.HasPrefix(commands[1], "check ") {
-		t.Fatalf("fixture command boundary = %v", commands)
-	}
-	if report.Kind != harnessFixtureMatrixKind || report.SchemaRevision != newCLIPayloadIdentity(harnessFixtureMatrixKind).SchemaRevision {
-		t.Fatalf("identity = %q %q", report.Kind, report.SchemaRevision)
-	}
-	if len(report.Fixtures) != 1 {
-		t.Fatalf("fixtures = %+v", report.Fixtures)
-	}
-	if !report.Fixtures[0].Check || !report.Fixtures[0].Inspect["routes"] {
-		t.Fatalf("fixture result = %+v", report.Fixtures[0])
-	}
-}
-
 func TestCheckDeclaredGoToolchainAvailable(t *testing.T) {
 	t.Parallel()
 

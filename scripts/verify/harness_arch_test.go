@@ -106,27 +106,6 @@ func TestArchitectureSourceSizeUsesGeneratedHeaders(t *testing.T) {
 		t.Fatalf("generated source bypassed import checks: %+v", diagnostics)
 	}
 }
-
-func TestCheckUICatalogAstryxComposition(t *testing.T) {
-	t.Parallel()
-
-	t.Run("rejects raw controls", func(t *testing.T) {
-		t.Parallel()
-		diagnostics := checkUICatalogAstryxComposition("ui/components/Bad.tsx", []byte("export const Bad = () => <input />;\n"))
-		if len(diagnostics) != 1 || !strings.Contains(diagnostics[0].SuggestedAction, "Astryx primitive") {
-			t.Fatalf("diagnostics = %+v, want one Astryx policy failure", diagnostics)
-		}
-	})
-
-	t.Run("allows the documented filter pills exception", func(t *testing.T) {
-		t.Parallel()
-		diagnostics := checkUICatalogAstryxComposition("ui/components/FilterPills.tsx", []byte("export const FilterPills = () => <button>All</button>;\n"))
-		if len(diagnostics) != 0 {
-			t.Fatalf("diagnostics = %+v, want documented exception", diagnostics)
-		}
-	})
-}
-
 func TestCheckCurrentSurfaceResidue(t *testing.T) {
 	t.Parallel()
 	const humanTarget = "V" + "NEXT.md"

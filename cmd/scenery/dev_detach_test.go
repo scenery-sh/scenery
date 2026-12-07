@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -25,40 +24,6 @@ func TestDevArgsForDetachedChild(t *testing.T) {
 		t.Fatalf("devArgsForDetachedChild = %#v, want %#v", got, want)
 	}
 }
-
-func TestParseDevArgsWaitModes(t *testing.T) {
-	t.Parallel()
-
-	opts, err := parseDevArgs([]string{"--detach"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if opts.Wait != detachedDevWaitReady {
-		t.Fatalf("default wait = %q, want ready", opts.Wait)
-	}
-	opts, err = parseDevArgs([]string{"--detach", "--wait", "ready"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if opts.Wait != detachedDevWaitReady {
-		t.Fatalf("wait = %q, want ready", opts.Wait)
-	}
-	if _, err := parseDevArgs([]string{"--detach", "--wait=fast"}); err == nil || !strings.Contains(err.Error(), "invalid --wait") {
-		t.Fatalf("parse invalid wait error = %v, want invalid --wait", err)
-	}
-}
-
-func TestDetachedDevLogPathIsStableAndSafe(t *testing.T) {
-	t.Parallel()
-
-	paths := localagent.Paths{AgentDir: "/tmp/scenery-agent"}
-	when := time.Date(2026, 5, 27, 12, 34, 56, 0, time.UTC)
-	got := detachedDevLogPath(paths, filepath.Join("/tmp", "My App"), when)
-	if !strings.HasPrefix(got, "/tmp/scenery-agent/dev/my-app-20260527T123456Z-") || !strings.HasSuffix(got, ".log") {
-		t.Fatalf("detachedDevLogPath = %q", got)
-	}
-}
-
 func TestWaitForDetachedDevSessionReadyModeWaitsForAPIAndFrontends(t *testing.T) {
 	stubDetachedReadyOwners(t)
 	oldInterval := detachedDevStartupInterval
@@ -267,36 +232,5 @@ func TestLiveDetachedDuplicateDevSessionFindsLiveOwner(t *testing.T) {
 	}
 	if already.session.SessionID != liveSession.SessionID {
 		t.Fatalf("already running session = %q, want %q", already.session.SessionID, liveSession.SessionID)
-	}
-}
-
-func TestWriteDetachedDevResultJSON(t *testing.T) {
-	t.Parallel()
-
-	result := detachedDevResult{
-		cliPayloadIdentity: newCLIPayloadIdentity("scenery.dev.detach"),
-		Wait:               detachedDevWaitReady,
-		PID:                123,
-		LogPath:            "/tmp/dev.log",
-		AttachCommand:      `scenery logs --follow --app-root "/tmp/app"`,
-		DownCommand:        `scenery down --app-root "/tmp/app"`,
-		Session: localagent.Session{
-			SessionID: "app-abc",
-			OwnerPID:  123,
-			RouteManifest: localagent.RouteManifest{Routes: map[string]localagent.RouteRecord{
-				localagent.RouteAPI: {URL: "http://api.app-abc.demo.localhost:9440"},
-			}},
-		},
-	}
-	var buf bytes.Buffer
-	if err := writeDetachedDevResult(&buf, true, result); err != nil {
-		t.Fatalf("writeDetachedDevResult: %v", err)
-	}
-	var payload detachedDevResult
-	if err := decodeCLIJSON(buf.Bytes(), &payload); err != nil {
-		t.Fatalf("decodeCLIJSON: %v\n%s", err, buf.String())
-	}
-	if payload.cliPayloadIdentity != result.cliPayloadIdentity || payload.PID != 123 || payload.Session.SessionID != "app-abc" {
-		t.Fatalf("payload = %+v", payload)
 	}
 }

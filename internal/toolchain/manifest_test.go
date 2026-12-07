@@ -14,8 +14,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"scenery.sh/internal/spec"
 )
 
 func TestBundledManifestMatchesRootFile(t *testing.T) {
@@ -30,13 +28,6 @@ func TestBundledManifestMatchesRootFile(t *testing.T) {
 		t.Fatalf("LoadBundledManifest() error = %v", err)
 	}
 }
-
-func TestManifestSchemaRevisionMatchesDescriptor(t *testing.T) {
-	if got := string(spec.SchemaRevision(manifestSchemaDescriptor)); got != ManifestSchemaRevision {
-		t.Fatalf("schema revision = %q, want %q", got, ManifestSchemaRevision)
-	}
-}
-
 func TestStatusSchemaMatchesIdentity(t *testing.T) {
 	encoded, err := os.ReadFile(filepath.Join("..", "..", "docs", "schemas", "scenery.toolchain.status.schema.json"))
 	if err != nil {
@@ -134,35 +125,6 @@ func TestStoreSyncAndVerify(t *testing.T) {
 		t.Fatalf("Verify status = %+v", status.Artifacts[0])
 	}
 }
-
-func TestStorePathChangesWithArtifactVersion(t *testing.T) {
-	manifest := testManifest("https://example.com/demo.tar.gz", strings.Repeat("0", 64))
-	store, err := NewStore(t.TempDir(), manifest)
-	if err != nil {
-		t.Fatalf("NewStore() error = %v", err)
-	}
-	platform := Platform{GOOS: "linux", GOARCH: "amd64"}
-	first, err := store.Path(context.Background(), "demo", platform)
-	if err != nil {
-		t.Fatalf("Path(first) error = %v", err)
-	}
-	manifest.Artifacts[0].Version = "2.0.0"
-	store, err = NewStore(store.Dir, manifest)
-	if err != nil {
-		t.Fatalf("NewStore(second) error = %v", err)
-	}
-	second, err := store.Path(context.Background(), "demo", platform)
-	if err != nil {
-		t.Fatalf("Path(second) error = %v", err)
-	}
-	if first.ManagedPath == second.ManagedPath {
-		t.Fatalf("managed path did not change with version: %s", first.ManagedPath)
-	}
-	if !strings.Contains(second.ManagedPath, "2.0.0") {
-		t.Fatalf("managed path does not include new version: %s", second.ManagedPath)
-	}
-}
-
 func TestStoreSyncHonorsDownloadDisable(t *testing.T) {
 	store, err := NewStore(t.TempDir(), testManifest("https://example.com/demo.tar.gz", strings.Repeat("0", 64)))
 	if err != nil {

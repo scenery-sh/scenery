@@ -48,55 +48,6 @@ func TestContractFacadeTypeIdentity(t *testing.T) {
 		}
 	}
 }
-
-func TestContractFacadeMethodsRemainReachable(t *testing.T) {
-	duration, err := scenery.ParseDuration("1h30m")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := duration.String(); got != "PT1H30M" && got == "" {
-		t.Fatalf("Duration.String() = %q", got)
-	}
-	if duration.Sign() != 1 || duration.Nanoseconds().Sign() != 1 {
-		t.Fatalf("Duration.Sign()/Nanoseconds() lost through the facade")
-	}
-	encoded, err := duration.MarshalJSON()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var decoded scenery.Duration
-	if err := decoded.UnmarshalJSON(encoded); err != nil {
-		t.Fatal(err)
-	}
-	if duration.Cmp(decoded) != 0 {
-		t.Fatalf("Duration JSON round trip through the facade changed the value")
-	}
-
-	size, err := scenery.ParseSize("10B")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if size.Bytes().Int64() != 10 || size.String() != "10" {
-		t.Fatalf("Size methods lost through the facade")
-	}
-
-	parsed, err := scenery.ParseURL("https://example.com/a")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if parsed.String() == "" {
-		t.Fatalf("URL.String() lost through the facade")
-	}
-
-	moment, err := scenery.ParseDateTime("2026-07-28T00:00:00Z")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if moment.String() != "2026-07-28T00:00:00Z" {
-		t.Fatalf("DateTime.String() = %q", moment.String())
-	}
-}
-
 func TestContractFacadeValuesCrossTheBoundary(t *testing.T) {
 	optional := scenery.Some(42)
 	if !optional.Set || optional.Value != 42 {

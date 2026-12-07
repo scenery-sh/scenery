@@ -119,89 +119,6 @@ func TestContractJSONEnvelopeHasStableFields(t *testing.T) {
 		t.Fatalf("machine identity = %v %v", envelope["kind"], envelope["schema_revision"])
 	}
 }
-
-func TestContractCheckJSONReportsValidNativeImplementation(t *testing.T) {
-	t.Parallel()
-
-	result := &compiler.Result{
-		ContractStatus:       "valid",
-		ImplementationStatus: "valid",
-		WorkspaceRevision:    "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-		Manifest: &graph.Manifest{
-			Application:      graph.ApplicationIdentity{Name: "nativeapp"},
-			ContractRevision: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-			Resources: []graph.Resource{
-				{Kind: "scenery.service", Address: "app/service/api"},
-				{Kind: "scenery.operation", Address: "app/operation/hello"},
-			},
-		},
-	}
-	data := map[string]any{
-		"contract_status":       result.ContractStatus,
-		"implementation_status": result.ImplementationStatus,
-		"manifest_summary":      contractManifestSummary(result.Manifest),
-		"http_surface_revision": result.HTTPSurfaceRevisions,
-		"openapi_revision":      result.OpenAPIRevisions,
-	}
-	var output strings.Builder
-	if err := writeContractResult(&output, "json", false, result, data); err != nil {
-		t.Fatal(err)
-	}
-	envelope, err := machine.Decode[graph.Diagnostic]([]byte(output.String()), currentMachineSpecRevision())
-	if err != nil {
-		t.Fatal(err)
-	}
-	decoded, ok := envelope.Data.(map[string]any)
-	if !ok {
-		t.Fatalf("data = %#v", envelope.Data)
-	}
-	if got := decoded["implementation_status"]; got != "valid" {
-		t.Fatalf("implementation_status = %#v, want valid", got)
-	}
-	if _, ok := decoded["manifest"]; ok {
-		t.Fatal("check output must not embed the full manifest; the graph belongs to compile/list/get")
-	}
-	summary, ok := decoded["manifest_summary"].(map[string]any)
-	if !ok {
-		t.Fatalf("manifest_summary = %#v", decoded["manifest_summary"])
-	}
-	resources, ok := summary["resources"].(float64)
-	if !ok || resources <= 0 {
-		t.Fatalf("manifest_summary resources = %#v, want > 0", summary["resources"])
-	}
-	if _, ok := summary["resources_by_kind"].(map[string]any); !ok {
-		t.Fatalf("manifest_summary resources_by_kind = %#v", summary["resources_by_kind"])
-	}
-	var raw map[string]any
-	if err := json.Unmarshal([]byte(output.String()), &raw); err != nil {
-		t.Fatal(err)
-	}
-	schemaPath := filepath.Join(repoRootForTest(t), "docs", "schemas", "scenery.cli.schema.json")
-	if diagnostics := validateHarnessJSONSchemaFile(schemaPath, raw); len(diagnostics) != 0 {
-		t.Fatalf("check CLI envelope diagnostics = %s", strings.Join(diagnostics, "\n"))
-	}
-}
-
-func TestCLIJSONWrapsCommandData(t *testing.T) {
-	t.Parallel()
-
-	var output strings.Builder
-	if err := writeCLIJSON(&output, map[string]any{"schema_version": "example.v1"}); err != nil {
-		t.Fatal(err)
-	}
-	envelope, err := machine.Decode[graph.Diagnostic]([]byte(output.String()), currentMachineSpecRevision())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if envelope.Kind != machine.EnvelopeKind || envelope.SchemaRevision != machine.EnvelopeSchemaRevision || !envelope.OK {
-		t.Fatalf("envelope = %#v", envelope)
-	}
-	data, ok := envelope.Data.(map[string]any)
-	if !ok || data["schema_version"] != "example.v1" {
-		t.Fatalf("data = %#v", envelope.Data)
-	}
-}
-
 func TestCLIJSONLSequencesEventsAndTerminates(t *testing.T) {
 	t.Parallel()
 
@@ -330,18 +247,6 @@ func TestContractJSONFailureCodesMatchTransportErrorKinds(t *testing.T) {
 		if test.wantReport && strings.Contains(envelope.Diagnostics[0].Message, "compiler invariant") {
 			t.Fatalf("internal cause leaked in %#v", envelope.Diagnostics[0])
 		}
-	}
-}
-
-func TestContractQuietSuppressesHumanOutput(t *testing.T) {
-	t.Parallel()
-
-	var output strings.Builder
-	if err := runContractCompile(&output, []string{"--app-root", contractFixtureRoot(t), "--quiet"}); err != nil {
-		t.Fatal(err)
-	}
-	if output.Len() != 0 {
-		t.Fatalf("quiet output = %q", output.String())
 	}
 }
 

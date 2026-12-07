@@ -6,8 +6,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
-	"strings"
 	"time"
 
 	localagent "scenery.sh/internal/agent"
@@ -72,22 +70,6 @@ func (p *worktreeRuntimeProbe) outage(rootA, rootB string, a, b detachedDevResul
 		_, err = p.verify(rootB, b, "persisted")
 		return err
 	})
-}
-
-// worktreeServingReplacements names the serving processes of a session whose
-// process changed: the application process or a service process.
-func worktreeServingReplacements(before, after localagent.Session) []string {
-	var replaced []string
-	if after.AppPID != "" && after.AppPID != before.AppPID {
-		replaced = append(replaced, "app")
-	}
-	for name, process := range after.Processes {
-		if strings.HasPrefix(name, "service-") && process.PID > 0 && before.Processes[name].PID != process.PID {
-			replaced = append(replaced, name)
-		}
-	}
-	slices.Sort(replaced)
-	return replaced
 }
 
 func (p *worktreeRuntimeProbe) verifiedContainerCommand(record localagent.WorktreeRecord, action string, args ...string) error {

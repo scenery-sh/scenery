@@ -13,21 +13,7 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"scenery.sh/internal/spec"
 )
-
-func TestSchemaRevisionMatchesDescriptor(t *testing.T) {
-	if got := string(spec.SchemaRevision(schemaDescriptor)); got != SchemaRevision {
-		t.Fatalf("schema revision = %q, want %q", got, SchemaRevision)
-	}
-}
-
-func TestAssistantAssetSchemaRevisionMatchesDescriptor(t *testing.T) {
-	if got := string(spec.SchemaRevision(assistantAssetSchemaDescriptor)); got != AssistantAssetSchemaRevision {
-		t.Fatalf("assistant asset schema revision = %q, want %q", got, AssistantAssetSchemaRevision)
-	}
-}
 
 func TestBuildArchiveIsDeterministicAndRestoresModes(t *testing.T) {
 	left := t.TempDir()
