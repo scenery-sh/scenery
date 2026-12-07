@@ -13,11 +13,35 @@ use tokio::sync::broadcast;
 use tokio::time::{Interval, MissedTickBehavior, interval};
 use tokio_util::sync::CancellationToken;
 
+use crate::auth::Claims;
 use crate::host::{Call, Fault, Host, Reply, empty, header};
 
 const MAX_SNAPSHOTS: usize = 4096;
 const BROADCAST_CAPACITY: usize = 256;
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Debug)]
+pub(crate) enum LiveRevocation {
+    Session(String),
+    Member { user_id: String, tenant_id: String },
+    ApiKey(String),
+}
+
+impl LiveRevocation {
+    fn matches(&self, principal: &Claims) -> bool {
+        match self {
+            LiveRevocation::Session(id) => !principal.session.is_empty() && principal.session == *id,
+            LiveRevocation::Member { user_id, tenant_id } => {
+                !principal.user.is_empty()
+                    && principal.user == *user_id
+                    && principal.tenant == *tenant_id
+            }
+            LiveRevocation::ApiKey(id) => {
+                !principal.api_key_id.is_empty() && principal.api_key_id == *id
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct JobProgressEvent {
@@ -55,6 +79,7 @@ pub(crate) struct LiveHub {
 struct LiveHubInner {
     jobs_tx: broadcast::Sender<JobProgressEvent>,
     events_tx: broadcast::Sender<TenantEvent>,
+    revocations_tx: broadcast::Sender<LiveRevocation>,
     job_snapshots: Mutex<JobSnapshotStore>,
 }
 
@@ -93,13 +118,46 @@ impl LiveHub {
     pub(crate) fn new() -> Self {
         let (jobs_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         let (events_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let (revocations_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         Self {
             inner: Arc::new(LiveHubInner {
                 jobs_tx,
                 events_tx,
+                revocations_tx,
                 job_snapshots: Mutex::new(JobSnapshotStore::new()),
             }),
         }
+    }
+
+    pub(crate) fn revoke_session(&self, session_id: &str) {
+        if !session_id.is_empty() {
+            let _ = self
+                .inner
+                .revocations_tx
+                .send(LiveRevocation::Session(session_id.to_owned()));
+        }
+    }
+
+    pub(crate) fn revoke_member(&self, user_id: &str, tenant_id: &str) {
+        if !user_id.is_empty() && !tenant_id.is_empty() {
+            let _ = self.inner.revocations_tx.send(LiveRevocation::Member {
+                user_id: user_id.to_owned(),
+                tenant_id: tenant_id.to_owned(),
+            });
+        }
+    }
+
+    pub(crate) fn revoke_api_key(&self, api_key_id: &str) {
+        if !api_key_id.is_empty() {
+            let _ = self
+                .inner
+                .revocations_tx
+                .send(LiveRevocation::ApiKey(api_key_id.to_owned()));
+        }
+    }
+
+    pub(crate) fn subscribe_revocations(&self) -> broadcast::Receiver<LiveRevocation> {
+        self.inner.revocations_tx.subscribe()
     }
 
     pub(crate) fn publish_job(&self, event: JobProgressEvent) {
@@ -140,10 +198,47 @@ fn format_sse_frame(event_name: &str, data: &Value) -> Bytes {
     Bytes::from(format!("event: {event_name}\ndata: {payload}\n\n"))
 }
 
+async fn verify_live_principal(host: Option<&Arc<Host>>, principal: &Claims) -> bool {
+    let Some(host) = host else {
+        return true;
+    };
+    if !principal.session.is_empty() {
+        let Ok(conn) = host.engine.connection().await else {
+            return false;
+        };
+        return matches!(principal.check_session(&conn).await, Ok(Some(_)));
+    }
+    if !principal.api_key_id.is_empty() {
+        let Ok(conn) = host.engine.connection().await else {
+            return false;
+        };
+        let row = conn
+            .query_opt(
+                "SELECT 1
+                 FROM scenery.scenery_auth_api_keys k
+                 JOIN scenery.scenery_auth_users u ON u.id = k.created_by_user_id
+                 JOIN scenery.scenery_auth_organization_memberships m
+                   ON m.user_id = k.created_by_user_id AND m.tenant_id = k.tenant_id
+                 JOIN scenery.scenery_auth_tenants t ON t.id = k.tenant_id
+                 WHERE k.id = $1::text::uuid
+                   AND k.tenant_id = $2::text::uuid
+                   AND k.revoked_at IS NULL
+                   AND (k.expires_at IS NULL OR k.expires_at > now())
+                   AND u.disabled_at IS NULL
+                   AND m.disabled_at IS NULL
+                   AND t.deleted_at IS NULL",
+                &[&principal.api_key_id, &principal.tenant],
+            )
+            .await;
+        return matches!(row, Ok(Some(_)));
+    }
+    true
+}
+
 /// Serves `GET /_live/jobs/{execution_id}` as an authenticated, tenant-scoped
 /// Server-Sent Events stream reporting durable job progress and terminal state.
 pub(crate) async fn serve_job_sse(
-    host: &Host,
+    host: &Arc<Host>,
     call: &Call,
     execution_id: &str,
 ) -> Result<Reply, Fault> {
@@ -151,30 +246,42 @@ pub(crate) async fn serve_job_sse(
         .principal
         .as_ref()
         .ok_or_else(|| Fault::new(401, "unauthenticated", "authentication is required"))?;
+    if principal.tenant.is_empty() {
+        return Err(Fault::new(403, "forbidden", "tenant context is required"));
+    }
     let execution_id = execution_id.trim();
     if execution_id.is_empty() || execution_id.len() > 128 {
         return Err(Fault::invalid());
     }
 
     let rx = host.live_hub.subscribe_jobs();
+    let revocations = host.live_hub.subscribe_revocations();
     let mut initial = host.live_hub.latest_job(execution_id);
 
-    // Check database for authoritative ownership and current state if not in
-    // memory or to verify tenant ownership strictly.
-    if let Ok(client) = host.engine.connection().await
-        && let Ok(Some(row)) = client
-            .query_opt(
-                "SELECT service, state, memo_json FROM scenery.durable_jobs WHERE id = $1 LIMIT 1",
-                &[&execution_id],
-            )
-            .await
-    {
+    // Authoritative ownership check: require a non-empty tenant matching the
+    // authenticated principal across DB, snapshot, and live updates.
+    let client = host
+        .engine
+        .connection()
+        .await
+        .map_err(|_| Fault::new(503, "unavailable", "service is unavailable"))?;
+    let row = client
+        .query_opt(
+            "SELECT service, state, memo_json FROM scenery.durable_jobs WHERE id = $1 LIMIT 1",
+            &[&execution_id],
+        )
+        .await
+        .map_err(|_| Fault::new(503, "unavailable", "service is unavailable"))?;
+    if let Some(row) = row {
         let service: String = row.get(0);
         let state: String = row.get(1);
         let memo: Value = row.get(2);
         let owner_tenant = memo["tenant_id"].as_str().unwrap_or_default();
-        if !owner_tenant.is_empty() && owner_tenant != principal.tenant {
+        if owner_tenant.is_empty() || owner_tenant != principal.tenant {
             return Err(Fault::new(404, "not_found", "execution not found"));
+        }
+        if initial.as_ref().is_some_and(|snap| snap.tenant_id != owner_tenant) {
+            initial = None;
         }
         if initial.is_none() || matches!(state.as_str(), "succeeded" | "failed" | "canceled") {
             initial = Some(JobProgressEvent {
@@ -187,10 +294,11 @@ pub(crate) async fn serve_job_sse(
                 meta: initial.and_then(|e| e.meta),
             });
         }
-    } else if let Some(ref snap) = initial
-        && !snap.tenant_id.is_empty()
-        && snap.tenant_id != principal.tenant
-    {
+    } else if let Some(ref snap) = initial {
+        if snap.tenant_id.is_empty() || snap.tenant_id != principal.tenant {
+            return Err(Fault::new(404, "not_found", "execution not found"));
+        }
+    } else {
         return Err(Fault::new(404, "not_found", "execution not found"));
     }
 
@@ -201,9 +309,11 @@ pub(crate) async fn serve_job_sse(
 
     let stream = job_sse_stream(
         execution_id.to_owned(),
-        principal.tenant.clone(),
+        principal.clone(),
+        Some(Arc::clone(host)),
         initial,
         rx,
+        revocations,
         host.stop.clone(),
     );
     *reply.body_mut() = StreamBody::new(stream).boxed_unsync();
@@ -213,7 +323,7 @@ pub(crate) async fn serve_job_sse(
 /// Serves `GET /_live/events[?events=a,b]` as an authenticated, tenant-scoped
 /// SSE stream of domain events for reactive client invalidations.
 pub(crate) fn serve_events_sse(
-    host: &Host,
+    host: &Arc<Host>,
     call: &Call,
     raw_query: Option<&str>,
 ) -> Result<Reply, Fault> {
@@ -221,6 +331,9 @@ pub(crate) fn serve_events_sse(
         .principal
         .as_ref()
         .ok_or_else(|| Fault::new(401, "unauthenticated", "authentication is required"))?;
+    if principal.tenant.is_empty() {
+        return Err(Fault::new(403, "forbidden", "tenant context is required"));
+    }
     let mut filter = BTreeSet::new();
     if let Some(q) = raw_query {
         let pairs = crate::values::query_pairs(Some(q));
@@ -233,21 +346,31 @@ pub(crate) fn serve_events_sse(
         }
     }
     let rx = host.live_hub.subscribe_events();
+    let revocations = host.live_hub.subscribe_revocations();
     let mut reply = empty(StatusCode::OK);
     header(reply.headers_mut(), "content-type", "text/event-stream; charset=utf-8");
     header(reply.headers_mut(), "cache-control", "no-store");
     header(reply.headers_mut(), "x-accel-buffering", "no");
 
-    let stream = event_sse_stream(principal.tenant.clone(), filter, rx, host.stop.clone());
+    let stream = event_sse_stream(
+        principal.clone(),
+        Some(Arc::clone(host)),
+        filter,
+        rx,
+        revocations,
+        host.stop.clone(),
+    );
     *reply.body_mut() = StreamBody::new(stream).boxed_unsync();
     Ok(reply)
 }
 
 struct JobSseState {
     execution_id: String,
-    tenant_id: String,
+    principal: Claims,
+    host: Option<Arc<Host>>,
     initial: Option<JobProgressEvent>,
     rx: broadcast::Receiver<JobProgressEvent>,
+    revocations: broadcast::Receiver<LiveRevocation>,
     stop: CancellationToken,
     keepalive: Interval,
     done: bool,
@@ -255,27 +378,37 @@ struct JobSseState {
 
 fn job_sse_stream(
     execution_id: String,
-    tenant_id: String,
+    principal: Claims,
+    host: Option<Arc<Host>>,
     initial: Option<JobProgressEvent>,
     rx: broadcast::Receiver<JobProgressEvent>,
+    revocations: broadcast::Receiver<LiveRevocation>,
     stop: CancellationToken,
 ) -> impl futures_util::Stream<Item = Result<Frame<Bytes>, std::io::Error>> {
     let mut keepalive = interval(KEEPALIVE_INTERVAL);
     keepalive.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let state = JobSseState {
         execution_id,
-        tenant_id,
+        principal,
+        host,
         initial,
         rx,
+        revocations,
         stop,
         keepalive,
         done: false,
     };
     stream::unfold(state, |mut st| async move {
-        if st.done || st.stop.is_cancelled() {
+        if st.done || st.stop.is_cancelled() || st.principal.tenant.is_empty() {
             return None;
         }
         if let Some(event) = st.initial.take() {
+            if event.tenant_id.is_empty() || event.tenant_id != st.principal.tenant {
+                return None;
+            }
+            if !verify_live_principal(st.host.as_ref(), &st.principal).await {
+                return None;
+            }
             if event.is_terminal() {
                 st.done = true;
             }
@@ -286,13 +419,26 @@ fn job_sse_stream(
             tokio::select! {
                 biased;
                 () = st.stop.cancelled() => return None,
+                rev = st.revocations.recv() => match rev {
+                    Ok(revocation) if revocation.matches(&st.principal) => return None,
+                    Ok(_) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if !verify_live_principal(st.host.as_ref(), &st.principal).await {
+                            return None;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                },
                 msg = st.rx.recv() => match msg {
                     Ok(event) => {
                         if event.execution_id != st.execution_id {
                             continue;
                         }
-                        if !event.tenant_id.is_empty() && event.tenant_id != st.tenant_id {
+                        if event.tenant_id.is_empty() || event.tenant_id != st.principal.tenant {
                             continue;
+                        }
+                        if !verify_live_principal(st.host.as_ref(), &st.principal).await {
+                            return None;
                         }
                         if event.is_terminal() {
                             st.done = true;
@@ -304,6 +450,9 @@ fn job_sse_stream(
                     Err(broadcast::error::RecvError::Closed) => return None,
                 },
                 _ = st.keepalive.tick() => {
+                    if !verify_live_principal(st.host.as_ref(), &st.principal).await {
+                        return None;
+                    }
                     return Some((Ok(Frame::data(Bytes::from_static(b": keepalive\n\n"))), st));
                 }
             }
@@ -312,32 +461,38 @@ fn job_sse_stream(
 }
 
 struct EventSseState {
-    tenant_id: String,
+    principal: Claims,
+    host: Option<Arc<Host>>,
     filter: BTreeSet<String>,
     rx: broadcast::Receiver<TenantEvent>,
+    revocations: broadcast::Receiver<LiveRevocation>,
     stop: CancellationToken,
     keepalive: Interval,
     sent_ready: bool,
 }
 
 fn event_sse_stream(
-    tenant_id: String,
+    principal: Claims,
+    host: Option<Arc<Host>>,
     filter: BTreeSet<String>,
     rx: broadcast::Receiver<TenantEvent>,
+    revocations: broadcast::Receiver<LiveRevocation>,
     stop: CancellationToken,
 ) -> impl futures_util::Stream<Item = Result<Frame<Bytes>, std::io::Error>> {
     let mut keepalive = interval(KEEPALIVE_INTERVAL);
     keepalive.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let state = EventSseState {
-        tenant_id,
+        principal,
+        host,
         filter,
         rx,
+        revocations,
         stop,
         keepalive,
         sent_ready: false,
     };
     stream::unfold(state, |mut st| async move {
-        if st.stop.is_cancelled() {
+        if st.stop.is_cancelled() || st.principal.tenant.is_empty() {
             return None;
         }
         if !st.sent_ready {
@@ -348,13 +503,26 @@ fn event_sse_stream(
             tokio::select! {
                 biased;
                 () = st.stop.cancelled() => return None,
+                rev = st.revocations.recv() => match rev {
+                    Ok(revocation) if revocation.matches(&st.principal) => return None,
+                    Ok(_) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if !verify_live_principal(st.host.as_ref(), &st.principal).await {
+                            return None;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                },
                 msg = st.rx.recv() => match msg {
                     Ok(event) => {
-                        if event.tenant_id != st.tenant_id {
+                        if event.tenant_id.is_empty() || event.tenant_id != st.principal.tenant {
                             continue;
                         }
                         if !st.filter.is_empty() && !st.filter.contains(&event.event) {
                             continue;
+                        }
+                        if !verify_live_principal(st.host.as_ref(), &st.principal).await {
+                            return None;
                         }
                         let frame = format_sse_frame(
                             &event.event,
@@ -370,6 +538,9 @@ fn event_sse_stream(
                     Err(broadcast::error::RecvError::Closed) => return None,
                 },
                 _ = st.keepalive.tick() => {
+                    if !verify_live_principal(st.host.as_ref(), &st.principal).await {
+                        return None;
+                    }
                     return Some((Ok(Frame::data(Bytes::from_static(b": keepalive\n\n"))), st));
                 }
             }
@@ -382,10 +553,20 @@ mod tests {
     use super::*;
     use futures_util::StreamExt;
 
+    fn test_principal(user: &str, tenant: &str, session: &str) -> Claims {
+        Claims {
+            user: user.into(),
+            tenant: tenant.into(),
+            session: session.into(),
+            ..Claims::default()
+        }
+    }
+
     #[tokio::test]
     async fn job_sse_replays_snapshot_and_completes_on_terminal_event() {
         let hub = LiveHub::new();
         let rx = hub.subscribe_jobs();
+        let rev = hub.subscribe_revocations();
         let stop = CancellationToken::new();
 
         hub.publish_job(JobProgressEvent {
@@ -400,9 +581,11 @@ mod tests {
 
         let stream = job_sse_stream(
             "job-1".into(),
-            "tenant-a".into(),
+            test_principal("u1", "tenant-a", "s1"),
+            None,
             hub.latest_job("job-1"),
             rx,
+            rev,
             stop.clone(),
         );
         tokio::pin!(stream);
@@ -411,6 +594,16 @@ mod tests {
         assert!(first_text.contains("event: progress"));
         assert!(first_text.contains("\"stage\":\"optical\""));
 
+        // Tenantless and cross-tenant updates must both be filtered out.
+        hub.publish_job(JobProgressEvent {
+            execution_id: "job-1".into(),
+            service: "designs".into(),
+            tenant_id: String::new(),
+            state: "running".into(),
+            stage: "tenantless-leak".into(),
+            progress: 0.5,
+            meta: None,
+        });
         hub.publish_job(JobProgressEvent {
             execution_id: "job-1".into(),
             service: "designs".into(),
@@ -435,6 +628,7 @@ mod tests {
             let data = frame.into_data().unwrap();
             let text = std::str::from_utf8(&data).unwrap();
             assert!(!text.contains("spoofed"));
+            assert!(!text.contains("tenantless-leak"));
             if text.contains("\"state\":\"succeeded\"") {
                 saw_succeeded = true;
             }
@@ -443,12 +637,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn event_sse_filters_by_tenant_and_event_name() {
+    async fn event_sse_filters_by_tenant_and_terminates_on_member_revocation() {
         let hub = LiveHub::new();
         let rx = hub.subscribe_events();
+        let rev = hub.subscribe_revocations();
         let stop = CancellationToken::new();
         let filter = BTreeSet::from(["project.updated".to_owned()]);
-        let stream = event_sse_stream("tenant-a".into(), filter, rx, stop.clone());
+        let stream = event_sse_stream(
+            test_principal("u1", "tenant-a", "s1"),
+            None,
+            filter,
+            rx,
+            rev,
+            stop.clone(),
+        );
         tokio::pin!(stream);
 
         let conn = stream.next().await.unwrap().unwrap().into_data().unwrap();
@@ -477,6 +679,15 @@ mod tests {
         let text = std::str::from_utf8(&frame).unwrap();
         assert!(text.contains("event: project.updated"));
         assert!(text.contains("\"id\":\"mine\""));
-        stop.cancel();
+
+        // Disabling member terminates the open SSE stream immediately.
+        hub.revoke_member("u1", "tenant-a");
+        hub.publish_tenant_event(TenantEvent {
+            event_id: "e4".into(),
+            event: "project.updated".into(),
+            tenant_id: "tenant-a".into(),
+            payload: json!({"id": "after-revoke"}),
+        });
+        assert!(stream.next().await.is_none());
     }
 }

@@ -211,10 +211,155 @@ async fn serve_store(
 /// the HTTP client (zero-copy pass-through), supporting conditional GET
 /// (`If-None-Match` -> `304 Not Modified`) and RFC 9110 byte ranges
 /// (`Range` / `If-Range` -> `206 Partial Content` / `416 Range Not Satisfiable`).
+pub(crate) enum DirectReadPlan {
+    NotModified,
+    RangeNotSatisfiable { total_size: u64 },
+    Full { total_size: u64 },
+    Partial { start: u64, end: u64, total_size: u64 },
+}
+
+pub(crate) struct DirectObjectRead {
+    pub meta: serde_json::Value,
+    pub plan: DirectReadPlan,
+    pub body: Option<crate::host::Body>,
+}
+
+pub(crate) fn evaluate_direct_read(
+    meta: &serde_json::Value,
+    max_bytes: u64,
+    request_headers: &hyper::HeaderMap,
+) -> Result<DirectReadPlan, Fault> {
+    let size = meta["size_bytes"].as_u64().unwrap_or(0);
+    let etag = meta["etag"].as_str().unwrap_or_default();
+    if max_bytes > 0 && size > max_bytes {
+        return Err(Fault::internal("response stream exceeds body limit"));
+    }
+    if let Some(if_none_match) = request_headers
+        .get("if-none-match")
+        .and_then(|v| v.to_str().ok())
+        && etag_matches(if_none_match, etag)
+    {
+        return Ok(DirectReadPlan::NotModified);
+    }
+    let range_request = request_headers
+        .get("range")
+        .and_then(|v| v.to_str().ok())
+        .filter(|_| {
+            request_headers
+                .get("if-range")
+                .and_then(|v| v.to_str().ok())
+                .is_none_or(|cond| !etag.is_empty() && etag_matches(cond, etag))
+        });
+    if let Some(raw_range) = range_request {
+        match parse_byte_range(raw_range, size) {
+            Some((start, end)) => Ok(DirectReadPlan::Partial {
+                start,
+                end,
+                total_size: size,
+            }),
+            None => Ok(DirectReadPlan::RangeNotSatisfiable { total_size: size }),
+        }
+    } else {
+        Ok(DirectReadPlan::Full { total_size: size })
+    }
+}
+
+/// Resolves the HTTP `Content-Type` for a direct `ObjectStream` response
+/// strictly within the route's declared contract media types so untrusted
+/// stored object MIME types (e.g., `text/html`) cannot bypass the contract.
+fn resolve_direct_content_type<'a>(
+    plan: &'a crate::plan::ResponsePlan,
+    request_headers: &hyper::HeaderMap,
+    object_ref: &'a scenery_wire::ObjectRef,
+    meta: &'a serde_json::Value,
+) -> Result<&'a str, Fault> {
+    if plan.codec.is_empty() && plan.media.is_empty() {
+        return Ok("application/octet-stream");
+    }
+    let negotiated = crate::http_codec::negotiate_media(request_headers, &plan.media)
+        .ok_or_else(crate::http_codec::not_acceptable)?;
+    let candidate = object_ref
+        .content_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            meta["content_type"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let Some(candidate) = candidate else {
+        return Ok(if negotiated.contains('*') {
+            "application/octet-stream"
+        } else {
+            negotiated
+        });
+    };
+    let candidate_base = candidate
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if plan
+        .media
+        .iter()
+        .any(|declared| declared.trim().eq_ignore_ascii_case(&candidate_base))
+    {
+        return Ok(candidate);
+    }
+    let active_content = matches!(
+        candidate_base.as_str(),
+        "text/html"
+            | "application/xhtml+xml"
+            | "image/svg+xml"
+            | "text/javascript"
+            | "application/javascript"
+            | "application/x-javascript"
+            | "text/xml"
+            | "application/xml"
+    );
+    if !active_content
+        && negotiated.contains('*')
+        && media_matches_pattern(&candidate_base, negotiated)
+    {
+        return Ok(candidate);
+    }
+    Ok(if negotiated.contains('*') {
+        "application/octet-stream"
+    } else {
+        negotiated
+    })
+}
+
+fn media_matches_pattern(candidate_lower: &str, pattern: &str) -> bool {
+    let pattern = pattern
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if pattern == "*/*" {
+        return !candidate_lower.is_empty() && candidate_lower.contains('/');
+    }
+    if let Some(prefix) = pattern.strip_suffix("/*") {
+        return candidate_lower
+            .split_once('/')
+            .is_some_and(|(t, sub)| t == prefix && !sub.is_empty());
+    }
+    candidate_lower == pattern
+}
+
+/// Streams a storage object directly from the Host (local filesystem or S3) to
+/// the HTTP client for a worker returning an `ObjectStream`, with native
+/// `ETag`/`If-None-Match` (`304`) and RFC 9110 `Range`/`If-Range` (`206`/`416`)
+/// handling and full contract response projection.
 pub(crate) async fn serve_direct_object(
     service: &Service,
     call: &crate::host::Call,
     object_ref: &scenery_wire::ObjectRef,
+    outcome_payload: &serde_json::Value,
     plan: &crate::plan::ResponsePlan,
     request_headers: &hyper::HeaderMap,
 ) -> Result<Reply, Fault> {
@@ -236,35 +381,40 @@ pub(crate) async fn serve_direct_object(
     )?;
 
     let empty_query = std::collections::BTreeMap::new();
-    let head_reply = read_backend_object(
-        &configuration,
+    let selection = crate::local_storage::Selection {
+        config: &configuration,
         store,
-        store_name,
+        name: store_name,
         tenant,
-        &object_ref.key,
-        &empty_query,
-        true,
-    )
-    .await?;
-    let meta = decode_object_header(head_reply.headers())?;
-    let size = meta["size_bytes"].as_u64().unwrap_or(0);
-    let etag = meta["etag"].as_str().unwrap_or_default();
-    let modified_at = meta["modified_at"]
+        key: Some(&object_ref.key),
+        recursive: false,
+        query: &empty_query,
+    };
+    let read = match store["kind"].as_str() {
+        Some("local") => {
+            crate::local_storage::read_direct(selection, plan.options.max_bytes, request_headers)
+                .await?
+        }
+        Some("s3") => {
+            crate::s3_storage::read_direct(selection, plan.options.max_bytes, request_headers)
+                .await?
+        }
+        _ => {
+            return Err(Fault::new(
+                503,
+                "unavailable",
+                "direct object streaming requires local or s3 storage",
+            ));
+        }
+    };
+    let content_type = resolve_direct_content_type(plan, request_headers, object_ref, &read.meta)?;
+    let etag = read.meta["etag"].as_str().unwrap_or_default();
+    let modified_at = read.meta["modified_at"]
         .as_str()
-        .and_then(|s| time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok())
+        .and_then(|s| {
+            time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()
+        })
         .map(|dt| httpdate::fmt_http_date(std::time::SystemTime::from(dt)));
-
-    if plan.options.max_bytes > 0 && size > plan.options.max_bytes {
-        return Err(Fault::internal("response stream exceeds body limit"));
-    }
-
-    let content_type = object_ref
-        .content_type
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| meta["content_type"].as_str().filter(|s| !s.is_empty()))
-        .unwrap_or("application/octet-stream");
     let cache_control = object_ref
         .cache_control
         .as_deref()
@@ -272,144 +422,72 @@ pub(crate) async fn serve_direct_object(
         .filter(|s| !s.is_empty())
         .unwrap_or("private, no-store");
 
-    let apply_common = |headers: &mut hyper::HeaderMap| {
-        header(headers, "cache-control", cache_control);
-        header(headers, "accept-ranges", "bytes");
-        if !etag.is_empty() {
-            header(headers, "etag", etag);
+    let mut reply = match read.plan {
+        DirectReadPlan::NotModified => crate::host::empty(hyper::StatusCode::NOT_MODIFIED),
+        DirectReadPlan::RangeNotSatisfiable { total_size } => {
+            let mut r = crate::host::empty(hyper::StatusCode::RANGE_NOT_SATISFIABLE);
+            header(
+                r.headers_mut(),
+                "content-range",
+                &format!("bytes */{total_size}"),
+            );
+            r
         }
-        if let Some(ref lm) = modified_at {
-            header(headers, "last-modified", lm);
+        DirectReadPlan::Partial {
+            start,
+            end,
+            total_size,
+        } => {
+            let mut r = crate::host::empty(hyper::StatusCode::PARTIAL_CONTENT);
+            header(r.headers_mut(), "content-type", content_type);
+            header(
+                r.headers_mut(),
+                "content-range",
+                &format!("bytes {start}-{end}/{total_size}"),
+            );
+            header(
+                r.headers_mut(),
+                "content-length",
+                &(end - start + 1).to_string(),
+            );
+            if let Some(body) = read.body {
+                *r.body_mut() = body;
+            }
+            r
         }
-        if let Some(disp) = object_ref
+        DirectReadPlan::Full { total_size } => {
+            let status = hyper::StatusCode::from_u16(plan.status).unwrap_or(hyper::StatusCode::OK);
+            let mut r = crate::host::empty(status);
+            header(r.headers_mut(), "content-type", content_type);
+            header(r.headers_mut(), "content-length", &total_size.to_string());
+            if let Some(body) = read.body {
+                *r.body_mut() = body;
+            }
+            r
+        }
+    };
+
+    crate::http_codec::apply_response_headers_and_cookies(&mut reply, plan, outcome_payload)?;
+    if !reply.headers().contains_key("cache-control") {
+        header(reply.headers_mut(), "cache-control", cache_control);
+    }
+    header(reply.headers_mut(), "accept-ranges", "bytes");
+    if !etag.is_empty() {
+        header(reply.headers_mut(), "etag", etag);
+    }
+    if let Some(ref lm) = modified_at {
+        header(reply.headers_mut(), "last-modified", lm);
+    }
+    if !reply.headers().contains_key("content-disposition")
+        && let Some(disp) = object_ref
             .content_disposition
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            header(headers, "content-disposition", disp);
-        }
-    };
-
-    if let Some(if_none_match) = request_headers
-        .get("if-none-match")
-        .and_then(|v| v.to_str().ok())
-        && etag_matches(if_none_match, etag)
     {
-        let mut reply = crate::host::empty(hyper::StatusCode::NOT_MODIFIED);
-        apply_common(reply.headers_mut());
-        return Ok(reply);
-    }
-
-    let range_request = request_headers
-        .get("range")
-        .and_then(|v| v.to_str().ok())
-        .filter(|_| {
-            request_headers
-                .get("if-range")
-                .and_then(|v| v.to_str().ok())
-                .is_none_or(|cond| !etag.is_empty() && etag_matches(cond, etag))
-        });
-
-    let mut read_query = std::collections::BTreeMap::new();
-    let mut range_bounds: Option<(u64, u64)> = None;
-    if let Some(raw_range) = range_request {
-        match parse_byte_range(raw_range, size) {
-            Some((start, end)) => {
-                let len = end - start + 1;
-                read_query.insert("offset".into(), vec![start.to_string()]);
-                read_query.insert("length".into(), vec![len.to_string()]);
-                range_bounds = Some((start, end));
-            }
-            None => {
-                let mut reply = crate::host::empty(hyper::StatusCode::RANGE_NOT_SATISFIABLE);
-                header(reply.headers_mut(), "content-range", &format!("bytes */{size}"));
-                apply_common(reply.headers_mut());
-                return Ok(reply);
-            }
-        }
-    }
-
-    let mut reply = read_backend_object(
-        &configuration,
-        store,
-        store_name,
-        tenant,
-        &object_ref.key,
-        &read_query,
-        false,
-    )
-    .await?;
-    reply.headers_mut().remove("x-storage-object");
-    header(reply.headers_mut(), "content-type", content_type);
-    apply_common(reply.headers_mut());
-    if let Some((start, end)) = range_bounds {
-        *reply.status_mut() = hyper::StatusCode::PARTIAL_CONTENT;
-        header(
-            reply.headers_mut(),
-            "content-range",
-            &format!("bytes {start}-{end}/{size}"),
-        );
-        header(
-            reply.headers_mut(),
-            "content-length",
-            &(end - start + 1).to_string(),
-        );
-    } else {
-        let status = hyper::StatusCode::from_u16(plan.status).unwrap_or(hyper::StatusCode::OK);
-        *reply.status_mut() = status;
-        header(reply.headers_mut(), "content-length", &size.to_string());
+        header(reply.headers_mut(), "content-disposition", disp);
     }
     Ok(reply)
-}
-
-async fn read_backend_object(
-    configuration: &serde_json::Value,
-    store: &serde_json::Value,
-    name: &str,
-    tenant: &str,
-    key: &str,
-    query: &std::collections::BTreeMap<String, Vec<String>>,
-    head_only: bool,
-) -> Result<Reply, Fault> {
-    let selection = crate::local_storage::Selection {
-        config: configuration,
-        store,
-        name,
-        tenant,
-        key: Some(key),
-        recursive: false,
-        query,
-    };
-    if store["kind"] == "local" {
-        return crate::local_storage::read_object(selection, head_only).await;
-    }
-    if store["kind"] == "s3" {
-        let method = if head_only { Method::HEAD } else { Method::GET };
-        let req = Request::builder()
-            .method(method)
-            .uri("/read")
-            .body(http_body_util::Empty::<bytes::Bytes>::new())
-            .map_err(Fault::internal)?;
-        return crate::s3_storage::serve(req, selection).await;
-    }
-    Err(Fault::new(
-        503,
-        "unavailable",
-        "direct object streaming requires local or s3 storage",
-    ))
-}
-
-fn decode_object_header(headers: &hyper::HeaderMap) -> Result<serde_json::Value, Fault> {
-    use base64::Engine as _;
-    let encoded = headers
-        .get("x-storage-object")
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| Fault::internal("storage backend omitted object metadata"))?;
-    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(encoded)
-        .map_err(Fault::internal)?;
-    values::parse(&raw).map_err(Fault::internal)
 }
 
 pub(crate) fn etag_matches(header_value: &str, etag: &str) -> bool {
@@ -770,5 +848,54 @@ mod tests {
         assert_eq!(parse_byte_range("bytes=100-", 100), None);
         assert_eq!(parse_byte_range("bytes=-0", 100), None);
         assert_eq!(parse_byte_range("bytes=0-1,2-3", 100), None);
+    }
+
+    #[test]
+    fn direct_object_content_type_enforces_contract_media_types() {
+        let headers = hyper::HeaderMap::new();
+        let html_meta = serde_json::json!({"content_type": "text/html"});
+        let png_meta = serde_json::json!({"content_type": "image/png"});
+        let empty_ref = scenery_wire::ObjectRef {
+            store: "files".into(),
+            key: "a".into(),
+            tenant_id: None,
+            cache_control: None,
+            content_disposition: None,
+            content_type: None,
+        };
+        let octet_plan: crate::plan::ResponsePlan = serde_json::from_value(serde_json::json!({
+            "Status": 200, "Codec": "bytes", "Stream": true, "Events": false,
+            "Media": ["application/octet-stream"],
+            "Body": {"Path": [], "Optional": false, "DefaultEmpty": false}, "Headers": [], "Cookies": [],
+            "Options": {"MaxBytes": 0, "CompressionAlgorithms": [], "CompressionThreshold": 0}
+        }))
+        .unwrap();
+        assert_eq!(
+            resolve_direct_content_type(&octet_plan, &headers, &empty_ref, &html_meta)
+                .ok()
+                .unwrap(),
+            "application/octet-stream"
+        );
+
+        let image_wildcard: crate::plan::ResponsePlan = serde_json::from_value(serde_json::json!({
+            "Status": 200, "Codec": "bytes", "Stream": true, "Events": false,
+            "Media": ["image/*"],
+            "Body": {"Path": [], "Optional": false, "DefaultEmpty": false}, "Headers": [], "Cookies": [],
+            "Options": {"MaxBytes": 0, "CompressionAlgorithms": [], "CompressionThreshold": 0}
+        }))
+        .unwrap();
+        assert_eq!(
+            resolve_direct_content_type(&image_wildcard, &headers, &empty_ref, &png_meta)
+                .ok()
+                .unwrap(),
+            "image/png"
+        );
+        let svg_meta = serde_json::json!({"content_type": "image/svg+xml"});
+        assert_eq!(
+            resolve_direct_content_type(&image_wildcard, &headers, &empty_ref, &svg_meta)
+                .ok()
+                .unwrap(),
+            "application/octet-stream"
+        );
     }
 }

@@ -169,6 +169,7 @@ pub(crate) async fn revoke(
     )
     .await?;
     tx.commit().await.map_err(Fault::internal)?;
+    browser.host.live_hub.revoke_api_key(key_id);
     Ok(ok(&json!({ "ok": true })))
 }
 

@@ -670,6 +670,11 @@ pub(crate) async fn enqueue_job(
             &[&reg.service, &reg.external_name, &dedupe],
         ).await?;
     }
+    let mut memo = memo.clone();
+    if let Some(obj) = memo.as_object_mut() {
+        obj.entry("execution_address".to_owned())
+            .or_insert_with(|| json!(reg.address));
+    }
     let row = client.query_one(
         "WITH inserted AS (
             INSERT INTO scenery.durable_jobs (
@@ -1100,7 +1105,7 @@ async fn execute_next(
                 .remove(&self.key);
         }
     }
-    let cancel_key = (reg.service.clone(), job.id.clone());
+    let cancel_key = (service.address.clone(), job.id.clone());
     host.engine
         .active_cancels
         .lock()
@@ -1110,6 +1115,22 @@ async fn execute_next(
         map: host.engine.active_cancels.clone(),
         key: cancel_key,
     };
+    // Re-verify the lease AFTER registering the local cancel handle so a
+    // concurrent CancelJob that committed between claim and registration
+    // cannot be missed, preventing post-cancel execution side effects.
+    {
+        let verify_client = host.engine.connection().await?;
+        let still_leased = verify_client
+            .query_opt(
+                "SELECT 1 FROM scenery.durable_jobs
+                 WHERE service=$1 AND id=$2 AND lease_id=$3 AND state='running'",
+                &[&reg.service, &job.id, &lease_id],
+            )
+            .await?;
+        if still_leased.is_none() {
+            return Ok(true);
+        }
+    }
     let job_tenant = job.memo["tenant_id"].as_str().unwrap_or_default().to_owned();
     host.live_hub.publish_job(crate::live_hub::JobProgressEvent {
         execution_id: job.id.clone(),
@@ -1364,21 +1385,32 @@ pub(crate) async fn serve_cancel(
     if execution_id.is_empty() || execution_id.len() > 128 {
         return Err(Fault::invalid());
     }
+    let owned_addresses: Vec<String> = service
+        .durable
+        .values()
+        .map(|plan| plan.registration.address.clone())
+        .collect();
+    if owned_addresses.is_empty() {
+        return Ok(json_reply(StatusCode::OK, &json!({"canceled": false})));
+    }
     let client = host.engine.connection().await.map_err(Fault::internal)?;
     let row = client
         .query_opt(
             "WITH canceled AS (
-                UPDATE scenery.durable_jobs
+                UPDATE scenery.durable_jobs j
                 SET state='canceled', completed_at=now(), updated_at=now(),
                     lease_id=NULL, lease_owner=NULL, lease_until=NULL
-                WHERE service=$1 AND id=$2 AND state IN ('queued','running')
-                RETURNING id, attempt, memo_json
+                FROM scenery.durable_tasks t
+                WHERE j.service=$1 AND j.id=$2 AND j.state IN ('queued','running')
+                  AND t.service=j.service AND t.name=j.task_name AND t.version=j.task_version
+                  AND COALESCE(NULLIF(j.memo_json->>'execution_address', ''), t.handler_ref) = ANY($3)
+                RETURNING j.id, j.attempt, j.memo_json
             ), ev AS (
                 INSERT INTO scenery.durable_job_events(service, job_id, attempt, event_type, payload_blob)
                 SELECT $1, id, attempt, 'job.canceled', '{\"reason\":\"cancel\"}'::bytea FROM canceled
             )
             SELECT id, memo_json FROM canceled",
-            &[&service.name, &execution_id],
+            &[&service.name, &execution_id, &owned_addresses],
         )
         .await
         .map_err(Fault::internal)?;
@@ -1389,7 +1421,8 @@ pub(crate) async fn serve_cancel(
             .or_else(|| scope.call.principal.as_ref().map(|p| p.tenant.as_str()))
             .unwrap_or_default()
             .to_owned();
-        host.engine.cancel_active_attempt(&service.name, execution_id);
+        host.engine
+            .cancel_active_attempt(&service.address, execution_id);
         host.live_hub.publish_job(crate::live_hub::JobProgressEvent {
             execution_id: execution_id.to_owned(),
             service: service.name.clone(),

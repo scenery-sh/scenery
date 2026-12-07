@@ -224,7 +224,9 @@ func runWorktreeCreateWithGit(ctx context.Context, stdout io.Writer, opts worktr
 }
 
 // applyWorktreePresetSnapshot loads a declared preset snapshot archive into a
-// newly created worktree using Scenery's verified snapshot loader.
+// newly created worktree using Scenery's verified snapshot loader, bound
+// strictly to the new worktree's managed database so inherited DATABASE_URL
+// variables can never redirect a preset restore into an external database.
 func applyWorktreePresetSnapshot(ctx context.Context, worktreeRoot string, preset appcfg.WorktreePresetConfig) error {
 	snapshotPath := filepath.Join(worktreeRoot, filepath.FromSlash(strings.TrimSpace(preset.Snapshot)))
 	if _, err := os.Stat(snapshotPath); err != nil {
@@ -234,17 +236,23 @@ func applyWorktreePresetSnapshot(ctx context.Context, worktreeRoot string, prese
 	if mode == "" {
 		mode = "overwrite"
 	}
-	args := []string{"--app-root", worktreeRoot, "--input", snapshotPath, "--mode", mode, "--yes"}
-	if preset.DB {
-		args = append(args, "--db")
+	appRoot, cfg, err := discoverConfiguredApp(worktreeRoot)
+	if err != nil {
+		return err
 	}
-	if preset.Storage {
-		args = append(args, "--storage")
+	opts := snapshotLoadOptions{
+		AppRoot:                  appRoot,
+		Input:                    snapshotPath,
+		DB:                       preset.DB,
+		Storage:                  preset.Storage,
+		Mode:                     mode,
+		OnConflict:               "fail",
+		Yes:                      true,
+		ExpectSHA256:             strings.TrimSpace(preset.ExpectSHA256),
+		RequireManagedWorktreeDB: true,
 	}
-	if sha := strings.TrimSpace(preset.ExpectSHA256); sha != "" {
-		args = append(args, "--expect-sha256", sha)
-	}
-	return runSnapshotLoad(ctx, io.Discard, args)
+	_, err = loadSnapshot(ctx, appRoot, cfg, opts)
+	return err
 }
 
 func runWorktreeListWithGit(ctx context.Context, stdout io.Writer, opts worktreeOptions, listWorktrees func(context.Context, string) ([]worktreeRecord, error)) error {

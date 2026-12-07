@@ -430,8 +430,11 @@ func TestHTTPValidationRejectsNonStreamedBodyLimitsAboveWorkerEnvelope(t *testin
 					"multipart_body_bytes":    exactNumericScalar(gatewayLimit),
 				},
 			}},
+			{Address: "house/service/files", Module: "house", Kind: "scenery.service", Spec: map[string]any{"runtime": "go"}},
+			{Address: "house/operation/upload", Module: "house", Kind: "scenery.operation", Spec: map[string]any{"service": map[string]any{"$ref": "house/service/files"}}},
 			{Address: "house/binding/upload", Module: "house", Kind: "scenery.binding", Spec: map[string]any{
 				"gateway": map[string]any{"$ref": "app/http_gateway/public"}, "protocol": "http", "delivery": "call",
+				"operation":      map[string]any{"$ref": "house/operation/upload"},
 				"authentication": map[string]any{"$ref": "std.authentication.none"},
 				"authorization":  map[string]any{"$ref": "std.authorization.public"},
 				"pipeline":       map[string]any{"$ref": "std.pipeline.empty"},
@@ -442,12 +445,21 @@ func TestHTTPValidationRejectsNonStreamedBodyLimitsAboveWorkerEnvelope(t *testin
 		return resources
 	}
 
-	// Streamed bytes body allows 24 MiB and 200 MiB (carried out-of-band as a
-	// worker stream), while limits above the 2 GiB streamed cap fail SCN2120.
+	// Streamed bytes body on Go workers allows 24 MiB and 200 MiB (carried
+	// out-of-band as a worker stream), while limits above 2 GiB fail SCN2120.
 	for _, limit := range []string{"25165824", "209715200"} {
 		res := makeBinding("209715200", limit, map[string]any{"codec": "bytes"})
 		if hasDiagnostic(validateHTTPResources(res), "SCN2120") {
-			t.Fatalf("streamed bytes body limit %s should pass", limit)
+			t.Fatalf("streamed bytes body limit %s should pass for Go worker", limit)
+		}
+		// Non-Go runtimes do not support streamed Worker ABI frames yet and
+		// must stay capped at the 32 MiB JSON envelope limit.
+		for _, rt := range []string{"rust", "js", "python"} {
+			nonGo := makeBinding("209715200", limit, map[string]any{"codec": "bytes"})
+			nonGo[1].Spec["runtime"] = rt
+			if !hasDiagnostic(validateHTTPResources(nonGo), "SCN2120") {
+				t.Fatalf("expected SCN2120 for %s worker bytes limit %s", rt, limit)
+			}
 		}
 	}
 	if !hasDiagnostic(validateHTTPResources(makeBinding("3221225472", "3221225472", map[string]any{"codec": "bytes"})), "SCN2120") {

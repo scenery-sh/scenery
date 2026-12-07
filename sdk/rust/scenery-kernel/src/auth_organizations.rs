@@ -27,13 +27,16 @@ pub(crate) async fn serve(
             require_member(&tx, &claims.user, tenant).await?;
             members(&tx, tenant).await?
         }
-        Route::Invite(tenant) => invite(browser, &tx, claims, tenant, input).await?,
         Route::Accept => accept(browser, &tx, claims, text(input, "token")).await?,
         Route::Role(tenant, user) => {
             change_member(&tx, claims, tenant, user, Some(text(input, "role"))).await?
         }
         Route::Disable(tenant) => {
-            change_member(&tx, claims, tenant, text(input, "user_id"), None).await?
+            let target_user = text(input, "user_id");
+            let reply = change_member(&tx, claims, tenant, target_user, None).await?;
+            tx.commit().await.map_err(Fault::internal)?;
+            browser.host.live_hub.revoke_member(target_user, tenant);
+            return Ok(reply);
         }
         Route::Impersonate => start_impersonation(browser, &tx, claims, input).await?,
         Route::StopImpersonation => stop_impersonation(browser, &tx, claims, input).await?,
@@ -41,6 +44,89 @@ pub(crate) async fn serve(
     };
     tx.commit().await.map_err(Fault::internal)?;
     Ok(result)
+}
+
+/// Issues an organization invite token inside a short DB transaction, releases
+/// the pooled DB connection, and then performs external webhook delivery so
+/// slow webhooks cannot pin database connections.
+pub(crate) async fn serve_invite(
+    browser: &Browser<'_>,
+    claims: &Claims,
+    tenant: &str,
+    input: &Value,
+) -> AuthResult<Reply> {
+    let tenant = uuid(tenant, "tenant_id is invalid")?;
+    let address = text(input, "email");
+    let normalized = email(address)?;
+    let role = text(input, "role");
+    let role = checked_role(if role.is_empty() { "member" } else { role })?;
+    crate::auth_delivery::ensure_configured(browser.host, "auth.invite")?;
+    let token = {
+        let mut db = browser.connect().await?;
+        let tx = db.transaction().await.map_err(Fault::internal)?;
+        require_owner(&tx, &claims.user, tenant).await?;
+        let mut claims = claims.clone();
+        claims.tenant = tenant.into();
+        let token = issue_once(
+            &tx,
+            "invite_acceptance",
+            &claims,
+            address,
+            &normalized,
+            json!({"role":role}),
+            7 * 86400,
+        )
+        .await?;
+        audit(
+            &tx,
+            browser,
+            "invite_created",
+            &claims,
+            &json!({"email":normalized,"role":role}),
+        )
+        .await?;
+        tx.commit().await.map_err(Fault::internal)?;
+        token
+    };
+    let outcome = match crate::auth_delivery::deliver(
+        browser.host,
+        crate::auth_delivery::DeliveryEvent {
+            kind: "auth.invite",
+            email: address,
+            token: &token,
+            tenant_id: Some(tenant),
+            role: Some(role),
+            redirect_path: None,
+            expires_in_secs: 7 * 86400,
+        },
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(fault) => {
+            if let Ok(db) = browser.connect().await {
+                let _ = db
+                    .execute(
+                        "DELETE FROM scenery.scenery_auth_one_time_tokens
+                         WHERE purpose = 'invite_acceptance' AND token_hash = $1 AND consumed_at IS NULL",
+                        &[&token_hash(&token)],
+                    )
+                    .await;
+            }
+            return Err(fault);
+        }
+    };
+    let mut result = json!({"ok":true,"email":address});
+    match outcome {
+        crate::auth_delivery::DeliveryOutcome::DevInline => {
+            result["dev_invite_token"] = json!(token);
+        }
+        crate::auth_delivery::DeliveryOutcome::CopyableLink => {
+            result["invite_token"] = json!(token);
+        }
+        crate::auth_delivery::DeliveryOutcome::Delivered => {}
+    }
+    Ok(ok(&result))
 }
 
 async fn switch(
@@ -90,66 +176,6 @@ async fn members(db: &impl GenericClient, tenant: &str) -> AuthResult<Reply> {
         "avatar_url":row.get::<_,&str>(3),"role":row.get::<_,&str>(4),"disabled":row.get::<_,bool>(5),
     })).collect();
     Ok(ok(&json!({"members":members})))
-}
-
-async fn invite(
-    browser: &Browser<'_>,
-    tx: &Transaction<'_>,
-    claims: &Claims,
-    tenant: &str,
-    input: &Value,
-) -> AuthResult<Reply> {
-    let tenant = uuid(tenant, "tenant_id is invalid")?;
-    let address = text(input, "email");
-    let normalized = email(address)?;
-    let role = text(input, "role");
-    let role = checked_role(if role.is_empty() { "member" } else { role })?;
-    require_owner(tx, &claims.user, tenant).await?;
-    crate::auth_delivery::ensure_configured(browser.host, "auth.invite")?;
-    let mut claims = claims.clone();
-    claims.tenant = tenant.into();
-    let token = issue_once(
-        tx,
-        "invite_acceptance",
-        &claims,
-        address,
-        &normalized,
-        json!({"role":role}),
-        7 * 86400,
-    )
-    .await?;
-    audit(
-        tx,
-        browser,
-        "invite_created",
-        &claims,
-        &json!({"email":normalized,"role":role}),
-    )
-    .await?;
-    let outcome = crate::auth_delivery::deliver(
-        browser.host,
-        crate::auth_delivery::DeliveryEvent {
-            kind: "auth.invite",
-            email: address,
-            token: &token,
-            tenant_id: Some(tenant),
-            role: Some(role),
-            redirect_path: None,
-            expires_in_secs: 7 * 86400,
-        },
-    )
-    .await?;
-    let mut result = json!({"ok":true,"email":address});
-    match outcome {
-        crate::auth_delivery::DeliveryOutcome::DevInline => {
-            result["dev_invite_token"] = json!(token);
-        }
-        crate::auth_delivery::DeliveryOutcome::CopyableLink => {
-            result["invite_token"] = json!(token);
-        }
-        crate::auth_delivery::DeliveryOutcome::Delivered => {}
-    }
-    Ok(ok(&result))
 }
 
 async fn accept(

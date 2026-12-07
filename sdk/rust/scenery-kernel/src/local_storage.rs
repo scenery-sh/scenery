@@ -39,9 +39,15 @@ pub(crate) struct Selection<'a> {
     pub query: &'a BTreeMap<String, Vec<String>>,
 }
 
-/// Reads an object (or only its metadata when `head_only` is true) directly
-/// from local storage without requiring an incoming worker HTTP request.
-pub(crate) async fn read_object(selection: Selection<'_>, head_only: bool) -> Result<Reply, Fault> {
+/// Atomically reads a local storage object's metadata and, when needed by the
+/// conditional/range plan, opens the exact immutable version file described by
+/// that metadata so concurrent overwrites cannot mix version A metadata with
+/// version B bytes.
+pub(crate) async fn read_direct(
+    selection: Selection<'_>,
+    max_bytes: u64,
+    request_headers: &hyper::HeaderMap,
+) -> Result<crate::storage::DirectObjectRead, Fault> {
     let Selection {
         config,
         store,
@@ -49,7 +55,7 @@ pub(crate) async fn read_object(selection: Selection<'_>, head_only: bool) -> Re
         tenant,
         key,
         recursive,
-        query,
+        ..
     } = selection;
     if tenant.len() > 256
         || tenant.chars().any(char::is_control)
@@ -69,43 +75,50 @@ pub(crate) async fn read_object(selection: Selection<'_>, head_only: bool) -> Re
         .current(&reference, key)
         .map_err(Fault::internal)?
         .ok_or_else(|| Fault::new(404, "not_found", "storage object is unavailable"))?;
-    let mut reply = object_reply(&current["object"])?;
-    if !head_only {
-        let version = current["version_id"]
-            .as_str()
-            .ok_or_else(|| Fault::internal("missing storage version"))?;
-        let payload = partition.version_path(key, version);
-        let file =
-            open_file(&owner.generation, &payload, OFlags::RDONLY).map_err(Fault::internal)?;
-        let size = current["object"]["size_bytes"]
-            .as_u64()
-            .ok_or_else(|| Fault::internal("invalid storage object size"))?;
-        if file.metadata().map_err(Fault::internal)?.len() != size {
-            return Err(Fault::internal(
-                "storage payload length does not match its reference",
-            ));
+    let meta = current["object"].clone();
+    let plan = crate::storage::evaluate_direct_read(&meta, max_bytes, request_headers)?;
+    let (offset, length) = match plan {
+        crate::storage::DirectReadPlan::NotModified
+        | crate::storage::DirectReadPlan::RangeNotSatisfiable { .. } => {
+            return Ok(crate::storage::DirectObjectRead {
+                meta,
+                plan,
+                body: None,
+            });
         }
-        let offset = get_usize(query, "offset")?.unwrap_or(0);
-        let length = get_usize(query, "length")?.unwrap_or(u64::MAX);
-        if offset > size {
-            return Err(Fault::invalid());
-        }
-        let length = (size - offset).min(length);
-        let mut file = tokio::fs::File::from_std(file);
-        file.seek(io::SeekFrom::Start(offset))
-            .await
-            .map_err(Fault::internal)?;
-        header(reply.headers_mut(), "content-length", &length.to_string());
-        let stream = futures_util::StreamExt::map(
-            ReaderStream::new(file.take(length)),
-            move |chunk| {
-                let _keep_lease = &owner;
-                chunk.map(Frame::data)
-            },
-        );
-        *reply.body_mut() = StreamBody::new(stream).boxed_unsync();
+        crate::storage::DirectReadPlan::Full { total_size } => (0, total_size),
+        crate::storage::DirectReadPlan::Partial { start, end, .. } => (start, end - start + 1),
+    };
+    let version = current["version_id"]
+        .as_str()
+        .ok_or_else(|| Fault::internal("missing storage version"))?;
+    let payload = partition.version_path(key, version);
+    let file =
+        open_file(&owner.generation, &payload, OFlags::RDONLY).map_err(Fault::internal)?;
+    let size = meta["size_bytes"]
+        .as_u64()
+        .ok_or_else(|| Fault::internal("invalid storage object size"))?;
+    if file.metadata().map_err(Fault::internal)?.len() != size {
+        return Err(Fault::internal(
+            "storage payload length does not match its reference",
+        ));
     }
-    Ok(reply)
+    let mut file = tokio::fs::File::from_std(file);
+    file.seek(io::SeekFrom::Start(offset))
+        .await
+        .map_err(Fault::internal)?;
+    let stream = futures_util::StreamExt::map(
+        ReaderStream::new(file.take(length)),
+        move |chunk| {
+            let _keep_lease = &owner;
+            chunk.map(Frame::data)
+        },
+    );
+    Ok(crate::storage::DirectObjectRead {
+        meta,
+        plan,
+        body: Some(StreamBody::new(stream).boxed_unsync()),
+    })
 }
 
 pub(crate) async fn serve(

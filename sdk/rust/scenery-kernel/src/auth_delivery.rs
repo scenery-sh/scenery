@@ -143,6 +143,17 @@ pub(crate) fn sign_payload(secret: &str, body: &[u8]) -> Result<String, Fault> {
     Ok(format!("sha256={}", crate::process::hex(&bytes)))
 }
 
+fn webhook_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(WEBHOOK_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("auth delivery webhook HTTP client")
+    })
+}
+
 async fn post_webhook(
     url: &str,
     secret: Option<&str>,
@@ -153,30 +164,51 @@ async fn post_webhook(
         .map_err(|_| Fault::new(503, "delivery_busy", "auth token delivery is busy"))?
         .map_err(Fault::internal)?;
     let body = serde_json::to_vec(&build_payload(event)).map_err(Fault::internal)?;
-    let client = reqwest::Client::builder()
-        .timeout(WEBHOOK_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(Fault::internal)?;
-    let mut req = client
-        .post(url)
-        .header("content-type", "application/json")
-        .body(body.clone());
-    if let Some(secret) = secret.filter(|s| !s.is_empty()) {
-        req = req.header("x-scenery-signature-256", sign_payload(secret, &body)?);
+    let signature = secret
+        .filter(|s| !s.is_empty())
+        .map(|s| sign_payload(s, &body))
+        .transpose()?;
+    let client = webhook_client();
+    let mut last_err = None;
+    for attempt in 0..2 {
+        let mut req = client
+            .post(url)
+            .header("content-type", "application/json")
+            .body(body.clone());
+        if let Some(ref sig) = signature {
+            req = req.header("x-scenery-signature-256", sig.as_str());
+        }
+        match req.send().await {
+            Ok(response) if response.status().is_success() => return Ok(()),
+            Ok(response) if response.status().is_server_error() && attempt == 0 => {
+                last_err = Some(Fault::new(
+                    502,
+                    "delivery_failed",
+                    "auth token delivery webhook rejected the request",
+                ));
+            }
+            Ok(_) => {
+                return Err(Fault::new(
+                    502,
+                    "delivery_failed",
+                    "auth token delivery webhook rejected the request",
+                ));
+            }
+            Err(_) => {
+                last_err = Some(Fault::new(
+                    502,
+                    "delivery_failed",
+                    "auth token delivery webhook failed",
+                ));
+            }
+        }
+        if attempt == 0 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
     }
-    let response = req
-        .send()
-        .await
-        .map_err(|_| Fault::new(502, "delivery_failed", "auth token delivery webhook failed"))?;
-    if !response.status().is_success() {
-        return Err(Fault::new(
-            502,
-            "delivery_failed",
-            "auth token delivery webhook rejected the request",
-        ));
-    }
-    Ok(())
+    Err(last_err.unwrap_or_else(|| {
+        Fault::new(502, "delivery_failed", "auth token delivery webhook failed")
+    }))
 }
 
 #[cfg(test)]
@@ -258,34 +290,48 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let captured = Arc::new(Mutex::new(Vec::<(Option<String>, Vec<u8>)>::new()));
         let captured_srv = captured.clone();
+        let statuses = Arc::new(Mutex::new(std::collections::VecDeque::from([
+            StatusCode::OK,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ])));
+        let statuses_srv = statuses.clone();
         let server = tokio::spawn(async move {
-            for status in [StatusCode::OK, StatusCode::INTERNAL_SERVER_ERROR] {
-                let (stream, _) = listener.accept().await.unwrap();
+            while let Ok((stream, _)) = listener.accept().await {
                 let captured_conn = captured_srv.clone();
+                let statuses_conn = statuses_srv.clone();
                 let io = TokioIo::new(stream);
-                let _ = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(
-                        io,
-                        service_fn(move |req: Request<hyper::body::Incoming>| {
-                            let captured_req = captured_conn.clone();
-                            async move {
-                                let sig = req
-                                    .headers()
-                                    .get("x-scenery-signature-256")
-                                    .and_then(|v| v.to_str().ok())
-                                    .map(str::to_owned);
-                                let body = req.into_body().collect().await.unwrap().to_bytes();
-                                captured_req.lock().unwrap().push((sig, body.to_vec()));
-                                Ok::<_, hyper::Error>(
-                                    Response::builder()
-                                        .status(status)
-                                        .body(Full::new(Bytes::new()))
-                                        .unwrap(),
-                                )
-                            }
-                        }),
-                    )
-                    .await;
+                tokio::spawn(async move {
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(
+                            io,
+                            service_fn(move |req: Request<hyper::body::Incoming>| {
+                                let captured_req = captured_conn.clone();
+                                let statuses_req = statuses_conn.clone();
+                                async move {
+                                    let sig = req
+                                        .headers()
+                                        .get("x-scenery-signature-256")
+                                        .and_then(|v| v.to_str().ok())
+                                        .map(str::to_owned);
+                                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                                    captured_req.lock().unwrap().push((sig, body.to_vec()));
+                                    let status = statuses_req
+                                        .lock()
+                                        .unwrap()
+                                        .pop_front()
+                                        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                                    Ok::<_, hyper::Error>(
+                                        Response::builder()
+                                            .status(status)
+                                            .body(Full::new(Bytes::new()))
+                                            .unwrap(),
+                                    )
+                                }
+                            }),
+                        )
+                        .await;
+                });
             }
         });
 
@@ -307,13 +353,13 @@ mod tests {
         );
         let err = post_webhook(&url, Some("whsec-test"), &event)
             .await
-            .expect_err("500 webhook fails");
+            .expect_err("500 webhook fails after retry");
         assert_eq!(err.status, 502);
         assert_eq!(err.code, "delivery_failed");
-        server.await.unwrap();
+        server.abort();
 
         let records = captured.lock().unwrap();
-        assert_eq!(records.len(), 2);
+        assert_eq!(records.len(), 3);
         let (sig, body) = &records[0];
         let expected_sig = sign_payload("whsec-test", body).ok().unwrap();
         assert_eq!(sig.as_deref(), Some(expected_sig.as_str()));

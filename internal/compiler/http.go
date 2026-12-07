@@ -75,7 +75,7 @@ func validateHTTPResources(resources []Resource) []Diagnostic {
 			if refOrString(gateway.Spec["forwarded"]) != "std.forwarded_headers.reject" && refOrString(gateway.Spec["trusted_proxies"]) == "std.trusted_proxies.none" {
 				diagnostics = append(diagnostics, Diagnostic{Code: "SCN2107", Severity: "error", Message: "forwarded headers require a trusted-proxy policy", Address: gateway.Address})
 			}
-			diagnostics = append(diagnostics, validateHTTPEffectiveLimits(binding, gateway, httpSpec)...)
+			diagnostics = append(diagnostics, validateHTTPEffectiveLimits(byAddress, binding, gateway, httpSpec)...)
 		}
 		diagnostics = append(diagnostics, validateHTTPWireLabels(binding, httpSpec)...)
 		diagnostics = append(diagnostics, validateHTTPRateLimit(binding, httpSpec, authentication)...)
@@ -296,7 +296,7 @@ func validateHTTPWireLabels(binding Resource, httpSpec map[string]any) []Diagnos
 	return diagnostics
 }
 
-func validateHTTPEffectiveLimits(binding, gateway Resource, httpSpec map[string]any) []Diagnostic {
+func validateHTTPEffectiveLimits(byAddress map[string]Resource, binding, gateway Resource, httpSpec map[string]any) []Diagnostic {
 	var diagnostics []Diagnostic
 	for _, group := range []string{"request_limit", "response_limit"} {
 		gatewayValues, _ := gateway.Spec[group].(map[string]any)
@@ -341,7 +341,7 @@ func validateHTTPEffectiveLimits(binding, gateway Resource, httpSpec map[string]
 		}
 	}
 	if body, _ := httpSpec["body"].(map[string]any); body != nil {
-		diagnostics = append(diagnostics, validateHTTPRequestBodyEnvelopeLimit(binding, httpSpec, body)...)
+		diagnostics = append(diagnostics, validateHTTPRequestBodyEnvelopeLimit(byAddress, binding, httpSpec, body)...)
 	}
 	return diagnostics
 }
@@ -356,10 +356,32 @@ const (
 	maxStreamedRequestBytes    int64 = 2 << 30
 )
 
-func validateHTTPRequestBodyEnvelopeLimit(binding Resource, httpSpec, body map[string]any) []Diagnostic {
+func bindingSupportsStreamedBytesRequest(byAddress map[string]Resource, binding Resource) bool {
+	if stringValue(binding.Spec["execution"]) != "" || refString(binding.Spec["execution"]) != "" {
+		return false
+	}
+	delivery := stringValue(binding.Spec["delivery"])
+	if delivery != "" && delivery != "call" && delivery != "sync" && delivery != "direct" && delivery != "stream" && delivery != "stream_out" {
+		return false
+	}
+	opRef := resolveResourceRef(binding, refString(binding.Spec["operation"]), "operation")
+	op, ok := byAddress[opRef]
+	if !ok {
+		return false
+	}
+	svcRef := resolveResourceRef(op, refString(op.Spec["service"]), "service")
+	svc, ok := byAddress[svcRef]
+	if !ok {
+		return false
+	}
+	runtime := strings.TrimSpace(stringValue(svc.Spec["runtime"]))
+	return runtime == "" || runtime == "go"
+}
+
+func validateHTTPRequestBodyEnvelopeLimit(byAddress map[string]Resource, binding Resource, httpSpec, body map[string]any) []Diagnostic {
 	requestLimits, _ := httpSpec["request_limit"].(map[string]any)
 	codec := stringValue(body["codec"])
-	if codec == "bytes" {
+	if codec == "bytes" && bindingSupportsStreamedBytesRequest(byAddress, binding) {
 		compressed := effectiveBodyLimit(body, requestLimits, "max_compressed_bytes", "body_bytes", 8<<20)
 		decompressed := effectiveBodyLimit(body, requestLimits, "max_decompressed_bytes", "decompressed_body_bytes", 16<<20)
 		if decompressed > maxStreamedRequestBytes || compressed > maxStreamedRequestBytes {
@@ -373,7 +395,7 @@ func validateHTTPRequestBodyEnvelopeLimit(binding Resource, httpSpec, body map[s
 		return nil
 	}
 	envelopeMax := maxWorkerEnvelopeBodyBytes
-	if codec == "multipart" && multipartBodyHasBinaryPart(body) {
+	if codec == "bytes" || (codec == "multipart" && multipartBodyHasBinaryPart(body)) {
 		envelopeMax = maxWorkerEnvelopeRawBytes
 	}
 	var compressed, decompressed int64

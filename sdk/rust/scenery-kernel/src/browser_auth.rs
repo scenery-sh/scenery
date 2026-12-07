@@ -237,9 +237,13 @@ async fn dispatch(
             return connection_browser::serve(&browser, route, &user, input, parts.uri.query())
                 .await;
         }
-        // Password hashing waits for a slot without holding a session.
+        // Password hashing and external token delivery release DB sessions
+        // before slow work so they cannot exhaust the shared pool.
         Route::Signup => return auth_sessions::signup(&browser, &input).await,
         Route::Login => return auth_sessions::login(&browser, &input).await,
+        Route::Invite(tenant) => {
+            return auth_organizations::serve_invite(&browser, &user, tenant, &input).await;
+        }
         _ => {}
     }
     let mut db = browser.connect().await?;

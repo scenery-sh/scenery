@@ -20,7 +20,7 @@ use crate::abi::Outcome;
 use crate::auth::Claims;
 use crate::host::{Call, Fault, Reply, body, empty, header};
 use crate::plan::{Mapping, RequestPlan, ResponsePlan, Selection};
-use crate::transport::{BodyTooLarge, GzipStream, read_request};
+use crate::transport::GzipStream;
 use crate::values;
 
 const DEFAULT_BODY_BUDGET_BYTES: usize = 256 << 20;
@@ -36,7 +36,59 @@ pub(crate) struct BodyBudget {
 }
 
 pub(crate) struct BodyPermit {
-    _permit: OwnedSemaphorePermit,
+    budget: BodyBudget,
+    permit: Option<OwnedSemaphorePermit>,
+    reserved_kib: u32,
+}
+
+impl BodyPermit {
+    /// Ensures at least `total_bytes` are reserved in the host-wide budget
+    /// before allocating or extending a request buffer.
+    pub(crate) fn try_grow_to(&mut self, total_bytes: usize) -> Result<(), Fault> {
+        let need = total_bytes.div_ceil(1024);
+        let need_u32 = u32::try_from(need).unwrap_or(u32::MAX);
+        if need_u32 <= self.reserved_kib {
+            return Ok(());
+        }
+        if need_u32 > self.budget.capacity_kib {
+            return Err(overloaded());
+        }
+        let delta = need_u32 - self.reserved_kib;
+        let extra = self
+            .budget
+            .permits
+            .clone()
+            .try_acquire_many_owned(delta)
+            .map_err(|_| overloaded())?;
+        match &mut self.permit {
+            Some(existing) => existing.merge(extra),
+            None => self.permit = Some(extra),
+        }
+        self.reserved_kib = need_u32;
+        Ok(())
+    }
+
+    /// Releases excess reserved permits once an intermediate buffer (such as a
+    /// compressed gzip body) has been dropped.
+    pub(crate) fn shrink_to(&mut self, total_bytes: usize) {
+        let need = total_bytes.div_ceil(1024);
+        let need_u32 = u32::try_from(need).unwrap_or(u32::MAX);
+        if need_u32 >= self.reserved_kib {
+            return;
+        }
+        if need_u32 == 0 {
+            self.permit = None;
+            self.reserved_kib = 0;
+            return;
+        }
+        let release = (self.reserved_kib - need_u32) as usize;
+        if let Some(existing) = &mut self.permit
+            && let Some(released) = existing.split(release)
+        {
+            drop(released);
+            self.reserved_kib = need_u32;
+        }
+    }
 }
 
 impl BodyBudget {
@@ -58,17 +110,15 @@ impl BodyBudget {
     }
 
     pub(crate) fn try_acquire(&self, bytes: usize) -> Result<BodyPermit, Fault> {
-        let need = bytes.div_ceil(1024).max(1);
-        let need_u32 = u32::try_from(need).unwrap_or(u32::MAX);
-        if need_u32 > self.capacity_kib {
-            return Err(overloaded());
+        let mut permit = BodyPermit {
+            budget: self.clone(),
+            permit: None,
+            reserved_kib: 0,
+        };
+        if bytes > 0 {
+            permit.try_grow_to(bytes)?;
         }
-        let permit = self
-            .permits
-            .clone()
-            .try_acquire_many_owned(need_u32)
-            .map_err(|_| overloaded())?;
-        Ok(BodyPermit { _permit: permit })
+        Ok(permit)
     }
 }
 
@@ -94,9 +144,11 @@ pub(crate) async fn decode_request(
     call: &mut Call,
 ) -> Result<Value, Fault> {
     let budget = BodyBudget::with_bytes(DEFAULT_BODY_BUDGET_BYTES);
-    Ok(decode_request_with_budget(request, path, plan, call, &budget)
-        .await?
-        .input)
+    Ok(
+        decode_request_with_budget(request, path, plan, call, &budget, true)
+            .await?
+            .input,
+    )
 }
 
 pub(crate) async fn decode_request_with_budget(
@@ -105,6 +157,7 @@ pub(crate) async fn decode_request_with_budget(
     plan: &RequestPlan,
     call: &mut Call,
     budget: &BodyBudget,
+    allow_streamed_bytes: bool,
 ) -> Result<DecodedRequest, Fault> {
     let mut mapped = Map::new();
     for mapping in &plan.mappings {
@@ -132,7 +185,8 @@ pub(crate) async fn decode_request_with_budget(
     let mut body_permit = None;
     let decoded = if let Some(body) = &plan.body {
         call.has_http_body = true;
-        let (payload, streamed_raw, permit) = decode_body_with_budget(request, body, budget).await?;
+        let (payload, streamed_raw, permit) =
+            decode_body_with_budget(request, body, budget, allow_streamed_bytes).await?;
         body_permit = permit;
         if let Some(raw) = streamed_raw {
             binary_stream = Some((body.target.clone(), raw));
@@ -453,13 +507,43 @@ async fn decode_body(
     plan: &crate::plan::BodyPlan,
 ) -> Result<Value, Fault> {
     let budget = BodyBudget::with_bytes(DEFAULT_BODY_BUDGET_BYTES);
-    Ok(decode_body_with_budget(request, plan, &budget).await?.0)
+    Ok(decode_body_with_budget(request, plan, &budget, true).await?.0)
+}
+
+async fn read_request_budgeted(
+    request: Request<Incoming>,
+    read_limit: usize,
+    permit: &mut BodyPermit,
+) -> Result<Bytes, Fault> {
+    let mut body = request.into_body();
+    let mut buf = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|_| Fault::invalid())?;
+        if let Ok(chunk) = frame.into_data() {
+            if chunk.is_empty() {
+                continue;
+            }
+            let next_len = buf
+                .len()
+                .checked_add(chunk.len())
+                .ok_or_else(payload_too_large)?;
+            if next_len > read_limit {
+                return Err(payload_too_large());
+            }
+            // Acquire budget BEFORE extending the buffer so chunked uploads
+            // cannot exhaust host memory ahead of returning 503.
+            permit.try_grow_to(next_len)?;
+            buf.extend_from_slice(&chunk);
+        }
+    }
+    Ok(Bytes::from(buf))
 }
 
 async fn decode_body_with_budget(
     request: Request<Incoming>,
     plan: &crate::plan::BodyPlan,
     budget: &BodyBudget,
+    allow_streamed_bytes: bool,
 ) -> Result<(Value, Option<Bytes>, Option<BodyPermit>), Fault> {
     let mime = media_type(request.headers())?;
     let default = match plan.codec.as_str() {
@@ -505,14 +589,15 @@ async fn decode_body_with_budget(
         return Err(Fault::invalid());
     }
     let limit = |value, default| if value > 0 { value } else { default };
-    let is_streamable_bytes = plan.codec == "bytes";
+    let is_streamable_bytes = plan.codec == "bytes" && allow_streamed_bytes;
     let envelope_cap = if is_streamable_bytes {
         MAX_STREAMED_REQUEST_BYTES
-    } else if plan.codec == "multipart"
-        && plan
-            .multipart_parts
-            .iter()
-            .any(|part| matches!(part.kind.as_str(), "file" | "bytes"))
+    } else if plan.codec == "bytes"
+        || (plan.codec == "multipart"
+            && plan
+                .multipart_parts
+                .iter()
+                .any(|part| matches!(part.kind.as_str(), "file" | "bytes")))
     {
         MAX_ENVELOPE_RAW_BYTES
     } else {
@@ -539,36 +624,40 @@ async fn decode_body_with_budget(
     }
     let initial_reserve = declared_len
         .and_then(|len| usize::try_from(len).ok())
-        .unwrap_or_else(|| read_limit.min(8 << 20));
+        .unwrap_or(0);
     let mut permit = budget.try_acquire(initial_reserve)?;
-    let mut payload = read_request(request, read_limit).await.map_err(|error| {
-        if error.downcast_ref::<BodyTooLarge>().is_some() {
-            payload_too_large()
-        } else {
-            Fault::invalid()
-        }
-    })?;
-    if payload.len() > initial_reserve {
-        drop(permit);
-        permit = budget.try_acquire(payload.len())?;
-    }
+    let mut payload = read_request_budgeted(request, read_limit, &mut permit).await?;
     if encoding == "gzip" {
+        let compressed_len = payload.len();
         let mut reader = payload.as_ref();
+        let mut decoder = GzDecoder::new(&mut reader);
         let mut output = Vec::new();
-        GzDecoder::new(&mut reader)
-            .take(decompressed as u64 + 1)
-            .read_to_end(&mut output)
-            .map_err(|_| Fault::invalid())?;
-        if output.len() > decompressed {
-            return Err(payload_too_large());
+        let mut chunk = [0u8; 64 << 10];
+        loop {
+            let n = decoder.read(&mut chunk).map_err(|_| Fault::invalid())?;
+            if n == 0 {
+                break;
+            }
+            let next_out = output
+                .len()
+                .checked_add(n)
+                .ok_or_else(payload_too_large)?;
+            if next_out > decompressed {
+                return Err(payload_too_large());
+            }
+            // Account for both compressed input and growing decompressed output
+            // before appending to `output`.
+            let combined = compressed_len
+                .checked_add(next_out)
+                .ok_or_else(overloaded)?;
+            permit.try_grow_to(combined)?;
+            output.extend_from_slice(&chunk[..n]);
         }
         if !reader.is_empty() {
             return Err(Fault::invalid());
         }
-        if output.len() > payload.len() {
-            drop(permit);
-            permit = budget.try_acquire(output.len())?;
-        }
+        drop(payload);
+        permit.shrink_to(output.len());
         payload = output.into();
     } else if encoding != "identity" {
         return Err(Fault::invalid());
@@ -590,7 +679,7 @@ async fn decode_body_with_budget(
             Some(permit),
         )),
         "bytes" => {
-            if payload.len() > MAX_ENVELOPE_RAW_BYTES {
+            if is_streamable_bytes && payload.len() > MAX_ENVELOPE_RAW_BYTES {
                 Ok((json!(""), Some(payload), Some(permit)))
             } else {
                 Ok((json!(STANDARD.encode(payload)), None, Some(permit)))
@@ -933,8 +1022,17 @@ pub(crate) fn encode_response(
             *response.body_mut() = body(data);
         }
     }
+    apply_response_headers_and_cookies(&mut response, plan, &outcome.payload)?;
+    Ok(response)
+}
+
+pub(crate) fn apply_response_headers_and_cookies(
+    response: &mut Reply,
+    plan: &ResponsePlan,
+    payload: &Value,
+) -> Result<(), Fault> {
     for spec in &plan.headers {
-        let Some(value) = selection(&outcome.payload, &spec.value)? else {
+        let Some(value) = selection(payload, &spec.value)? else {
             continue;
         };
         let name = HeaderName::from_bytes(spec.name.as_bytes()).map_err(Fault::internal)?;
@@ -954,7 +1052,7 @@ pub(crate) fn encode_response(
         }
     }
     for spec in &plan.cookies {
-        let Some(value) = selection(&outcome.payload, &spec.value)? else {
+        let Some(value) = selection(payload, &spec.value)? else {
             continue;
         };
         let cookie = &spec.cookie;
@@ -1018,7 +1116,7 @@ pub(crate) fn encode_response(
             HeaderValue::from_str(&field).map_err(Fault::internal)?,
         );
     }
-    Ok(response)
+    Ok(())
 }
 
 fn wire_text(value: &Value) -> String {

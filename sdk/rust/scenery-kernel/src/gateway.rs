@@ -574,12 +574,17 @@ async fn serve_route(
         apply_rate_limit(host, policy, limit, call.principal.as_ref(), peer_ip, headers)?;
     }
     let reply_headers = headers.clone();
+    let allow_streamed_bytes = (selected.service.runtime.is_empty()
+        || selected.service.runtime == "go")
+        && selected.binding.execution.is_empty()
+        && selected.binding.delivery != "durable";
     let decoded = decode_request_with_budget(
         request,
         &selected.path,
         &selected.route.request,
         call,
         &host.body_budget,
+        allow_streamed_bytes,
     )
     .await?;
     let outcome = host
@@ -637,6 +642,7 @@ async fn serve_route(
             selected.service,
             call,
             obj_ref,
+            &outcome.payload,
             response,
             &reply_headers,
         )

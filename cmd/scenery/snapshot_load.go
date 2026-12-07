@@ -9,6 +9,7 @@ import (
 
 	appcfg "scenery.sh/internal/app"
 	"scenery.sh/internal/postgresdb"
+	"scenery.sh/internal/postgresname"
 	"scenery.sh/internal/snapshotarchive"
 	"scenery.sh/internal/storagefs"
 )
@@ -50,9 +51,17 @@ func loadSnapshot(ctx context.Context, appRoot string, cfg appcfg.Config, opts s
 			return snapshotLoadResult{}, err
 		}
 		var targetName string
-		targetName, targetSource, err = configuredSnapshotDatabaseTarget(appRoot, cfg)
-		if err != nil {
-			return snapshotLoadResult{}, err
+		if opts.RequireManagedWorktreeDB {
+			targetName = postgresname.DatabaseNameFor(cfg.AppID(), appRoot)
+			targetSource = string(postgresdb.SourceManaged)
+		} else {
+			targetName, targetSource, err = configuredSnapshotDatabaseTarget(appRoot, cfg)
+			if err != nil {
+				return snapshotLoadResult{}, err
+			}
+		}
+		if opts.RequireManagedWorktreeDB && targetSource != string(postgresdb.SourceManaged) {
+			return snapshotLoadResult{}, preconditionErrorf("worktree preset refuses non-managed database target %q", targetSource)
 		}
 		if opts.Mode == "overwrite" && targetSource == string(postgresdb.SourceExternal) {
 			return snapshotLoadResult{}, fmt.Errorf("refusing to overwrite an external postgres database")

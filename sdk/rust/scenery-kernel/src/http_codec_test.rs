@@ -580,7 +580,7 @@ async fn decode_body_rejects_oversize_content_length_stream_and_gzip_as_413() ->
         .header("content-type", "application/octet-stream")
         .header("content-length", oversized_len)
         .body(incoming)?;
-    let Err(fault) = decode_body_with_budget(req, &bytes_plan, &budget).await else {
+    let Err(fault) = decode_body_with_budget(req, &bytes_plan, &budget, true).await else {
         panic!("expected 413 payload_too_large for Content-Length above declared 200 MiB limit");
     };
     assert_eq!(fault.status, StatusCode::PAYLOAD_TOO_LARGE);
@@ -594,8 +594,20 @@ async fn decode_body_rejects_oversize_content_length_stream_and_gzip_as_413() ->
         .header("content-type", "application/octet-stream")
         .header("content-length", "5")
         .body(incoming)?;
-    let Err(fault) = decode_body_with_budget(req, &bytes_plan, &tiny_budget).await else {
+    let Err(fault) = decode_body_with_budget(req, &bytes_plan, &tiny_budget, true).await else {
         panic!("expected 503 transport.overloaded when body budget is exhausted");
+    };
+    assert_eq!(fault.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(fault.code, "transport.overloaded");
+
+    // 1c. Chunked upload without Content-Length hits 503 before allocating past budget.
+    let small_budget = BodyBudget::with_bytes(2048);
+    let incoming = incoming_bytes(Bytes::from(vec![b'x'; 4096])).await?;
+    let req = hyper::Request::post("http://localhost/upload")
+        .header("content-type", "application/octet-stream")
+        .body(incoming)?;
+    let Err(fault) = decode_body_with_budget(req, &bytes_plan, &small_budget, true).await else {
+        panic!("expected 503 transport.overloaded for chunked upload exceeding budget");
     };
     assert_eq!(fault.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(fault.code, "transport.overloaded");
@@ -618,7 +630,7 @@ async fn decode_body_rejects_oversize_content_length_stream_and_gzip_as_413() ->
     let req = hyper::Request::post("http://localhost/upload")
         .header("content-type", "application/octet-stream")
         .body(incoming)?;
-    let Err(fault) = decode_body_with_budget(req, &small_plan, &budget).await else {
+    let Err(fault) = decode_body_with_budget(req, &small_plan, &budget, true).await else {
         panic!("expected 413 for streamed body above limit");
     };
     assert_eq!(fault.status, StatusCode::PAYLOAD_TOO_LARGE);
@@ -634,7 +646,7 @@ async fn decode_body_rejects_oversize_content_length_stream_and_gzip_as_413() ->
         .header("content-type", "application/octet-stream")
         .header("content-encoding", "gzip")
         .body(incoming)?;
-    let Err(fault) = decode_body_with_budget(req, &small_plan, &budget).await else {
+    let Err(fault) = decode_body_with_budget(req, &small_plan, &budget, true).await else {
         panic!("expected 413 for gzip body expanding past decompressed limit");
     };
     assert_eq!(fault.status, StatusCode::PAYLOAD_TOO_LARGE);

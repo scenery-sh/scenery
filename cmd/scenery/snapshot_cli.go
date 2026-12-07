@@ -28,16 +28,17 @@ type snapshotSaveOptions struct {
 }
 
 type snapshotLoadOptions struct {
-	AppRoot      string
-	Input        string
-	DB           bool
-	Storage      bool
-	Mode         string
-	OnConflict   string
-	Yes          bool
-	DryRun       bool
-	JSON         bool
-	ExpectSHA256 string
+	AppRoot                  string
+	Input                    string
+	DB                       bool
+	Storage                  bool
+	Mode                     string
+	OnConflict               string
+	Yes                      bool
+	DryRun                   bool
+	JSON                     bool
+	ExpectSHA256             string
+	RequireManagedWorktreeDB bool
 }
 
 type snapshotVerifyOptions struct {

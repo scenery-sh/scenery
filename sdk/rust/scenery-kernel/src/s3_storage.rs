@@ -357,6 +357,118 @@ pub(crate) fn signature(secret: &str, date: &str, region: &str, string_to_sign: 
     hex(step(key.as_ref(), string_to_sign).as_ref())
 }
 
+/// Atomically reads an S3 object for zero-copy host streaming using
+/// `If-Match` against the HEAD ETag, retrying if the object changes between
+/// metadata inspection and the ranged or full GET.
+pub(crate) async fn read_direct(
+    selection: Selection<'_>,
+    max_bytes: u64,
+    request_headers: &HeaderMap,
+) -> Result<crate::storage::DirectObjectRead, Fault> {
+    let Selection {
+        store,
+        name,
+        tenant,
+        key,
+        recursive,
+        ..
+    } = selection;
+    if tenant.len() > 256
+        || tenant.chars().any(char::is_control)
+        || key.is_some_and(|key| !path_valid(key, recursive))
+    {
+        return Err(Fault::invalid());
+    }
+    let key = key.ok_or_else(Fault::invalid)?;
+    let bucket = Bucket::from_config(store, &|name: &str| std::env::var_os(name))
+        .map_err(Fault::internal)?;
+    let partition = Partition::new(&bucket, name, tenant).map_err(Fault::internal)?;
+    let object = partition.object(key);
+    for _ in 0..3 {
+        let headers = bucket.head(&object).await?.ok_or_else(not_found)?;
+        let meta = partition.describe(key, &headers)?;
+        let plan = crate::storage::evaluate_direct_read(&meta, max_bytes, request_headers)?;
+        match plan {
+            crate::storage::DirectReadPlan::NotModified
+            | crate::storage::DirectReadPlan::RangeNotSatisfiable { .. } => {
+                return Ok(crate::storage::DirectObjectRead {
+                    meta,
+                    plan,
+                    body: None,
+                });
+            }
+            crate::storage::DirectReadPlan::Full { total_size } => {
+                if total_size == 0 {
+                    return Ok(crate::storage::DirectObjectRead {
+                        meta,
+                        plan,
+                        body: Some(crate::host::body(Bytes::new())),
+                    });
+                }
+                let mut req_headers = HeaderMap::new();
+                if let Some(etag) = headers.get("etag") {
+                    req_headers.insert(hyper::header::IF_MATCH, etag.clone());
+                }
+                let url = bucket.url(Some(&object), &[]);
+                let response = bucket
+                    .send(Method::GET, url, req_headers, EMPTY_PAYLOAD, None)
+                    .await?;
+                match response.status() {
+                    StatusCode::PRECONDITION_FAILED => continue,
+                    StatusCode::OK => {
+                        if let (Some(expected), Some(actual)) =
+                            (headers.get("etag"), response.headers().get("etag"))
+                            && expected != actual
+                        {
+                            continue;
+                        }
+                        return Ok(crate::storage::DirectObjectRead {
+                            meta,
+                            plan,
+                            body: Some(stream(response)),
+                        });
+                    }
+                    _ => return Err(failure(response).await),
+                }
+            }
+            crate::storage::DirectReadPlan::Partial { start, end, .. } => {
+                let mut req_headers = HeaderMap::new();
+                let range = format!("bytes={start}-{end}");
+                header(&mut req_headers, "range", &range);
+                if let Some(etag) = headers.get("etag") {
+                    req_headers.insert(hyper::header::IF_MATCH, etag.clone());
+                }
+                let url = bucket.url(Some(&object), &[]);
+                let response = bucket
+                    .send(Method::GET, url, req_headers, EMPTY_PAYLOAD, None)
+                    .await?;
+                match response.status() {
+                    StatusCode::PRECONDITION_FAILED => continue,
+                    StatusCode::PARTIAL_CONTENT => {
+                        if let (Some(expected), Some(actual)) =
+                            (headers.get("etag"), response.headers().get("etag"))
+                            && expected != actual
+                        {
+                            continue;
+                        }
+                        return Ok(crate::storage::DirectObjectRead {
+                            meta,
+                            plan,
+                            body: Some(stream(response)),
+                        });
+                    }
+                    _ => return Err(failure(response).await),
+                }
+            }
+        }
+    }
+    Err(Fault::new(
+        409,
+        "aborted",
+        "storage object changed while it was read",
+    ))
+}
+
 /// Serves one storage capability call for a store of kind `s3`.
 pub(crate) async fn serve<B>(request: Request<B>, selection: Selection<'_>) -> Result<Reply, Fault>
 where

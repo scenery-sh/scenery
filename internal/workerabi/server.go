@@ -1,6 +1,7 @@
 package workerabi
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/base64"
@@ -115,27 +116,34 @@ func readStreamedInvocation(w http.ResponseWriter, request *http.Request) (Invoc
 	if err != nil || streamSize < 0 || streamSize > MaxStreamedBodyBytes {
 		return Invocation{}, fmt.Errorf("invalid streamed body size")
 	}
-	raw := make([]byte, streamSize)
-	if _, err := io.ReadFull(http.MaxBytesReader(w, request.Body, streamSize+1), raw); err != nil {
+	// Stream raw bytes directly into a quoted base64 JSON literal so the worker
+	// avoids holding simultaneous raw, base64-string, and marshaled copies.
+	encodedLen := base64.StdEncoding.EncodedLen(int(streamSize))
+	var encodedBuf bytes.Buffer
+	encodedBuf.Grow(encodedLen + 2)
+	encodedBuf.WriteByte('"')
+	encoder := base64.NewEncoder(base64.StdEncoding, &encodedBuf)
+	limited := http.MaxBytesReader(w, request.Body, streamSize+1)
+	copied, err := io.CopyBuffer(encoder, io.LimitReader(limited, streamSize+1), make([]byte, 64<<10))
+	if err != nil {
 		return Invocation{}, err
 	}
-	encoded := base64.StdEncoding.EncodeToString(raw)
+	if copied != streamSize {
+		return Invocation{}, fmt.Errorf("streamed body size mismatch")
+	}
+	if err := encoder.Close(); err != nil {
+		return Invocation{}, err
+	}
+	encodedBuf.WriteByte('"')
+	encodedJSON := json.RawMessage(encodedBuf.Bytes())
 	field := strings.TrimSpace(request.Header.Get(StreamFieldHeader))
 	if field == "" {
-		encodedJSON, err := json.Marshal(encoded)
-		if err != nil {
-			return Invocation{}, err
-		}
 		invocation.Input = encodedJSON
 		return invocation, nil
 	}
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(invocation.Input, &obj); err != nil || obj == nil {
 		return Invocation{}, fmt.Errorf("streamed invocation input must be an object")
-	}
-	encodedJSON, err := json.Marshal(encoded)
-	if err != nil {
-		return Invocation{}, err
 	}
 	obj[field] = encodedJSON
 	merged, err := json.Marshal(obj)

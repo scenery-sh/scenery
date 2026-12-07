@@ -45,47 +45,53 @@ pub(crate) async fn signup(browser: &Browser<'_>, input: &Value) -> AuthResult<R
     })
     .await
     .map_err(Fault::internal)??;
-    let mut db = browser.connect().await?;
-    let tx = db.transaction().await.map_err(Fault::internal)?;
-    tx.execute(
-        "DELETE FROM scenery.scenery_auth_users AS u
-         WHERE u.email_verified_at IS NULL
-           AND u.created_at < now() - interval '24 hours'
-           AND NOT EXISTS (
-               SELECT 1 FROM scenery.scenery_auth_auth_identities AS i
-               WHERE i.user_id = u.id AND i.provider <> 'email'
-           )
-           AND NOT EXISTS (
-               SELECT 1 FROM scenery.scenery_auth_organization_memberships AS m
-               WHERE m.user_id = u.id
-           )",
-        &[],
-    )
-    .await
-    .map_err(Fault::internal)?;
-    let user = tx.query_one("INSERT INTO scenery.scenery_auth_users (id,primary_email,normalized_primary_email,display_name)
-        VALUES (gen_random_uuid(),$1,$2,$3) RETURNING id::text",
-        &[&address,&normalized,&display_name(&normalized,text(input,"display_name"))]).await.map_err(duplicate_email)?;
-    let user: String = user.get(0);
-    tx.execute("INSERT INTO scenery.scenery_auth_auth_identities (id,user_id,provider,provider_subject,email,normalized_email,password_hash)
-        VALUES(gen_random_uuid(),$1::text::uuid,'email',$2,$3,$2,$4)", &[&user,&normalized,&address,&hash]).await.map_err(duplicate_email)?;
-    let claims = Claims {
-        user,
-        ..Claims::default()
-    };
     let redirect = safe_redirect(text(input, "redirect_path"));
-    let token = issue_once(
-        &tx,
-        "email_verification",
-        &claims,
-        address,
-        &normalized,
-        json!({"redirect_path":redirect}),
-        86400,
-    )
-    .await?;
-    audit(&tx, browser, "signup_email", &claims, &json!({})).await?;
-    let outcome = crate::auth_delivery::deliver(
+    let (user_id, token) = {
+        let mut db = browser.connect().await?;
+        let tx = db.transaction().await.map_err(Fault::internal)?;
+        tx.execute(
+            "DELETE FROM scenery.scenery_auth_users AS u
+             WHERE u.email_verified_at IS NULL
+               AND u.created_at < now() - interval '24 hours'
+               AND NOT EXISTS (
+                   SELECT 1 FROM scenery.scenery_auth_auth_identities AS i
+                   WHERE i.user_id = u.id AND i.provider <> 'email'
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM scenery.scenery_auth_organization_memberships AS m
+                   WHERE m.user_id = u.id
+               )",
+            &[],
+        )
+        .await
+        .map_err(Fault::internal)?;
+        let user = tx.query_one("INSERT INTO scenery.scenery_auth_users (id,primary_email,normalized_primary_email,display_name)
+            VALUES (gen_random_uuid(),$1,$2,$3) RETURNING id::text",
+            &[&address,&normalized,&display_name(&normalized,text(input,"display_name"))]).await.map_err(duplicate_email)?;
+        let user: String = user.get(0);
+        tx.execute("INSERT INTO scenery.scenery_auth_auth_identities (id,user_id,provider,provider_subject,email,normalized_email,password_hash)
+            VALUES(gen_random_uuid(),$1::text::uuid,'email',$2,$3,$2,$4)", &[&user,&normalized,&address,&hash]).await.map_err(duplicate_email)?;
+        let claims = Claims {
+            user: user.clone(),
+            ..Claims::default()
+        };
+        let token = issue_once(
+            &tx,
+            "email_verification",
+            &claims,
+            address,
+            &normalized,
+            json!({"redirect_path":redirect}),
+            86400,
+        )
+        .await?;
+        audit(&tx, browser, "signup_email", &claims, &json!({})).await?;
+        tx.commit().await.map_err(Fault::internal)?;
+        (user, token)
+    };
+    // Release the pooled DB connection before performing external webhook HTTP
+    // delivery so a slow webhook cannot exhaust the shared auth/durable pool.
+    let outcome = match crate::auth_delivery::deliver(
         browser.host,
         crate::auth_delivery::DeliveryEvent {
             kind: "auth.email_verification",
@@ -97,8 +103,27 @@ pub(crate) async fn signup(browser: &Browser<'_>, input: &Value) -> AuthResult<R
             expires_in_secs: 86400,
         },
     )
-    .await?;
-    tx.commit().await.map_err(Fault::internal)?;
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(fault) => {
+            if let Ok(db) = browser.connect().await {
+                let _ = db
+                    .execute(
+                        "DELETE FROM scenery.scenery_auth_users
+                         WHERE id = $1::text::uuid
+                           AND email_verified_at IS NULL
+                           AND NOT EXISTS (
+                               SELECT 1 FROM scenery.scenery_auth_organization_memberships m
+                               WHERE m.user_id = id
+                           )",
+                        &[&user_id],
+                    )
+                    .await;
+            }
+            return Err(fault);
+        }
+    };
     let mut reply = json!({"requires_email_verification":true, "email":address});
     if outcome == crate::auth_delivery::DeliveryOutcome::DevInline {
         reply["dev_verification_token"] = json!(token);
@@ -338,6 +363,7 @@ pub(crate) async fn logout(browser: &Browser<'_>, db: &Client) -> AuthResult<Rep
             .await.map_err(Fault::internal)?;
         if changed > 0 {
             revoke_derived_sessions(db, id, "logout").await?;
+            browser.host.live_hub.revoke_session(id);
         }
     }
     let mut reply = ok(&json!({"ok":true}));
