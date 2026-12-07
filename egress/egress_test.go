@@ -165,7 +165,7 @@ func TestNewClientRoundTripperAdapter(t *testing.T) {
 	}
 }
 
-func TestNewTransportWithNoClientRedirectDoesNotFollow3xx(t *testing.T) {
+func TestNewTransportBlocksDefaultClientRedirectAndRejectsHostMismatch(t *testing.T) {
 	calls := 0
 	ctx := egress.WithTestHandler(context.Background(), func(_ context.Context, _ egress.Request) (egress.Response, error) {
 		calls++
@@ -175,21 +175,55 @@ func TestNewTransportWithNoClientRedirectDoesNotFollow3xx(t *testing.T) {
 			FinalURL:   "https://start.example.com/",
 		}, nil
 	})
-	client := &http.Client{
-		Transport:     egress.NewTransport(egress.WithMaxRedirects(0)),
-		CheckRedirect: egress.NoClientRedirect,
+	// Default http.Client WITHOUT CheckRedirect still cannot follow 3xx through NewTransport.
+	bareClient := &http.Client{
+		Transport: egress.NewTransport(egress.WithMaxRedirects(0)),
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://start.example.com/", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://start.example.com/", strings.NewReader("secret-body"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp, err := client.Do(req)
+	resp, err := bareClient.Do(req)
 	if err != nil {
-		t.Fatalf("client.Do failed: %v", err)
+		t.Fatalf("bareClient.Do failed: %v", err)
 	}
 	_ = resp.Body.Close()
 	if calls != 1 || resp.StatusCode != http.StatusTemporaryRedirect {
 		t.Fatalf("expected 1 call and 307 status, got calls=%d status=%d", calls, resp.StatusCode)
+	}
+	if loc := resp.Header.Get("Location"); loc != "" {
+		t.Fatalf("expected NewTransport to strip Location on 3xx, got %q", loc)
+	}
+
+	// NewClient preserves Location on 3xx while still blocking client-side redirects.
+	calls = 0
+	safeClient := egress.NewClient(egress.WithMaxRedirects(0))
+	req2, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://start.example.com/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp2, err := safeClient.Do(req2)
+	if err != nil {
+		t.Fatalf("safeClient.Do failed: %v", err)
+	}
+	_ = resp2.Body.Close()
+	if calls != 1 || resp2.StatusCode != http.StatusTemporaryRedirect || resp2.Header.Get("Location") != "https://other.example.com/target" {
+		t.Fatalf("expected NewClient to preserve 307 + Location without following, got calls=%d status=%d loc=%q", calls, resp2.StatusCode, resp2.Header.Get("Location"))
+	}
+
+	// Mismatched req.Host must be rejected before calling Fetch so CookieJar
+	// cannot read or store cookies under a different authority.
+	calls = 0
+	mismatchReq, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://start.example.com/data", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mismatchReq.Host = "victim.example.com"
+	if _, err := safeClient.Do(mismatchReq); errs.Code(err) != errs.InvalidArgument {
+		t.Fatalf("mismatched req.Host code = %v, want invalid_argument", errs.Code(err))
+	}
+	if calls != 0 {
+		t.Fatalf("expected Fetch not to be called on req.Host mismatch, got %d calls", calls)
 	}
 }
 

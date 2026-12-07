@@ -30,20 +30,24 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
+use bytes::Bytes;
 use futures_util::StreamExt;
-use hyper::body::Incoming;
-use hyper::{Method, StatusCode};
+use http_body_util::BodyExt;
+use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
+use hyper::{Method, Response, StatusCode};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::task::{Context as TaskContext, Poll};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::host::{Fault, Host, Reply, Scope, header, json_reply};
+use crate::host::{Body, Fault, Host, Reply, Scope, header};
 use crate::plan::{EgressPolicy, Service};
 use crate::transport;
+use crate::values;
 
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const MAX_TIMEOUT: Duration = Duration::from_secs(60);
@@ -73,10 +77,15 @@ pub(crate) enum IpCidr {
 
 impl IpCidr {
     pub(crate) fn contains(self, ip: IpAddr) -> bool {
-        match (self, normalize_ip(ip)) {
-            (IpCidr::V4 { network, prefix }, IpAddr::V4(v4)) => ipv4_in_cidr(v4, network, prefix),
-            (IpCidr::V6 { network, prefix }, IpAddr::V6(v6)) => ipv6_in_cidr(v6, network, prefix),
-            _ => false,
+        match self {
+            IpCidr::V4 { network, prefix } => match normalize_ip(ip) {
+                IpAddr::V4(v4) => ipv4_in_cidr(v4, network, prefix),
+                IpAddr::V6(_) => false,
+            },
+            IpCidr::V6 { network, prefix } => match ip {
+                IpAddr::V6(v6) => ipv6_in_cidr(v6, network, prefix),
+                IpAddr::V4(v4) => ipv6_in_cidr(v4.to_ipv6_mapped(), network, prefix),
+            },
         }
     }
 }
@@ -625,6 +634,51 @@ pub(crate) struct FetchResponse {
     pub final_url: String,
 }
 
+/// Response body wrapper that keeps the egress concurrency permit alive until
+/// the serialized JSON bytes are transmitted or the response is dropped.
+struct PermitBody {
+    data: Option<Bytes>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl HttpBody for PermitBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        Poll::Ready(self.data.take().map(|bytes| Ok(Frame::data(bytes))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.data.is_none()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        let len = self.data.as_ref().map_or(0, Bytes::len) as u64;
+        SizeHint::with_exact(len)
+    }
+}
+
+fn json_reply_with_permit(
+    status: StatusCode,
+    value: &serde_json::Value,
+    permit: OwnedSemaphorePermit,
+) -> Reply {
+    let encoded = Bytes::from(values::encode(value));
+    let body: Body = PermitBody {
+        data: Some(encoded),
+        _permit: permit,
+    }
+    .boxed_unsync();
+    let mut reply = Response::new(body);
+    *reply.status_mut() = status;
+    header(reply.headers_mut(), "content-type", "application/json");
+    reply
+}
+
 /// Handles `POST /host/v1/egress/fetch` for worker invocations.
 pub(crate) async fn serve_fetch(
     host: &Host,
@@ -641,8 +695,9 @@ pub(crate) async fn serve_fetch(
         ));
     };
     // Acquire the bounded concurrency permit before buffering the request
-    // envelope and keep it alive through execution and response serialization.
-    let _permit = host.egress.try_acquire_permit()?;
+    // envelope and keep it bound to the serialized response body until sent
+    // or dropped.
+    let permit = host.egress.try_acquire_permit()?;
 
     let raw = transport::read(body, MAX_CAPABILITY_ENVELOPE_BYTES)
         .await
@@ -659,7 +714,7 @@ pub(crate) async fn serve_fetch(
     let started = Instant::now();
     let result = host
         .egress
-        .execute_with_permit(&_permit, policy, req, scope.call.deadline, scope.cancel.clone())
+        .execute_with_permit(&permit, policy, req, scope.call.deadline, scope.cancel.clone())
         .await;
     let duration = started.elapsed();
 
@@ -678,7 +733,7 @@ pub(crate) async fn serve_fetch(
                 );
             }
             let payload = serde_json::to_value(&resp).map_err(Fault::internal)?;
-            let mut reply = json_reply(StatusCode::OK, &payload);
+            let mut reply = json_reply_with_permit(StatusCode::OK, &payload, permit);
             header(reply.headers_mut(), "cache-control", "no-store");
             Ok(reply)
         }
@@ -2908,5 +2963,44 @@ mod tests {
         assert_eq!(STANDARD.decode(&resp.body).unwrap(), b"dns-recovered");
 
         server.abort();
+    }
+
+    #[test]
+    fn custom_blocked_ipv6_prefix_covers_ipv4_mapped_and_plain_ipv4() {
+        let cidrs = parse_blocked_cidrs("::fffe:0:0/95").expect("valid broad IPv6 CIDR");
+        let mapped: IpAddr = "::ffff:93.184.216.34".parse().unwrap();
+        let plain: IpAddr = "93.184.216.34".parse().unwrap();
+        assert!(
+            !is_ip_allowed_with_policy(mapped, &cidrs, &[]),
+            "broad IPv6 denylist covering ::ffff:0:0/96 must block IPv4-mapped addresses"
+        );
+        assert!(
+            !is_ip_allowed_with_policy(plain, &cidrs, &[]),
+            "broad IPv6 denylist covering ::ffff:0:0/96 must also block corresponding IPv4 addresses"
+        );
+    }
+
+    #[tokio::test]
+    async fn permit_body_holds_semaphore_until_response_dropped() {
+        let sem = Arc::new(Semaphore::new(1));
+        let permit = sem.clone().try_acquire_owned().expect("acquire permit");
+        let reply = json_reply_with_permit(StatusCode::OK, &json!({"ok": true}), permit);
+        assert_eq!(
+            sem.available_permits(),
+            0,
+            "permit must stay held while response body is buffered"
+        );
+        let bytes = reply
+            .into_body()
+            .collect()
+            .await
+            .expect("read body")
+            .to_bytes();
+        assert_eq!(bytes.as_ref(), br#"{"ok":true}"#);
+        assert_eq!(
+            sem.available_permits(),
+            1,
+            "permit must release once response body is consumed and dropped"
+        );
     }
 }

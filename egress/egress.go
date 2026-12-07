@@ -154,7 +154,8 @@ func WithMaxResponseBytes(maxBytes int64) TransportOption {
 }
 
 type roundTripper struct {
-	cfg transportConfig
+	cfg                   transportConfig
+	stripRedirectLocation bool
 }
 
 // NoClientRedirect disables redirect following in net/http.Client so that
@@ -167,27 +168,35 @@ func NoClientRedirect(*http.Request, []*http.Request) error {
 // NewTransport returns an http.RoundTripper that routes all outbound HTTP
 // requests through the Host's SSRF-safe egress capability.
 //
-// Prefer NewClient for standard net/http usage. Callers that plug NewTransport
-// into a custom *http.Client MUST set CheckRedirect: NoClientRedirect so
-// net/http.Client does not follow 3xx responses (for example when
-// WithMaxRedirects(0) is configured) and bypass Host redirect limits.
+// Because net/http.Client follows 3xx responses by default when CheckRedirect
+// is unset, NewTransport strips the Location header on 3xx responses so an
+// arbitrary http.Client cannot bypass Host redirect limits or cross-origin
+// header/body policies. Prefer NewClient (which installs NoClientRedirect and
+// preserves Location on 3xx) or Fetch for callers that need raw 3xx headers.
 func NewTransport(opts ...TransportOption) http.RoundTripper {
+	return newTransport(true, opts...)
+}
+
+func newTransport(stripRedirectLocation bool, opts ...TransportOption) http.RoundTripper {
 	var cfg transportConfig
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
 		}
 	}
-	return &roundTripper{cfg: cfg}
+	return &roundTripper{
+		cfg:                   cfg,
+		stripRedirectLocation: stripRedirectLocation,
+	}
 }
 
-// NewClient returns an *http.Client backed by NewTransport with
-// CheckRedirect set to NoClientRedirect. Client-side redirect following is
+// NewClient returns an *http.Client backed by the SSRF-safe egress transport
+// with CheckRedirect set to NoClientRedirect. Client-side redirect following is
 // disabled because the Host validates and follows redirects centrally under
 // the service's egress policy.
 func NewClient(opts ...TransportOption) *http.Client {
 	return &http.Client{
-		Transport:     NewTransport(opts...),
+		Transport:     newTransport(false, opts...),
 		CheckRedirect: NoClientRedirect,
 	}
 }
@@ -195,6 +204,13 @@ func NewClient(opts ...TransportOption) *http.Client {
 func (t *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req == nil || req.URL == nil {
 		return nil, errs.B().Code(errs.InvalidArgument).Msg("egress request URL is required").Err()
+	}
+	// Reject explicit req.Host overrides that differ from req.URL.Host: Go's
+	// net/http.Client uses req.Host when interacting with CookieJar, while the
+	// Host dispatches to req.URL, which could otherwise leak or store cookies
+	// under the wrong origin.
+	if req.Host != "" && !strings.EqualFold(strings.TrimSpace(req.Host), req.URL.Host) {
+		return nil, errs.B().Code(errs.InvalidArgument).Msg("egress request Host must match URL host").Err()
 	}
 	var body []byte
 	if req.Body != nil {
@@ -234,10 +250,14 @@ func (t *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	if originChanged(req.URL, resp.FinalURL) {
 		deleteHeaderFold(headers, "Set-Cookie")
 	}
+	if t.stripRedirectLocation && resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		deleteHeaderFold(headers, "Location")
+	}
 	outReq := req.Clone(req.Context())
 	if resp.FinalURL != "" {
 		if parsed, parseErr := url.Parse(resp.FinalURL); parseErr == nil {
 			outReq.URL = parsed
+			outReq.Host = parsed.Host
 		}
 	}
 	statusText := http.StatusText(resp.StatusCode)
