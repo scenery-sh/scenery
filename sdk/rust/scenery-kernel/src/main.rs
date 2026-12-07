@@ -17,6 +17,7 @@ mod browser_auth_test;
 mod config;
 mod connections;
 mod crypto;
+mod csp;
 mod database;
 mod dev;
 mod dev_build;

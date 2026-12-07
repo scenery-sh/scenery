@@ -453,6 +453,11 @@ func runWithWatch(listen devListenRequest, verbose, jsonMode, desktop bool, appR
 	if err != nil {
 		return err
 	}
+	if snapshot.contract != nil && snapshot.contract.Manifest != nil {
+		if csp, cspErr := projectWorkerFrontendCSP(snapshot.contract.Manifest); cspErr == nil {
+			supervisor.setFrontendCSP(csp)
+		}
+	}
 	preparedSession.Owner.dashboard.bindServingSupervisor(supervisor)
 	supervisor.invocationEnvironment = preparedSession.Environment
 	supervisor.worktreeControlPaths = &preparedSession.Paths

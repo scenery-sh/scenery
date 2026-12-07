@@ -19,6 +19,7 @@ import (
 	"scenery.sh/internal/devprocess"
 	"scenery.sh/internal/envpolicy"
 	"scenery.sh/internal/graph"
+	"scenery.sh/internal/workerplan"
 	workerruntime "scenery.sh/runtime"
 )
 
@@ -53,8 +54,9 @@ type devHostGeneration struct {
 	monitor context.CancelFunc
 	watched chan struct{}
 	// config is the configuration the generation applied to manifest.
-	config   *devConfigResolution
-	manifest *graph.Manifest
+	config      *devConfigResolution
+	manifest    *graph.Manifest
+	frontendCSP *workerplan.FrontendCSP
 	// services are the worker services the host runs.
 	services []string
 }
@@ -130,6 +132,8 @@ func (s *devSupervisor) RebuildAndRestart(ctx context.Context, initial bool, sna
 	s.restartPending = false
 	s.current = generation.app
 	s.host = generation
+	s.frontendCSP = generation.frontendCSP
+	s.frontendCSPSet = true
 	s.mu.Unlock()
 	s.recordAppliedConfig(generation.config, &devActiveGeneration{manifest: generation.manifest})
 	s.setCompiling(false, "")
@@ -285,6 +289,9 @@ func (s *devSupervisor) startHost(ctx context.Context, initial bool, captured *f
 			return err
 		}
 		generation.manifest = dev.compiled.Manifest
+		if generation.frontendCSP, err = projectWorkerFrontendCSP(dev.compiled.Manifest); err != nil {
+			return err
+		}
 		for _, program := range bundle.Programs {
 			generation.services = append(generation.services, program.Service)
 		}

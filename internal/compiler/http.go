@@ -30,6 +30,7 @@ func validateHTTPResources(resources []Resource) []Diagnostic {
 			diagnostics = append(diagnostics, validateHTTPSecurityHeaders(res)...)
 		}
 	}
+	diagnostics = append(diagnostics, validateHTTPFrontendCSPs(resources)...)
 	for _, binding := range resources {
 		if binding.Kind != "scenery.binding" || binding.Spec["protocol"] != "http" {
 			continue

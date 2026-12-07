@@ -86,6 +86,15 @@ func authoredAttributeType(revision, name string) (map[string]any, string) {
 		default:
 			return primitive("string")
 		}
+	case "scenery.http-gateway.frontend-csp", "scenery.http-gateway.frontend-csp.dev":
+		switch name {
+		case "report_only", "nonce", "upgrade_insecure_requests":
+			return primitive("bool")
+		case "directives":
+			return object("csp_directive_map")
+		default:
+			return list("string")
+		}
 	case "scenery.source.authentication":
 		switch name {
 		case "provider":

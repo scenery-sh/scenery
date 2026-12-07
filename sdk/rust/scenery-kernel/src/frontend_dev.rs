@@ -11,7 +11,8 @@ use hyper_util::rt::{TokioExecutor, TokioTimer};
 use percent_encoding::percent_decode_str;
 use regex::{Captures, Regex};
 
-use crate::host::{Reply, body};
+use crate::csp::FrontendCspPolicy;
+use crate::host::{Reply, body, header};
 
 const VITE_FS: &str = "/@fs/";
 const ASSET_PATH: &str = "/@files/";
@@ -137,7 +138,41 @@ pub(crate) async fn send(request: Request<Incoming>) -> anyhow::Result<Response<
     Ok(UPSTREAM.request(request).await?)
 }
 
-pub(crate) async fn response(upstream: Response<Incoming>) -> anyhow::Result<Reply> {
+/// Attaches the frontend CSP header to a non-2xx error HTML response without
+/// injecting nonces into its body. When nonce mode is enabled, a fresh unused
+/// nonce is placed in the header alongside `Cache-Control: no-store` so any
+/// reflected or untrusted `<script>` tags in the error page remain blocked.
+fn attach_error_html_csp(
+    parts: &mut hyper::http::response::Parts,
+    policy: &FrontendCspPolicy,
+) -> anyhow::Result<()> {
+    if policy.nonce {
+        parts.headers.remove("etag");
+        parts.headers.remove("last-modified");
+        header(&mut parts.headers, "cache-control", "no-store");
+        let nonce = crate::csp::generate_nonce()?;
+        crate::csp::attach_host_authored_csp(
+            &mut parts.headers,
+            &mut parts.extensions,
+            policy,
+            Some(&nonce),
+        );
+    } else {
+        crate::csp::attach_host_authored_csp(
+            &mut parts.headers,
+            &mut parts.extensions,
+            policy,
+            None,
+        );
+    }
+    Ok(())
+}
+
+pub(crate) async fn response(
+    upstream: Response<Incoming>,
+    csp: Option<&FrontendCspPolicy>,
+    is_head: bool,
+) -> anyhow::Result<Reply> {
     use http_body_util::BodyExt;
     let media = upstream
         .headers()
@@ -151,6 +186,9 @@ pub(crate) async fn response(upstream: Response<Incoming>) -> anyhow::Result<Rep
                 .trim()
                 .to_ascii_lowercase()
         });
+    let is_xhtml = media.as_deref() == Some("application/xhtml+xml");
+    let is_html = is_xhtml || media.as_deref() == Some("text/html");
+    let html_csp = is_html.then_some(csp).flatten();
     let textual = media.as_deref().is_some_and(|media| {
         media != "text/event-stream"
             && (media.starts_with("text/")
@@ -159,6 +197,7 @@ pub(crate) async fn response(upstream: Response<Incoming>) -> anyhow::Result<Rep
                     "application/javascript"
                         | "application/x-javascript"
                         | "application/json"
+                        | "application/xhtml+xml"
                         | "image/svg+xml"
                 )
                 || media.ends_with("+json"))
@@ -186,11 +225,80 @@ pub(crate) async fn response(upstream: Response<Incoming>) -> anyhow::Result<Rep
     for name in leaked_headers {
         parts.headers.remove(&name);
     }
-    if bodyless_status {
+    if html_csp.is_some() {
+        parts.headers.remove("content-security-policy");
+        parts.headers.remove("content-security-policy-report-only");
+    }
+    if is_head {
+        if let Some(policy) = html_csp {
+            if policy.nonce {
+                parts.headers.remove("etag");
+                parts.headers.remove("last-modified");
+                parts.headers.remove("content-length");
+                parts.headers.remove("content-encoding");
+                header(&mut parts.headers, "cache-control", "no-store");
+                let nonce = crate::csp::generate_nonce()?;
+                crate::csp::attach_host_authored_csp(
+                    &mut parts.headers,
+                    &mut parts.extensions,
+                    policy,
+                    Some(&nonce),
+                );
+            } else {
+                crate::csp::attach_host_authored_csp(
+                    &mut parts.headers,
+                    &mut parts.extensions,
+                    policy,
+                    None,
+                );
+            }
+        }
         return Ok(Reply::from_parts(parts, body(Bytes::new())));
     }
-    let has_content_encoding = parts.headers.contains_key("content-encoding");
+    if bodyless_status {
+        if status == hyper::StatusCode::NOT_MODIFIED
+            && csp.is_some_and(|policy| policy.nonce)
+            && (is_html || media.is_none())
+        {
+            anyhow::bail!("refusing 304 Not Modified response when CSP nonce injection is enabled");
+        }
+        if let Some(policy) = html_csp {
+            if policy.nonce {
+                parts.headers.remove("etag");
+                parts.headers.remove("last-modified");
+                header(&mut parts.headers, "cache-control", "no-store");
+                let nonce = crate::csp::generate_nonce()?;
+                crate::csp::attach_host_authored_csp(
+                    &mut parts.headers,
+                    &mut parts.extensions,
+                    policy,
+                    Some(&nonce),
+                );
+            } else {
+                crate::csp::attach_host_authored_csp(
+                    &mut parts.headers,
+                    &mut parts.extensions,
+                    policy,
+                    None,
+                );
+            }
+        }
+        return Ok(Reply::from_parts(parts, body(Bytes::new())));
+    }
+    let encoding_headers: Vec<_> = parts.headers.get_all("content-encoding").iter().collect();
+    let content_encoding = match encoding_headers.as_slice() {
+        [] => None,
+        [single] => single
+            .to_str()
+            .ok()
+            .map(|value| value.trim().to_ascii_lowercase()),
+        _ => Some("multiple".to_owned()),
+    };
+    let has_content_encoding = !encoding_headers.is_empty()
+        && content_encoding.as_deref() != Some("")
+        && content_encoding.as_deref() != Some("identity");
     let has_content_range = parts.headers.contains_key("content-range");
+    let is_partial = status == hyper::StatusCode::PARTIAL_CONTENT || has_content_range;
     if is_error && has_content_encoding {
         parts.headers.remove("content-encoding");
         parts.headers.remove("content-length");
@@ -198,19 +306,61 @@ pub(crate) async fn response(upstream: Response<Incoming>) -> anyhow::Result<Rep
             "content-type",
             hyper::header::HeaderValue::from_static("text/plain; charset=utf-8"),
         );
+        if let Some(policy) = html_csp {
+            attach_error_html_csp(&mut parts, policy)?;
+        }
         return Ok(Reply::from_parts(
             parts,
             body(Bytes::from_static(b"upstream error")),
         ));
     }
-    if !is_error && (!textual || has_content_encoding || has_content_range) {
+    // Automatic `<script>`/`<style>` nonce injection is scoped strictly to
+    // trusted `2xx` Vite dev shell HTML responses — never non-2xx error bodies.
+    let inject_nonced_html =
+        status.is_success() && !is_error && html_csp.is_some_and(|policy| policy.nonce);
+    if inject_nonced_html {
+        if is_partial {
+            anyhow::bail!("refusing partial HTML response when CSP nonce injection is enabled");
+        }
+        if has_content_encoding && content_encoding.as_deref() != Some("gzip") {
+            anyhow::bail!(
+                "refusing unsupported content-encoding for HTML response when CSP nonce injection is enabled"
+            );
+        }
+    }
+    let decompress_gzip_html = inject_nonced_html && content_encoding.as_deref() == Some("gzip");
+    if !is_error && !decompress_gzip_html && (!textual || has_content_encoding || is_partial) {
+        if let Some(policy) = html_csp {
+            crate::csp::attach_host_authored_csp(
+                &mut parts.headers,
+                &mut parts.extensions,
+                policy,
+                None,
+            );
+        }
         return Ok(Reply::from_parts(
             parts,
             payload.map_err(io::Error::other).boxed_unsync(),
         ));
     }
-    let bytes = crate::transport::read(payload, TEXT_LIMIT).await?;
-    let output = match std::str::from_utf8(&bytes) {
+    let raw_bytes = crate::transport::read(payload, TEXT_LIMIT).await?;
+    let bytes = if decompress_gzip_html {
+        use std::io::Read;
+        let decoder = flate2::read::GzDecoder::new(raw_bytes.as_ref());
+        let mut decoded = Vec::new();
+        decoder
+            .take((TEXT_LIMIT + 1) as u64)
+            .read_to_end(&mut decoded)?;
+        if decoded.len() > TEXT_LIMIT {
+            anyhow::bail!("decompressed upstream HTML exceeds limit");
+        }
+        parts.headers.remove("content-encoding");
+        parts.headers.remove("content-length");
+        Bytes::from(decoded)
+    } else {
+        raw_bytes
+    };
+    let mut output = match std::str::from_utf8(&bytes) {
         Ok(text) => match if is_error {
             scrub_error_text(text)
         } else {
@@ -233,6 +383,45 @@ pub(crate) async fn response(upstream: Response<Incoming>) -> anyhow::Result<Rep
         }
         Err(_) => bytes,
     };
+    if let Some(policy) = html_csp {
+        if inject_nonced_html {
+            let Ok(text) = std::str::from_utf8(&output) else {
+                anyhow::bail!(
+                    "refusing non-UTF-8 HTML response when CSP nonce injection is enabled"
+                );
+            };
+            let nonce = crate::csp::generate_nonce()?;
+            output = Bytes::from(crate::csp::inject_html_nonce(
+                text,
+                &nonce,
+                policy.needs_style_nonce(),
+                is_xhtml,
+            ));
+            parts.headers.remove("etag");
+            parts.headers.remove("last-modified");
+            header(&mut parts.headers, "cache-control", "no-store");
+            header(
+                &mut parts.headers,
+                "content-length",
+                &output.len().to_string(),
+            );
+            crate::csp::attach_host_authored_csp(
+                &mut parts.headers,
+                &mut parts.extensions,
+                policy,
+                Some(&nonce),
+            );
+        } else if is_error {
+            attach_error_html_csp(&mut parts, policy)?;
+        } else {
+            crate::csp::attach_host_authored_csp(
+                &mut parts.headers,
+                &mut parts.extensions,
+                policy,
+                None,
+            );
+        }
+    }
     Ok(Reply::from_parts(parts, body(output)))
 }
 
@@ -278,6 +467,7 @@ mod tests {
             root: "/unused".into(),
             reserved: vec!["/api".into()],
             upstream: Some(vite.local_addr()?.to_string()),
+            csp: None,
         };
         let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let accepted = connections.clone();
@@ -341,7 +531,9 @@ mod tests {
                 tokio::spawn(async move {
                     let service = service_fn(|request: Request<Incoming>| async {
                         assert_eq!(*request.method(), Method::GET);
-                        Ok::<_, Infallible>(crate::frontend::serve(Some(&front), request).await)
+                        Ok::<_, Infallible>(
+                            crate::frontend::serve(Some(&front), true, request).await,
+                        )
                     });
                     let _ = hyper::server::conn::http1::Builder::new()
                         .serve_connection(TokioIo::new(socket), service)
@@ -408,6 +600,7 @@ mod tests {
             root: "/unused".into(),
             reserved: vec!["/api".into()],
             upstream: Some(upstream_address),
+            csp: None,
         };
         let (ws_closed_tx, ws_closed_rx) = tokio::sync::oneshot::channel::<()>();
         let ws_closed_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(ws_closed_tx)));
@@ -561,7 +754,9 @@ mod tests {
                 tokio::spawn(async move {
                     let service = service_fn(|request: Request<Incoming>| async {
                         assert_eq!(*request.method(), Method::GET);
-                        Ok::<_, Infallible>(crate::frontend::serve(Some(&front), request).await)
+                        Ok::<_, Infallible>(
+                            crate::frontend::serve(Some(&front), true, request).await,
+                        )
                     });
                     let _ = hyper::server::conn::http1::Builder::new()
                         .serve_connection(TokioIo::new(socket), service)
@@ -734,6 +929,574 @@ mod tests {
 
         upstream_task.abort();
         proxy.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dev_proxy_injects_nonces_into_html_and_applies_dev_csp_override() -> anyhow::Result<()>
+    {
+        use hyper::StatusCode;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use std::collections::BTreeMap;
+        use std::convert::Infallible;
+        use tokio::net::TcpListener;
+
+        let vite = TcpListener::bind("127.0.0.1:0").await?;
+        let host = TcpListener::bind("127.0.0.1:0").await?;
+        let front_address = host.local_addr()?;
+        let csp = crate::csp::FrontendCsp {
+            prod: FrontendCspPolicy {
+                directives: BTreeMap::from([
+                    ("default-src".into(), vec!["'self'".into()]),
+                    ("script-src".into(), vec!["'self'".into()]),
+                    ("connect-src".into(), vec!["'self'".into()]),
+                ]),
+                report_only: false,
+                nonce: true,
+            },
+            dev: Some(FrontendCspPolicy {
+                directives: BTreeMap::from([
+                    ("default-src".into(), vec!["'self'".into()]),
+                    (
+                        "script-src".into(),
+                        vec!["'self'".into(), "'unsafe-eval'".into()],
+                    ),
+                    (
+                        "connect-src".into(),
+                        vec!["'self'".into(), "ws:".into(), "wss:".into()],
+                    ),
+                ]),
+                report_only: false,
+                nonce: true,
+            }),
+        };
+        let front = crate::plan::Frontend {
+            root: "/unused".into(),
+            reserved: vec!["/api".into()],
+            upstream: Some(vite.local_addr()?.to_string()),
+            csp: Some(csp),
+        };
+
+        let vite_task = tokio::spawn(async move {
+            while let Ok((socket, _)) = vite.accept().await {
+                tokio::spawn(async move {
+                    let service = service_fn(|request: Request<Incoming>| async move {
+                        let (media, body_str) = match request.uri().path() {
+                            "/" => {
+                                // Conditional headers should be stripped when nonce injection is active.
+                                assert!(!request.headers().contains_key("if-none-match"));
+                                (
+                                    "text/html; charset=utf-8",
+                                    concat!(
+                                        "<!doctype html><html><head>",
+                                        "<script type=\"module\" src=\"/@vite/client\"></script>",
+                                        "<script data-theme-bootstrap>applyTheme()</script>",
+                                        "<script type=\"module\">import \"/@fs/repo/.scenery/gen/client.ts\";</script>",
+                                        "</head><body>dev</body></html>"
+                                    ),
+                                )
+                            }
+                            "/src/main.tsx" => ("application/javascript", "console.log('mod');"),
+                            other => panic!("unexpected path {other}"),
+                        };
+                        let mut response = crate::transport::response(StatusCode::OK, body_str);
+                        crate::host::header(response.headers_mut(), "content-type", media);
+                        crate::host::header(response.headers_mut(), "etag", "\"vite-etag\"");
+                        Ok::<_, Infallible>(response)
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(socket), service)
+                        .await;
+                });
+            }
+        });
+
+        let proxy_task = tokio::spawn(async move {
+            let front = std::sync::Arc::new(front);
+            while let Ok((socket, _)) = host.accept().await {
+                let front = front.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(|request: Request<Incoming>| async {
+                        Ok::<_, Infallible>(
+                            crate::frontend::serve(Some(&front), true, request).await,
+                        )
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(socket), service)
+                        .await;
+                });
+            }
+        });
+
+        let http = reqwest::Client::new();
+        let resp1 = http
+            .get(format!("http://{front_address}/"))
+            .header("accept", "text/html")
+            .header("if-none-match", "\"vite-etag\"")
+            .send()
+            .await?;
+        assert_eq!(resp1.status(), StatusCode::OK);
+        assert_eq!(resp1.headers()["cache-control"], "no-store");
+        assert!(resp1.headers().get("etag").is_none());
+        let csp1 = resp1.headers()["content-security-policy"]
+            .to_str()?
+            .to_owned();
+        assert!(csp1.contains("connect-src 'self' ws: wss:"), "{csp1}");
+        assert!(csp1.contains("'unsafe-eval'"), "{csp1}");
+        let nonce1 = csp1
+            .split([' ', ';'])
+            .find_map(|tok| tok.strip_prefix("'nonce-")?.strip_suffix('\''))
+            .expect("nonce in dev CSP")
+            .to_owned();
+        let body1 = resp1.text().await?;
+        assert!(!forbidden(&body1), "{body1}");
+        assert!(body1.contains("/@files/"), "{body1}");
+        assert!(
+            body1.contains(&format!(
+                "<script nonce=\"{nonce1}\" type=\"module\" src=\"/@vite/client\">"
+            )),
+            "{body1}"
+        );
+        assert!(
+            body1.contains(&format!(
+                "<script nonce=\"{nonce1}\" data-theme-bootstrap>applyTheme()</script>"
+            )),
+            "{body1}"
+        );
+
+        let resp2 = http.get(format!("http://{front_address}/")).send().await?;
+        let csp2 = resp2.headers()["content-security-policy"]
+            .to_str()?
+            .to_owned();
+        let nonce2 = csp2
+            .split([' ', ';'])
+            .find_map(|tok| tok.strip_prefix("'nonce-")?.strip_suffix('\''))
+            .expect("nonce in second dev CSP");
+        assert_ne!(nonce1, nonce2);
+
+        // Non-HTML module response is not rewritten with CSP nonce headers.
+        let js_resp = http
+            .get(format!("http://{front_address}/src/main.tsx"))
+            .send()
+            .await?;
+        assert_eq!(js_resp.status(), StatusCode::OK);
+        assert!(js_resp.headers().get("content-security-policy").is_none());
+        assert_eq!(js_resp.text().await?, "console.log('mod');");
+
+        vite_task.abort();
+        proxy_task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dev_proxy_handles_gzip_head_and_fails_closed_on_unrewritable_nonced_html()
+    -> anyhow::Result<()> {
+        use hyper::StatusCode;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use std::collections::BTreeMap;
+        use std::convert::Infallible;
+        use tokio::net::TcpListener;
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await?;
+        let host = TcpListener::bind("127.0.0.1:0").await?;
+        let front_address = host.local_addr()?;
+        let csp = crate::csp::FrontendCsp {
+            prod: FrontendCspPolicy {
+                directives: BTreeMap::from([
+                    ("default-src".into(), vec!["'self'".into()]),
+                    ("script-src".into(), vec!["'self'".into()]),
+                ]),
+                report_only: false,
+                nonce: true,
+            },
+            dev: None,
+        };
+        let front = crate::plan::Frontend {
+            root: "/unused".into(),
+            reserved: vec!["/api".into()],
+            upstream: Some(upstream.local_addr()?.to_string()),
+            csp: Some(csp),
+        };
+
+        let upstream_task = tokio::spawn(async move {
+            while let Ok((socket, _)) = upstream.accept().await {
+                tokio::spawn(async move {
+                    let service = service_fn(|request: Request<Incoming>| async move {
+                        // Conditional and range headers must be stripped unconditionally
+                        // on non-upgrade requests whenever nonce injection is enabled.
+                        assert!(!request.headers().contains_key("if-none-match"));
+                        assert!(!request.headers().contains_key("if-modified-since"));
+                        assert!(!request.headers().contains_key("range"));
+
+                        let response = match request.uri().path() {
+                            "/gzip-head" => {
+                                let mut resp = crate::transport::response(StatusCode::OK, "");
+                                crate::host::header(
+                                    resp.headers_mut(),
+                                    "content-type",
+                                    "text/html; charset=utf-8",
+                                );
+                                crate::host::header(resp.headers_mut(), "content-encoding", "gzip");
+                                crate::host::header(resp.headers_mut(), "content-length", "512");
+                                crate::host::header(resp.headers_mut(), "etag", "\"gz\"");
+                                crate::host::header(
+                                    resp.headers_mut(),
+                                    "last-modified",
+                                    "Mon, 01 Jan 2024 00:00:00 GMT",
+                                );
+                                resp
+                            }
+                            "/partial-html" => {
+                                let mut resp = crate::transport::response(
+                                    StatusCode::PARTIAL_CONTENT,
+                                    "<script>x()</script>",
+                                );
+                                crate::host::header(
+                                    resp.headers_mut(),
+                                    "content-type",
+                                    "text/html",
+                                );
+                                crate::host::header(
+                                    resp.headers_mut(),
+                                    "content-range",
+                                    "bytes 0-19/100",
+                                );
+                                resp
+                            }
+                            "/brotli-html" => {
+                                let mut resp =
+                                    crate::transport::response(StatusCode::OK, "fake-brotli-bytes");
+                                crate::host::header(
+                                    resp.headers_mut(),
+                                    "content-type",
+                                    "text/html",
+                                );
+                                crate::host::header(resp.headers_mut(), "content-encoding", "br");
+                                resp
+                            }
+                            "/not-modified-html" => {
+                                let mut resp =
+                                    crate::transport::response(StatusCode::NOT_MODIFIED, "");
+                                crate::host::header(
+                                    resp.headers_mut(),
+                                    "content-type",
+                                    "text/html",
+                                );
+                                resp
+                            }
+                            "/invalid-utf8.html" => {
+                                let mut resp = hyper::Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "text/html")
+                                    .body(http_body_util::Full::new(Bytes::from_static(&[
+                                        b'<', b's', b'c', b'r', b'i', b'p', b't', b'>', 0xff, 0xfe,
+                                    ])))
+                                    .unwrap();
+                                crate::host::header(resp.headers_mut(), "etag", "\"raw\"");
+                                resp
+                            }
+                            other => panic!("unexpected path {other}"),
+                        };
+                        Ok::<_, Infallible>(response)
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(socket), service)
+                        .await;
+                });
+            }
+        });
+
+        let proxy_task = tokio::spawn(async move {
+            let front = std::sync::Arc::new(front);
+            while let Ok((socket, _)) = host.accept().await {
+                let front = front.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(|request: Request<Incoming>| async {
+                        Ok::<_, Infallible>(
+                            crate::frontend::serve(Some(&front), true, request).await,
+                        )
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(socket), service)
+                        .await;
+                });
+            }
+        });
+
+        let http = reqwest::Client::builder().no_gzip().no_brotli().build()?;
+
+        // Gzip HEAD must succeed without attempting to decompress an empty body.
+        let head = http
+            .head(format!("http://{front_address}/gzip-head"))
+            .header("if-none-match", "\"gz\"")
+            .header("if-modified-since", "Mon, 01 Jan 2024 00:00:00 GMT")
+            .header("range", "bytes=0-10")
+            .send()
+            .await?;
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(head.headers()["cache-control"], "no-store");
+        assert!(head.headers().get("etag").is_none());
+        assert!(head.headers().get("last-modified").is_none());
+        assert!(head.headers().get("content-encoding").is_none());
+        assert!(head.headers().get("content-length").is_none());
+        assert!(
+            head.headers()["content-security-policy"]
+                .to_str()?
+                .contains("'nonce-'")
+                || head.headers()["content-security-policy"]
+                    .to_str()?
+                    .contains("'nonce-")
+        );
+        assert!(head.bytes().await?.is_empty());
+
+        // Partial 206, br-encoded, 304, and invalid-UTF-8 HTML must fail closed with 502.
+        for path in [
+            "/partial-html",
+            "/brotli-html",
+            "/not-modified-html",
+            "/invalid-utf8.html",
+        ] {
+            let resp = http
+                .get(format!("http://{front_address}{path}"))
+                .header("if-none-match", "\"cached\"")
+                .header("range", "bytes=0-19")
+                .send()
+                .await?;
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_GATEWAY,
+                "expected 502 fail-closed for {path}"
+            );
+            assert!(
+                resp.headers().get("content-security-policy").is_none(),
+                "must not emit CSP nonce header on failed {path}"
+            );
+        }
+
+        upstream_task.abort();
+        proxy_task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dev_proxy_never_injects_nonces_into_error_html_and_handles_xhtml() -> anyhow::Result<()>
+    {
+        use hyper::StatusCode;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use std::collections::BTreeMap;
+        use std::convert::Infallible;
+        use tokio::net::TcpListener;
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await?;
+        let host = TcpListener::bind("127.0.0.1:0").await?;
+        let front_address = host.local_addr()?;
+        let csp = crate::csp::FrontendCsp {
+            prod: FrontendCspPolicy {
+                directives: BTreeMap::from([
+                    ("default-src".into(), vec!["'self'".into()]),
+                    ("script-src".into(), vec!["'self'".into()]),
+                ]),
+                report_only: false,
+                nonce: true,
+            },
+            dev: None,
+        };
+        let front = crate::plan::Frontend {
+            root: "/unused".into(),
+            reserved: vec!["/api".into()],
+            upstream: Some(upstream.local_addr()?.to_string()),
+            csp: Some(csp),
+        };
+
+        let upstream_task = tokio::spawn(async move {
+            while let Ok((socket, _)) = upstream.accept().await {
+                tokio::spawn(async move {
+                    let service = service_fn(|request: Request<Incoming>| async move {
+                        let response = match request.uri().path() {
+                            "/error-404" => {
+                                let mut resp = crate::transport::response(
+                                    StatusCode::NOT_FOUND,
+                                    "<!doctype html><html><body><script>alert(1)</script></body></html>",
+                                );
+                                crate::host::header(
+                                    resp.headers_mut(),
+                                    "content-type",
+                                    "text/html; charset=utf-8",
+                                );
+                                crate::host::header(
+                                    resp.headers_mut(),
+                                    "content-security-policy",
+                                    "default-src 'unsafe-inline'",
+                                );
+                                crate::host::header(resp.headers_mut(), "etag", "\"err\"");
+                                resp
+                            }
+                            "/error-500" => {
+                                let mut resp = crate::transport::response(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "<!doctype html><html><body><script>alert(1)</script></body></html>",
+                                );
+                                crate::host::header(
+                                    resp.headers_mut(),
+                                    "content-type",
+                                    "text/html; charset=utf-8",
+                                );
+                                resp
+                            }
+                            "/error-500-gzip" => {
+                                let mut resp = crate::transport::response(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "compressed-error-payload",
+                                );
+                                crate::host::header(
+                                    resp.headers_mut(),
+                                    "content-type",
+                                    "text/html; charset=utf-8",
+                                );
+                                crate::host::header(resp.headers_mut(), "content-encoding", "gzip");
+                                resp
+                            }
+                            "/error-500-bad-utf8" => hyper::Response::builder()
+                                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                                .header("content-type", "text/html; charset=utf-8")
+                                .body(http_body_util::Full::new(Bytes::from_static(
+                                    b"<script>alert(1)</script>\xff\xfe",
+                                )))
+                                .unwrap(),
+                            "/xhtml" => {
+                                let mut resp = crate::transport::response(
+                                    StatusCode::OK,
+                                    r#"<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><head><script src="/a.js" /><script>run()</script></head></html>"#,
+                                );
+                                crate::host::header(
+                                    resp.headers_mut(),
+                                    "content-type",
+                                    "application/xhtml+xml; charset=utf-8",
+                                );
+                                resp
+                            }
+                            other => panic!("unexpected path {other}"),
+                        };
+                        Ok::<_, Infallible>(response)
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(socket), service)
+                        .await;
+                });
+            }
+        });
+
+        let proxy_task = tokio::spawn(async move {
+            let front = std::sync::Arc::new(front);
+            while let Ok((socket, _)) = host.accept().await {
+                let front = front.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(|request: Request<Incoming>| async {
+                        Ok::<_, Infallible>(
+                            crate::frontend::serve(Some(&front), true, request).await,
+                        )
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(socket), service)
+                        .await;
+                });
+            }
+        });
+
+        let http = reqwest::Client::builder().no_gzip().no_brotli().build()?;
+
+        // 4xx and 5xx error HTML pages must receive the strict CSP header (with a fresh
+        // unused nonce and Cache-Control: no-store) WITHOUT injecting a nonce onto `<script>`.
+        for (path, expected_status) in [
+            ("/error-404", StatusCode::NOT_FOUND),
+            ("/error-500", StatusCode::INTERNAL_SERVER_ERROR),
+        ] {
+            let resp = http
+                .get(format!("http://{front_address}{path}"))
+                .send()
+                .await?;
+            assert_eq!(resp.status(), expected_status);
+            assert_eq!(resp.headers()["cache-control"], "no-store");
+            assert!(resp.headers().get("etag").is_none());
+            let csp_val = resp.headers()["content-security-policy"]
+                .to_str()?
+                .to_owned();
+            assert!(!csp_val.contains("'unsafe-inline'"), "{csp_val}");
+            let nonce = csp_val
+                .split([' ', ';'])
+                .find_map(|tok| tok.strip_prefix("'nonce-")?.strip_suffix('\''))
+                .expect("fresh unused nonce in error CSP")
+                .to_owned();
+            let body = resp.text().await?;
+            assert!(
+                !body.contains("nonce="),
+                "error HTML must not be nonced: {body}"
+            );
+            assert!(
+                !body.contains(&nonce),
+                "error HTML must not contain CSP nonce: {body}"
+            );
+            assert!(body.contains("<script>alert(1)</script>"), "{body}");
+        }
+
+        // Compressed error HTML returns scrubbed plain text while still enforcing the CSP header.
+        let gz_err = http
+            .get(format!("http://{front_address}/error-500-gzip"))
+            .send()
+            .await?;
+        assert_eq!(gz_err.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(gz_err.headers()["cache-control"], "no-store");
+        assert!(gz_err.headers().get("content-encoding").is_none());
+        let gz_err_csp = gz_err.headers()["content-security-policy"]
+            .to_str()?
+            .to_owned();
+        assert!(gz_err_csp.contains("'nonce-"), "{gz_err_csp}");
+        assert_eq!(gz_err.text().await?, "upstream error");
+
+        // Invalid UTF-8 error HTML returns 500 with strict CSP header and no injected nonce.
+        let bad_utf8_err = http
+            .get(format!("http://{front_address}/error-500-bad-utf8"))
+            .send()
+            .await?;
+        assert_eq!(bad_utf8_err.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(bad_utf8_err.headers()["cache-control"], "no-store");
+        let bad_utf8_csp = bad_utf8_err.headers()["content-security-policy"]
+            .to_str()?
+            .to_owned();
+        assert!(bad_utf8_csp.contains("'nonce-"), "{bad_utf8_csp}");
+        let bad_utf8_bytes = bad_utf8_err.bytes().await?;
+        assert!(
+            bad_utf8_bytes.starts_with(b"<script>alert(1)</script>"),
+            "error body should not be modified with nonce"
+        );
+
+        // 200 OK XHTML document uses XML tokenization for self-closing <script/>.
+        let xhtml_resp = http
+            .get(format!("http://{front_address}/xhtml"))
+            .send()
+            .await?;
+        assert_eq!(xhtml_resp.status(), StatusCode::OK);
+        let xhtml_csp = xhtml_resp.headers()["content-security-policy"]
+            .to_str()?
+            .to_owned();
+        let xhtml_nonce = xhtml_csp
+            .split([' ', ';'])
+            .find_map(|tok| tok.strip_prefix("'nonce-")?.strip_suffix('\''))
+            .expect("nonce in XHTML CSP")
+            .to_owned();
+        let xhtml_body = xhtml_resp.text().await?;
+        assert!(
+            xhtml_body.contains(&format!(
+                r#"<script nonce="{xhtml_nonce}" src="/a.js" /><script nonce="{xhtml_nonce}">run()</script>"#
+            )),
+            "{xhtml_body}"
+        );
+
+        upstream_task.abort();
+        proxy_task.abort();
         Ok(())
     }
 }

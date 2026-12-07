@@ -21,3 +21,15 @@ func (s *initialWatchScan) wait() (fileSnapshot, error) {
 	<-s.done
 	return s.snapshot, s.err
 }
+
+func (s *initialWatchScan) peek() (fileSnapshot, error, bool) {
+	if s == nil {
+		return fileSnapshot{}, nil, false
+	}
+	select {
+	case <-s.done:
+		return s.snapshot, s.err, true
+	default:
+		return fileSnapshot{}, nil, false
+	}
+}

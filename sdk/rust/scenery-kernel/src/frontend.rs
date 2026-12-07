@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
+use bytes::Bytes;
 use http_body_util::{BodyExt, StreamBody};
 use hyper::body::{Frame, Incoming};
 use hyper::{Method, Request, StatusCode};
@@ -15,7 +16,8 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, copy_bidirectional};
 use tokio_util::io::ReaderStream;
 
-use crate::host::{Reply, empty, header, json_reply};
+use crate::csp::FrontendCspPolicy;
+use crate::host::{Reply, body, empty, header, json_reply};
 use crate::plan::Frontend;
 
 static HASHED_ASSET: LazyLock<Regex> = LazyLock::new(|| {
@@ -38,7 +40,11 @@ static ETAGS: LazyLock<Mutex<HashMap<PathBuf, Tagged>>> = LazyLock::new(Mutex::d
 /// within the resolution of its timestamp would otherwise keep its stamp.
 const SETTLED: Duration = Duration::from_secs(2);
 
-pub(crate) async fn serve(frontend: Option<&Frontend>, request: Request<Incoming>) -> Reply {
+pub(crate) async fn serve(
+    frontend: Option<&Frontend>,
+    development: bool,
+    request: Request<Incoming>,
+) -> Reply {
     let Some(frontend) = frontend else {
         return not_found();
     };
@@ -58,7 +64,8 @@ pub(crate) async fn serve(frontend: Option<&Frontend>, request: Request<Incoming
         return not_found();
     }
     if let Some(upstream) = &frontend.upstream {
-        return match proxy(upstream, request).await {
+        let dev_csp = frontend.csp.as_ref().map(|csp| csp.policy(true));
+        return match proxy(upstream, dev_csp, request).await {
             Ok(reply) => reply,
             Err(_) => empty(StatusCode::BAD_GATEWAY),
         };
@@ -92,6 +99,16 @@ pub(crate) async fn serve(frontend: Option<&Frontend>, request: Request<Incoming
     let Some(mut path) = path else {
         return not_found();
     };
+    let media = mime_guess::from_path(selected).first_or_octet_stream();
+    let is_html = matches!(media.essence_str(), "text/html" | "application/xhtml+xml");
+    let active_csp = is_html
+        .then(|| frontend.csp.as_ref().map(|csp| csp.policy(development)))
+        .flatten();
+    if let Some(policy) = active_csp
+        && policy.nonce
+    {
+        return serve_nonced_html(&path, media.essence_str(), request.method(), policy).await;
+    }
     let brotli = asset(&frontend.root, &format!("{selected}.br")).await;
     let gzip = asset(&frontend.root, &format!("{selected}.gz")).await;
     let vary = brotli.is_some() || gzip.is_some();
@@ -117,7 +134,6 @@ pub(crate) async fn serve(frontend: Option<&Frontend>, request: Request<Incoming
     let Ok(tag) = etag(&path, &mut file, &info).await else {
         return not_found();
     };
-    let media = mime_guess::from_path(selected).first_or_octet_stream();
     let immutable = selected.starts_with("assets/") && HASHED_ASSET.is_match(selected);
     let mut reply = empty(StatusCode::OK);
     let cache = if immutable {
@@ -129,6 +145,9 @@ pub(crate) async fn serve(frontend: Option<&Frontend>, request: Request<Incoming
     header(reply.headers_mut(), "etag", &tag);
     if vary {
         header(reply.headers_mut(), "vary", "Accept-Encoding");
+    }
+    if let Some(policy) = active_csp {
+        crate::csp::attach_host_authored_csp_reply(&mut reply, policy, None);
     }
     if request
         .headers()
@@ -186,6 +205,54 @@ pub(crate) async fn serve(frontend: Option<&Frontend>, request: Request<Incoming
             chunk.map(Frame::data)
         });
         *reply.body_mut() = StreamBody::new(stream).boxed_unsync();
+    }
+    reply
+}
+
+/// Serves a trusted `200 OK` static build shell HTML document with a fresh
+/// per-request CSPRNG nonce injected into `<script>` tags (and `<style>` tags
+/// if configured). Pre-compressed `.br`/`.gz` variants, ETags, conditional 304
+/// responses, and byte ranges are bypassed so a response nonce is never cached
+/// or reused across requests.
+async fn serve_nonced_html(
+    path: &Path,
+    content_type: &str,
+    method: &Method,
+    policy: &FrontendCspPolicy,
+) -> Reply {
+    let Ok(info) = tokio::fs::metadata(path).await else {
+        return not_found();
+    };
+    if info.len() > crate::frontend_dev::TEXT_LIMIT as u64 {
+        return empty(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    let Ok(raw) = tokio::fs::read(path).await else {
+        return not_found();
+    };
+    let Ok(nonce) = crate::csp::generate_nonce() else {
+        return empty(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    let Ok(html) = String::from_utf8(raw) else {
+        return empty(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    let is_xhtml = content_type == "application/xhtml+xml";
+    let output = Bytes::from(crate::csp::inject_html_nonce(
+        &html,
+        &nonce,
+        policy.needs_style_nonce(),
+        is_xhtml,
+    ));
+    let mut reply = empty(StatusCode::OK);
+    header(reply.headers_mut(), "cache-control", "no-store");
+    header(reply.headers_mut(), "content-type", content_type);
+    crate::csp::attach_host_authored_csp_reply(&mut reply, policy, Some(&nonce));
+    header(
+        reply.headers_mut(),
+        "content-length",
+        &output.len().to_string(),
+    );
+    if *method == Method::GET {
+        *reply.body_mut() = body(output);
     }
     reply
 }
@@ -296,7 +363,12 @@ pub(crate) fn not_found() -> Reply {
     )
 }
 
-async fn proxy(upstream: &str, mut request: Request<Incoming>) -> anyhow::Result<Reply> {
+async fn proxy(
+    upstream: &str,
+    csp: Option<&FrontendCspPolicy>,
+    mut request: Request<Incoming>,
+) -> anyhow::Result<Reply> {
+    let is_head = request.method() == Method::HEAD;
     let Some(uri) = crate::frontend_dev::upstream_uri(upstream, request.uri()) else {
         return Ok(not_found());
     };
@@ -312,6 +384,14 @@ async fn proxy(upstream: &str, mut request: Request<Incoming>) -> anyhow::Result
         .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
     if upgrade.is_none() {
         strip_hop_headers(request.headers_mut());
+        // Unconditionally drop conditional and range headers on non-upgrade
+        // requests when nonce injection is active so any response turning out
+        // to be HTML arrives as a complete 200 representation.
+        if csp.is_some_and(|policy| policy.nonce) {
+            request.headers_mut().remove("if-none-match");
+            request.headers_mut().remove("if-modified-since");
+            request.headers_mut().remove("range");
+        }
     } else if is_websocket {
         request.headers_mut().remove("sec-websocket-extensions");
     }
@@ -354,7 +434,7 @@ async fn proxy(upstream: &str, mut request: Request<Incoming>) -> anyhow::Result
     } else {
         strip_hop_headers(response.headers_mut());
     }
-    crate::frontend_dev::response(response).await
+    crate::frontend_dev::response(response, csp, is_head).await
 }
 
 fn strip_scenery_headers(headers: &mut hyper::HeaderMap) {
@@ -666,5 +746,242 @@ mod tests {
         assert_eq!(byte_range("bytes=2-", 5), Some((2, 4)));
         assert_eq!(byte_range("bytes=5-", 5), None);
         assert_eq!(byte_range("bytes=-0", 5), None);
+    }
+
+    async fn spawn_static_frontend(
+        front: Frontend,
+        development: bool,
+    ) -> anyhow::Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>)> {
+        use hyper::service::service_fn;
+        use std::convert::Infallible;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let front = std::sync::Arc::new(front);
+        let task = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let front = front.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(|request: Request<Incoming>| async {
+                        Ok::<_, Infallible>(serve(Some(&front), development, request).await)
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(socket), service)
+                        .await;
+                });
+            }
+        });
+        Ok((addr, task))
+    }
+
+    fn extract_nonce_from_csp(header_val: &str) -> String {
+        header_val
+            .split([' ', ';'])
+            .find_map(|tok| tok.strip_prefix("'nonce-")?.strip_suffix('\''))
+            .expect("CSP header must contain 'nonce-...'")
+            .to_owned()
+    }
+
+    #[tokio::test]
+    async fn injects_per_request_nonces_into_static_html_and_bypasses_precompressed_and_etag()
+    -> anyhow::Result<()> {
+        use std::collections::BTreeMap;
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let html = concat!(
+            "<!doctype html><html><head>",
+            "<script data-theme-bootstrap>window.__theme='dark';</script>",
+            "<script type=\"module\" src=\"/assets/app-12345678.js\"></script>",
+            "<script nonce=\"prebuilt-keep\" src=\"/keep.js\"></script>",
+            "</head><body>ok</body></html>"
+        );
+        std::fs::write(root.join("index.html"), html)?;
+        // Pre-compressed sidecars must be bypassed for nonced HTML, while kept for static assets.
+        std::fs::write(
+            root.join("index.html.br"),
+            b"not-valid-brotli-must-be-bypassed",
+        )?;
+        std::fs::write(
+            root.join("index.html.gz"),
+            b"not-valid-gzip-must-be-bypassed",
+        )?;
+        std::fs::create_dir_all(root.join("assets"))?;
+        std::fs::write(root.join("assets/app-12345678.js"), "console.log('ok');")?;
+        std::fs::write(root.join("assets/app-12345678.js.gz"), b"fake-gz-asset")?;
+
+        let csp = crate::csp::FrontendCsp {
+            prod: FrontendCspPolicy {
+                directives: BTreeMap::from([
+                    ("default-src".into(), vec!["'self'".into()]),
+                    ("script-src".into(), vec!["'self'".into()]),
+                    ("frame-ancestors".into(), vec!["'none'".into()]),
+                ]),
+                report_only: false,
+                nonce: true,
+            },
+            dev: Some(FrontendCspPolicy {
+                directives: BTreeMap::from([
+                    ("default-src".into(), vec!["'self'".into()]),
+                    ("connect-src".into(), vec!["'self'".into(), "ws:".into()]),
+                ]),
+                report_only: true,
+                nonce: true,
+            }),
+        };
+
+        let (addr, server) = spawn_static_frontend(
+            Frontend {
+                root,
+                reserved: vec!["/api".into()],
+                upstream: None,
+                csp: Some(csp),
+            },
+            false,
+        )
+        .await?;
+
+        let client = reqwest::Client::builder().no_gzip().no_brotli().build()?;
+
+        let first = client
+            .get(format!("http://{addr}/dashboard"))
+            .header("accept", "text/html")
+            .header("accept-encoding", "br, gzip")
+            .header("if-none-match", "*")
+            .send()
+            .await?;
+        assert_eq!(first.status(), StatusCode::OK);
+        assert_eq!(first.headers()["cache-control"], "no-store");
+        assert!(first.headers().get("etag").is_none());
+        assert!(first.headers().get("content-encoding").is_none());
+        let first_csp = first.headers()["content-security-policy"]
+            .to_str()?
+            .to_owned();
+        let first_nonce = extract_nonce_from_csp(&first_csp);
+        assert!(first_csp.contains("frame-ancestors 'none'"));
+        assert!(!first_csp.contains("ws:"));
+        let first_body = first.text().await?;
+        assert!(
+            first_body.contains(&format!(
+                "<script nonce=\"{first_nonce}\" data-theme-bootstrap>"
+            )),
+            "{first_body}"
+        );
+        assert!(
+            first_body.contains(&format!(
+                "<script nonce=\"{first_nonce}\" type=\"module\" src=\"/assets/app-12345678.js\">"
+            )),
+            "{first_body}"
+        );
+        assert!(
+            first_body.contains(&format!(
+                "<script nonce=\"{first_nonce}\" src=\"/keep.js\">"
+            )),
+            "{first_body}"
+        );
+        assert!(!first_body.contains("prebuilt-keep"), "{first_body}");
+
+        let second = client
+            .get(format!("http://{addr}/"))
+            .header("accept-encoding", "br, gzip")
+            .send()
+            .await?;
+        assert_eq!(second.status(), StatusCode::OK);
+        let second_nonce =
+            extract_nonce_from_csp(second.headers()["content-security-policy"].to_str()?);
+        assert_ne!(
+            first_nonce, second_nonce,
+            "each HTML request must receive a fresh nonce"
+        );
+
+        // HEAD returns headers and non-zero content-length with empty body.
+        let head = client.head(format!("http://{addr}/")).send().await?;
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(head.headers()["cache-control"], "no-store");
+        assert!(head.headers().get("content-security-policy").is_some());
+        assert!(
+            head.headers()["content-length"]
+                .to_str()?
+                .parse::<usize>()?
+                > html.len()
+        );
+        assert!(head.bytes().await?.is_empty());
+
+        // Non-HTML hashed static assets still serve pre-compressed variant, ETag, and immutable cache.
+        let asset_resp = client
+            .get(format!("http://{addr}/assets/app-12345678.js"))
+            .header("accept-encoding", "gzip")
+            .send()
+            .await?;
+        assert_eq!(asset_resp.status(), StatusCode::OK);
+        assert_eq!(asset_resp.headers()["content-encoding"], "gzip");
+        assert_eq!(
+            asset_resp.headers()["cache-control"],
+            "public, max-age=31536000, immutable"
+        );
+        assert!(asset_resp.headers().get("etag").is_some());
+        assert!(
+            asset_resp
+                .headers()
+                .get("content-security-policy")
+                .is_none()
+        );
+        assert_eq!(asset_resp.bytes().await?.as_ref(), b"fake-gz-asset");
+
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn static_non_nonce_report_only_csp_preserves_etag_and_304() -> anyhow::Result<()> {
+        use std::collections::BTreeMap;
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        std::fs::write(root.join("index.html"), "<html><body>static</body></html>")?;
+
+        let csp = crate::csp::FrontendCsp {
+            prod: FrontendCspPolicy {
+                directives: BTreeMap::from([("default-src".into(), vec!["'self'".into()])]),
+                report_only: true,
+                nonce: false,
+            },
+            dev: None,
+        };
+        let (addr, server) = spawn_static_frontend(
+            Frontend {
+                root,
+                reserved: vec![],
+                upstream: None,
+                csp: Some(csp),
+            },
+            false,
+        )
+        .await?;
+
+        let client = reqwest::Client::new();
+        let first = client.get(format!("http://{addr}/")).send().await?;
+        assert_eq!(first.status(), StatusCode::OK);
+        assert_eq!(
+            first.headers()["content-security-policy-report-only"],
+            "default-src 'self'"
+        );
+        assert!(first.headers().get("content-security-policy").is_none());
+        let tag = first.headers()["etag"].to_str()?.to_owned();
+
+        let revalidated = client
+            .get(format!("http://{addr}/"))
+            .header("if-none-match", &tag)
+            .send()
+            .await?;
+        assert_eq!(revalidated.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            revalidated.headers()["content-security-policy-report-only"],
+            "default-src 'self'"
+        );
+
+        server.abort();
+        Ok(())
     }
 }

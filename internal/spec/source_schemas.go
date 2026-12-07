@@ -81,6 +81,31 @@ var (
 	pipelineStepSourceSchema = sourceSchema("scenery.pipeline.step", 1, []string{"use"}, []string{"use"}, nil)
 	goTargetTestSourceSchema = sourceSchema("scenery.go-target.test", 0, []string{"additional_build_tags", "packages"}, nil, nil)
 
+	httpFrontendCSPAttributes = []string{
+		"report_only",
+		"nonce",
+		"directives",
+		"default_src",
+		"script_src",
+		"style_src",
+		"img_src",
+		"connect_src",
+		"font_src",
+		"media_src",
+		"object_src",
+		"frame_src",
+		"child_src",
+		"worker_src",
+		"manifest_src",
+		"base_uri",
+		"form_action",
+		"frame_ancestors",
+		"upgrade_insecure_requests",
+	}
+	httpFrontendCSPDevSourceSchema = sourceSchema("scenery.http-gateway.frontend-csp.dev", 0, httpFrontendCSPAttributes, nil, nil)
+	httpFrontendCSPSourceSchema    = sourceSchema("scenery.http-gateway.frontend-csp", 0, httpFrontendCSPAttributes, nil,
+		map[string]authoredChildSchema{"dev": singleton(httpFrontendCSPDevSourceSchema)})
+
 	typescriptRetrySourceSchema = sourceSchema("scenery.typescript-client.retry", 0,
 		[]string{"policy", "maximum_attempts", "maximum_delay_milliseconds", "statuses"}, []string{"policy", "maximum_attempts"}, nil)
 	typescriptReactSourceSchema = sourceSchema("scenery.typescript-client.react", 0,
@@ -252,6 +277,7 @@ func serviceConfigSchema() *authoredBlockSchema {
 
 var authoredResourceChildren = map[string]map[string]authoredChildSchema{
 	"go_target":         {"test": singleton(goTargetTestSourceSchema)},
+	"http_gateway":      {"frontend_csp": singleton(httpFrontendCSPSourceSchema)},
 	"authorization":     {"rule": ordered(authorizationRuleSourceSchema), "check": singleton(authorizationCheckSourceSchema)},
 	"pipeline":          {"step": ordered(pipelineStepSourceSchema)},
 	"typescript_client": {"retry": singleton(typescriptRetrySourceSchema), "react": singleton(typescriptReactSourceSchema)},

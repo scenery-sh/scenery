@@ -21,6 +21,7 @@ import (
 	"scenery.sh/internal/devdash"
 	"scenery.sh/internal/graph"
 	"scenery.sh/internal/victoria"
+	"scenery.sh/internal/workerplan"
 )
 
 type runningApp struct {
@@ -88,6 +89,8 @@ type devSupervisor struct {
 	host               *devHostGeneration
 	hostRestart        bool
 	restartPending     bool
+	frontendCSP        *workerplan.FrontendCSP
+	frontendCSPSet     bool
 	status             devdash.AppRecord
 	pendingDevEvents   []devdash.DevEvent
 	startupReady       <-chan error
@@ -151,18 +154,20 @@ func newDevSupervisor(ctx context.Context, root string, cfg app.Config, env app.
 	}
 
 	s := &devSupervisor{
-		ctx:          supervisorCtx,
-		cancel:       cancel,
-		root:         root,
-		cfg:          cfg,
-		env:          env,
-		backend:      backend,
-		addr:         backend.Addr,
-		storeWriter:  storeWriter,
-		reportToken:  token,
-		console:      console,
-		agent:        agent,
-		agentSession: agentSession,
+		ctx:            supervisorCtx,
+		cancel:         cancel,
+		root:           root,
+		cfg:            cfg,
+		env:            env,
+		backend:        backend,
+		addr:           backend.Addr,
+		storeWriter:    storeWriter,
+		reportToken:    token,
+		console:        console,
+		agent:          agent,
+		agentSession:   agentSession,
+		frontendCSP:    agentSession.FrontendCSP,
+		frontendCSPSet: agentSession.FrontendCSP != nil,
 		status: devdash.AppRecord{
 			ID:         appID,
 			Name:       cfg.Name,
@@ -203,7 +208,7 @@ func newDevSupervisor(ctx context.Context, root string, cfg app.Config, env app.
 				return
 			}
 			if s.agent != nil {
-				s.updateAgentSession(context.Background(), "running", s.currentPID())
+				s.updateAgentSessionProcesses(context.Background(), "running", s.currentPID())
 			}
 		},
 		OnEvent: func(ctx context.Context, source devdash.DevSource, level, message string, fields map[string]any) {
@@ -737,7 +742,35 @@ func ensureAssistantTokenKey(stateRoot string) (string, error) {
 	return path, nil
 }
 
+func (s *devSupervisor) setFrontendCSP(csp *workerplan.FrontendCSP) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.frontendCSP = csp
+	s.frontendCSPSet = true
+	s.mu.Unlock()
+}
+
+func (s *devSupervisor) currentFrontendCSP() (*workerplan.FrontendCSP, bool) {
+	if s == nil {
+		return nil, false
+	}
+	s.mu.RLock()
+	csp, set := s.frontendCSP, s.frontendCSPSet
+	s.mu.RUnlock()
+	return csp, set
+}
+
 func (s *devSupervisor) updateAgentSession(ctx context.Context, status, appPID string) {
+	s.updateAgentSessionWithCSP(ctx, status, appPID, true)
+}
+
+func (s *devSupervisor) updateAgentSessionProcesses(ctx context.Context, status, appPID string) {
+	s.updateAgentSessionWithCSP(ctx, status, appPID, false)
+}
+
+func (s *devSupervisor) updateAgentSessionWithCSP(ctx context.Context, status, appPID string, includeCSP bool) {
 	if s == nil || s.agent == nil {
 		return
 	}
@@ -745,7 +778,7 @@ func (s *devSupervisor) updateAgentSession(ctx context.Context, status, appPID s
 	if session == nil {
 		return
 	}
-	updated, err := s.agent.Register(ctx, localagent.RegisterRequest{
+	req := localagent.RegisterRequest{
 		BaseAppID:     s.activeAppID(),
 		Environment:   firstNonEmpty(session.Environment, s.env.Name),
 		AppRoot:       s.root,
@@ -758,7 +791,13 @@ func (s *devSupervisor) updateAgentSession(ctx context.Context, status, appPID s
 		Backends:      session.Backends,
 		RouteManifest: session.RouteManifest,
 		ReportToken:   s.reportToken,
-	})
+	}
+	if includeCSP {
+		frontendCSP, frontendCSPSet := s.currentFrontendCSP()
+		req.FrontendCSP = frontendCSP
+		req.ClearFrontendCSP = frontendCSPSet && frontendCSP == nil
+	}
+	updated, err := s.agent.Register(ctx, req)
 	if err != nil {
 		slog.Warn("failed to update scenery agent session", "err", err)
 		return

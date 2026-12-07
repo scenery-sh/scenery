@@ -86,6 +86,10 @@ func NewSession(req RegisterRequest, routerAddr, routerScheme string, existing *
 	}
 	routes := routesForSession(sessionID, routerAddr, routerScheme, backends, routeNamespace)
 	routeManifest := normalizeRouteManifest(req.RouteManifest, sessionID, baseAppID, appRoot, branch, backends, routes)
+	frontendCSP := cloneFrontendCSP(req.FrontendCSP)
+	if frontendCSP == nil && !req.ClearFrontendCSP && existing != nil {
+		frontendCSP = cloneFrontendCSP(existing.FrontendCSP)
+	}
 	session := Session{
 		ArtifactIdentity: sessionIdentity(),
 		SessionID:        sessionID,
@@ -103,6 +107,7 @@ func NewSession(req RegisterRequest, routerAddr, routerScheme string, existing *
 		Processes:        processes,
 		RouteManifest:    routeManifest,
 		Backends:         backends,
+		FrontendCSP:      frontendCSP,
 		ReportToken:      reportToken,
 		CreatedAt:        createdAt,
 		UpdatedAt:        now,

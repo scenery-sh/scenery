@@ -77,6 +77,8 @@ pub(crate) struct Frontend {
     pub root: PathBuf,
     pub reserved: Vec<String>,
     pub upstream: Option<String>,
+    #[serde(default)]
+    pub csp: Option<crate::csp::FrontendCsp>,
 }
 
 #[derive(Deserialize)]
@@ -635,6 +637,9 @@ impl Bundle {
         }
         crate::events::verify_events(&self.host.events, &self.host.workers)?;
         crate::durable_lifecycle::verify_durable(&self.host.workers)?;
+        if let Some(csp) = self.frontend.as_ref().and_then(|front| front.csp.as_ref()) {
+            csp.verify()?;
+        }
 
         let mut names = std::collections::BTreeSet::new();
         let mut covered = std::collections::BTreeSet::new();
@@ -647,7 +652,8 @@ impl Bundle {
             for service in &self.host.workers {
                 if service.process == program.process {
                     ensure!(
-                        service.runtime == program.runtime && program.covers_service(&service.address),
+                        service.runtime == program.runtime
+                            && program.covers_service(&service.address),
                         "worker artifact does not match a service declaration"
                     );
                     ensure!(

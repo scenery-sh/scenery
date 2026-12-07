@@ -69,6 +69,8 @@ var authoredFieldOverrides = map[authoredFieldKey]authoredFieldOverride{
 	{Revision: "scenery.binding.http", Name: "guarantee"}:                             {Default: "framework_enforced", DefaultSource: "http_profile"},
 	{Revision: "scenery.operation.http", Name: "guarantee"}:                           {Default: "framework_enforced", DefaultSource: "http_profile"},
 	{Revision: "scenery.binding.http.rate-limit", Name: "key"}:                        {Default: "user", DefaultSource: "spec", Constraints: enumConstraint("user", "tenant", "api_key", "ip", "global")},
+	{Revision: "scenery.http-gateway.frontend-csp", Name: "report_only"}:              {Default: false, DefaultSource: "spec"},
+	{Revision: "scenery.http-gateway.frontend-csp", Name: "nonce"}:                    {Default: false, DefaultSource: "spec"},
 	{Revision: "scenery.operation.http", Name: "delivery"}:                            {Default: "call", DefaultSource: "spec", Constraints: enumConstraint("call", "enqueue", "stream", "stream_out", "wait")},
 	{Revision: "scenery.operation.http", Name: "exposure"}:                            {Constraints: enumConstraint("application", "internet", "local", "package", "private_network")},
 	{Revision: "scenery.service.http-defaults", Name: "exposure"}:                     {Constraints: enumConstraint("application", "internet", "local", "package", "private_network")},

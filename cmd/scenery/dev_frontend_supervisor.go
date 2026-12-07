@@ -250,7 +250,8 @@ func (s *devSupervisor) updateManagedFrontendSession(ctx context.Context, name s
 		Backends:       backends,
 		RouteNamespace: session.RouteNamespace,
 		RouteManifest:  session.RouteManifest,
-		ReportToken:    s.reportToken,
+		// Omit FrontendCSP so concurrent compile updates or ClearFrontendCSP remain authoritative in the agent.
+		ReportToken: s.reportToken,
 	})
 	if err != nil {
 		return err

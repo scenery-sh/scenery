@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	cp "scenery.sh/internal/clientprojection"
+	"scenery.sh/internal/compiler"
 	"scenery.sh/internal/graph"
 	"scenery.sh/internal/workerplan"
 )
@@ -414,4 +415,29 @@ func projectRateLimit(spec map[string]any, defaultKey string) *workerplan.Contra
 		out.PerMinute = limit
 	}
 	return out
+}
+
+func projectWorkerFrontendCSP(manifest *graph.Manifest) (*workerplan.FrontendCSP, error) {
+	if manifest == nil {
+		return nil, nil
+	}
+	resolved, err := compiler.ResolveFrontendCSP(manifest.Resources)
+	if err != nil || resolved == nil {
+		return nil, err
+	}
+	out := &workerplan.FrontendCSP{
+		Prod: workerplan.FrontendCSPPolicy{
+			Directives: resolved.Prod.Directives,
+			ReportOnly: resolved.Prod.ReportOnly,
+			Nonce:      resolved.Prod.Nonce,
+		},
+	}
+	if resolved.Dev != nil {
+		out.Dev = &workerplan.FrontendCSPPolicy{
+			Directives: resolved.Dev.Directives,
+			ReportOnly: resolved.Dev.ReportOnly,
+			Nonce:      resolved.Dev.Nonce,
+		}
+	}
+	return out, nil
 }
