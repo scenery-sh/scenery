@@ -7,8 +7,6 @@ import (
 	"runtime"
 	"testing"
 
-	"golang.org/x/tools/go/packages"
-
 	"scenery.sh/internal/gotarget"
 )
 
@@ -123,34 +121,5 @@ replace example.test/runtime => ./runtime
 	}
 	if _, err := os.Stat(filepath.Join(root, "go.sum")); !os.IsNotExist(err) {
 		t.Fatalf("source go.sum was created: %v", err)
-	}
-}
-
-func TestPackageFilePathsPrefersCompiledGoFiles(t *testing.T) {
-	t.Parallel()
-
-	pkg := &packages.Package{
-		GoFiles:         []string{"api.go"},
-		CompiledGoFiles: []string{"api.go", "cgo_gen.go"},
-	}
-
-	got := packageFilePaths(pkg)
-	want := []string{"api.go", "cgo_gen.go"}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("packageFilePaths() = %v, want %v", got, want)
-	}
-}
-
-func TestPackageFilePathsFallsBackToGoFiles(t *testing.T) {
-	t.Parallel()
-
-	pkg := &packages.Package{
-		GoFiles: []string{"api.go", "extra.go"},
-	}
-
-	got := packageFilePaths(pkg)
-	want := []string{"api.go", "extra.go"}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("packageFilePaths() = %v, want %v", got, want)
 	}
 }

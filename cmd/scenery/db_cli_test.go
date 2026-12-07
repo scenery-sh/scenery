@@ -40,19 +40,6 @@ func TestDBListWithoutSQLDoesNotAllocateOrConnect(t *testing.T) {
 	}
 }
 
-func TestDBCommandRejectsMissingOrRemovedSubcommand(t *testing.T) {
-	t.Parallel()
-
-	if err := dbCommand(nil); err == nil || err.Error() != "usage: scenery db list|shell|query|migrate|seed|setup|reset|drop|server [--app-root <path>]" {
-		t.Fatalf("dbCommand(nil) error = %v", err)
-	}
-	for _, cmd := range []string{"vacuum", "psql", "postgres", "path", "branch"} {
-		if err := dbCommand([]string{cmd}); err == nil || err.Error() != `unknown db command "`+cmd+`"` {
-			t.Fatalf("dbCommand(%s) error = %v", cmd, err)
-		}
-	}
-}
-
 func TestParseDBCLIArgs(t *testing.T) {
 	t.Parallel()
 

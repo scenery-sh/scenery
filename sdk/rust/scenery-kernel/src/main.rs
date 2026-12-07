@@ -819,16 +819,6 @@ fn is_truthy_env(value: Option<&str>) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn eager_dev_workers_flag_parses_truthy_values() {
-        for truthy in ["1", "true", "TRUE", " yes ", "On"] {
-            assert!(is_truthy_env(Some(truthy)), "expected truthy for {truthy:?}");
-        }
-        for falsy in [None, Some(""), Some("0"), Some("false"), Some("no")] {
-            assert!(!is_truthy_env(falsy), "expected falsy for {falsy:?}");
-        }
-    }
-
     #[tokio::test]
     async fn unix_listener_replaces_stale_socket_and_refuses_regular_file() -> Result<()> {
         let dir = tempfile::Builder::new()

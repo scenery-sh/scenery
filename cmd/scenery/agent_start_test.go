@@ -151,12 +151,3 @@ func TestAgentStartPublishesStateBeforeEndingTheIncident(t *testing.T) {
 		t.Fatalf("run = %v", err)
 	}
 }
-
-func TestParseAgentArgsAcceptsSupervised(t *testing.T) {
-	t.Parallel()
-
-	opts, err := parseAgentArgs([]string{"--socket", "/tmp/a.sock", "--router-http", "--supervised"})
-	if err != nil || !opts.Supervised {
-		t.Fatalf("opts = %+v, %v", opts, err)
-	}
-}

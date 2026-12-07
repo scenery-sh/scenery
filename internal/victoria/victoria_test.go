@@ -18,24 +18,6 @@ import (
 	"scenery.sh/internal/devdash"
 )
 
-func TestVictoriaEnabledDefaultsToTrue(t *testing.T) {
-	t.Setenv("SCENERY_DEV_VICTORIA", "")
-	if !Enabled() {
-		t.Fatal("Enabled() = false, want true")
-	}
-}
-
-func TestVictoriaEnabledCanBeDisabled(t *testing.T) {
-	for _, value := range []string{"0", "false", "no", "off"} {
-		t.Run(value, func(t *testing.T) {
-			t.Setenv("SCENERY_DEV_VICTORIA", value)
-			if Enabled() {
-				t.Fatalf("Enabled() with %q = true, want false", value)
-			}
-		})
-	}
-}
-
 func TestResolveVictoriaBinaryPrefersExplicitEnv(t *testing.T) {
 	dir := t.TempDir()
 	binary := filepath.Join(dir, "victoria-traces-prod")

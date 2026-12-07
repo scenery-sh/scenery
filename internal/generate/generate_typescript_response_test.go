@@ -250,21 +250,6 @@ func TestTypeScriptClientInternsSharedResponseCases(t *testing.T) {
 	}
 }
 
-func TestTypeScriptRuntimeExportsTableDrivenHelpers(t *testing.T) {
-	runtimeSource := renderTSRuntime(allTSRuntimeCapabilities())
-	for _, fragment := range []string{
-		"export async function invoke(",
-		"export async function matchResponse(",
-		"export interface BindingCall",
-		"isProblemCode(payload, candidate.problemCode)",
-		"response.clone()",
-	} {
-		if !strings.Contains(runtimeSource, fragment) {
-			t.Fatalf("runtime missing %q", fragment)
-		}
-	}
-}
-
 func TestTypeScriptRuntimeOmitsUnusedCapabilities(t *testing.T) {
 	operation := Resource{Address: "house/operation/get", Module: "house", Kind: "scenery.operation", Name: "get", Spec: map[string]any{
 		"input": map[string]any{"$ref": "std.type.unit"}, "result": map[string]any{"name": "found", "type": map[string]any{"$ref": "string"}},

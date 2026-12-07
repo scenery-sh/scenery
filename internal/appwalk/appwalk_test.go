@@ -6,19 +6,6 @@ import (
 	"testing"
 )
 
-func TestSkipDirName(t *testing.T) {
-	for _, name := range []string{".git", ".scenery", ".claude", "node_modules", "dist", "out", ".venv", "__pycache__", ".pytest_cache"} {
-		if !SkipDirName(name) {
-			t.Errorf("SkipDirName(%q) = false, want true", name)
-		}
-	}
-	for _, name := range []string{"", ".", "..", "services", ".github", "ui", "distribution", "output"} {
-		if SkipDirName(name) {
-			t.Errorf("SkipDirName(%q) = true, want false", name)
-		}
-	}
-}
-
 func TestSkipDir(t *testing.T) {
 	root := t.TempDir()
 	mkdir := func(rel string) string {

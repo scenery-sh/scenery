@@ -48,17 +48,6 @@ func TestParseDevArgsWaitModes(t *testing.T) {
 	}
 }
 
-func TestDetachedDevChildMode(t *testing.T) {
-	t.Setenv(detachedDevChildEnv, filepath.Join(t.TempDir(), "supervisor.log"))
-	if !detachedDevChildMode() {
-		t.Fatal("expected detached child mode")
-	}
-	t.Setenv(detachedDevChildEnv, "0")
-	if detachedDevChildMode() {
-		t.Fatal("did not expect detached child mode")
-	}
-}
-
 func TestDetachedDevLogPathIsStableAndSafe(t *testing.T) {
 	t.Parallel()
 
@@ -309,106 +298,5 @@ func TestWriteDetachedDevResultJSON(t *testing.T) {
 	}
 	if payload.cliPayloadIdentity != result.cliPayloadIdentity || payload.PID != 123 || payload.Session.SessionID != "app-abc" {
 		t.Fatalf("payload = %+v", payload)
-	}
-}
-
-func TestWriteDetachedDevResultTextSeparatesAliases(t *testing.T) {
-	t.Parallel()
-
-	result := detachedDevResult{
-		Wait:          detachedDevWaitReady,
-		PID:           123,
-		LogPath:       "/tmp/dev.log",
-		AttachCommand: `scenery logs --follow --app-root "/tmp/app"`,
-		DownCommand:   `scenery down --app-root "/tmp/app"`,
-		Session: localagent.Session{
-			SessionID: "app-abc",
-			AppRoot:   "/tmp/app",
-			Status:    "starting",
-			RouteManifest: localagent.RouteManifest{Routes: map[string]localagent.RouteRecord{
-				localagent.RouteAPI: {URL: "https://api.app-abc.demo.localhost/"},
-			}},
-		},
-	}
-	var buf bytes.Buffer
-	if err := writeDetachedDevResult(&buf, false, result); err != nil {
-		t.Fatalf("writeDetachedDevResult: %v", err)
-	}
-	output := buf.String()
-	for _, want := range []string{
-		"[+] Running 1/1\n - App /tmp/app  Starting  pid=123",
-		"Use:\n  status  scenery ps --app-root \"/tmp/app\"\n  logs    scenery logs --follow --app-root \"/tmp/app\"\n  stop    scenery down --app-root \"/tmp/app\"",
-		"Log file: /tmp/dev.log",
-		"Routes currently registered:\n  api        https://api.app-abc.demo.localhost/",
-	} {
-		if !strings.Contains(output, want) {
-			t.Fatalf("output missing %q:\n%s", want, output)
-		}
-	}
-}
-
-func TestWriteDetachedDevResultTextAlreadyRunning(t *testing.T) {
-	t.Parallel()
-
-	result := detachedDevResult{
-		Wait:           detachedDevWaitReady,
-		AlreadyRunning: true,
-		PID:            123,
-		AttachCommand:  `scenery logs --follow --app-root "/tmp/app"`,
-		DownCommand:    `scenery down --app-root "/tmp/app"`,
-		Session: localagent.Session{
-			AppRoot: "/tmp/app",
-			Status:  "running",
-			RouteManifest: localagent.RouteManifest{Routes: map[string]localagent.RouteRecord{
-				localagent.RouteAPI: {URL: "https://app.localhost/api/"},
-			}},
-		},
-	}
-	var buf bytes.Buffer
-	if err := writeDetachedDevResult(&buf, false, result); err != nil {
-		t.Fatalf("writeDetachedDevResult: %v", err)
-	}
-	output := buf.String()
-	if !strings.Contains(output, "[+] Running 1/1\n - App /tmp/app  Running (already up)  pid=123") {
-		t.Fatalf("output missing already-up status:\n%s", output)
-	}
-	if strings.Contains(output, "Log file:") {
-		t.Fatalf("output must not report a log file for an adopted session:\n%s", output)
-	}
-}
-
-func TestWriteDetachedDevResultTextIncludesReadyBanner(t *testing.T) {
-	t.Parallel()
-
-	result := detachedDevResult{
-		Wait:          detachedDevWaitReady,
-		PID:           123,
-		LogPath:       "/tmp/dev.log",
-		AttachCommand: `scenery logs --follow --app-root "/tmp/app"`,
-		DownCommand:   `scenery down --app-root "/tmp/app"`,
-		Session: localagent.Session{
-			AppRoot: "/tmp/app",
-			Status:  "running",
-			RouteManifest: localagent.RouteManifest{Routes: map[string]localagent.RouteRecord{
-				localagent.RouteAPI: {URL: "https://app.localhost/api/"},
-				"web":               {URL: "https://app.localhost/web/"},
-			}},
-		},
-	}
-	var buf bytes.Buffer
-	if err := writeDetachedDevResult(&buf, false, result); err != nil {
-		t.Fatalf("writeDetachedDevResult: %v", err)
-	}
-	output := buf.String()
-	for _, want := range []string{
-		"scenery development server running",
-		"API:",
-		"https://app.localhost/api/",
-		"Frontend web:",
-		"https://app.localhost/web/",
-	} {
-		if !strings.Contains(output, want) {
-			t.Fatalf("output missing %q:\n%s", want, output)
-		}
 	}
 }

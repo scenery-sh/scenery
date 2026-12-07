@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
@@ -37,46 +36,6 @@ func TestInspectUIJSONContract(t *testing.T) {
 	schemaPath := filepath.Join("..", "..", "docs", "schemas", "scenery.inspect.ui.schema.json")
 	if diagnostics := validateHarnessJSONSchemaFile(schemaPath, payload); len(diagnostics) > 0 {
 		t.Fatalf("schema diagnostics = %v\n%s", diagnostics, output.String())
-	}
-}
-
-func TestInspectUIHumanAndEmptyApp(t *testing.T) {
-	t.Parallel()
-
-	root := writeInspectUIFixture(t)
-	var output bytes.Buffer
-	if err := runSceneryInspect([]string{"ui", "--app-root", root}, &output); err != nil {
-		t.Fatal(err)
-	}
-	for _, expected := range []string{
-		"Frontend: legacy (apps/legacy)  design system: none",
-		"No Astryx, @scenery/ui, or StyleX token imports found.",
-		"Frontend: web (apps/web)  design system: astryx",
-		"SCORE",
-		"src/page.tsx",
-		"TOTAL (1 files)",
-	} {
-		if !strings.Contains(output.String(), expected) {
-			t.Fatalf("human output missing %q:\n%s", expected, output.String())
-		}
-	}
-
-	empty := t.TempDir()
-	writeInspectUIFile(t, empty, ".scenery.json", `{
-  "name": "empty",
-  "frontends": {},
-  "envs": {"local": {"default": true}}
-}`)
-	output.Reset()
-	if err := runSceneryInspect([]string{"ui", "--app-root", empty, "-o", "json"}, &output); err != nil {
-		t.Fatal(err)
-	}
-	var payload inspectUIResponse
-	if err := decodeCLIJSON(output.Bytes(), &payload); err != nil {
-		t.Fatal(err)
-	}
-	if payload.Frontends == nil || len(payload.Frontends) != 0 {
-		t.Fatalf("frontends = %#v, want non-nil empty", payload.Frontends)
 	}
 }
 

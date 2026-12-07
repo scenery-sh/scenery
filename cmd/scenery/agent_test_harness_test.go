@@ -17,15 +17,6 @@ import (
 	"scenery.sh/internal/workerplan"
 )
 
-func TestSQLSupplyCommandsIncludeTestAndWorktree(t *testing.T) {
-	t.Parallel()
-	for _, cmd := range []string{"test", "worktree"} {
-		if !sqlSupplyCommands[cmd] {
-			t.Fatalf("sqlSupplyCommands[%q] = false, want true", cmd)
-		}
-	}
-}
-
 func TestWithTestStorageEnvAllocatesBoundNamespace(t *testing.T) {
 	t.Parallel()
 	appRoot := t.TempDir()

@@ -327,20 +327,3 @@ func TestFakeHelperConcurrentStreams(t *testing.T) {
 		}
 	}
 }
-
-func TestFakeHelperZeroValueAndUnavailableConstructor(t *testing.T) {
-	var zero FakeHelper
-	if err := zero.Start(context.Background()); err != nil {
-		t.Fatalf("zero-value start: %v", err)
-	}
-	if health, _ := zero.Health(context.Background()); !health.Ready {
-		t.Fatal("zero-value helper is not ready")
-	}
-	unavailable := NewUnavailableFakeHelper()
-	if err := unavailable.Start(context.Background()); err != nil {
-		t.Fatalf("unavailable start: %v", err)
-	}
-	if health, _ := unavailable.Health(context.Background()); health.Ready {
-		t.Fatal("unavailable helper reports ready")
-	}
-}

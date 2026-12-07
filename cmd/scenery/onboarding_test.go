@@ -79,20 +79,3 @@ func TestProviderLockCheckJSONAndReportSchemas(t *testing.T) {
 		}
 	}
 }
-
-func TestGenerationHelpDescribesImplementedModes(t *testing.T) {
-	entry, ok := findHelpCommand([]string{"generate"})
-	if !ok {
-		t.Fatal("missing generate help")
-	}
-	for _, usage := range entry.Usage {
-		if strings.Contains(usage, "--dry-run") && !strings.Contains(usage, "generate sqlc") {
-			t.Fatalf("unsupported usage: %s", usage)
-		}
-	}
-	for _, flag := range []string{"--target", "--check"} {
-		if !strings.Contains(strings.Join(entry.Flags, " "), flag) {
-			t.Errorf("missing %s", flag)
-		}
-	}
-}

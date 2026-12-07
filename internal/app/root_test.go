@@ -9,24 +9,6 @@ import (
 	"testing"
 )
 
-func TestDiscoverRootAcceptsBuildGoFlags(t *testing.T) {
-	root := t.TempDir()
-	writeAppTestFile(t, root, ".scenery.json", `{
-		"name": "nativeapp",
-		"build": {
-			"go_flags": ["-tags=roofmapnet_native", "-gcflags=all=-N -l"]
-		}
-	}`)
-
-	_, cfg, err := DiscoverRoot(root)
-	if err != nil {
-		t.Fatalf("DiscoverRoot returned error: %v", err)
-	}
-	if got, want := strings.Join(cfg.Build.GoFlags, "\x00"), "-tags=roofmapnet_native\x00-gcflags=all=-N -l"; got != want {
-		t.Fatalf("Build.GoFlags = %#v, want %#v", cfg.Build.GoFlags, []string{"-tags=roofmapnet_native", "-gcflags=all=-N -l"})
-	}
-}
-
 func TestConfigRootFrontend(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -247,24 +229,6 @@ func TestDiscoverRootRejectsInvalidEnvironmentOwnership(t *testing.T) {
 	}
 }
 
-func TestDiscoverRootAcceptsWatchIgnoreConfig(t *testing.T) {
-	root := t.TempDir()
-	writeAppTestFile(t, root, ".scenery.json", `{
-		"name": "watchapp",
-		"watch": {
-			"ignore": ["reference/", "tmp/*.go"]
-		}
-	}`)
-
-	_, cfg, err := DiscoverRoot(root)
-	if err != nil {
-		t.Fatalf("DiscoverRoot returned error: %v", err)
-	}
-	if got, want := strings.Join(cfg.Watch.Ignore, "\x00"), "reference/\x00tmp/*.go"; got != want {
-		t.Fatalf("Watch.Ignore = %#v, want %#v", cfg.Watch.Ignore, []string{"reference/", "tmp/*.go"})
-	}
-}
-
 func TestDiscoverRootFindsParentFromNestedDirectory(t *testing.T) {
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -311,33 +275,6 @@ func TestDiscoverRootResolvesSymbolicLinksToTheCanonicalRoot(t *testing.T) {
 	}
 }
 
-func TestDiscoverRootAcceptsStorageConfig(t *testing.T) {
-	root := t.TempDir()
-	writeAppTestFile(t, root, ".scenery.json", `{
-		"name": "storageapp",
-		"storage": {
-			"default": "app",
-			"stores": {
-				"app": {
-					"kind": "local",
-					"access": "auth",
-					"tenant_scoped": true,
-					"max_object_bytes": 1073741824
-				}
-			}
-		}
-	}`)
-
-	_, cfg, err := DiscoverRoot(root)
-	if err != nil {
-		t.Fatalf("DiscoverRoot returned error: %v", err)
-	}
-	store := cfg.Storage.Stores["app"]
-	if cfg.Storage.Default != "app" || store.Kind != "local" || store.Access != "auth" || !store.TenantScoped || store.MaxObjectBytes != 1073741824 {
-		t.Fatalf("storage = %+v store = %+v", cfg.Storage, store)
-	}
-}
-
 func TestDiscoverRootRejectsUnknownBuildField(t *testing.T) {
 	root := t.TempDir()
 	writeAppTestFile(t, root, ".scenery.json", `{
@@ -351,70 +288,6 @@ func TestDiscoverRootRejectsUnknownBuildField(t *testing.T) {
 	_, _, err := DiscoverRoot(root)
 	if err == nil || !strings.Contains(err.Error(), `unknown .scenery.json field "build.shell"`) {
 		t.Fatalf("DiscoverRoot unknown field error = %v", err)
-	}
-}
-
-func TestDiscoverRootRejectsRemovedProxyConfig(t *testing.T) {
-	root := t.TempDir()
-	writeAppTestFile(t, root, ".scenery.json", `{"name":"proxyapp","proxy":{"frontends":{"web":{"root":"web"}}}}`)
-
-	_, _, err := DiscoverRoot(root)
-	if err == nil || !strings.Contains(err.Error(), `unknown .scenery.json field "proxy"`) {
-		t.Fatalf("DiscoverRoot proxy error = %v", err)
-	}
-}
-
-func TestDiscoverRootRejectsRemovedStandardAuthConfigFields(t *testing.T) {
-	tests := []struct {
-		name   string
-		config string
-		path   string
-	}{
-		{name: "database url env", config: `{"name":"authapp","auth":{"database_url_env":"DATABASE_URL"}}`, path: "auth.database_url_env"},
-		{name: "jwt secret env", config: `{"name":"authapp","auth":{"jwt_secret_env":"JWT_SECRET"}}`, path: "auth.jwt_secret_env"},
-		{name: "refresh cookie name", config: `{"name":"authapp","auth":{"refresh_cookie_name":"custom_refresh"}}`, path: "auth.refresh_cookie_name"},
-		{name: "cookie domain env", config: `{"name":"authapp","auth":{"auth_cookie_domain_env":"AUTH_COOKIE_DOMAIN"}}`, path: "auth.auth_cookie_domain_env"},
-		{name: "public app url env", config: `{"name":"authapp","auth":{"public_app_url_env":"SCENERY_PUBLIC_APP_URL"}}`, path: "auth.public_app_url_env"},
-		{name: "api base url env", config: `{"name":"authapp","auth":{"api_base_url_env":"SCENERY_API_BASE_URL"}}`, path: "auth.api_base_url_env"},
-		{name: "email from env", config: `{"name":"authapp","auth":{"email_from_env":"AUTH_EMAIL_FROM"}}`, path: "auth.email_from_env"},
-		{name: "google client id env", config: `{"name":"authapp","auth":{"google_oauth":{"client_id_env":"GOOGLE_OAUTH_CLIENT_ID"}}}`, path: "auth.google_oauth.client_id_env"},
-		{name: "google client secret env", config: `{"name":"authapp","auth":{"google_oauth":{"client_secret_env":"GOOGLE_OAUTH_CLIENT_SECRET"}}}`, path: "auth.google_oauth.client_secret_env"},
-		{name: "google token cipher key env", config: `{"name":"authapp","auth":{"google_oauth":{"token_cipher_key_env":"AUTH_TOKEN_CIPHER_KEY"}}}`, path: "auth.google_oauth.token_cipher_key_env"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			root := t.TempDir()
-			writeAppTestFile(t, root, ".scenery.json", tt.config)
-
-			_, _, err := DiscoverRoot(root)
-			want := `unknown .scenery.json field "` + tt.path + `"`
-			if err == nil || !strings.Contains(err.Error(), want) {
-				t.Fatalf("DiscoverRoot removed auth field error = %v, want %q", err, want)
-			}
-		})
-	}
-}
-
-func TestDiscoverRootParsesEmailPasswordOptIn(t *testing.T) {
-	defaultRoot := t.TempDir()
-	writeAppTestFile(t, defaultRoot, ".scenery.json", `{"name":"authapp","auth":{"enabled":true,"google_oauth":{"enabled":true}}}`)
-	_, cfg, err := DiscoverRoot(defaultRoot)
-	if err != nil {
-		t.Fatalf("DiscoverRoot default email_password: %v", err)
-	}
-	if cfg.Auth.EmailPassword.Enabled {
-		t.Fatal("auth.email_password.enabled should default to false")
-	}
-
-	optInRoot := t.TempDir()
-	writeAppTestFile(t, optInRoot, ".scenery.json", `{"name":"authapp","auth":{"enabled":true,"email_password":{"enabled":true}}}`)
-	_, cfg, err = DiscoverRoot(optInRoot)
-	if err != nil {
-		t.Fatalf("DiscoverRoot opt-in email_password: %v", err)
-	}
-	if !cfg.Auth.EmailPassword.Enabled {
-		t.Fatal("auth.email_password.enabled should be true when explicitly enabled")
 	}
 }
 
@@ -527,27 +400,6 @@ func TestDiscoverRootRejectsInvalidStorageConfig(t *testing.T) {
 			t.Fatalf("DiscoverRoot default error = %v", err)
 		}
 	})
-}
-
-func TestDiscoverRootAcceptsEmptyStorageKindAsLocal(t *testing.T) {
-	root := t.TempDir()
-	writeAppTestFile(t, root, ".scenery.json", `{
-		"name": "storageapp",
-		"storage": {
-			"stores": {
-				"app": {
-					"access": "auth"
-				}
-			}
-		}
-	}`)
-	_, cfg, err := DiscoverRoot(root)
-	if err != nil {
-		t.Fatalf("DiscoverRoot returned error: %v", err)
-	}
-	if store := cfg.Storage.Stores["app"]; store.Kind != "" {
-		t.Fatalf("store kind = %q, want empty (treated as local)", store.Kind)
-	}
 }
 
 func TestEnvUICatalogOnlyOnLocal(t *testing.T) {

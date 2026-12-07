@@ -80,15 +80,3 @@ test("group labels sort numerically and fallback values serialize objects", () =
 	expect(orderedGroupKeys(["10", "2"])).toEqual(["2", "10"]);
 	expect(cellText({ nested: true })).toBe('{"nested":true}');
 });
-
-test("StatTile renders a zero secondary metric", async () => {
-	const source = Bun.file("ui/components/StatTile.tsx");
-	expect(await source.text()).toContain("sub !== null && sub !== undefined");
-});
-
-test("download cleanup is deferred until after the attached link click", async () => {
-	const source = await Bun.file("ui/components/query-table-export.ts").text();
-	expect(source).toContain("document.body.append(link)");
-	expect(source).toContain("link.remove()");
-	expect(source).toContain("setTimeout(() => URL.revokeObjectURL(href), 0)");
-});

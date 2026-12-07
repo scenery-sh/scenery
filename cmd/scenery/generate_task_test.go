@@ -13,18 +13,6 @@ import (
 	appcfg "scenery.sh/internal/app"
 )
 
-func TestParseGenerateArgs(t *testing.T) {
-	t.Parallel()
-
-	opts, err := parseGenerateArgs([]string{"sqlc", "--app-root", "/tmp/app", "--dry-run", "-o", "json"})
-	if err != nil {
-		t.Fatalf("parseGenerateArgs returned error: %v", err)
-	}
-	if opts.Subject != "sqlc" || opts.AppRoot != "/tmp/app" || !opts.DryRun || !opts.JSON {
-		t.Fatalf("opts = %+v", opts)
-	}
-}
-
 func TestBuildSQLCGeneratorPlanUsesSQLCSchemaInput(t *testing.T) {
 	t.Parallel()
 

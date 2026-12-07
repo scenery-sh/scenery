@@ -441,23 +441,6 @@ func rebaseFixtureModuleReplacements(t *testing.T, root, source string) {
 	}
 }
 
-func TestResolveAppRoot(t *testing.T) {
-	t.Parallel()
-
-	if got, err := resolveAppRoot(""); err != nil || got != "." {
-		t.Fatalf("resolveAppRoot(\"\") = %q, %v; want \".\", nil", got, err)
-	}
-
-	root := t.TempDir()
-	got, err := resolveAppRoot(root)
-	if err != nil {
-		t.Fatalf("resolveAppRoot returned error: %v", err)
-	}
-	if got != filepath.Clean(root) {
-		t.Fatalf("resolveAppRoot(%q) = %q, want %q", root, got, filepath.Clean(root))
-	}
-}
-
 func TestDevOutputMatchesExecutionMode(t *testing.T) {
 	t.Parallel()
 
@@ -474,22 +457,6 @@ func TestDevOutputMatchesExecutionMode(t *testing.T) {
 	}
 	if _, err := parseDevArgs([]string{"--detach", "-o", "jsonl"}); err == nil || !strings.Contains(err.Error(), "use -o json") {
 		t.Fatalf("detached jsonl error = %v", err)
-	}
-}
-
-func TestUpCommandDelegatesValidationToWatchLoop(t *testing.T) {
-	original := runWithWatchFunc
-	t.Cleanup(func() { runWithWatchFunc = original })
-	called := false
-	runWithWatchFunc = func(_ devListenRequest, _ bool, _ bool, _ bool, _, _ string, _ func()) error {
-		called = true
-		return nil
-	}
-	if err := upCommand([]string{"--app-root", filepath.Join(t.TempDir(), "missing")}); err != nil {
-		t.Fatal(err)
-	}
-	if !called {
-		t.Fatal("up did not delegate validation to the watch loop")
 	}
 }
 

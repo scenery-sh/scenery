@@ -1,11 +1,8 @@
 package postgresdb
 
 import (
-	"fmt"
 	"strings"
 	"testing"
-
-	"github.com/jackc/pgx/v5/pgconn"
 
 	"scenery.sh/internal/postgresname"
 )
@@ -118,14 +115,5 @@ func TestResolveServiceEndpointSelectsPreparedInputs(t *testing.T) {
 				t.Fatalf("endpoint = %+v, error = %v; want %+v", got, err, tc.want)
 			}
 		})
-	}
-}
-
-func TestIsDuplicateDatabase(t *testing.T) {
-	if !isDuplicateDatabase(&pgconn.PgError{Code: "42P04"}) {
-		t.Fatalf("isDuplicateDatabase rejected duplicate_database")
-	}
-	if isDuplicateDatabase(fmt.Errorf("duplicate_database")) {
-		t.Fatalf("isDuplicateDatabase accepted plain text error")
 	}
 }

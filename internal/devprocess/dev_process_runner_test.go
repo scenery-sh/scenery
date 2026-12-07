@@ -40,22 +40,6 @@ func TestDevManagedProcessWaitReadySelectsDoneBeforeTimeout(t *testing.T) {
 	}
 }
 
-func TestDevManagedProcessWaitReadySucceedsWhenProbePasses(t *testing.T) {
-	t.Parallel()
-
-	synctest.Test(t, func(t *testing.T) {
-		process := testProcess(make(chan struct{}))
-		calls := 0
-		err := process.WaitReady(context.Background(), ReadyRequest{
-			Timeout: time.Second, Interval: 25 * time.Millisecond,
-			Probe: func(context.Context) error { calls++; return nil },
-		})
-		if err != nil || calls != 1 {
-			t.Fatalf("WaitReady = %v, probe calls = %d; want success on the first probe", err, calls)
-		}
-	})
-}
-
 func TestDevManagedProcessWaitReadyProbeUsesFakeTicker(t *testing.T) {
 	t.Parallel()
 

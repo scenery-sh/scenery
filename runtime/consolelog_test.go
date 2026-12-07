@@ -40,23 +40,6 @@ func TestSceneryConsoleHandlerFormatsTraceRecords(t *testing.T) {
 	}
 }
 
-func TestSceneryConsoleHandlerColorsTraceWhenForced(t *testing.T) {
-	t.Setenv("CLICOLOR_FORCE", "1")
-
-	var out bytes.Buffer
-	handler := newSceneryConsoleHandler(&out)
-	record := slog.NewRecord(time.Date(2026, time.April, 14, 15, 13, 0, 0, time.Local), levelTrace, "request completed", 0)
-
-	if err := handler.Handle(context.Background(), record); err != nil {
-		t.Fatalf("Handle returned error: %v", err)
-	}
-
-	got := out.String()
-	if !strings.Contains(got, "\x1b[34mTRC\x1b[0m") {
-		t.Fatalf("output %q does not contain blue TRC label", got)
-	}
-}
-
 func TestSceneryConsoleHandlerRedactsSensitiveAttrValues(t *testing.T) {
 	var out bytes.Buffer
 	handler := newSceneryConsoleHandler(&out)

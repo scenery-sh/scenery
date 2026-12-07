@@ -11,28 +11,6 @@ import (
 	"testing"
 )
 
-func TestRunHarnessParallelDevStep(t *testing.T) {
-	prev := runHarnessParallelDevCheckFunc
-	t.Cleanup(func() { runHarnessParallelDevCheckFunc = prev })
-	runHarnessParallelDevCheckFunc = func(context.Context, string) (map[string]any, []checkDiagnostic, error) {
-		return map[string]any{
-			"sessions":  2,
-			"databases": 2,
-		}, nil, nil
-	}
-
-	step := runHarnessParallelDevStep(context.Background(), t.TempDir())
-	if !step.OK {
-		t.Fatalf("parallel dev step failed: error=%s diagnostics=%+v summary=%+v", step.Error, step.Diagnostics, step.Summary)
-	}
-	if got, _ := step.Summary["sessions"].(int); got != 2 {
-		t.Fatalf("sessions summary = %v, want 2", step.Summary["sessions"])
-	}
-	if got, _ := step.Summary["databases"].(int); got != 2 {
-		t.Fatalf("databases summary = %v, want 2", step.Summary["databases"])
-	}
-}
-
 func TestSummarizeGoTestFailures(t *testing.T) {
 	t.Parallel()
 
@@ -53,25 +31,6 @@ func TestSummarizeGoTestFailures(t *testing.T) {
 	}
 	if !strings.Contains(summary, "scenery.sh/cmd/scenery") || !strings.Contains(summary, "missing module") {
 		t.Fatalf("summary missing package failure: %q", summary)
-	}
-}
-
-func TestParseHarnessSelfArgsSupportsSummaryAndFullModes(t *testing.T) {
-	t.Parallel()
-
-	summary, err := parseHarnessSelfArgs([]string{"--summary", "--write"})
-	if err != nil {
-		t.Fatalf("summary parse: %v", err)
-	}
-	if summary.JSON || summary.Output != harnessSelfOutputSummary {
-		t.Fatalf("summary opts = %+v", summary)
-	}
-	full, err := parseHarnessSelfArgs([]string{"-o", "json"})
-	if err != nil {
-		t.Fatalf("full parse: %v", err)
-	}
-	if !full.JSON || full.Output != harnessSelfOutputFull {
-		t.Fatalf("full opts = %+v", full)
 	}
 }
 

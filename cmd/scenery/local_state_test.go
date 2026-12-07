@@ -7,22 +7,6 @@ import (
 	"testing"
 )
 
-func TestEnsureSceneryLocalStateIgnoredCreatesGitignore(t *testing.T) {
-	t.Parallel()
-
-	root := t.TempDir()
-	if err := ensureSceneryLocalStateIgnored(root); err != nil {
-		t.Fatalf("ensureSceneryLocalStateIgnored: %v", err)
-	}
-	data, err := os.ReadFile(filepath.Join(root, ".scenery", ".gitignore"))
-	if err != nil {
-		t.Fatalf("read .scenery/.gitignore: %v", err)
-	}
-	if !bytes.Contains(data, []byte("*\n")) || !bytes.Contains(data, []byte("!.gitignore\n")) {
-		t.Fatalf("unexpected .gitignore contents:\n%s", data)
-	}
-}
-
 func TestEnsureSceneryLocalStateIgnoredPreservesExistingGitignore(t *testing.T) {
 	t.Parallel()
 

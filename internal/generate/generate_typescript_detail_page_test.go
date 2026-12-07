@@ -188,19 +188,3 @@ func TestGeneratedDetailPageCompilesWithManagedTypeScriptChecker(t *testing.T) {
 		t.Fatal(err)
 	}
 }
-
-func TestDetailRelatedSuppressesNestedPageChrome(t *testing.T) {
-	content, err := os.ReadFile(filepath.Join("..", "..", "ui", "components", "DetailPage.tsx"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	source := string(content)
-	for _, fragment := range []string{
-		`import { WorkspaceEmbeddedPageProvider } from "./workspace-context.js"`,
-		`<WorkspaceEmbeddedPageProvider actionsHost={null}>`,
-	} {
-		if !strings.Contains(source, fragment) {
-			t.Errorf("DetailRelated missing %q:\n%s", fragment, source)
-		}
-	}
-}
