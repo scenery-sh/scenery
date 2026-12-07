@@ -165,6 +165,15 @@
       },
       "additionalProperties": false
     },
+    "crypto": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
     "observability": {
       "type": "object",
       "properties": {
@@ -571,6 +580,23 @@
             },
             "minItems": 1
           }
+        },
+        "max_active_per_tenant": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000
+        },
+        "revoke_roles": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "owner",
+              "member",
+              "creator"
+            ]
+          },
+          "uniqueItems": true
         }
       },
       "additionalProperties": false

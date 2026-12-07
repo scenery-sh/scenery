@@ -266,7 +266,7 @@ fn decode_hex_32(text: &str) -> Result<Vec<u8>, ()> {
     }
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(32);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let hi = hex_nibble(pair[0]).ok_or(())?;
         let lo = hex_nibble(pair[1]).ok_or(())?;
         out.push((hi << 4) | lo);
