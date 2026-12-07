@@ -191,6 +191,20 @@
       "items": {
         "$ref": "#/$defs/asset"
       }
+    },
+    "development": {
+      "type": "object",
+      "properties": {
+        "worker_mode": {
+          "type": "string",
+          "enum": ["isolated", "monolith"]
+        },
+        "worker_idle_timeout": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "additionalProperties": false
     }
   },
   "anyOf": [

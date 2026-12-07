@@ -123,6 +123,10 @@ func prepareWithContractTargetContext(ctx context.Context, appRoot string, cfg a
 	if err != nil {
 		return nil, err
 	}
+	devMonolith := target.Role == "development" && cfg.Development.DevMonolith()
+	if devMonolith {
+		runtimePlan = generateapi.CollapseIntoWorkerGroup(runtimePlan, generateapi.DevMonolithWorkerGroup)
+	}
 	goBuildFlags := append([]string(nil), target.Context.BuildFlags...)
 	if len(target.Context.BuildTags) > 0 {
 		goBuildFlags = append(goBuildFlags, "-tags="+strings.Join(target.Context.BuildTags, ","))
@@ -293,6 +297,7 @@ func prepareWithContractTargetContext(ctx context.Context, appRoot string, cfg a
 		OwnedGoModuleSources:      ownedSources,
 		Contract:                  contract,
 		Target:                    &target,
+		DevMonolith:               devMonolith,
 		verification:              &preparedVerification{},
 	}
 	result.GoEnvironment = gotarget.Environment(target.Context)

@@ -128,25 +128,28 @@ func prepareWorkerHost(ctx context.Context, bundle workerBundle, dev *workerDeve
 	telemetryPath, _ := cliTelemetryPath()
 	config := struct {
 		workerAssistantProcess
-		Victoria       map[string]string `json:"victoria,omitempty"`
-		TelemetryPath  string            `json:"telemetry_path"`
-		App            *cliTelemetryApp  `json:"app"`
-		Root           string            `json:"root"`
-		CLI            string            `json:"cli"`
-		CLIEnvironment []string          `json:"cli_environment"`
-		Environment    string            `json:"environment"`
-		FrontendPID    int               `json:"frontend_pid"`
-		ReportFD       int               `json:"report_fd"`
-		LockFDs        []int             `json:"lock_fds"`
-		SessionID      string            `json:"session_id"`
-		WaitSchema     string            `json:"wait_schema"`
-		Rebuild        workerRebuildPlan `json:"rebuild"`
+		Victoria            map[string]string `json:"victoria,omitempty"`
+		TelemetryPath       string            `json:"telemetry_path"`
+		App                 *cliTelemetryApp  `json:"app"`
+		Root                string            `json:"root"`
+		CLI                 string            `json:"cli"`
+		CLIEnvironment      []string          `json:"cli_environment"`
+		Environment         string            `json:"environment"`
+		FrontendPID         int               `json:"frontend_pid"`
+		ReportFD            int               `json:"report_fd"`
+		LockFDs             []int             `json:"lock_fds"`
+		SessionID           string            `json:"session_id"`
+		WaitSchema          string            `json:"wait_schema"`
+		WorkerIdleTimeoutMS int64             `json:"worker_idle_timeout_ms,omitempty"`
+		Rebuild             workerRebuildPlan `json:"rebuild"`
 	}{
 		workerAssistantProcess: options.Assistants, Victoria: options.Victoria,
 		TelemetryPath: telemetryPath, App: telemetryInvocationAppFrom(nil, options.Root),
 		Root: options.Root, CLI: cli, CLIEnvironment: envpolicy.Environ(), Environment: options.Environment,
 		ReportFD: 3, LockFDs: []int{}, SessionID: options.SessionID,
-		WaitSchema: newCLIPayloadIdentity(devRuntimeWaitKind).SchemaRevision, Rebuild: rebuild,
+		WaitSchema:          newCLIPayloadIdentity(devRuntimeWaitKind).SchemaRevision,
+		WorkerIdleTimeoutMS: dev.cfg.Development.WorkerIdleTimeoutDuration().Milliseconds(),
+		Rebuild:             rebuild,
 	}
 	for index := range options.Held {
 		config.LockFDs = append(config.LockFDs, 4+index)

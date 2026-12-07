@@ -285,6 +285,12 @@ async fn run(mut input: Input) -> Result<()> {
             })
     });
     let host_events = events.clone();
+    let idle_timeout = input
+        .dev
+        .as_ref()
+        .map(|(config, _)| config.worker_idle_timeout_ms)
+        .filter(|&ms| ms > 0)
+        .map(std::time::Duration::from_millis);
     let control = Control::bind(
         directory,
         input.bundle.contract_revision.clone(),
@@ -292,7 +298,8 @@ async fn run(mut input: Input) -> Result<()> {
         expected,
         events,
     )?
-    .with_lazy(development && !eager_dev_workers());
+    .with_lazy(development && !eager_dev_workers())
+    .with_idle_timeout(idle_timeout);
     let mut publication = control.publication().await;
     let revision = input.bundle.contract_revision.clone();
     let publisher = control.publisher(publication.clone());

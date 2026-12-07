@@ -67,6 +67,7 @@ pub(crate) struct WorkerSlot {
     pub(crate) program: Program,
     directory: PathBuf,
     state: std::sync::Mutex<SlotState>,
+    last_used: std::sync::Mutex<Instant>,
     /// Cancelled once no serving or draining generation references this slot.
     pub(crate) retired: CancellationToken,
 }
@@ -77,6 +78,7 @@ impl WorkerSlot {
             program: worker.program.clone(),
             directory,
             state: std::sync::Mutex::new(SlotState::Ready(worker)),
+            last_used: std::sync::Mutex::new(Instant::now()),
             retired: CancellationToken::new(),
         }
     }
@@ -86,7 +88,33 @@ impl WorkerSlot {
             program,
             directory,
             state: std::sync::Mutex::new(SlotState::Cold),
+            last_used: std::sync::Mutex::new(Instant::now()),
             retired: CancellationToken::new(),
+        }
+    }
+
+    fn touch(&self) {
+        *self.last_used.lock().expect("worker last_used") = Instant::now();
+    }
+
+    /// Evicts a Ready worker back to Cold when no caller holds an active
+    /// reference (`Arc::strong_count == 1`) and it has been idle for at least
+    /// `timeout`. The caller is responsible for stopping the returned worker.
+    pub(crate) fn evict_if_idle(&self, timeout: Duration) -> Option<Arc<Worker>> {
+        let mut guard = self.state.lock().expect("worker slot");
+        let idle = match &*guard {
+            SlotState::Ready(worker) => {
+                Arc::strong_count(worker) == 1
+                    && self.last_used.lock().expect("worker last_used").elapsed() >= timeout
+            }
+            SlotState::Cold | SlotState::Starting(_) => false,
+        };
+        if !idle {
+            return None;
+        }
+        match std::mem::replace(&mut *guard, SlotState::Cold) {
+            SlotState::Ready(worker) => Some(worker),
+            SlotState::Cold | SlotState::Starting(_) => None,
         }
     }
 
@@ -143,6 +171,7 @@ impl WorkerSlot {
     /// if the slot is cold. Concurrent callers coalesce onto a single startup
     /// attempt, and cancelling one caller does not abort startup for others.
     pub(crate) fn acquire(self: &Arc<Self>) -> std::result::Result<WorkerAcquire, String> {
+        self.touch();
         let mut guard = self.state.lock().expect("worker slot");
         match &*guard {
             SlotState::Ready(worker) => Ok(WorkerAcquire::Ready(worker.clone())),
@@ -170,6 +199,7 @@ impl WorkerSlot {
                                     *guard = SlotState::Cold;
                                     true
                                 } else {
+                                    slot.touch();
                                     *guard = SlotState::Ready(worker.clone());
                                     false
                                 }
@@ -290,6 +320,7 @@ struct Supervisor {
     faults: VecDeque<WorkerFault>,
     fault_sequence: u64,
     lazy: bool,
+    idle_timeout: Option<Duration>,
     restarts: Arc<crate::telemetry_summary::WorkerRestartCounters>,
 }
 
@@ -475,7 +506,7 @@ impl Supervisor {
         }
         let now = Instant::now();
         let active = self.publication.borrow().clone();
-        let stopped_workers = retire_workers(
+        let mut stopped_workers = retire_workers(
             self.retired
                 .values()
                 .map(|retired| (&*retired.generation, now >= retired.deadline)),
@@ -484,6 +515,16 @@ impl Supervisor {
                 .chain(self.pending.iter().map(|pending| &pending.generation))
                 .map(|generation| &**generation),
         );
+        if self.lazy
+            && let Some(timeout) = self.idle_timeout
+            && let Some(generation) = active.as_ref()
+        {
+            for slot in generation.workers.values() {
+                if let Some(worker) = slot.evict_if_idle(timeout) {
+                    stopped_workers.push(worker);
+                }
+            }
+        }
         let expired_keys: Vec<u64> = self
             .retired
             .iter()
@@ -729,6 +770,7 @@ impl Control {
             faults: VecDeque::new(),
             fault_sequence: 0,
             lazy: false,
+            idle_timeout: None,
             restarts: restarts.clone(),
         };
         Ok(Self {
@@ -746,6 +788,14 @@ impl Control {
 
     pub(crate) fn with_lazy(self, lazy: bool) -> Self {
         self.state.try_lock().expect("uncontended supervisor").lazy = lazy;
+        self
+    }
+
+    pub(crate) fn with_idle_timeout(self, timeout: Option<Duration>) -> Self {
+        self.state
+            .try_lock()
+            .expect("uncontended supervisor")
+            .idle_timeout = timeout;
         self
     }
 
@@ -1114,6 +1164,7 @@ mod tests {
             faults: VecDeque::new(),
             fault_sequence: 0,
             lazy: false,
+            idle_timeout: None,
             restarts: Arc::new(crate::telemetry_summary::WorkerRestartCounters::default()),
         };
 
@@ -1217,6 +1268,30 @@ mod tests {
         let slot = active.workers.get("orders").expect("orders slot").clone();
         assert!(slot.ensure().await.is_err());
         assert!(!slot.is_started(), "failed spawn must reset slot to Cold for retry");
+        Ok(())
+    }
+
+    #[test]
+    fn evict_if_idle_only_evicts_unused_workers_past_timeout() -> Result<()> {
+        let directory = tempfile::Builder::new()
+            .prefix("idle-")
+            .tempdir_in("/tmp")?;
+        let worker = Arc::new(Worker::test_worker(directory.path())?);
+        let slot = WorkerSlot::warm(directory.path().to_owned(), worker.clone());
+
+        // Held reference (`worker` + slot = strong_count 2) must not be evicted even with zero timeout.
+        assert!(slot.evict_if_idle(Duration::ZERO).is_none());
+        assert!(slot.is_started());
+
+        drop(worker);
+        // Not elapsed yet when timeout is large.
+        assert!(slot.evict_if_idle(Duration::from_secs(60)).is_none());
+        assert!(slot.is_started());
+
+        // Elapsed with no active callers: evicted back to Cold and worker returned for stopping.
+        let evicted = slot.evict_if_idle(Duration::ZERO);
+        assert!(evicted.is_some());
+        assert!(!slot.is_started());
         Ok(())
     }
 }

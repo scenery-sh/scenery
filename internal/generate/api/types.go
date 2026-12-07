@@ -3,6 +3,82 @@
 // descriptors. Heavy codegen stays in internal/generate.
 package generateapi
 
+import (
+	"crypto/sha256"
+	"fmt"
+	"sort"
+	"strings"
+)
+
+// DevMonolithWorkerGroup is the synthetic worker_group name used when
+// development.worker_mode is "monolith".
+const DevMonolithWorkerGroup = "dev-monolith"
+
+// CollapseIntoWorkerGroup merges every Go service process in plan into a single
+// co-located worker group process. Production plans remain untouched; dev
+// monolith mode uses this to link one Go binary instead of N.
+func CollapseIntoWorkerGroup(plan RuntimeIntegrationPlan, group string) RuntimeIntegrationPlan {
+	if len(plan.Services) <= 1 || strings.TrimSpace(group) == "" {
+		return plan
+	}
+	var adapters []ServiceAdapterPlan
+	hostedSet := map[string]bool{}
+	coveredSet := map[string]bool{}
+	for _, svc := range plan.Services {
+		if len(svc.Adapters) > 0 {
+			for _, adapter := range svc.Adapters {
+				if !hostedSet[adapter.Address] {
+					hostedSet[adapter.Address] = true
+					adapters = append(adapters, adapter)
+				}
+				for _, addr := range adapter.RequiredAddresses {
+					coveredSet[addr] = true
+				}
+			}
+		} else {
+			if !hostedSet[svc.Address] {
+				hostedSet[svc.Address] = true
+				adapters = append(adapters, ServiceAdapterPlan{
+					Address:           svc.Address,
+					ContractRevision:  svc.ContractRevision,
+					AdapterImport:     svc.AdapterImport,
+					RequiredAddresses: append([]string(nil), svc.RequiredAddresses...),
+				})
+			}
+			for _, addr := range svc.RequiredAddresses {
+				coveredSet[addr] = true
+			}
+		}
+	}
+	if len(adapters) <= 1 {
+		return plan
+	}
+	sort.Slice(adapters, func(i, j int) bool { return adapters[i].Address < adapters[j].Address })
+	hosted := make([]string, len(adapters))
+	for i, adapter := range adapters {
+		hosted[i] = adapter.Address
+	}
+	covered := make([]string, 0, len(coveredSet))
+	for addr := range coveredSet {
+		covered = append(covered, addr)
+	}
+	sort.Strings(covered)
+	sum := sha256.Sum256([]byte(group))
+	return RuntimeIntegrationPlan{
+		ContractRevision: plan.ContractRevision,
+		Services: []ServiceProcessPlan{{
+			Address:           "group/" + group,
+			Name:              fmt.Sprintf("group_%s_%x", strings.ReplaceAll(group, "-", "_"), sum[:4]),
+			ContractRevision:  plan.ContractRevision,
+			AdapterImport:     adapters[0].AdapterImport,
+			RequiredAddresses: covered,
+			WorkerGroup:       group,
+			HostedServices:    hosted,
+			Adapters:          adapters,
+		}},
+	}
+}
+
 // GoWorkspaceProjection shares one rendered artifact set between private
 // workspace preparation and native package analysis for that preparation.
 type GoWorkspaceProjection struct {

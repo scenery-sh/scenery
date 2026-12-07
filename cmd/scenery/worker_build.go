@@ -343,7 +343,13 @@ func buildWorkerBundle(ctx context.Context, result *compiler.Result, role, goTar
 }
 
 func prepareWorkerBundle(ctx context.Context, result *compiler.Result, role string, generateContracts bool) (workerBundle, map[string]rustbuild.Service, []rustbuild.Service, error) {
-	plan, err := projectWorkerServices(result.Manifest)
+	devMonolith := false
+	if role == "development" {
+		if _, cfg, cfgErr := app.DiscoverRoot(result.Root); cfgErr == nil {
+			devMonolith = cfg.Development.DevMonolith()
+		}
+	}
+	plan, err := projectWorkerServicesForRole(result.Manifest, devMonolith)
 	if err != nil {
 		return workerBundle{}, nil, nil, err
 	}

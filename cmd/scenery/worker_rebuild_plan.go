@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"strings"
 
 	"scenery.sh/internal/app"
 	"scenery.sh/internal/build"
@@ -201,6 +200,7 @@ func refreshWorkerRebuildPlan(args []string) error {
 		dev.js[i].dependencies = slices.Clone(explicit.Commands[dev.js[i].program.Process])
 	}
 	hasGo := false
+	collapseGo := cfg.Development.DevMonolith() && countGoRuntimeServices(compiled.Manifest) > 1
 	resources := cp.ResourcesByAddress(compiled.Manifest)
 	goByProcess := map[string]int{}
 	for _, service := range bundle.Host.Workers {
@@ -221,7 +221,7 @@ func refreshWorkerRebuildPlan(args []string) error {
 			program.Databases = serviceSQLDatabases(resources, resources[service.Address])
 		}
 		if service.Runtime == "go" {
-			if group := strings.TrimSpace(cp.StringValue(resources[service.Address].Spec["worker_group"])); group != "" {
+			if group := effectiveGoWorkerGroup(resources[service.Address].Spec, collapseGo); group != "" {
 				program.Service = "group/" + group
 				program.Services = []string{service.Address}
 			}

@@ -11,6 +11,7 @@ import (
 	goruntime "runtime"
 	"sort"
 	"strings"
+	"time"
 
 	"golang.org/x/mod/semver"
 	"scenery.sh/internal/connectionapi"
@@ -47,6 +48,39 @@ type Config struct {
 	Observability    ObservabilityConfig       `json:"observability"`
 	Worktrees        WorktreesConfig           `json:"worktrees,omitempty"`
 	Assets           []AssetConfig             `json:"assets,omitempty"`
+	Development      DevelopmentConfig         `json:"development,omitempty"`
+}
+
+// DevelopmentConfig tunes local `scenery up` worker topology and resource usage
+// without affecting production `scenery build` bundles.
+type DevelopmentConfig struct {
+	// WorkerMode selects how native Go services are packaged during local
+	// development: "isolated" (default, respects per-service worker_group) or
+	// "monolith" (co-locates all Go services into one dev-monolith worker).
+	WorkerMode string `json:"worker_mode,omitempty"`
+	// WorkerIdleTimeout evicts idle lazy workers back to cold state after this
+	// duration (e.g. "5m", "10m") so unused workers release memory in dev.
+	WorkerIdleTimeout string `json:"worker_idle_timeout,omitempty"`
+}
+
+func (d DevelopmentConfig) IsZero() bool {
+	return strings.TrimSpace(d.WorkerMode) == "" && strings.TrimSpace(d.WorkerIdleTimeout) == ""
+}
+
+func (d DevelopmentConfig) DevMonolith() bool {
+	return strings.EqualFold(strings.TrimSpace(d.WorkerMode), "monolith")
+}
+
+func (d DevelopmentConfig) WorkerIdleTimeoutDuration() time.Duration {
+	raw := strings.TrimSpace(d.WorkerIdleTimeout)
+	if raw == "" {
+		return 0
+	}
+	parsed, err := time.ParseDuration(raw)
+	if err != nil || parsed <= 0 {
+		return 0
+	}
+	return parsed
 }
 
 // MarshalJSON omits optional object sections when they are not configured.
@@ -70,6 +104,7 @@ func (c Config) MarshalJSON() ([]byte, error) {
 		Observability    ObservabilityConfig       `json:"observability"`
 		Worktrees        *WorktreesConfig          `json:"worktrees,omitempty"`
 		Assets           []AssetConfig             `json:"assets,omitempty"`
+		Development      *DevelopmentConfig        `json:"development,omitempty"`
 	}
 	out := configJSON{
 		FrameworkVersion: c.FrameworkVersion,
@@ -92,6 +127,10 @@ func (c Config) MarshalJSON() ([]byte, error) {
 	if len(c.Worktrees.Presets) > 0 {
 		wt := c.Worktrees
 		out.Worktrees = &wt
+	}
+	if !c.Development.IsZero() {
+		dev := c.Development
+		out.Development = &dev
 	}
 	return json.Marshal(out)
 }
@@ -481,6 +520,9 @@ func (c Config) Validate() error {
 	if err := validateWorktreesConfig(c.Worktrees); err != nil {
 		return err
 	}
+	if err := validateDevelopmentConfig(c.Development); err != nil {
+		return err
+	}
 	if err := validateAssetsConfig(c.Assets); err != nil {
 		return err
 	}
@@ -525,6 +567,20 @@ func validateWorktreesConfig(cfg WorktreesConfig) error {
 		}
 		if mode := strings.TrimSpace(preset.Mode); mode != "" && mode != "overwrite" && mode != "merge" {
 			return fmt.Errorf("worktrees.presets.%s.mode %q must be \"overwrite\" or \"merge\"", name, mode)
+		}
+	}
+	return nil
+}
+
+func validateDevelopmentConfig(cfg DevelopmentConfig) error {
+	mode := strings.TrimSpace(cfg.WorkerMode)
+	if mode != "" && mode != "isolated" && mode != "monolith" {
+		return fmt.Errorf("development.worker_mode %q must be \"isolated\" or \"monolith\"", cfg.WorkerMode)
+	}
+	if raw := strings.TrimSpace(cfg.WorkerIdleTimeout); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d <= 0 {
+			return fmt.Errorf("development.worker_idle_timeout %q must be a positive duration", cfg.WorkerIdleTimeout)
 		}
 	}
 	return nil

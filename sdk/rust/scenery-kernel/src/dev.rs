@@ -40,6 +40,8 @@ pub(crate) struct Development {
     pub lock_fds: Vec<i32>,
     pub session_id: String,
     wait_schema: String,
+    #[serde(default)]
+    pub worker_idle_timeout_ms: u64,
     rebuild: Plan,
 }
 
