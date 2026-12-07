@@ -620,6 +620,7 @@ fn incremental_v7_schema_does_not_touch_live_durable_tables() {
         "scenery.assistant_approvals",
         "delivery_claimed_at",
         "scenery.assistant_commands",
+        "assistant_commands_status_check",
         "scenery.rate_limit_buckets",
     ] {
         assert!(
@@ -631,6 +632,14 @@ fn incremental_v7_schema_does_not_touch_live_durable_tables() {
             "base v1..v6 SCHEMA must not contain v7 object {expected}"
         );
     }
+    assert!(
+        DURABLE_SCHEMA_V7_SQL
+            .contains("CHECK (status IN ('pending', 'running', 'completed', 'failed'))")
+    );
+    assert!(
+        DURABLE_SCHEMA_V7_SQL
+            .contains("ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now()")
+    );
     for live_table in [
         "durable_jobs",
         "durable_tasks",
@@ -654,7 +663,9 @@ fn incremental_v7_schema_does_not_touch_live_durable_tables() {
     for stmt in &statements {
         let idempotent = stmt.starts_with("CREATE TABLE IF NOT EXISTS ")
             || stmt.starts_with("CREATE INDEX IF NOT EXISTS ")
-            || (stmt.starts_with("ALTER TABLE ") && stmt.contains("ADD COLUMN IF NOT EXISTS "));
+            || (stmt.starts_with("ALTER TABLE ")
+                && (stmt.contains("ADD COLUMN IF NOT EXISTS ")
+                    || stmt.contains("DROP CONSTRAINT IF EXISTS ")));
         assert!(
             idempotent,
             "v7 DDL statement is not strictly idempotent: {stmt}"

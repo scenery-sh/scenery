@@ -1832,4 +1832,48 @@ mod tests {
             Some(McpRunError::GenerationMismatch)
         );
     }
+
+    #[test]
+    fn remote_approval_command_uses_deterministic_id_and_atomic_claim_sql() {
+        let run_a = RunKey::new("app/assistant/a", "user-1", "tenant-1", "conv-1", "run-1");
+        let run_b = RunKey::new("app/assistant/a", "user-1", "tenant-1", "conv-1", "run-2");
+        let run_other_tenant =
+            RunKey::new("app/assistant/a", "user-1", "tenant-2", "conv-1", "run-1");
+
+        let key_1 = (run_a.clone(), "apr-42".to_owned());
+        let id_first = approval_command_id(&key_1);
+        let id_retry = approval_command_id(&key_1);
+        assert!(id_first.starts_with("approval:"));
+        assert_eq!(id_first, id_retry, "retries must reuse the same command id");
+        assert_ne!(
+            id_first,
+            approval_command_id(&(run_a, "apr-43".to_owned())),
+            "distinct approval_id must produce distinct command id"
+        );
+        assert_ne!(
+            id_first,
+            approval_command_id(&(run_b, "apr-42".to_owned())),
+            "distinct run_id must not collide even with identical helper approval_id"
+        );
+        assert_ne!(
+            id_first,
+            approval_command_id(&(run_other_tenant, "apr-42".to_owned())),
+            "distinct tenant_id must not collide"
+        );
+
+        assert!(ASSISTANT_COMMAND_ENQUEUE_SQL.contains("ON CONFLICT (id)"));
+        assert!(ASSISTANT_COMMAND_ENQUEUE_SQL.contains("error_code = 'timed_out'"));
+        assert!(
+            ASSISTANT_COMMAND_CLAIM_SQL
+                .contains("SET status = 'running', updated_at = clock_timestamp()")
+        );
+        assert!(ASSISTANT_COMMAND_CLAIM_SQL.contains("WHERE id = $1 AND status = 'pending'"));
+        assert!(
+            ASSISTANT_COMMAND_CLAIM_SQL
+                .contains("RETURNING assistant_address, command_type, payload_json")
+        );
+        assert!(ASSISTANT_COMMAND_COMPLETE_SQL.contains("WHERE id = $1 AND status = 'running'"));
+        assert!(ASSISTANT_COMMAND_FAIL_SQL.contains("WHERE id = $1 AND status = 'running'"));
+        assert!(ASSISTANT_COMMAND_TIMEOUT_SQL.contains("WHERE id = $1 AND status = 'pending'"));
+    }
 }

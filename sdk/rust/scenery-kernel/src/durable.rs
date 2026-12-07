@@ -126,11 +126,20 @@ CREATE TABLE IF NOT EXISTS scenery.assistant_commands (
   assistant_address TEXT NOT NULL,
   command_type TEXT NOT NULL CHECK (command_type IN ('approval.resolve', 'run.cancel')),
   payload_json JSONB NOT NULL,
-  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'completed', 'failed')),
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'running', 'completed', 'failed')),
   error_code TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   completed_at TIMESTAMPTZ
 );
+
+ALTER TABLE scenery.assistant_commands
+  ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
+
+ALTER TABLE scenery.assistant_commands
+  DROP CONSTRAINT IF EXISTS assistant_commands_status_check,
+  ADD CONSTRAINT assistant_commands_status_check
+    CHECK (status IN ('pending', 'running', 'completed', 'failed'));
 
 CREATE INDEX IF NOT EXISTS assistant_commands_target_pending_idx
 ON scenery.assistant_commands(target_replica, created_at)

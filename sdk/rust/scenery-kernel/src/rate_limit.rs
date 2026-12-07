@@ -615,8 +615,12 @@ pub(crate) async fn run_cleanup(host: Arc<crate::host::Host>, stop: Cancellation
             _ = tick.tick() => {
                 let run = async {
                     host.engine.ensure_schema().await?;
-                    let session = host.sessions.acquire().await?;
-                    cleanup_expired_buckets(&session, DB_CLEANUP_BATCH_LIMIT).await
+                    let mut session = host.sessions.acquire().await?;
+                    session.discard();
+                    let deleted =
+                        cleanup_expired_buckets(&session, DB_CLEANUP_BATCH_LIMIT).await?;
+                    session.mark_reusable();
+                    Ok::<_, anyhow::Error>(deleted)
                 };
                 if let Ok(Err(error)) = tokio::time::timeout(Duration::from_secs(5), run).await {
                     eprintln!("rate limit bucket cleanup failed: {error:#}");

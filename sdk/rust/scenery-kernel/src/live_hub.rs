@@ -26,26 +26,42 @@ const LIVE_EVENTS_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 const LIVE_EVENTS_PRUNE_BATCH: i64 = 5_000;
 const LIVE_EVENTS_CATCHUP_BATCH: i64 = 500;
 const LIVE_EVENTS_SAFETY_POLL: Duration = Duration::from_secs(2);
-#[cfg(test)]
 const LIVE_CURSOR_TIME_LOOKBACK: Duration = Duration::from_secs(10);
 const LIVE_CURSOR_MAX_SEEN: usize = 65_536;
 const MAX_STORED_META_BYTES: usize = 64 << 10;
 
-const LIVE_EVENTS_INIT_SQL: &str =
-    "SELECT clock_timestamp(), COALESCE(MAX(seq), 0) FROM scenery.live_events";
+const LIVE_EVENTS_INIT_SQL: &str = "
+WITH snap AS MATERIALIZED (
+    SELECT clock_timestamp() AS startup_ts,
+           COALESCE(MAX(seq), 0) AS max_seq
+    FROM scenery.live_events
+)
+SELECT snap.startup_ts,
+       snap.max_seq,
+       COALESCE(
+           ARRAY(
+               SELECT seq
+               FROM scenery.live_events
+               WHERE created_at >= snap.startup_ts - interval '10 seconds'
+               ORDER BY seq DESC
+               LIMIT $1
+           ),
+           ARRAY[]::bigint[]
+       )
+FROM snap";
 
 const LIVE_EVENTS_CATCHUP_SQL: &str = "
 SELECT seq, origin, payload, created_at
 FROM scenery.live_events
-WHERE created_at >= $1 - interval '10 seconds' OR seq > $2
+WHERE created_at >= $1::timestamptz - interval '10 seconds' OR seq > $2
 ORDER BY created_at ASC, seq ASC
 LIMIT $3";
 
 const LIVE_EVENTS_CATCHUP_PAGE_SQL: &str = "
 SELECT seq, origin, payload, created_at
 FROM scenery.live_events
-WHERE (created_at >= $1 - interval '10 seconds' OR seq > $2)
-  AND (created_at, seq) > ($3, $4)
+WHERE (created_at >= $1::timestamptz - interval '10 seconds' OR seq > $2)
+  AND (created_at, seq) > ($3::timestamptz, $4)
 ORDER BY created_at ASC, seq ASC
 LIMIT $5";
 
@@ -189,7 +205,7 @@ impl RelayQueue {
 /// or duplicate live events.
 #[derive(Default)]
 struct LiveCursor {
-    initial_floor: Option<i64>,
+    startup_ts: Option<SystemTime>,
     watermark: Option<SystemTime>,
     last_seq: i64,
     seen_order: VecDeque<i64>,
@@ -198,15 +214,41 @@ struct LiveCursor {
 
 impl LiveCursor {
     fn is_initialized(&self) -> bool {
-        self.initial_floor.is_some() && self.watermark.is_some()
+        self.startup_ts.is_some() && self.watermark.is_some()
     }
 
-    fn initialize_if_needed(&mut self, startup_ts: SystemTime, current_max_seq: i64) {
+    /// Seeds the cursor at startup with the database clock timestamp, current
+    /// `MAX(seq)`, and every `seq` already visible within the 10-second
+    /// lookback window so pre-startup visible rows are skipped while earlier
+    /// uncommitted transactions (with lower `seq`) that commit after startup
+    /// are still delivered.
+    fn initialize_if_needed(
+        &mut self,
+        startup_ts: SystemTime,
+        current_max_seq: i64,
+        initial_seen: &[i64],
+    ) {
         if !self.is_initialized() {
-            let floor = current_max_seq.max(0);
-            self.initial_floor = Some(floor);
+            self.startup_ts = Some(startup_ts);
             self.watermark = Some(startup_ts);
-            self.last_seq = floor;
+            self.last_seq = current_max_seq.max(0);
+            for &seq in initial_seen {
+                self.record_seen(seq);
+                if seq > self.last_seq {
+                    self.last_seq = seq;
+                }
+            }
+        }
+    }
+
+    fn record_seen(&mut self, seq: i64) {
+        if self.seen_set.insert(seq) {
+            self.seen_order.push_back(seq);
+            while self.seen_order.len() > LIVE_CURSOR_MAX_SEEN {
+                if let Some(oldest) = self.seen_order.pop_front() {
+                    self.seen_set.remove(&oldest);
+                }
+            }
         }
     }
 
@@ -218,6 +260,13 @@ impl LiveCursor {
         self.last_seq
     }
 
+    fn startup_lookback_floor(&self) -> SystemTime {
+        self.startup_ts
+            .unwrap_or(SystemTime::UNIX_EPOCH)
+            .checked_sub(LIVE_CURSOR_TIME_LOOKBACK)
+            .unwrap_or(SystemTime::UNIX_EPOCH)
+    }
+
     #[cfg(test)]
     fn lookback_floor(&self) -> SystemTime {
         self.watermark()
@@ -226,17 +275,13 @@ impl LiveCursor {
     }
 
     fn accept(&mut self, seq: i64, created_at: SystemTime) -> bool {
-        let floor = self.initial_floor.unwrap_or(0);
-        if seq <= floor || self.seen_set.contains(&seq) {
+        if self.seen_set.contains(&seq) {
             return false;
         }
-        self.seen_set.insert(seq);
-        self.seen_order.push_back(seq);
-        while self.seen_order.len() > LIVE_CURSOR_MAX_SEEN {
-            if let Some(oldest) = self.seen_order.pop_front() {
-                self.seen_set.remove(&oldest);
-            }
+        if created_at < self.startup_lookback_floor() && seq <= self.last_seq {
+            return false;
         }
+        self.record_seen(seq);
         if seq > self.last_seq {
             self.last_seq = seq;
         }
@@ -603,22 +648,27 @@ async fn run_relay_listener(host: Arc<Host>, stop: CancellationToken) {
                 continue;
             }
         };
-        // Establish initial (clock_timestamp(), MAX(seq)) watermark BEFORE LISTEN
-        // so events committed between startup and LISTEN completion are caught up
-        // rather than skipped.
+        // Establish initial (clock_timestamp(), MAX(seq), visible lookback seqs)
+        // snapshot BEFORE LISTEN so pre-startup visible rows are deduplicated
+        // while earlier uncommitted transactions and events committed between
+        // startup and LISTEN completion are caught up rather than dropped.
         if !cursor.is_initialized() {
+            let max_seen = LIVE_CURSOR_MAX_SEEN as i64;
+            let init_params: [&(dyn tokio_postgres::types::ToSql + Sync); 1] = [&max_seen];
             let init_row = tokio::select! {
                 () = stop.cancelled() => {
                     driver.abort();
                     break;
                 }
-                result = timeout(Duration::from_secs(5), client.query_one(LIVE_EVENTS_INIT_SQL, &[])) => result,
+                result = timeout(Duration::from_secs(5), client.query_one(LIVE_EVENTS_INIT_SQL, &init_params)) => result,
             };
             match init_row {
                 Ok(Ok(row)) => {
                     let startup_ts: SystemTime = row.get(0);
                     let max_seq: i64 = row.get(1);
-                    cursor.initialize_if_needed(startup_ts, max_seq);
+                    let mut initial_seen: Vec<i64> = row.get(2);
+                    initial_seen.reverse();
+                    cursor.initialize_if_needed(startup_ts, max_seq, &initial_seen);
                 }
                 Ok(Err(error)) => {
                     eprintln!("live hub cursor init failed: {error}");
@@ -785,20 +835,26 @@ async fn run_relay_pruner(host: Arc<Host>, stop: CancellationToken) {
             biased;
             () = stop.cancelled() => break,
             _ = tick.tick() => {
-                if let Ok(session) = host.sessions.acquire().await {
-                    let _ = timeout(
-                        Duration::from_secs(5),
-                        session.execute(
-                            "DELETE FROM scenery.live_events
-                             WHERE seq IN (
-                                 SELECT seq FROM scenery.live_events
-                                 WHERE created_at <= now() - interval '5 minutes'
-                                 LIMIT $1
-                             )",
-                            &[&LIVE_EVENTS_PRUNE_BATCH],
-                        ),
-                    )
-                    .await;
+                if let Ok(mut session) = host.sessions.acquire().await {
+                    session.discard();
+                    if matches!(
+                        timeout(
+                            Duration::from_secs(5),
+                            session.execute(
+                                "DELETE FROM scenery.live_events
+                                 WHERE seq IN (
+                                     SELECT seq FROM scenery.live_events
+                                     WHERE created_at <= now() - interval '5 minutes'
+                                     LIMIT $1
+                                 )",
+                                &[&LIVE_EVENTS_PRUNE_BATCH],
+                            ),
+                        )
+                        .await,
+                        Ok(Ok(_))
+                    ) {
+                        session.mark_reusable();
+                    }
                 }
             }
         }
@@ -1404,14 +1460,15 @@ mod tests {
         assert_eq!(received.state, "succeeded");
         assert!(received.meta.is_none());
 
-        // LiveCursor skips pre-startup rows, catches out-of-order MVCC commits
+        // LiveCursor skips pre-startup visible rows, catches out-of-order MVCC commits
         // even >64 BIGSERIAL positions behind last_seq via the 10s time lookback,
         // deduplicates re-scanned rows, and preserves progress across reconnects.
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         let mut cursor = LiveCursor::default();
-        cursor.initialize_if_needed(t0, 100);
+        cursor.initialize_if_needed(t0, 100, &[99, 100]);
         assert!(!cursor.accept(99, t0));
         assert!(!cursor.accept(100, t0));
+        assert!(!cursor.accept(50, t0 - Duration::from_secs(30)));
 
         // 200 faster transactions (seq 102..=301) commit before slow seq 101.
         for offset in 0..200_i64 {
@@ -1432,20 +1489,62 @@ mod tests {
         assert!(!cursor.accept(101, late_commit_ts));
         assert!(!cursor.accept(102, t0 + Duration::from_millis(10)));
         assert!(!cursor.accept(301, t0 + Duration::from_secs(2)));
-        // Reconnect must NOT advance initial_floor or reset watermark/last_seq.
-        cursor.initialize_if_needed(t0 + Duration::from_secs(60), 999);
+        // Reconnect must NOT re-initialize or reset watermark/last_seq.
+        cursor.initialize_if_needed(t0 + Duration::from_secs(60), 999, &[999]);
         assert_eq!(cursor.last_seq(), 301);
         assert!(cursor.accept(302, t0 + Duration::from_secs(3)));
 
-        // Verify startup init + commit-safe catch-up SQL clauses.
+        // Verify startup init + commit-safe catch-up SQL clauses with explicit timestamptz casts.
         assert!(LIVE_EVENTS_INIT_SQL.contains("clock_timestamp()"));
         assert!(LIVE_EVENTS_INIT_SQL.contains("COALESCE(MAX(seq), 0)"));
         assert!(
+            LIVE_EVENTS_INIT_SQL.contains("WHERE created_at >= snap.startup_ts - interval '10 seconds'")
+        );
+        assert!(
             LIVE_EVENTS_CATCHUP_SQL
-                .contains("WHERE created_at >= $1 - interval '10 seconds' OR seq > $2")
+                .contains("WHERE created_at >= $1::timestamptz - interval '10 seconds' OR seq > $2")
         );
         assert!(LIVE_EVENTS_CATCHUP_SQL.contains("ORDER BY created_at ASC, seq ASC"));
-        assert!(LIVE_EVENTS_CATCHUP_PAGE_SQL.contains("AND (created_at, seq) > ($3, $4)"));
+        assert!(
+            LIVE_EVENTS_CATCHUP_PAGE_SQL
+                .contains("WHERE (created_at >= $1::timestamptz - interval '10 seconds' OR seq > $2)")
+        );
+        assert!(
+            LIVE_EVENTS_CATCHUP_PAGE_SQL
+                .contains("AND (created_at, seq) > ($3::timestamptz, $4)")
+        );
+    }
+
+    #[test]
+    fn startup_cursor_accepts_earlier_seq_committing_after_startup_while_skipping_visible_seq() {
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mut cursor = LiveCursor::default();
+        // At startup, seq = 102 is already committed and visible in the 10s lookback
+        // window, while seq = 101 began slightly earlier and is still uncommitted.
+        cursor.initialize_if_needed(t0, 102, &[100, 102]);
+
+        // Pre-startup visible rows (including seq = 102) are skipped.
+        assert!(!cursor.accept(100, t0 - Duration::from_secs(2)));
+        assert!(!cursor.accept(102, t0 - Duration::from_millis(500)));
+        // Historical rows older than the startup lookback window are also skipped.
+        assert!(!cursor.accept(80, t0 - Duration::from_secs(30)));
+
+        // Once seq = 101 commits after startup within the lookback window, it MUST be delivered.
+        let seq_101_ts = t0 - Duration::from_secs(1);
+        assert!(
+            cursor.accept(101, seq_101_ts),
+            "uncommitted seq = 101 committing after startup must be delivered"
+        );
+        // Subsequent lookback scans deduplicate seq = 101 cleanly.
+        assert!(!cursor.accept(101, seq_101_ts));
+        assert_eq!(cursor.last_seq(), 102);
+    }
+
+    #[test]
+    fn catchup_sql_explicitly_casts_timestamptz_parameters() {
+        assert!(LIVE_EVENTS_CATCHUP_SQL.contains("$1::timestamptz - interval '10 seconds'"));
+        assert!(LIVE_EVENTS_CATCHUP_PAGE_SQL.contains("$1::timestamptz - interval '10 seconds'"));
+        assert!(LIVE_EVENTS_CATCHUP_PAGE_SQL.contains("($3::timestamptz, $4)"));
     }
 
     #[test]

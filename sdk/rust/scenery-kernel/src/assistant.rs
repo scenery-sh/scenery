@@ -31,6 +31,71 @@ const REMOTE_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const APPROVAL_DELIVERY_LEASE: Duration = Duration::from_secs(15);
 const COMMAND_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 
+const ASSISTANT_COMMAND_ENQUEUE_SQL: &str = "
+WITH upserted AS (
+    INSERT INTO scenery.assistant_commands (
+        id, target_replica, assistant_address, command_type, payload_json
+    ) VALUES ($1, $2, $3, $4, $5)
+    ON CONFLICT (id) DO UPDATE
+        SET target_replica = EXCLUDED.target_replica,
+            assistant_address = EXCLUDED.assistant_address,
+            command_type = EXCLUDED.command_type,
+            payload_json = EXCLUDED.payload_json,
+            status = 'pending',
+            error_code = NULL,
+            updated_at = clock_timestamp(),
+            completed_at = NULL
+        WHERE scenery.assistant_commands.status = 'failed'
+          AND scenery.assistant_commands.error_code = 'timed_out'
+    RETURNING target_replica
+)
+SELECT pg_notify($6, target_replica) FROM upserted";
+
+const ASSISTANT_COMMAND_TIMEOUT_SQL: &str = "
+UPDATE scenery.assistant_commands
+SET status = 'failed',
+    error_code = 'timed_out',
+    updated_at = clock_timestamp(),
+    completed_at = now()
+WHERE id = $1 AND status = 'pending'";
+
+const ASSISTANT_COMMAND_CLAIM_SQL: &str = "
+UPDATE scenery.assistant_commands
+SET status = 'running', updated_at = clock_timestamp()
+WHERE id = $1 AND status = 'pending'
+RETURNING assistant_address, command_type, payload_json";
+
+const ASSISTANT_COMMAND_COMPLETE_SQL: &str = "
+UPDATE scenery.assistant_commands
+SET status = 'completed', updated_at = clock_timestamp(), completed_at = now()
+WHERE id = $1 AND status = 'running'";
+
+const ASSISTANT_COMMAND_FAIL_SQL: &str = "
+UPDATE scenery.assistant_commands
+SET status = 'failed', error_code = $2, updated_at = clock_timestamp(), completed_at = now()
+WHERE id = $1 AND status = 'running'";
+
+/// Computes a deterministic command identifier for a remote approval resolution
+/// so retries across replicas converge on a single `scenery.assistant_commands`
+/// row instead of invoking Eve twice.
+fn approval_command_id(key: &(RunKey, String)) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"scenery.assistant.approval-command\0");
+    for part in [
+        key.0.assistant.as_str(),
+        key.0.principal.as_str(),
+        key.0.tenant.as_str(),
+        key.0.conversation.as_str(),
+        key.0.run.as_str(),
+        key.1.as_str(),
+    ] {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+        hasher.update(b"\0");
+    }
+    format!("approval:{}", crate::process::hex(&hasher.finalize()))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum McpRunError {
     NotFound,
@@ -1081,6 +1146,7 @@ impl Gateway {
                         &plan.address,
                         "run.cancel",
                         &payload,
+                        None,
                     )
                     .await?;
                 } else {
@@ -1445,22 +1511,21 @@ impl Gateway {
         assistant_address: &str,
         command_type: &str,
         payload: &RemoteCommandPayload,
+        deterministic_id: Option<&str>,
     ) -> Result<(), Error> {
-        let Some(db) = assistant_db(host).await? else {
+        let Some(mut db) = assistant_db(host).await? else {
             return Err(Error::Unavailable);
         };
-        let cmd_id = crate::process::random_hex::<16>().map_err(|_| Error::Internal)?;
+        let cmd_id = match deterministic_id {
+            Some(id) => id.to_owned(),
+            None => crate::process::random_hex::<16>().map_err(|_| Error::Internal)?,
+        };
         let payload_json = serde_json::to_value(payload).map_err(|_| Error::Internal)?;
+        db.discard();
         tokio::time::timeout(
             COMMAND_QUERY_TIMEOUT,
             db.execute(
-                "WITH inserted AS (
-                    INSERT INTO scenery.assistant_commands (
-                        id, target_replica, assistant_address, command_type, payload_json
-                    ) VALUES ($1, $2, $3, $4, $5)
-                    RETURNING target_replica
-                 )
-                 SELECT pg_notify($6, target_replica) FROM inserted",
+                ASSISTANT_COMMAND_ENQUEUE_SQL,
                 &[
                     &cmd_id,
                     &target_replica,
@@ -1474,23 +1539,25 @@ impl Gateway {
         .await
         .map_err(|_| Error::Unavailable)?
         .map_err(|_| Error::Unavailable)?;
+        db.mark_reusable();
         drop(db);
 
         let deadline = tokio::time::Instant::now() + REMOTE_COMMAND_TIMEOUT;
         let mut poll_delay = Duration::from_millis(50);
         loop {
             if tokio::time::Instant::now() >= deadline {
-                if let Ok(Some(db)) = assistant_db(host).await {
-                    let _ = tokio::time::timeout(
-                        COMMAND_QUERY_TIMEOUT,
-                        db.execute(
-                            "UPDATE scenery.assistant_commands
-                             SET status = 'failed', error_code = 'unavailable', completed_at = now()
-                             WHERE id = $1 AND status = 'pending'",
-                            &[&cmd_id],
-                        ),
-                    )
-                    .await;
+                if let Ok(Some(mut db)) = assistant_db(host).await {
+                    db.discard();
+                    if matches!(
+                        tokio::time::timeout(
+                            COMMAND_QUERY_TIMEOUT,
+                            db.execute(ASSISTANT_COMMAND_TIMEOUT_SQL, &[&cmd_id]),
+                        )
+                        .await,
+                        Ok(Ok(_))
+                    ) {
+                        db.mark_reusable();
+                    }
                 }
                 return Err(Error::Unavailable);
             }
@@ -1499,10 +1566,11 @@ impl Gateway {
                 () = tokio::time::sleep(poll_delay) => {}
             }
             poll_delay = (poll_delay * 2).min(Duration::from_millis(250));
-            let Some(db) = assistant_db(host).await? else {
+            let Some(mut db) = assistant_db(host).await? else {
                 return Err(Error::Unavailable);
             };
-            let Some(row) = tokio::time::timeout(
+            db.discard();
+            let row = tokio::time::timeout(
                 COMMAND_QUERY_TIMEOUT,
                 db.query_opt(
                     "SELECT status, error_code FROM scenery.assistant_commands WHERE id = $1",
@@ -1511,8 +1579,9 @@ impl Gateway {
             )
             .await
             .map_err(|_| Error::Unavailable)?
-            .map_err(|_| Error::Unavailable)?
-            else {
+            .map_err(|_| Error::Unavailable)?;
+            db.mark_reusable();
+            let Some(row) = row else {
                 return Err(Error::Unavailable);
             };
             let status: String = row.get(0);
@@ -1791,12 +1860,14 @@ impl Gateway {
                 approval_id: approval.data.approval_id.clone(),
                 decision: decision.to_owned(),
             };
+            let command_id = approval_command_id(&key);
             self.dispatch_remote_command(
                 host,
                 target_replica,
                 &plan.address,
                 "approval.resolve",
                 &payload,
+                Some(&command_id),
             )
             .await
         } else {
@@ -1931,33 +2002,39 @@ impl Gateway {
         }
         if let Some(host) = host
             && use_db
-            && let Ok(Some(db)) = assistant_db(host).await
+            && let Ok(Some(mut db)) = assistant_db(host).await
         {
-            let _ = tokio::time::timeout(
-                COMMAND_QUERY_TIMEOUT,
-                db.execute(
-                    "UPDATE scenery.assistant_approvals
-                     SET delivery_claimed_at = NULL, updated_at = now()
-                     WHERE assistant_address = $1
-                       AND principal_id = $2
-                       AND tenant_id = $3
-                       AND conversation_digest = $4
-                       AND run_id = $5
-                       AND approval_id = $6
-                       AND decision = $7
-                       AND delivered_at IS NULL",
-                    &[
-                        &key.0.assistant,
-                        &key.0.principal,
-                        &key.0.tenant,
-                        &key.0.conversation,
-                        &key.0.run,
-                        &key.1,
-                        &resolving_sql,
-                    ],
-                ),
-            )
-            .await;
+            db.discard();
+            if matches!(
+                tokio::time::timeout(
+                    COMMAND_QUERY_TIMEOUT,
+                    db.execute(
+                        "UPDATE scenery.assistant_approvals
+                         SET delivery_claimed_at = NULL, updated_at = now()
+                         WHERE assistant_address = $1
+                           AND principal_id = $2
+                           AND tenant_id = $3
+                           AND conversation_digest = $4
+                           AND run_id = $5
+                           AND approval_id = $6
+                           AND decision = $7
+                           AND delivered_at IS NULL",
+                        &[
+                            &key.0.assistant,
+                            &key.0.principal,
+                            &key.0.tenant,
+                            &key.0.conversation,
+                            &key.0.run,
+                            &key.1,
+                            &resolving_sql,
+                        ],
+                    ),
+                )
+                .await,
+                Ok(Ok(_))
+            ) {
+                db.mark_reusable();
+            }
         }
     }
 
@@ -2321,7 +2398,7 @@ async fn process_pending_commands(
     let rows = tokio::time::timeout(
         COMMAND_QUERY_TIMEOUT,
         client.query(
-            "SELECT id, assistant_address, command_type, payload_json
+            "SELECT id
              FROM scenery.assistant_commands
              WHERE target_replica = $1 AND status = 'pending'
              ORDER BY created_at ASC
@@ -2333,9 +2410,21 @@ async fn process_pending_commands(
     .map_err(|_| anyhow::anyhow!("assistant command query timed out"))??;
     for row in rows {
         let id: String = row.get(0);
-        let assistant_address: String = row.get(1);
-        let command_type: String = row.get(2);
-        let payload_json: Value = row.get(3);
+        // Atomically transition pending -> running BEFORE invoking Eve so an
+        // already-claimed, completed, or sender-timed-out command is never
+        // executed twice or after sender failure.
+        let Some(claimed) = tokio::time::timeout(
+            COMMAND_QUERY_TIMEOUT,
+            client.query_opt(ASSISTANT_COMMAND_CLAIM_SQL, &[&id]),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("assistant command claim timed out"))??
+        else {
+            continue;
+        };
+        let assistant_address: String = claimed.get(0);
+        let command_type: String = claimed.get(1);
+        let payload_json: Value = claimed.get(2);
         let result = match serde_json::from_value::<RemoteCommandPayload>(payload_json) {
             Ok(payload) => {
                 host.assistants
@@ -2348,12 +2437,7 @@ async fn process_pending_commands(
             Ok(()) => {
                 tokio::time::timeout(
                     COMMAND_QUERY_TIMEOUT,
-                    client.execute(
-                        "UPDATE scenery.assistant_commands
-                         SET status = 'completed', completed_at = now()
-                         WHERE id = $1 AND status = 'pending'",
-                        &[&id],
-                    ),
+                    client.execute(ASSISTANT_COMMAND_COMPLETE_SQL, &[&id]),
                 )
                 .await
                 .map_err(|_| anyhow::anyhow!("assistant command completion update timed out"))??;
@@ -2362,12 +2446,7 @@ async fn process_pending_commands(
                 let code = error_to_remote_code(&error);
                 tokio::time::timeout(
                     COMMAND_QUERY_TIMEOUT,
-                    client.execute(
-                        "UPDATE scenery.assistant_commands
-                         SET status = 'failed', error_code = $2, completed_at = now()
-                         WHERE id = $1 AND status = 'pending'",
-                        &[&id, &code],
-                    ),
+                    client.execute(ASSISTANT_COMMAND_FAIL_SQL, &[&id, &code]),
                 )
                 .await
                 .map_err(|_| anyhow::anyhow!("assistant command failure update timed out"))??;

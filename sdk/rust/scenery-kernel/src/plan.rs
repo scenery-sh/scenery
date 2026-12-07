@@ -1056,25 +1056,25 @@ impl Artifact {
         snapshot: &Value,
         db_budget: Option<(usize, usize)>,
     ) -> Result<Program> {
-        let mut environment: Vec<_> = std::env::vars()
+        self.program_with_db_budget_env(root, snapshot, db_budget, std::env::vars())
+    }
+
+    fn program_with_db_budget_env(
+        &self,
+        root: &Path,
+        snapshot: &Value,
+        db_budget: Option<(usize, usize)>,
+        host_env: impl IntoIterator<Item = (String, String)>,
+    ) -> Result<Program> {
+        let mut environment: Vec<_> = host_env
+            .into_iter()
             .filter(|(key, _)| production_worker_env(key, &self.runtime))
             .map(|(key, value)| format!("{key}={value}"))
             .collect();
         if self.runtime == "go"
             && let Some((max_open, max_idle)) = db_budget
         {
-            if !environment
-                .iter()
-                .any(|entry| entry.starts_with("SCENERY_DB_MAX_OPEN_CONNS="))
-            {
-                environment.push(format!("SCENERY_DB_MAX_OPEN_CONNS={max_open}"));
-            }
-            if !environment
-                .iter()
-                .any(|entry| entry.starts_with("SCENERY_DB_MAX_IDLE_CONNS="))
-            {
-                environment.push(format!("SCENERY_DB_MAX_IDLE_CONNS={max_idle}"));
-            }
+            apply_go_db_budget_env(&mut environment, max_open, max_idle);
         }
         let assets_dir = root.join("assets");
         if assets_dir.is_dir()
@@ -1282,6 +1282,37 @@ fn resolve_service_database_url_from(
         .extend_pairs(query)
         .append_pair("search_path", &path);
     Ok(url.into())
+}
+
+/// Applies the verified per-pool Go database limits to a child worker's
+/// environment. Any inherited `SCENERY_DB_MAX_OPEN_CONNS` (validated `>= 1`) or
+/// `SCENERY_DB_MAX_IDLE_CONNS` override can only tighten the budget, never
+/// exceed it.
+fn apply_go_db_budget_env(environment: &mut Vec<String>, max_open: usize, max_idle: usize) {
+    let budget_open = max_open.max(1);
+    let inherited_open = environment
+        .iter()
+        .find_map(|entry| entry.strip_prefix("SCENERY_DB_MAX_OPEN_CONNS="))
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|&value| value >= 1);
+    let effective_open = inherited_open.map_or(budget_open, |value| value.min(budget_open));
+    set_env_entry(
+        environment,
+        "SCENERY_DB_MAX_OPEN_CONNS",
+        &effective_open.to_string(),
+    );
+
+    let budget_idle = max_idle.min(effective_open);
+    let inherited_idle = environment
+        .iter()
+        .find_map(|entry| entry.strip_prefix("SCENERY_DB_MAX_IDLE_CONNS="))
+        .and_then(|raw| raw.trim().parse::<usize>().ok());
+    let effective_idle = inherited_idle.map_or(budget_idle, |value| value.min(budget_idle));
+    set_env_entry(
+        environment,
+        "SCENERY_DB_MAX_IDLE_CONNS",
+        &effective_idle.to_string(),
+    );
 }
 
 fn set_env_entry(environment: &mut Vec<String>, key: &str, value: &str) {
@@ -1709,6 +1740,96 @@ mod tests {
             "production must stamp SCENERY_CLOUD: {:?}",
             program.environment
         );
+    }
+
+    #[test]
+    fn inherited_db_max_open_conns_is_clamped_to_verified_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let bin = root.join("worker");
+        std::fs::write(&bin, b"fake-worker").unwrap();
+        let artifact = Artifact {
+            service: "app/service/api".into(),
+            services: vec![],
+            process: "worker-api".into(),
+            binary: PathBuf::from("worker"),
+            digest: "sha256:test".into(),
+            runtime: "go".into(),
+            identity: BuildIdentity {
+                contract_revision: "c".into(),
+                implementation_revision: "i".into(),
+                build_input_digest: "b".into(),
+                go_target: "production".into(),
+            },
+            databases: BTreeMap::new(),
+            config_keys: vec![],
+        };
+        let snapshot = json!({"environment": "production"});
+        let env_value = |env: &[String], key: &str| {
+            let prefix = format!("{key}=");
+            env.iter()
+                .find_map(|entry| entry.strip_prefix(&prefix))
+                .map(str::to_owned)
+        };
+
+        // Inherited SCENERY_DB_MAX_OPEN_CONNS=10 is clamped down to budget 4.
+        let clamped = artifact
+            .program_with_db_budget_env(
+                &root,
+                &snapshot,
+                Some((4, 2)),
+                [
+                    ("SCENERY_DB_MAX_OPEN_CONNS".to_owned(), "10".to_owned()),
+                    ("SCENERY_DB_MAX_IDLE_CONNS".to_owned(), "8".to_owned()),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            env_value(&clamped.environment, "SCENERY_DB_MAX_OPEN_CONNS").as_deref(),
+            Some("4")
+        );
+        assert_eq!(
+            env_value(&clamped.environment, "SCENERY_DB_MAX_IDLE_CONNS").as_deref(),
+            Some("2")
+        );
+
+        // Tighter override SCENERY_DB_MAX_OPEN_CONNS=2 (< 4) is preserved.
+        let tightened = artifact
+            .program_with_db_budget_env(
+                &root,
+                &snapshot,
+                Some((4, 2)),
+                [
+                    ("SCENERY_DB_MAX_OPEN_CONNS".to_owned(), "2".to_owned()),
+                    ("SCENERY_DB_MAX_IDLE_CONNS".to_owned(), "1".to_owned()),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            env_value(&tightened.environment, "SCENERY_DB_MAX_OPEN_CONNS").as_deref(),
+            Some("2")
+        );
+        assert_eq!(
+            env_value(&tightened.environment, "SCENERY_DB_MAX_IDLE_CONNS").as_deref(),
+            Some("1")
+        );
+
+        // Invalid or zero overrides cannot bypass the budget and fall back to budget ceiling.
+        for bad in ["0", "-2", "not-a-number", ""] {
+            let fallback = artifact
+                .program_with_db_budget_env(
+                    &root,
+                    &snapshot,
+                    Some((4, 2)),
+                    [("SCENERY_DB_MAX_OPEN_CONNS".to_owned(), bad.to_owned())],
+                )
+                .unwrap();
+            assert_eq!(
+                env_value(&fallback.environment, "SCENERY_DB_MAX_OPEN_CONNS").as_deref(),
+                Some("4"),
+                "invalid override {bad:?} must fall back to verified budget"
+            );
+        }
     }
 
     #[test]
