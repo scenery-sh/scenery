@@ -302,7 +302,7 @@ WITH batch AS (
       ELSE '{}'::jsonb
     END AS meta_json
   FROM scenery.scenery_auth_auth_events e
-  WHERE ($1::text = '' OR e.id > $1::uuid)
+  WHERE ($1::text = '' OR e.id > NULLIF($1::text, '')::uuid)
   ORDER BY e.id ASC
   LIMIT $2
 ),
@@ -2404,7 +2404,7 @@ mod tests {
             .execute(
                 "INSERT INTO scenery.scenery_auth_auth_events
                    (id, event_type, user_id, tenant_id, metadata, created_at)
-                 VALUES ($1::uuid, 'login_email', $2::uuid, $3::uuid, '{\"source\":\"legacy\"}'::bytea, '2026-01-15T12:30:45.123456Z'::timestamptz)
+                 VALUES ($1::text::uuid, 'login_email', $2::text::uuid, $3::text::uuid, '{\"source\":\"legacy\"}'::bytea, '2026-01-15T12:30:45.123456Z'::timestamptz)
                  ON CONFLICT (id) DO NOTHING",
                 &[&auth_id, &user_id, &tenant_id],
             )
@@ -2430,7 +2430,7 @@ mod tests {
             .execute(
                 "INSERT INTO scenery.scenery_auth_auth_events
                    (id, event_type, user_id, tenant_id, metadata, created_at)
-                 VALUES ($1::uuid, 'login_email', $2::uuid, $3::uuid, '{\"source\":\"old_replica\"}'::bytea, '2026-01-15T12:30:45.500000Z'::timestamptz)
+                 VALUES ($1::text::uuid, 'login_email', $2::text::uuid, $3::text::uuid, '{\"source\":\"old_replica\"}'::bytea, '2026-01-15T12:30:45.500000Z'::timestamptz)
                  ON CONFLICT (id) DO NOTHING",
                 &[&rolling_id, &user_id, &tenant_id],
             )
