@@ -482,7 +482,22 @@
               "package": { "type": "string" },
               "out": { "type": "string" },
               "schema": { "type": "array", "items": { "type": "string" } },
-              "queries": { "type": "array", "items": { "type": "string" } }
+              "queries": { "type": "array", "items": { "type": "string" } },
+              "overrides": {
+                "type": ["array", "null"],
+                "items": {
+                  "type": "object",
+                  "required": ["go_type"],
+                  "properties": {
+                    "db_type": { "type": "string" },
+                    "column": { "type": "string" },
+                    "nullable": { "type": "boolean" },
+                    "unsigned": { "type": "boolean" },
+                    "go_type": {}
+                  },
+                  "additionalProperties": false
+                }
+              }
             },
             "additionalProperties": false
           }

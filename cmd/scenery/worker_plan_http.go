@@ -22,7 +22,7 @@ func (p workerPlanProjection) httpBinding(binding, operation graph.Resource, pol
 	}
 	path := strings.TrimRight(cp.StringValue(gateway.Spec["base_path"]), "/") + cp.StringValue(spec["path"])
 	plan := workerplan.WorkerHTTPPlan{
-		Method: cp.StringValue(spec["method"]), Access: workerplan.Public, Responses: make(map[string]workerplan.WorkerResponsePlan),
+		Method: cp.StringValue(spec["method"]), Access: workerplan.Public, TenantParam: strings.TrimSpace(cp.StringValue(spec["tenant_param"])), Responses: make(map[string]workerplan.WorkerResponsePlan),
 		Path: workerPathParameter.ReplaceAllStringFunc(path, func(match string) string {
 			if name, tail := strings.CutSuffix(match[1:len(match)-1], "..."); tail {
 				return "*" + name

@@ -673,6 +673,8 @@ pub(crate) struct Route {
     pub path: String,
     pub method: String,
     pub access: String,
+    #[serde(default)]
+    pub tenant_param: String,
     pub path_tail: Option<PathTail>,
     pub request: RequestPlan,
     pub responses: BTreeMap<String, ResponsePlan>,

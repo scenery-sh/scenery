@@ -1,7 +1,7 @@
 {
   "compatibility_catalog": "scenery.compatibility-core",
-  "content_digest": "sha256:257e551d1012673b39391ddb0dae83f2783440f3f24b8a7fa48732f029a590ca",
-  "contract_revision": "sha256:97cd88c0d49c91f7859814fef9c08c3b4ea9521a9f0a774e78288fbe58dcf10a",
+  "content_digest": "sha256:7b950ff1f37e1fd7a2a9a55573ecc8fd0296ca7a3af0aad24a9c69986ebc19f2",
+  "contract_revision": "sha256:31dda4e1c2575b471937bb6a3ca5ca99158573ab7a351e4ae4aa32ff04c11204",
   "covered_bindings": [
     "house/binding/process_scene_http"
   ],
@@ -28,12 +28,12 @@
   ],
   "generator": "scenery.generate.typescript",
   "http_surface_revisions": {
-    "app/http_gateway/public_api": "sha256:c4994c1467ce1da2a64a2b6b35e2faf371e57720562521f2ee427b197e82f9cd"
+    "app/http_gateway/public_api": "sha256:5b851b6dac52fbcb2f5268031ad66100b00d7f094d1d7b0146754a8382ed6f67"
   },
   "javascript_target": null,
   "kind": "scenery.typescript-client-generated",
   "openapi_revisions": {
-    "app/http_gateway/public_api": "sha256:e1f6a815cb77558ad7db2842e47478dffb5d0f458d47fc96278f1da160689966"
+    "app/http_gateway/public_api": "sha256:1e679c10513eb355d00ffb7c94e9e50d4fcb5f93ae1fd3bc844f762660dc6fbc"
   },
   "package": "@example/native-client",
   "producer": {
@@ -43,7 +43,7 @@
     }
   },
   "schema_revision": "sha256:02994dd4a50ed41bdbeab0ba09020de6d9b8366353b2d44bd7022981ca17e801",
-  "spec_revision": "sha256:5ce365423065c4d43f30bac600d1e8722036244d871aeefad0078c0a9239c27e",
+  "spec_revision": "sha256:1ab8560ce7567537fb0513b8cef97f8cd0dcd1e6b025345d8dff752d0595f13d",
   "target": "app/typescript_client/public_api",
   "typescript_client_revision": "sha256:bad214d1e70bfc04b05ddccb102e99b4af7df827a5d668dc37901f843f45fafe",
   "typescript_version": null,

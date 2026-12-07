@@ -354,7 +354,31 @@ func validateHTTPPathMappings(binding Resource, httpSpec map[string]any, routePa
 	if !exactHTTPMappingNames(wantTails, gotTails) {
 		return []Diagnostic{{Code: "SCN2110", Severity: "error", Message: "every HTTP path tail requires exactly one matching path_tail mapping", Address: binding.Address}}
 	}
+	if tenantParam := strings.TrimSpace(stringValue(httpSpec["tenant_param"])); tenantParam != "" {
+		if wantParameters[tenantParam] != 1 {
+			return []Diagnostic{{Code: "SCN2110", Severity: "error", Message: "HTTP tenant_param " + tenantParam + " must match a declared path parameter", Address: binding.Address}}
+		}
+		if refString(binding.Spec["authentication"]) == "std.authentication.none" {
+			return []Diagnostic{{Code: "SCN2110", Severity: "error", Message: "HTTP tenant_param requires an authenticated binding", Address: binding.Address}}
+		}
+	}
 	return nil
+}
+
+func httpPathContainsParameter(routePath, name string) bool {
+	if name == "" {
+		return false
+	}
+	segments, err := parseHTTPPathTemplate(routePath)
+	if err != nil {
+		return false
+	}
+	for _, segment := range segments {
+		if segment.kind == httpTemplateParameter && segment.name == name {
+			return true
+		}
+	}
+	return false
 }
 
 func exactHTTPMappingNames(want, got map[string]int) bool {

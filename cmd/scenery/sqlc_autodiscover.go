@@ -124,6 +124,10 @@ func synthesizeSQLCConfig(appRoot string, conf appcfg.SQLCGeneratorConfig, migra
 			outDir = filepath.ToSlash(filepath.Clean(outDir))
 		}
 
+		pkgOverrides := goDefaults.Overrides
+		if override.Overrides != nil {
+			pkgOverrides = *override.Overrides
+		}
 		doc.SQL = append(doc.SQL, synthesizedSQLCBlock{
 			Engine:  engine,
 			Schema:  normalizeSQLCRelativePaths(schemas),
@@ -138,7 +142,7 @@ func synthesizeSQLCConfig(appRoot string, conf appcfg.SQLCGeneratorConfig, migra
 					EmitExactTableNames:      goDefaults.EmitExactTableNames,
 					EmitEmptySlices:          goDefaults.EmitEmptySlices,
 					EmitPointersForNullTypes: goDefaults.EmitPointersForNullTypes,
-					Overrides:                goDefaults.Overrides,
+					Overrides:                pkgOverrides,
 				},
 			},
 		})

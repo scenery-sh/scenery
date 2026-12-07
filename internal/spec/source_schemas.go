@@ -122,7 +122,7 @@ var (
 	serviceClientSourceSchema       = sourceSchema("scenery.service.client", 1, []string{"binding"}, []string{"binding"}, nil)
 	serviceLifecycleSourceSchema    = sourceSchema("scenery.service.lifecycle", 0, []string{"start", "stop"}, nil, nil)
 	serviceHTTPDefaultsSourceSchema = sourceSchema("scenery.service.http-defaults", 0,
-		[]string{"gateway", "authentication", "authorization", "pipeline", "codec_profile", "exposure", "timeout", "auto_bind"}, nil,
+		[]string{"gateway", "authentication", "authorization", "pipeline", "codec_profile", "exposure", "timeout", "auto_bind", "tenant_param"}, nil,
 		map[string]authoredChildSchema{"rate_limit": singleton(httpRateLimitSourceSchema)})
 	serviceEgressSourceSchema = sourceSchema("scenery.service.egress", 0,
 		[]string{"allowed_hosts", "allow_http", "max_response_bytes", "max_redirects", "timeout"}, nil, nil)
@@ -134,7 +134,10 @@ var (
 
 	operationHandlerSourceSchema = sourceSchema("scenery.operation.handler", 0,
 		[]string{"method"}, []string{"method"}, nil)
-	operationOutcomeSourceSchema     = sourceSchema("scenery.operation.outcome", 1, []string{"type", "description"}, []string{"type"}, nil)
+	operationInlineInputSourceSchema = sourceSchema("scenery.operation.input", 0,
+		nil, nil, map[string]authoredChildSchema{"field": repeated(recordFieldSourceSchema)})
+	operationOutcomeSourceSchema = sourceSchema("scenery.operation.outcome", 1,
+		[]string{"type", "description"}, nil, map[string]authoredChildSchema{"field": repeated(recordFieldSourceSchema)})
 	operationIdempotencySourceSchema = sourceSchema("scenery.operation.idempotency", 0, []string{"mode", "key"}, []string{"mode"}, nil)
 
 	// MCP is a binding protocol rather than a parallel tool declaration. The
@@ -181,7 +184,7 @@ var (
 	httpRateLimitSourceSchema = sourceSchema("scenery.binding.http.rate-limit", 0,
 		[]string{"per_minute", "per_hour", "burst", "key", "bucket"}, nil, nil)
 	httpSourceSchema = sourceSchema("scenery.binding.http", 0,
-		[]string{"method", "path", "codec_profile", "guarantee", "request_limit", "response_limit", "timeouts", "auto_bind"}, []string{"method", "path"},
+		[]string{"method", "path", "codec_profile", "guarantee", "request_limit", "response_limit", "timeouts", "auto_bind", "tenant_param"}, []string{"method", "path"},
 		map[string]authoredChildSchema{
 			"path_parameter": repeated(httpPathParameterSourceSchema), "path_tail": repeated(httpPathTailSourceSchema), "query_parameter": repeated(httpQueryParameterSourceSchema),
 			"header": repeated(httpHeaderSourceSchema), "cookie": repeated(httpCookieSourceSchema),
@@ -189,7 +192,7 @@ var (
 			"rate_limit": singleton(httpRateLimitSourceSchema),
 		})
 	operationHTTPSourceSchema = sourceSchema("scenery.operation.http", 0,
-		[]string{"name", "method", "path", "gateway", "authentication", "authorization", "pipeline", "exposure", "delivery", "execution", "timeout", "codec_profile", "guarantee", "request_limit", "response_limit", "timeouts", "auto_bind"},
+		[]string{"name", "method", "path", "gateway", "authentication", "authorization", "pipeline", "exposure", "delivery", "execution", "timeout", "codec_profile", "guarantee", "request_limit", "response_limit", "timeouts", "auto_bind", "tenant_param"},
 		[]string{"method", "path"},
 		map[string]authoredChildSchema{
 			"path_parameter": repeated(httpPathParameterSourceSchema), "path_tail": repeated(httpPathTailSourceSchema), "query_parameter": repeated(httpQueryParameterSourceSchema),
@@ -287,7 +290,7 @@ var authoredResourceChildren = map[string]map[string]authoredChildSchema{
 	"record":            {"field": repeated(recordFieldSourceSchema)},
 	"enum":              {"value": repeated(enumValueSourceSchema)},
 	"union":             {"variant": repeated(unionVariantSourceSchema)},
-	"operation":         {"handler": singleton(operationHandlerSourceSchema), "result": repeated(operationOutcomeSourceSchema), "error": repeated(operationOutcomeSourceSchema), "idempotency": singleton(operationIdempotencySourceSchema), "http": singleton(operationHTTPSourceSchema)},
+	"operation":         {"handler": singleton(operationHandlerSourceSchema), "input": singleton(operationInlineInputSourceSchema), "result": repeated(operationOutcomeSourceSchema), "error": repeated(operationOutcomeSourceSchema), "idempotency": singleton(operationIdempotencySourceSchema), "http": singleton(operationHTTPSourceSchema)},
 	"execution":         {"retry": singleton(executionRetrySourceSchema), "concurrency": singleton(executionConcurrencySourceSchema), "retention": singleton(executionRetentionSourceSchema), "deduplication": singleton(executionDeduplicationSourceSchema), "on_failure": singleton(executionOnFailureSourceSchema)},
 	"binding":           {"http": singleton(httpSourceSchema), "internal": singleton(internalSourceSchema), "mcp": singleton(mcpBindingSourceSchema)},
 	"event":             {"idempotency": singleton(eventIdempotencySourceSchema)},
@@ -331,6 +334,9 @@ func buildAuthoredResourceSchemas() map[string]*authoredBlockSchema {
 		required := resource.Required
 		// Authored bindings may omit HTTP defaults and implicit direct executions;
 		// canonical resource validation still requires the full effective shape.
+		if kind == "scenery.operation" {
+			required = []string{"handler"}
+		}
 		if kind == "scenery.binding" {
 			required = []string{"operation"}
 		}

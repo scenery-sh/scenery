@@ -118,12 +118,13 @@ type WorkerKeyField struct {
 }
 
 type WorkerHTTPPlan struct {
-	Method    string
-	Path      string
-	Access    Access
-	PathTail  *ContractPathTail
-	Request   ContractRequestSchema
-	Responses map[string]WorkerResponsePlan
+	Method      string
+	Path        string
+	Access      Access
+	TenantParam string `json:",omitempty"`
+	PathTail    *ContractPathTail
+	Request     ContractRequestSchema
+	Responses   map[string]WorkerResponsePlan
 }
 
 type WorkerResponsePlan struct {

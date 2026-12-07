@@ -125,6 +125,12 @@ func expandHTTPDefaultsAndShorthands(resources []Resource) ([]Resource, []Diagno
 				httpSpec["auto_bind"] = cloneSemanticValue(defaults["auto_bind"])
 				setFieldProvenance(&binding.Origin, "/spec/http/auto_bind", httpSpec["auto_bind"], inheritedServiceHTTPField(ownerService, "/spec/http_defaults/auto_bind"))
 			}
+			if httpSpec["tenant_param"] == nil && defaults["tenant_param"] != nil {
+				if param := stringValue(defaults["tenant_param"]); param != "" && httpPathContainsParameter(stringValue(httpSpec["path"]), param) {
+					httpSpec["tenant_param"] = param
+					setFieldProvenance(&binding.Origin, "/spec/http/tenant_param", httpSpec["tenant_param"], inheritedServiceHTTPField(ownerService, "/spec/http_defaults/tenant_param"))
+				}
+			}
 			if httpSpec["rate_limit"] == nil && defaults["rate_limit"] != nil {
 				httpSpec["rate_limit"] = cloneSemanticValue(defaults["rate_limit"])
 				setFieldProvenance(&binding.Origin, "/spec/http/rate_limit", httpSpec["rate_limit"], inheritedServiceHTTPField(ownerService, "/spec/http_defaults/rate_limit"))
@@ -307,7 +313,7 @@ func expandOperationHTTP(operation *Resource, rawHTTP map[string]any, servicesBy
 
 	httpSpec := map[string]any{}
 	for _, field := range []string{
-		"method", "path", "codec_profile", "guarantee", "request_limit", "response_limit", "timeouts", "auto_bind",
+		"method", "path", "codec_profile", "guarantee", "request_limit", "response_limit", "timeouts", "auto_bind", "tenant_param",
 		"path_parameter", "path_tail", "query_parameter", "header", "cookie", "context", "body", "response", "rate_limit",
 	} {
 		if value := rawHTTP[field]; value != nil {

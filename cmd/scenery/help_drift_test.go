@@ -108,11 +108,12 @@ func TestHelpDescriptorsDocumentEveryParserFlag(t *testing.T) {
 			_, err := parseInspectArgs(append([]string{"harness"}, args...))
 			return err
 		}},
-		"harness":     {ignoreParse(parseHarnessArgs)},
-		"db query":    {ignoreParse(parseDBQueryArgs)},
-		"auth":        {ignoreParse(parseAuthSuperadminArgs)},
-		"durable run": {ignoreParse(parseDurableRunArgs)},
-		"add module":  {ignoreParse(parseAddModuleArgs)},
+		"harness":       {ignoreParse(parseHarnessArgs)},
+		"db query":      {ignoreParse(parseDBQueryArgs)},
+		"auth":          {ignoreParse(parseAuthSuperadminArgs)},
+		"durable run":   {ignoreParse(parseDurableRunArgs)},
+		"add module":    {ignoreParse(parseAddModuleArgs)},
+		"contract lift": {ignoreParse(parseContractLiftArgs)},
 	}
 	entries := map[string]helpCommandEntry{}
 	for _, entry := range helpCommandDescriptors(helpCommands) {

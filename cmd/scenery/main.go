@@ -252,6 +252,8 @@ func runWithCLITelemetry(args []string, telemetry *cliTelemetryInvocation) error
 		return runContractFmt(os.Stdout, args[1:])
 	case "compile":
 		return runContractCompile(os.Stdout, args[1:])
+	case "contract":
+		return contractCommand(args[1:])
 	case "schema":
 		return runContractSchema(os.Stdout, args[1:])
 	case "harness":

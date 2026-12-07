@@ -435,6 +435,8 @@ func compileSources(root string, sources []*Source, lockfile *Lockfile) (*Manife
 			diagnostics = append(diagnostics, Diagnostic{Code: "SCN3010", Severity: "error", Message: "unknown root module export " + reference, Address: resources[index].Address})
 		}
 	}
+	resources, inlineDiagnostics := expandInlineOperationRecords(resources)
+	diagnostics = append(diagnostics, inlineDiagnostics...)
 	canonicalizeSharedTypeReferences(resources)
 
 	sourceNative := cloneResourceView(sourceResources)

@@ -50,10 +50,11 @@ type SQLCTypeOverride struct {
 // convention-driven SQLC generation (for example overriding the Go package
 // name when a service directory name does not match its package name).
 type SQLCPackageOverride struct {
-	Package string   `json:"package,omitempty"`
-	Out     string   `json:"out,omitempty"`
-	Schema  []string `json:"schema,omitempty"`
-	Queries []string `json:"queries,omitempty"`
+	Package   string              `json:"package,omitempty"`
+	Out       string              `json:"out,omitempty"`
+	Schema    []string            `json:"schema,omitempty"`
+	Queries   []string            `json:"queries,omitempty"`
+	Overrides *[]SQLCTypeOverride `json:"overrides,omitempty"`
 }
 
 func validateSQLCConfig(cfg SQLCGeneratorConfig) error {
@@ -102,6 +103,16 @@ func validateSQLCConfig(cfg SQLCGeneratorConfig) error {
 			cleanOut := filepath.Clean(filepath.FromSlash(out))
 			if filepath.IsAbs(out) || cleanOut == "." || cleanOut == ".." || strings.HasPrefix(cleanOut, ".."+string(filepath.Separator)) {
 				return fmt.Errorf("generators.sqlc.packages.%s.out %q must be a workspace-relative path", dir, out)
+			}
+		}
+		if pkg.Overrides != nil {
+			for i, ov := range *pkg.Overrides {
+				if strings.TrimSpace(ov.DBType) == "" && strings.TrimSpace(ov.Column) == "" {
+					return fmt.Errorf("generators.sqlc.packages.%s.overrides[%d] must set db_type or column", dir, i)
+				}
+				if ov.GoType == nil {
+					return fmt.Errorf("generators.sqlc.packages.%s.overrides[%d] must set go_type", dir, i)
+				}
 			}
 		}
 	}

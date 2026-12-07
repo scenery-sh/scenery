@@ -38,12 +38,12 @@ func validateAuthoredBlock(block *Block, schema *authoredBlockSchema) []Diagnost
 		}
 	}
 	for name := range block.Attributes {
-		if _, expectsBlock := schema.Children[name]; expectsBlock {
-			add("SCN1017", "field "+name+" must be authored as a block", block)
-		} else if field, allowed := schema.Attributes[name]; allowed {
+		if field, allowed := schema.Attributes[name]; allowed {
 			if value, literal := literalString(block, name); literal && !authoredEnumAllows(field, value) {
 				add("SCN1020", "attribute "+name+" in "+block.Type+" is outside its declared enum", block)
 			}
+		} else if _, expectsBlock := schema.Children[name]; expectsBlock {
+			add("SCN1017", "field "+name+" must be authored as a block", block)
 		} else if !schema.AllowUnknownAttributes {
 			add("SCN1017", "unknown attribute "+name+" in "+block.Type, block)
 		} else if schema.DynamicAttribute != nil && !validSemanticName(name) {
@@ -57,6 +57,9 @@ func validateAuthoredBlock(block *Block, schema *authoredBlockSchema) []Diagnost
 		if !ok {
 			add("SCN1018", "unknown nested block "+child.Type+" in "+block.Type, child)
 			continue
+		}
+		if _, hasAttr := block.Attributes[child.Type]; hasAttr {
+			add("SCN1014", "field "+child.Type+" cannot be authored as both an attribute and a block in "+block.Type, child)
 		}
 		counts[child.Type]++
 		if !rule.Repeatable && counts[child.Type] > 1 {

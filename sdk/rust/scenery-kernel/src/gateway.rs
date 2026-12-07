@@ -22,6 +22,30 @@ use crate::supervisor::Generation;
 use crate::transport::read;
 use crate::values;
 
+fn enforce_tenant_param(call: &Call, selected: &Match<'_>) -> Result<(), Fault> {
+    let raw_param = selected
+        .path
+        .get(selected.route.tenant_param.as_str())
+        .copied();
+    enforce_tenant_param_value(call.principal.as_ref(), raw_param)
+}
+
+fn enforce_tenant_param_value(
+    principal: Option<&crate::auth::Claims>,
+    raw_param: Option<&str>,
+) -> Result<(), Fault> {
+    let principal = principal.ok_or_else(Fault::forbidden)?;
+    if principal.tenant.is_empty() {
+        return Err(Fault::forbidden());
+    }
+    let raw = raw_param.ok_or_else(Fault::forbidden)?;
+    let decoded = decode_piece(raw).map_err(|_| Fault::forbidden())?;
+    if decoded != principal.tenant {
+        return Err(Fault::forbidden());
+    }
+    Ok(())
+}
+
 struct Match<'a> {
     service: &'a Service,
     binding: &'a Binding,
@@ -915,6 +939,9 @@ async fn serve_route(
         if let Some(state) = deferred_audit {
             state.lock().expect("pending audit mutex").call.principal = call.principal.clone();
         }
+    }
+    if !selected.route.tenant_param.is_empty() {
+        enforce_tenant_param(call, selected)?;
     }
     if let Some(limit) = &policy.rate_limit
         && limit.key != "ip"
@@ -2143,5 +2170,31 @@ mod tests {
             .await;
         assert!(!ok);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn enforce_tenant_param_matches_decoded_path_segment_against_principal_tenant() {
+        let claims = crate::auth::Claims {
+            user: "u-1".into(),
+            tenant: "tenant-alpha".into(),
+            ..Default::default()
+        };
+        assert!(enforce_tenant_param_value(Some(&claims), Some("tenant-alpha")).is_ok());
+        assert!(enforce_tenant_param_value(Some(&claims), Some("tenant%2Dalpha")).is_ok());
+
+        let mismatch = enforce_tenant_param_value(Some(&claims), Some("tenant-beta"))
+            .err()
+            .expect("cross-tenant path must be forbidden");
+        assert_eq!(mismatch.status, StatusCode::FORBIDDEN);
+
+        let missing_param = enforce_tenant_param_value(Some(&claims), None)
+            .err()
+            .expect("missing param must fail closed");
+        assert_eq!(missing_param.status, StatusCode::FORBIDDEN);
+
+        let unauthenticated = enforce_tenant_param_value(None, Some("tenant-alpha"))
+            .err()
+            .expect("missing principal must fail closed");
+        assert_eq!(unauthenticated.status, StatusCode::FORBIDDEN);
     }
 }

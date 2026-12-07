@@ -89,6 +89,7 @@ var rootHelpGroups = []helpRootGroup{
 		{Command: "context", Summary: "Describe a module and its contracts"},
 		{Command: "assistant", Summary: "Inspect and query application assistants"},
 		{Command: "compile", Summary: "Compile the canonical app manifest"},
+		{Command: "contract", Summary: "Lift Go types into .scn contract records"},
 		{Command: "openapi", Summary: "Export OpenAPI 3.1.1 specs for HTTP gateways"},
 		{Command: "schema", Summary: "Read a resource schema"},
 		{Command: "fmt", Summary: "Format Scenery source"},
@@ -129,6 +130,7 @@ var helpReferenceGroups = []helpReferenceGroup{
 		"scenery add module",
 		"scenery durable run",
 		"scenery compile",
+		"scenery contract lift",
 		"scenery openapi",
 		"scenery schema",
 	}},
@@ -228,6 +230,8 @@ var helpReferenceGroups = []helpReferenceGroup{
 var helpCommands = []helpCommandEntry{
 	{Command: "fmt", Group: "App contract", Summary: "Format .scn source.", Usage: []string{"scenery fmt [--check] [--app-root <path>] [-o human|json]"}, Flags: []string{"--check", "--app-root <path>", "-o human|json"}, JSON: true, Stability: "stable"},
 	{Command: "compile", Group: "App contract", Summary: "Compile the canonical app manifest.", Usage: []string{"scenery compile [--view source|effective|expanded] [--app-root <path>] [-o human|json]"}, Flags: []string{"--view <view>", "--app-root <path>", "-o human|json"}, JSON: true, Stability: "stable"},
+	{Command: "contract", Group: "App contract", Summary: "Contract authoring utilities.", Usage: []string{"scenery contract lift <module-dir> [--type <Name>] [--write] [--app-root <path>] [-o human|json]"}, Subcommands: []string{"lift"}, Flags: []string{"--type <Name>", "--write", "--app-root <path>", "-o human|json"}, JSON: true, Stability: "stable"},
+	{Command: "contract lift", Group: "App contract", Summary: "Lift exported Go structs into .scn record definitions.", Usage: []string{"scenery contract lift <module-dir> [--type <Name>] [--write] [--app-root <path>] [-o human|json]"}, Flags: []string{"--type <Name>", "--write", "--app-root <path>", "-o human|json"}, JSON: true, Stability: "stable"},
 	{Command: "schema", Group: "App contract", Summary: "Read a resource schema.", Usage: []string{"scenery schema <kind> [-o human|json]"}, Flags: []string{"-o human|json"}, JSON: true, Stability: "stable"},
 	{
 		Command: "up",
