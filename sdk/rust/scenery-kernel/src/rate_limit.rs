@@ -247,18 +247,33 @@ pub(crate) fn resolve_client_ip(
     policy: &Policy,
     development: bool,
 ) -> Option<IpAddr> {
-    let trusts_forwarded = gateway_trusts_forwarded_headers(policy);
+    resolve_client_ip_with_proxies(
+        peer_ip,
+        headers,
+        gateway_trusts_forwarded_headers(policy),
+        &policy.trusted_proxy_prefixes,
+        development,
+    )
+}
+
+pub(crate) fn resolve_client_ip_with_proxies(
+    peer_ip: Option<IpAddr>,
+    headers: &HeaderMap,
+    trusts_forwarded: bool,
+    trusted_proxy_prefixes: &[String],
+    development: bool,
+) -> Option<IpAddr> {
     match peer_ip {
         Some(peer) => {
-            if trusts_forwarded && is_trusted_proxy(peer, &policy.trusted_proxy_prefixes) {
-                parse_x_forwarded_for(headers, &policy.trusted_proxy_prefixes)
+            if trusts_forwarded && is_trusted_proxy(peer, trusted_proxy_prefixes) {
+                parse_x_forwarded_for(headers, trusted_proxy_prefixes)
             } else {
                 Some(peer)
             }
         }
         None => {
             if trusts_forwarded {
-                return parse_x_forwarded_for(headers, &policy.trusted_proxy_prefixes);
+                return parse_x_forwarded_for(headers, trusted_proxy_prefixes);
             }
             if development {
                 return headers
@@ -312,7 +327,7 @@ fn parse_ip_token(raw: &str) -> Option<IpAddr> {
     None
 }
 
-fn is_trusted_proxy(ip: IpAddr, prefixes: &[String]) -> bool {
+pub(crate) fn is_trusted_proxy(ip: IpAddr, prefixes: &[String]) -> bool {
     prefixes.iter().any(|entry| ip_matches_prefix(ip, entry))
 }
 

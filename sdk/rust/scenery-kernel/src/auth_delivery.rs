@@ -18,7 +18,10 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_RESEND_URL: &str = "https://api.resend.com/emails";
 const MAX_OUTBOX_ATTEMPTS: i32 = 6;
 const OUTBOX_POLL_INTERVAL: Duration = Duration::from_secs(5);
-const OUTBOX_LEASE_SECS: i32 = 60;
+const OUTBOX_BATCH_SIZE: i64 = 4;
+// Lease duration safely exceeds worst-case batch processing time:
+// OUTBOX_BATCH_SIZE (4) * (HTTP_TIMEOUT semaphore wait + HTTP_TIMEOUT request) = 40s < 120s.
+const OUTBOX_LEASE_SECS: i32 = 120;
 const MAX_DEV_CAPTURES: usize = 64;
 
 static DELIVERY_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
@@ -87,14 +90,18 @@ pub(crate) struct CapturedDelivery {
     pub expires_in_secs: u64,
 }
 
-/// Post-commit action returned by `enqueue_in_tx`.
+/// Post-commit action returned by `enqueue_in_tx` / `enqueue_async_in_tx`.
 pub(crate) enum EnqueuedDelivery {
     DevInline(OwnedDeliveryEvent),
     CopyableLink,
     Outbox {
         id: String,
+        lease_token: String,
         event: OwnedDeliveryEvent,
     },
+    /// Persisted in the outbox with `next_attempt_at = now()` for immediate
+    /// background pickup without awaiting external delivery in the request handler.
+    OutboxAsync,
 }
 
 enum SendError {
@@ -153,6 +160,26 @@ pub(crate) async fn enqueue_in_tx(
     tx: &impl GenericClient,
     event: &DeliveryEvent<'_>,
 ) -> Result<EnqueuedDelivery, Fault> {
+    enqueue_in_tx_mode(host, tx, event, false).await
+}
+
+/// Atomically records an auth delivery inside the caller's DB transaction for
+/// asynchronous background delivery (never awaiting external HTTP in the HTTP
+/// handler, preventing account-existence timing side channels on password reset).
+pub(crate) async fn enqueue_async_in_tx(
+    host: &Host,
+    tx: &impl GenericClient,
+    event: &DeliveryEvent<'_>,
+) -> Result<EnqueuedDelivery, Fault> {
+    enqueue_in_tx_mode(host, tx, event, true).await
+}
+
+async fn enqueue_in_tx_mode(
+    host: &Host,
+    tx: &impl GenericClient,
+    event: &DeliveryEvent<'_>,
+    async_only: bool,
+) -> Result<EnqueuedDelivery, Fault> {
     let owned = event.to_owned();
     if host.development {
         return Ok(EnqueuedDelivery::DevInline(owned));
@@ -178,24 +205,48 @@ pub(crate) async fn enqueue_in_tx(
                 &id,
                 &plaintext,
             )?;
-            // Insert with an initial 60s lease so the background worker does
-            // not race with our immediate post-commit delivery attempt.
-            tx.execute(
-                "INSERT INTO scenery.scenery_auth_delivery_outbox
-                    (id, event_kind, recipient_email, payload_ciphertext, status, attempts, max_attempts, next_attempt_at)
-                 VALUES ($1::text::uuid, $2, $3, $4, 'pending', 0, $5, now() + make_interval(secs => $6::int))",
-                &[
-                    &id,
-                    &owned.kind,
-                    &owned.email,
-                    &ciphertext,
-                    &MAX_OUTBOX_ATTEMPTS,
-                    &OUTBOX_LEASE_SECS,
-                ],
-            )
-            .await
-            .map_err(Fault::internal)?;
-            Ok(EnqueuedDelivery::Outbox { id, event: owned })
+            if async_only {
+                tx.execute(
+                    "INSERT INTO scenery.scenery_auth_delivery_outbox
+                        (id, event_kind, recipient_email, payload_ciphertext, status, attempts, max_attempts, next_attempt_at, lease_token)
+                     VALUES ($1::text::uuid, $2, $3, $4, 'pending', 0, $5, now(), '')",
+                    &[
+                        &id,
+                        &owned.kind,
+                        &owned.email,
+                        &ciphertext,
+                        &MAX_OUTBOX_ATTEMPTS,
+                    ],
+                )
+                .await
+                .map_err(Fault::internal)?;
+                Ok(EnqueuedDelivery::OutboxAsync)
+            } else {
+                let lease_token = crate::process::random_hex::<16>().map_err(Fault::internal)?;
+                // Insert with an initial lease token so the background worker does
+                // not race with our immediate post-commit delivery attempt.
+                tx.execute(
+                    "INSERT INTO scenery.scenery_auth_delivery_outbox
+                        (id, event_kind, recipient_email, payload_ciphertext, status, attempts, max_attempts, next_attempt_at, lease_token)
+                     VALUES ($1::text::uuid, $2, $3, $4, 'pending', 0, $5, now() + make_interval(secs => $6::int), $7)",
+                    &[
+                        &id,
+                        &owned.kind,
+                        &owned.email,
+                        &ciphertext,
+                        &MAX_OUTBOX_ATTEMPTS,
+                        &OUTBOX_LEASE_SECS,
+                        &lease_token,
+                    ],
+                )
+                .await
+                .map_err(Fault::internal)?;
+                Ok(EnqueuedDelivery::Outbox {
+                    id,
+                    lease_token,
+                    event: owned,
+                })
+            }
         }
         _ => Err(Fault::new(
             503,
@@ -207,8 +258,8 @@ pub(crate) async fn enqueue_in_tx(
 
 /// Completes delivery after the caller's DB transaction has committed (and its
 /// DB connection has been released). Performs one immediate delivery attempt
-/// for outbox items; on transient errors, schedules exponential backoff retry
-/// in PostgreSQL and wakes the background worker.
+/// for `EnqueuedDelivery::Outbox` items, or wakes the background outbox worker
+/// without waiting for `EnqueuedDelivery::OutboxAsync`.
 pub(crate) async fn finish_delivery(host: &Host, enqueued: EnqueuedDelivery) -> DeliveryOutcome {
     match enqueued {
         EnqueuedDelivery::DevInline(event) => {
@@ -216,10 +267,19 @@ pub(crate) async fn finish_delivery(host: &Host, enqueued: EnqueuedDelivery) -> 
             DeliveryOutcome::DevInline
         }
         EnqueuedDelivery::CopyableLink => DeliveryOutcome::CopyableLink,
-        EnqueuedDelivery::Outbox { id, event } => {
+        EnqueuedDelivery::Outbox {
+            id,
+            lease_token,
+            event,
+        } => {
             let delivery = host_delivery(host);
             let result = send_once(&delivery, &id, &event).await;
-            update_outbox_after_attempt(host, &id, 1, MAX_OUTBOX_ATTEMPTS, result).await;
+            update_outbox_after_attempt(host, &id, &lease_token, 1, MAX_OUTBOX_ATTEMPTS, result)
+                .await;
+            DeliveryOutcome::Delivered
+        }
+        EnqueuedDelivery::OutboxAsync => {
+            host.auth_delivery_notify.notify_one();
             DeliveryOutcome::Delivered
         }
     }
@@ -289,16 +349,17 @@ pub(crate) async fn process_due_outbox_batch(host: &Host) -> usize {
                     FROM scenery.scenery_auth_delivery_outbox
                     WHERE status = 'pending' AND next_attempt_at <= now()
                     ORDER BY next_attempt_at ASC
-                    LIMIT 16
+                    LIMIT $2
                     FOR UPDATE SKIP LOCKED
                  )
                  UPDATE scenery.scenery_auth_delivery_outbox AS o
                  SET next_attempt_at = now() + make_interval(secs => $1::int),
+                     lease_token = gen_random_uuid()::text,
                      updated_at = now()
                  FROM due
                  WHERE o.id = due.id
-                 RETURNING o.id::text, o.payload_ciphertext, o.attempts, o.max_attempts",
-                &[&OUTBOX_LEASE_SECS],
+                 RETURNING o.id::text, o.payload_ciphertext, o.attempts, o.max_attempts, o.lease_token",
+                &[&OUTBOX_LEASE_SECS, &OUTBOX_BATCH_SIZE],
             )
             .await
         {
@@ -326,6 +387,7 @@ pub(crate) async fn process_due_outbox_batch(host: &Host) -> usize {
         let ciphertext: Vec<u8> = row.get(1);
         let attempts: i32 = row.get(2);
         let max_attempts: i32 = row.get(3);
+        let lease_token: String = row.get(4);
         let next_attempt_num = attempts.saturating_add(1);
         let event = match decrypt_outbox_payload(host, &id, &ciphertext) {
             Ok(event) => event,
@@ -333,6 +395,7 @@ pub(crate) async fn process_due_outbox_batch(host: &Host) -> usize {
                 update_outbox_after_attempt(
                     host,
                     &id,
+                    &lease_token,
                     next_attempt_num,
                     max_attempts,
                     Err(SendError::Permanent(err)),
@@ -342,7 +405,18 @@ pub(crate) async fn process_due_outbox_batch(host: &Host) -> usize {
             }
         };
         let result = send_once(&delivery, &id, &event).await;
-        update_outbox_after_attempt(host, &id, next_attempt_num, max_attempts, result).await;
+        update_outbox_after_attempt(
+            host,
+            &id,
+            &lease_token,
+            next_attempt_num,
+            max_attempts,
+            result,
+        )
+        .await;
+    }
+    if count as i64 >= OUTBOX_BATCH_SIZE {
+        host.auth_delivery_notify.notify_one();
     }
     count
 }
@@ -367,6 +441,7 @@ fn decrypt_outbox_payload(
 async fn update_outbox_after_attempt(
     host: &Host,
     id: &str,
+    lease_token: &str,
     attempts: i32,
     max_attempts: i32,
     result: Result<(), SendError>,
@@ -382,10 +457,13 @@ async fn update_outbox_after_attempt(
                      SET status = 'delivered',
                          attempts = $2,
                          delivered_at = now(),
+                         lease_token = '',
                          last_error = '',
                          updated_at = now()
-                     WHERE id = $1::text::uuid",
-                    &[&id, &attempts],
+                     WHERE id = $1::text::uuid
+                       AND lease_token = $3
+                       AND status = 'pending'",
+                    &[&id, &attempts, &lease_token],
                 )
                 .await;
         }
@@ -396,10 +474,13 @@ async fn update_outbox_after_attempt(
                     "UPDATE scenery.scenery_auth_delivery_outbox
                      SET status = 'failed',
                          attempts = $2,
+                         lease_token = '',
                          last_error = $3,
                          updated_at = now()
-                     WHERE id = $1::text::uuid",
-                    &[&id, &attempts, &err],
+                     WHERE id = $1::text::uuid
+                       AND lease_token = $4
+                       AND status = 'pending'",
+                    &[&id, &attempts, &err, &lease_token],
                 )
                 .await;
         }
@@ -411,27 +492,36 @@ async fn update_outbox_after_attempt(
                         "UPDATE scenery.scenery_auth_delivery_outbox
                          SET status = 'failed',
                              attempts = $2,
+                             lease_token = '',
                              last_error = $3,
                              updated_at = now()
-                         WHERE id = $1::text::uuid",
-                        &[&id, &attempts, &err],
+                         WHERE id = $1::text::uuid
+                           AND lease_token = $4
+                           AND status = 'pending'",
+                        &[&id, &attempts, &err, &lease_token],
                     )
                     .await;
             } else {
                 let backoff_secs = retry_backoff_seconds(attempts);
-                let _ = db
+                let updated = db
                     .execute(
                         "UPDATE scenery.scenery_auth_delivery_outbox
                          SET status = 'pending',
                              attempts = $2,
                              next_attempt_at = now() + make_interval(secs => $3::int),
+                             lease_token = '',
                              last_error = $4,
                              updated_at = now()
-                         WHERE id = $1::text::uuid",
-                        &[&id, &attempts, &backoff_secs, &err],
+                         WHERE id = $1::text::uuid
+                           AND lease_token = $5
+                           AND status = 'pending'",
+                        &[&id, &attempts, &backoff_secs, &err, &lease_token],
                     )
-                    .await;
-                host.auth_delivery_notify.notify_one();
+                    .await
+                    .unwrap_or(0);
+                if updated > 0 {
+                    host.auth_delivery_notify.notify_one();
+                }
             }
         }
         Err(SendError::NotConfigured(fault)) => {
@@ -441,10 +531,13 @@ async fn update_outbox_after_attempt(
                     "UPDATE scenery.scenery_auth_delivery_outbox
                      SET status = 'failed',
                          attempts = $2,
+                         lease_token = '',
                          last_error = $3,
                          updated_at = now()
-                     WHERE id = $1::text::uuid",
-                    &[&id, &attempts, &err],
+                     WHERE id = $1::text::uuid
+                       AND lease_token = $4
+                       AND status = 'pending'",
+                    &[&id, &attempts, &err, &lease_token],
                 )
                 .await;
         }
@@ -790,6 +883,9 @@ mod tests {
         assert_eq!(retry_backoff_seconds(4), 300);
         assert_eq!(retry_backoff_seconds(5), 900);
         assert_eq!(retry_backoff_seconds(10), 900);
+        // Lease must safely cover the worst-case serial batch processing window.
+        let worst_case_batch_secs = OUTBOX_BATCH_SIZE * (HTTP_TIMEOUT.as_secs() as i64) * 2;
+        assert!(i64::from(OUTBOX_LEASE_SECS) >= worst_case_batch_secs * 2);
     }
 
     #[tokio::test]

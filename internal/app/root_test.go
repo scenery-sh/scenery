@@ -181,6 +181,26 @@ func TestDiscoverRootAuthAPIKeysValidation(t *testing.T) {
 			name: "zero profile rate_limit rejected",
 			json: `{"name":"a","auth":{"enabled":true,"api_keys":{"enabled":true,"profiles":{"public":{"key_prefix":"pk_","rate_limit":{"burst":10}}}}}}`,
 		},
+		{
+			name: "flat key_prefix with profiles.default rejected",
+			json: `{"name":"a","auth":{"enabled":true,"api_keys":{"enabled":true,"key_prefix":"ak_","profiles":{"default":{"key_prefix":"dk_"}}}}}`,
+		},
+		{
+			name: "flat max_active_per_tenant with profiles.default rejected",
+			json: `{"name":"a","auth":{"enabled":true,"api_keys":{"enabled":true,"max_active_per_tenant":5,"profiles":{"default":{"key_prefix":"dk_"}}}}}`,
+		},
+		{
+			name: "flat allowed_scopes with profiles.default rejected",
+			json: `{"name":"a","auth":{"enabled":true,"api_keys":{"enabled":true,"allowed_scopes":{"maps:read":["member"]},"profiles":{"default":{"key_prefix":"dk_"}}}}}`,
+		},
+		{
+			name: "flat revoke_roles with profiles.default rejected",
+			json: `{"name":"a","auth":{"enabled":true,"api_keys":{"enabled":true,"revoke_roles":["owner"],"profiles":{"default":{"key_prefix":"dk_"}}}}}`,
+		},
+		{
+			name: "flat rate_limit with profiles.default rejected",
+			json: `{"name":"a","auth":{"enabled":true,"api_keys":{"enabled":true,"rate_limit":{"per_minute":60},"profiles":{"default":{"key_prefix":"dk_"}}}}}`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()

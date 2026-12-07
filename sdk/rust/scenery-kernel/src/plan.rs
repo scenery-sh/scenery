@@ -179,14 +179,26 @@ impl ApiKeys {
         }
     }
 
-    fn has_flat_config(&self) -> bool {
+    pub(crate) fn has_flat_config(&self) -> bool {
         !self.allowed_scopes.is_empty()
             || self.max_active_per_tenant > 0
+            || !self.revoke_roles.is_empty()
             || self.rate_limit.is_some()
             || !self.key_prefix.trim().is_empty()
     }
 
+    pub(crate) fn verify(&self) -> Result<()> {
+        ensure!(
+            !(self.profiles.contains_key("default") && self.has_flat_config()),
+            "auth.api_keys cannot set both flat policy fields and profiles.default"
+        );
+        Ok(())
+    }
+
     pub(crate) fn resolve_profile(&self, requested: &str) -> Option<ResolvedApiKeyProfile<'_>> {
+        if self.profiles.contains_key("default") && self.has_flat_config() {
+            return None;
+        }
         let name = requested.trim();
         if self.profiles.is_empty() {
             return if name.is_empty() || name == "default" {
@@ -767,6 +779,9 @@ impl Bundle {
             self.version == 1 && !self.contract_revision.is_empty(),
             "invalid worker bundle"
         );
+        if let Some(auth) = self.auth.as_ref() {
+            auth.api_keys.verify()?;
+        }
         for manifest in self.host.mcp_servers.values() {
             manifest.verify(&self.host.workers)?;
         }

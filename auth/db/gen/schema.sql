@@ -36,6 +36,8 @@ ALTER TABLE scenery.scenery_auth_oauth_states ADD COLUMN IF NOT EXISTS client_ch
 ALTER TABLE scenery.scenery_auth_oauth_states ADD COLUMN IF NOT EXISTS browser_hash text NOT NULL DEFAULT '';
 ALTER TABLE scenery.scenery_auth_oauth_states ADD COLUMN IF NOT EXISTS provider_id uuid;
 ALTER TABLE scenery.scenery_auth_oauth_states ADD COLUMN IF NOT EXISTS tenant_id uuid;
+ALTER TABLE scenery.scenery_auth_oauth_states ADD COLUMN IF NOT EXISTS provider_issuer text NOT NULL DEFAULT '';
+ALTER TABLE scenery.scenery_auth_oauth_states ADD COLUMN IF NOT EXISTS provider_config_version bigint NOT NULL DEFAULT 0;
 
 CREATE TABLE IF NOT EXISTS scenery.scenery_auth_users (
   id uuid PRIMARY KEY NOT NULL,
@@ -199,16 +201,19 @@ CREATE TABLE IF NOT EXISTS scenery.scenery_auth_refresh_sessions (
   operator_mode_until timestamptz,
   operator_mode_reason text NOT NULL DEFAULT '',
   source_session_id uuid,
+  sso_tenant_id uuid,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
   FOREIGN KEY (active_tenant_id) REFERENCES scenery.scenery_auth_tenants (id) ON DELETE SET NULL,
   FOREIGN KEY (actor_user_id) REFERENCES scenery.scenery_auth_users (id) ON DELETE SET NULL,
   FOREIGN KEY (source_session_id) REFERENCES scenery.scenery_auth_refresh_sessions (id) ON DELETE SET NULL,
+  FOREIGN KEY (sso_tenant_id) REFERENCES scenery.scenery_auth_tenants (id) ON DELETE CASCADE,
   FOREIGN KEY (user_id) REFERENCES scenery.scenery_auth_users (id) ON DELETE CASCADE
 );
 ALTER TABLE scenery.scenery_auth_refresh_sessions ADD COLUMN IF NOT EXISTS operator_mode_until timestamptz;
 ALTER TABLE scenery.scenery_auth_refresh_sessions ADD COLUMN IF NOT EXISTS operator_mode_reason text NOT NULL DEFAULT '';
 ALTER TABLE scenery.scenery_auth_refresh_sessions ADD COLUMN IF NOT EXISTS source_session_id uuid REFERENCES scenery.scenery_auth_refresh_sessions (id) ON DELETE SET NULL;
+ALTER TABLE scenery.scenery_auth_refresh_sessions ADD COLUMN IF NOT EXISTS sso_tenant_id uuid REFERENCES scenery.scenery_auth_tenants (id) ON DELETE CASCADE;
 CREATE INDEX IF NOT EXISTS refresh_sessions_source_session_id_idx ON scenery.scenery_auth_refresh_sessions (source_session_id) WHERE source_session_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS refresh_sessions_active_tenant_id_idx ON scenery.scenery_auth_refresh_sessions (active_tenant_id);
 CREATE UNIQUE INDEX IF NOT EXISTS refresh_sessions_token_hash_key ON scenery.scenery_auth_refresh_sessions (token_hash);
@@ -265,13 +270,17 @@ CREATE TABLE IF NOT EXISTS scenery.scenery_auth_oidc_providers (
   client_id text NOT NULL,
   client_secret_ciphertext bytea,
   client_secret_ref text NOT NULL DEFAULT '',
+  token_endpoint_auth_method text NOT NULL DEFAULT '' CHECK (token_endpoint_auth_method IN ('', 'client_secret_basic', 'client_secret_post')),
   email_domains text[] NOT NULL DEFAULT '{}'::text[],
   scopes text NOT NULL DEFAULT 'openid email profile',
   jit_provisioning boolean NOT NULL DEFAULT true,
   enabled boolean NOT NULL DEFAULT true,
+  config_version bigint NOT NULL DEFAULT 1,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE scenery.scenery_auth_oidc_providers ADD COLUMN IF NOT EXISTS token_endpoint_auth_method text NOT NULL DEFAULT '' CHECK (token_endpoint_auth_method IN ('', 'client_secret_basic', 'client_secret_post'));
+ALTER TABLE scenery.scenery_auth_oidc_providers ADD COLUMN IF NOT EXISTS config_version bigint NOT NULL DEFAULT 1;
 CREATE UNIQUE INDEX IF NOT EXISTS oidc_providers_tenant_issuer_key ON scenery.scenery_auth_oidc_providers (tenant_id, issuer);
 CREATE INDEX IF NOT EXISTS oidc_providers_tenant_id_idx ON scenery.scenery_auth_oidc_providers (tenant_id);
 
@@ -284,9 +293,11 @@ CREATE TABLE IF NOT EXISTS scenery.scenery_auth_delivery_outbox (
   attempts integer NOT NULL DEFAULT 0,
   max_attempts integer NOT NULL DEFAULT 6,
   next_attempt_at timestamptz NOT NULL DEFAULT now(),
+  lease_token text NOT NULL DEFAULT '',
   last_error text NOT NULL DEFAULT '',
   delivered_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE scenery.scenery_auth_delivery_outbox ADD COLUMN IF NOT EXISTS lease_token text NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS auth_delivery_outbox_pending_idx ON scenery.scenery_auth_delivery_outbox (next_attempt_at) WHERE status = 'pending';

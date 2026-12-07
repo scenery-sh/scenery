@@ -35,6 +35,8 @@ pub(crate) struct Claims {
     pub operator_mode: bool,
     #[serde(skip)]
     pub org_role: String,
+    #[serde(skip)]
+    pub sso_tenant_id: String,
     // Authoritative authentication method and API-key attributes populated by
     // the host authenticator, never serialized into or trusted from JWT claims.
     #[serde(skip)]
@@ -52,6 +54,7 @@ pub(crate) struct SessionState {
     pub superadmin: bool,
     pub operator_mode: bool,
     pub org_role: String,
+    pub sso_tenant_id: String,
 }
 
 pub(crate) struct Authentication {
@@ -239,6 +242,7 @@ impl Authentication {
             superadmin: false,
             operator_mode: false,
             org_role: String::new(),
+            sso_tenant_id: String::new(),
             auth_method: "media_cookie".into(),
             api_key_id: String::new(),
             api_key_profile: String::new(),
@@ -333,6 +337,7 @@ impl Claims {
                    AND s.source_session_id IS NULL
                    AND s.revoked_at IS NULL
                    AND s.expires_at > now()
+                   AND (s.sso_tenant_id IS NULL OR s.active_tenant_id = s.sso_tenant_id)
                    AND u.disabled_at IS NULL
                    AND m.disabled_at IS NULL
                    AND t.deleted_at IS NULL",
@@ -366,10 +371,12 @@ impl Claims {
             .query_opt(
                 "SELECT
                     CASE
+                        WHEN s.sso_tenant_id IS NOT NULL THEN false
                         WHEN s.actor_user_id IS NULL THEN (u.is_superadmin AND u.email_verified_at IS NOT NULL)
                         ELSE (COALESCE(a.is_superadmin, false) AND a.email_verified_at IS NOT NULL)
                     END AS superadmin,
                     CASE
+                        WHEN s.sso_tenant_id IS NOT NULL THEN false
                         WHEN s.actor_user_id IS NULL THEN
                             (u.is_superadmin AND u.email_verified_at IS NOT NULL
                              AND s.operator_mode_until IS NOT NULL AND s.operator_mode_until > now()
@@ -388,7 +395,8 @@ impl Claims {
                              AND root.actor_user_id IS NULL AND root.operator_mode_until IS NULL
                              AND root.revoked_at IS NULL AND root.expires_at > now())
                     END AS operator_mode,
-                    COALESCE(CASE WHEN t.id IS NOT NULL THEN m.role ELSE '' END, '') AS org_role
+                    COALESCE(CASE WHEN t.id IS NOT NULL THEN m.role ELSE '' END, '') AS org_role,
+                    COALESCE(s.sso_tenant_id::text, '') AS sso_tenant_id
                 FROM scenery.scenery_auth_refresh_sessions AS s
                 JOIN scenery.scenery_auth_users AS u ON s.user_id = u.id
                 LEFT JOIN scenery.scenery_auth_users AS a ON s.actor_user_id = a.id
@@ -405,6 +413,7 @@ impl Claims {
                   AND COALESCE(s.actor_user_id::text, '') = $4
                   AND COALESCE(s.impersonation_id::text, '') = $5
                   AND s.revoked_at IS NULL AND s.expires_at > now() AND u.disabled_at IS NULL
+                  AND (s.sso_tenant_id IS NULL OR s.active_tenant_id = s.sso_tenant_id)
                   AND (
                     NOT $6::boolean
                     OR (m.user_id IS NOT NULL AND t.id IS NOT NULL)
@@ -464,6 +473,7 @@ impl Claims {
             superadmin: row.get(0),
             operator_mode: row.get(1),
             org_role: row.get(2),
+            sso_tenant_id: row.get(3),
         }))
     }
 }

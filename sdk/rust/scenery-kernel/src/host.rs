@@ -691,6 +691,36 @@ impl Host {
             .unwrap_or(&[])
     }
 
+    /// Returns `(trusts_forwarded, trusted_proxy_prefixes)` for built-in auth
+    /// routes based on the bundle's HTTP gateway policies. Fails closed when
+    /// no HTTP gateway trusts forwarded headers or when any gateway rejects them.
+    pub(crate) fn auth_proxy_trust(&self) -> (bool, Vec<String>) {
+        let mut policies = self
+            .bundle
+            .host
+            .workers
+            .iter()
+            .flat_map(|service| service.bindings.iter())
+            .filter(|binding| binding.http.is_some())
+            .map(|binding| &binding.policy)
+            .peekable();
+        if policies.peek().is_none() {
+            return (false, Vec::new());
+        }
+        let mut prefixes = Vec::new();
+        for policy in policies {
+            if !crate::rate_limit::gateway_trusts_forwarded_headers(policy) {
+                return (false, Vec::new());
+            }
+            for prefix in &policy.trusted_proxy_prefixes {
+                if !prefixes.contains(prefix) {
+                    prefixes.push(prefix.clone());
+                }
+            }
+        }
+        (!prefixes.is_empty(), prefixes)
+    }
+
     pub(crate) async fn authenticate_http_policy(
         &self,
         call: &mut Call,
@@ -895,6 +925,7 @@ impl Host {
         claims.superadmin = state.superadmin;
         claims.operator_mode = state.operator_mode;
         claims.org_role = state.org_role;
+        claims.sso_tenant_id = state.sso_tenant_id;
         Ok(())
     }
 
@@ -952,6 +983,7 @@ impl Host {
             claims.superadmin = state.superadmin;
             claims.operator_mode = state.operator_mode;
             claims.org_role = state.org_role;
+            claims.sso_tenant_id = state.sso_tenant_id;
         }
         claims.auth_method = "session".into();
         call.principal = Some(claims);

@@ -131,6 +131,13 @@ pub(crate) async fn serve_invite(
     Ok(ok(&result))
 }
 
+pub(crate) fn check_sso_tenant_switch(sso_tenant_id: &str, target_tenant: &str) -> AuthResult<()> {
+    if !sso_tenant_id.is_empty() && !sso_tenant_id.eq_ignore_ascii_case(target_tenant) {
+        return Err(denied("SSO session cannot switch to another organization"));
+    }
+    Ok(())
+}
+
 async fn switch(
     browser: &Browser<'_>,
     tx: &Transaction<'_>,
@@ -138,6 +145,7 @@ async fn switch(
     tenant: &str,
 ) -> AuthResult<Reply> {
     let tenant = uuid(tenant, "tenant_id is invalid")?;
+    check_sso_tenant_switch(&claims.sso_tenant_id, tenant)?;
     require_member(tx, &claims.user, tenant).await?;
     let mut claims = claims.clone();
     set_tenant(tx, &mut claims, tenant).await?;
@@ -198,6 +206,7 @@ async fn accept(
     if tenant.is_empty() {
         return Err(invalid("invite token is invalid"));
     }
+    check_sso_tenant_switch(&claims.sso_tenant_id, tenant)?;
     if !user
         .get::<_, &str>("normalized_primary_email")
         .eq_ignore_ascii_case(invite.get(2))
@@ -224,9 +233,31 @@ async fn accept(
 }
 
 async fn set_tenant(tx: &Transaction<'_>, claims: &mut Claims, tenant: &str) -> AuthResult<()> {
-    let changed = tx.execute("UPDATE scenery.scenery_auth_refresh_sessions SET active_tenant_id=$2::text::uuid,updated_at=now()
-        WHERE id=$1::text::uuid AND user_id=$3::text::uuid AND revoked_at IS NULL AND expires_at>now()",
-        &[&claims.session,&tenant,&claims.user]).await.map_err(Fault::internal)?;
+    let session_row = tx
+        .query_opt(
+            "SELECT COALESCE(sso_tenant_id::text, '')
+             FROM scenery.scenery_auth_refresh_sessions
+             WHERE id=$1::text::uuid AND user_id=$2::text::uuid
+               AND revoked_at IS NULL AND expires_at>now()
+             FOR UPDATE",
+            &[&claims.session, &claims.user],
+        )
+        .await
+        .map_err(Fault::internal)?
+        .ok_or_else(|| denied("refresh session is invalid"))?;
+    let sso_tenant_id: String = session_row.get(0);
+    check_sso_tenant_switch(&sso_tenant_id, tenant)?;
+    let changed = tx
+        .execute(
+            "UPDATE scenery.scenery_auth_refresh_sessions
+             SET active_tenant_id=$2::text::uuid,updated_at=now()
+             WHERE id=$1::text::uuid AND user_id=$3::text::uuid
+               AND revoked_at IS NULL AND expires_at>now()
+               AND (sso_tenant_id IS NULL OR sso_tenant_id=$2::text::uuid)",
+            &[&claims.session, &tenant, &claims.user],
+        )
+        .await
+        .map_err(Fault::internal)?;
     if changed != 1 {
         return Err(denied("refresh session is invalid"));
     }
@@ -480,4 +511,24 @@ async fn stop_impersonation(
     audit(tx, browser, "impersonation_stopped", &next, &json!({})).await?;
     data["operator_refresh_token"] = json!(op_next);
     Ok(ok(&data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tenant_oidc_session_cannot_switch_to_another_tenant() {
+        let tenant_a = "11111111-1111-1111-1111-111111111111";
+        let tenant_b = "22222222-2222-2222-2222-222222222222";
+        // Non-SSO sessions can switch freely.
+        assert!(check_sso_tenant_switch("", tenant_a).is_ok());
+        assert!(check_sso_tenant_switch("", tenant_b).is_ok());
+        // Tenant-OIDC sessions are strictly pinned to their IdP tenant.
+        assert!(check_sso_tenant_switch(tenant_a, tenant_a).is_ok());
+        let err = check_sso_tenant_switch(tenant_a, tenant_b)
+            .expect_err("SSO session must not switch to a different tenant");
+        assert_eq!(err.status, 403);
+        assert_eq!(err.code, "permission_denied");
+    }
 }

@@ -681,7 +681,7 @@ fn refresh_cookie_scoping_separates_local_authority_from_production() -> Result<
     let mut canonical_only = hyper::HeaderMap::new();
     canonical_only.insert("host", "127.0.0.1:4624".parse()?);
     canonical_only.insert("cookie", "app_refresh=canonical-token".parse()?);
-    let dev_browser = crate::browser_auth::Browser::new(&dev_host, &canonical_only, &uri, "");
+    let dev_browser = crate::browser_auth::Browser::new(&dev_host, &canonical_only, &uri, None, "");
     assert_eq!(
         dev_browser.refresh_token(),
         "",
@@ -694,7 +694,7 @@ fn refresh_cookie_scoping_separates_local_authority_from_production() -> Result<
         "cookie",
         "app_refresh=ignored; app_refresh_127_0_0_1_4624=local-token".parse()?,
     );
-    let dev_browser = crate::browser_auth::Browser::new(&dev_host, &scoped_headers, &uri, "");
+    let dev_browser = crate::browser_auth::Browser::new(&dev_host, &scoped_headers, &uri, None, "");
     assert_eq!(dev_browser.refresh_token(), "local-token");
 
     let mut reply = empty(StatusCode::OK);
@@ -706,8 +706,18 @@ fn refresh_cookie_scoping_separates_local_authority_from_production() -> Result<
 
     let mut prod_host = Arc::try_unwrap(dev_host).ok().expect("unshared host");
     prod_host.development = false;
-    let prod_browser = crate::browser_auth::Browser::new(&prod_host, &canonical_only, &uri, "");
+    let peer: std::net::IpAddr = "198.51.100.77".parse()?;
+    let mut spoofed_ip_headers = canonical_only.clone();
+    spoofed_ip_headers.insert("x-forwarded-for", "203.0.113.99".parse()?);
+    spoofed_ip_headers.insert("x-real-ip", "203.0.113.100".parse()?);
+    let prod_browser =
+        crate::browser_auth::Browser::new(&prod_host, &spoofed_ip_headers, &uri, Some(peer), "");
     assert_eq!(prod_browser.refresh_token(), "canonical-token");
+    // Spoofed X-Forwarded-For / X-Real-IP must NOT override peer IP when no trusted proxy is configured.
+    assert_eq!(
+        prod_browser.ip_hash(),
+        crate::browser_auth::token_hash("198.51.100.77")
+    );
     let mut prod_reply = empty(StatusCode::OK);
     prod_browser.set_cookie(&mut prod_reply, "", 0);
     let cleared = prod_reply.headers()["set-cookie"].to_str()?;
@@ -765,17 +775,29 @@ async fn custom_error_redirect_path_oidc_and_password_reset_routes() -> Result<(
             .ends_with("/custom-login?error=oidc_state")
     );
 
-    // OIDC callback with provider error query redirects to custom error_redirect_path.
+    // OIDC callback with provider error query redirects to custom error_redirect_path
+    // and ignores spoofed X-Forwarded-Host headers (no open redirect hijack).
     let oidc_err = http
         .get(format!("{base}/auth/oidc/callback?error=access_denied"))
+        .header("x-forwarded-host", "evil.example")
+        .header("x-forwarded-proto", "https")
         .send()
         .await?;
     assert_eq!(oidc_err.status(), StatusCode::FOUND);
-    assert!(
-        oidc_err.headers()["location"]
-            .to_str()?
-            .ends_with("/custom-login?error=oidc_oauth")
-    );
+    let oidc_loc = oidc_err.headers()["location"].to_str()?;
+    assert!(!oidc_loc.contains("evil.example"), "spoofed X-Forwarded-Host hijacked redirect: {oidc_loc}");
+    assert!(oidc_loc.ends_with("/custom-login?error=oidc_oauth"));
+
+    let google_spoofed = http
+        .get(format!("{base}/auth/google/callback?error=access_denied"))
+        .header("x-forwarded-host", "evil.example")
+        .header("x-forwarded-proto", "https")
+        .send()
+        .await?;
+    assert_eq!(google_spoofed.status(), StatusCode::FOUND);
+    let google_loc = google_spoofed.headers()["location"].to_str()?;
+    assert!(!google_loc.contains("evil.example"), "spoofed X-Forwarded-Host hijacked Google redirect: {google_loc}");
+    assert!(google_loc.ends_with("/custom-login?error=google_oauth"));
 
     // Password reset endpoints refuse non-JSON cross-site forms.
     for path in ["password-reset/request", "password-reset/confirm"] {

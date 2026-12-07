@@ -301,6 +301,7 @@ pub(crate) async fn authenticate_api_key(host: &Host, raw_key: &str) -> Result<C
         superadmin: false,
         operator_mode: false,
         org_role: member_role,
+        sso_tenant_id: String::new(),
         auth_method: "api_key".into(),
         api_key_id: key_id.clone(),
         api_key_profile: profile.name.to_owned(),
@@ -323,6 +324,20 @@ pub(crate) async fn authenticate_api_key(host: &Host, raw_key: &str) -> Result<C
     Ok(claims)
 }
 
+pub(crate) fn profile_rate_limit_table_key(
+    profile_name: &str,
+    limit: &crate::plan::RateLimit,
+    tenant_id: &str,
+) -> String {
+    let default_bucket = format!("api_key_profile:{profile_name}");
+    let configured = limit.bucket.trim();
+    if configured.is_empty() || configured == default_bucket {
+        format!("api_key_profile:{profile_name}:{tenant_id}")
+    } else {
+        format!("bucket:{configured}:{tenant_id}")
+    }
+}
+
 pub(crate) fn enforce_profile_rate_limit(
     host: &Host,
     profile_name: &str,
@@ -333,11 +348,7 @@ pub(crate) fn enforce_profile_rate_limit(
     if effective.key.trim().is_empty() {
         effective.key = "api_key".into();
     }
-    let bucket_key = if effective.bucket.trim().is_empty() {
-        format!("api_key_profile:{profile_name}")
-    } else {
-        format!("bucket:{}", effective.bucket.trim())
-    };
+    let bucket_key = profile_rate_limit_table_key(profile_name, &effective, &claims.tenant);
     match host.rate_limiter.check_at(
         &bucket_key,
         &effective,
@@ -689,21 +700,106 @@ mod tests {
             ..key_a.clone()
         };
         let t0 = std::time::Instant::now();
+        let table_t1 = profile_rate_limit_table_key("public", rl, &key_a.tenant);
+        assert_eq!(table_t1, "api_key_profile:public:t1");
         assert_eq!(
-            limiter.check_at("api_key_profile:public", rl, Some(&key_a), None, t0),
+            limiter.check_at(&table_t1, rl, Some(&key_a), None, t0),
             LimitOutcome::Allowed
         );
         assert_eq!(
-            limiter.check_at("api_key_profile:public", rl, Some(&key_a), None, t0),
+            limiter.check_at(&table_t1, rl, Some(&key_a), None, t0),
             LimitOutcome::Allowed
         );
         assert!(matches!(
-            limiter.check_at("api_key_profile:public", rl, Some(&key_a), None, t0),
+            limiter.check_at(&table_t1, rl, Some(&key_a), None, t0),
             LimitOutcome::Limited(_)
         ));
         assert_eq!(
-            limiter.check_at("api_key_profile:public", rl, Some(&key_b), None, t0),
+            limiter.check_at(&table_t1, rl, Some(&key_b), None, t0),
             LimitOutcome::Allowed
         );
+
+        // Tenant table isolation: Tenant A saturating all slots in its table
+        // can NEVER starve or evict Tenant B's keys on the same profile.
+        let small_limiter = RateLimiter::new(2);
+        let t1_k1 = Claims {
+            tenant: "tenant-a".into(),
+            api_key_id: "a-1".into(),
+            ..key_a.clone()
+        };
+        let t1_k2 = Claims {
+            api_key_id: "a-2".into(),
+            ..t1_k1.clone()
+        };
+        let t1_k3 = Claims {
+            api_key_id: "a-3".into(),
+            ..t1_k1.clone()
+        };
+        let t2_k1 = Claims {
+            tenant: "tenant-b".into(),
+            api_key_id: "b-1".into(),
+            ..key_a.clone()
+        };
+        let table_a = profile_rate_limit_table_key("public", rl, &t1_k1.tenant);
+        let table_b = profile_rate_limit_table_key("public", rl, &t2_k1.tenant);
+        assert_ne!(table_a, table_b);
+        assert_eq!(
+            small_limiter.check_at(&table_a, rl, Some(&t1_k1), None, t0),
+            LimitOutcome::Allowed
+        );
+        assert_eq!(
+            small_limiter.check_at(&table_a, rl, Some(&t1_k2), None, t0),
+            LimitOutcome::Allowed
+        );
+        // Tenant A's 3rd key hits Tenant A's 2-slot cap.
+        assert!(matches!(
+            small_limiter.check_at(&table_a, rl, Some(&t1_k3), None, t0),
+            LimitOutcome::Limited(_)
+        ));
+        // Tenant B is completely isolated and unaffected.
+        assert_eq!(
+            small_limiter.check_at(&table_b, rl, Some(&t2_k1), None, t0),
+            LimitOutcome::Allowed
+        );
+
+        // Rust plan verification rejects mixing flat policy fields with profiles.default.
+        let mut conflicting_profiles = BTreeMap::new();
+        conflicting_profiles.insert(
+            "default".into(),
+            ApiKeyProfile {
+                key_prefix: "dk_".into(),
+                ..ApiKeyProfile::default()
+            },
+        );
+        for conflicting in [
+            ApiKeys {
+                enabled: true,
+                key_prefix: "ak_".into(),
+                profiles: conflicting_profiles.clone(),
+                ..ApiKeys::default()
+            },
+            ApiKeys {
+                enabled: true,
+                max_active_per_tenant: 5,
+                profiles: conflicting_profiles.clone(),
+                ..ApiKeys::default()
+            },
+            ApiKeys {
+                enabled: true,
+                revoke_roles: vec!["owner".into()],
+                profiles: conflicting_profiles.clone(),
+                ..ApiKeys::default()
+            },
+            ApiKeys {
+                enabled: true,
+                allowed_scopes: BTreeMap::from([("maps:read".into(), vec!["member".into()])]),
+                profiles: conflicting_profiles,
+                ..ApiKeys::default()
+            },
+        ] {
+            assert!(conflicting.verify().is_err());
+            assert!(conflicting.resolve_profile("default").is_none());
+            assert!(conflicting.resolve_profile("").is_none());
+        }
     }
 }

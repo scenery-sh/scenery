@@ -268,7 +268,8 @@ async fn dispatch(
     if !has_body {
         crate::http_timeout::request_body_finished(&parts.extensions);
     }
-    let browser = Browser::new(host, &parts.headers, &parts.uri, mount);
+    let peer_ip = parts.extensions.get::<std::net::IpAddr>().copied();
+    let browser = Browser::new(host, &parts.headers, &parts.uri, peer_ip, mount);
     if matches!(route, Route::GoogleStart | Route::GoogleCallback) {
         return auth_google::serve(&browser, route, parts.uri.query()).await;
     }
@@ -383,7 +384,8 @@ pub(crate) async fn dev_bootstrap(host: &Host, request: Request<Incoming>, priva
         {
             DevBootstrap::Token(token) => Ok(ok(&serde_json::json!({"token": token}))),
             DevBootstrap::Email { email, tenant } => {
-                let browser = Browser::new(host, &parts.headers, &parts.uri, "");
+                let peer_ip = parts.extensions.get::<std::net::IpAddr>().copied();
+                let browser = Browser::new(host, &parts.headers, &parts.uri, peer_ip, "");
                 let mut db = browser.connect().await?;
                 auth_sessions::dev_email_session(&browser, &mut db, email, &tenant).await
             }
@@ -397,6 +399,7 @@ pub(crate) struct Browser<'a> {
     pub host: &'a Host,
     pub(crate) headers: &'a HeaderMap,
     pub(crate) authority: String,
+    pub(crate) peer_ip: Option<std::net::IpAddr>,
     pub(crate) mount: &'a str,
 }
 
@@ -405,6 +408,7 @@ impl<'a> Browser<'a> {
         host: &'a Host,
         headers: &'a HeaderMap,
         uri: &hyper::Uri,
+        peer_ip: Option<std::net::IpAddr>,
         mount: &'a str,
     ) -> Self {
         let authority = uri.authority().map_or_else(
@@ -415,8 +419,22 @@ impl<'a> Browser<'a> {
             host,
             headers,
             authority: authority.into(),
+            peer_ip,
             mount,
         }
+    }
+
+    pub(crate) fn trusts_forwarded_headers(&self) -> bool {
+        let (trusts_forwarded, prefixes) = self.host.auth_proxy_trust();
+        if trusts_forwarded {
+            return self
+                .peer_ip
+                .is_none_or(|peer| crate::rate_limit::is_trusted_proxy(peer, &prefixes));
+        }
+        // Managed local development router connects over Unix socket and injects X-Scenery-Client-IP.
+        self.host.development
+            && self.peer_ip.is_none()
+            && self.headers.contains_key("x-scenery-client-ip")
     }
 
     /// Checks a session out of the shared pool. A saturated pool answers
@@ -469,6 +487,7 @@ impl<'a> Browser<'a> {
         claims.superadmin = state.superadmin;
         claims.operator_mode = state.operator_mode;
         claims.org_role = state.org_role;
+        claims.sso_tenant_id = state.sso_tenant_id;
         claims.auth_method = "session".into();
         Ok(claims)
     }
@@ -479,7 +498,12 @@ impl<'a> Browser<'a> {
 
     pub(crate) fn tls(&self) -> bool {
         let configured = config_url("SCENERY_API_BASE_URL").ok().flatten();
-        tls_with_api(self.host.development, self.headers, configured.as_ref())
+        tls_with_api(
+            self.host.development,
+            self.headers,
+            configured.as_ref(),
+            self.trusts_forwarded_headers(),
+        )
     }
 
     pub(crate) fn request_hostname_matches(&self, url: &url::Url) -> bool {
@@ -502,12 +526,18 @@ impl<'a> Browser<'a> {
             self.headers,
             &self.authority,
             configured.as_ref(),
+            self.trusts_forwarded_headers(),
         )
     }
 
     pub(crate) fn prefix(&self) -> String {
         let configured = config_url("SCENERY_API_BASE_URL").ok().flatten();
-        prefix_with_api(self.mount, self.headers, configured.as_ref())
+        prefix_with_api(
+            self.mount,
+            self.headers,
+            configured.as_ref(),
+            self.trusts_forwarded_headers(),
+        )
     }
 
     fn cookie_name(&self) -> String {
@@ -619,16 +649,17 @@ impl<'a> Browser<'a> {
     }
 
     pub(crate) fn ip_hash(&self) -> String {
-        let ip = header_value(self.headers, "x-forwarded-for");
-        let ip = if ip.is_empty() {
-            header_value(self.headers, "x-real-ip")
-        } else {
-            ip
-        };
-        if ip.is_empty() {
-            String::new()
-        } else {
-            token_hash(ip)
+        let (trusts_forwarded, prefixes) = self.host.auth_proxy_trust();
+        let resolved = crate::rate_limit::resolve_client_ip_with_proxies(
+            self.peer_ip,
+            self.headers,
+            trusts_forwarded,
+            &prefixes,
+            self.host.development,
+        );
+        match resolved {
+            Some(ip) => token_hash(&ip.to_string()),
+            None => String::new(),
         }
     }
 }
@@ -760,9 +791,11 @@ pub(crate) fn tls_with_api(
     development: bool,
     headers: &HeaderMap,
     configured: Option<&url::Url>,
+    trust_forwarded: bool,
 ) -> bool {
     !development
-        || header_value(headers, "x-forwarded-proto").eq_ignore_ascii_case("https")
+        || (trust_forwarded
+            && header_value(headers, "x-forwarded-proto").eq_ignore_ascii_case("https"))
         || header_value(headers, "origin")
             .to_ascii_lowercase()
             .starts_with("https://")
@@ -780,17 +813,27 @@ pub(crate) fn external_origin_with_api(
     headers: &HeaderMap,
     authority: &str,
     configured: Option<&url::Url>,
+    trust_forwarded: bool,
 ) -> String {
-    let forwarded = header_value(headers, "x-forwarded-host");
-    let authority = if forwarded.is_empty() {
-        authority.trim()
+    let authority = if trust_forwarded {
+        let forwarded = header_value(headers, "x-forwarded-host");
+        if forwarded.is_empty() {
+            authority.trim()
+        } else {
+            forwarded
+        }
     } else {
-        forwarded
+        authority.trim()
     };
-    let proto = header_value(headers, "x-forwarded-proto");
+    let proto = if trust_forwarded {
+        header_value(headers, "x-forwarded-proto")
+    } else {
+        ""
+    };
     let scheme = if proto.eq_ignore_ascii_case("http") {
         "http"
-    } else if proto.eq_ignore_ascii_case("https") || tls_with_api(development, headers, configured)
+    } else if proto.eq_ignore_ascii_case("https")
+        || tls_with_api(development, headers, configured, trust_forwarded)
     {
         "https"
     } else {
@@ -817,10 +860,13 @@ pub(crate) fn prefix_with_api(
     mount: &str,
     headers: &HeaderMap,
     configured: Option<&url::Url>,
+    trust_forwarded: bool,
 ) -> String {
-    let forwarded = header_value(headers, "x-forwarded-prefix");
-    if !forwarded.is_empty() {
-        return normalize_prefix(forwarded).unwrap_or_default();
+    if trust_forwarded {
+        let forwarded = header_value(headers, "x-forwarded-prefix");
+        if !forwarded.is_empty() {
+            return normalize_prefix(forwarded).unwrap_or_default();
+        }
     }
     if !mount.is_empty() {
         return normalize_prefix(mount).unwrap_or_default();

@@ -190,6 +190,14 @@ func validateAuthAPIKeysConfig(auth AuthConfig) error {
 	if err := validateAPIKeyRateLimit("auth.api_keys.rate_limit", cfg.RateLimit); err != nil {
 		return err
 	}
+	hasFlatPolicy := strings.TrimSpace(cfg.KeyPrefix) != "" ||
+		len(cfg.AllowedScopes) > 0 ||
+		cfg.MaxActivePerTenant > 0 ||
+		len(cfg.RevokeRoles) > 0 ||
+		cfg.RateLimit != nil
+	if _, hasDefaultProfile := cfg.Profiles["default"]; hasDefaultProfile && hasFlatPolicy {
+		return errors.New("auth.api_keys cannot set both flat policy fields (key_prefix, allowed_scopes, max_active_per_tenant, revoke_roles, rate_limit) and profiles.default")
+	}
 	seenPrefixes := map[string]string{}
 	for name, profile := range cfg.Profiles {
 		trimmed := strings.TrimSpace(name)
