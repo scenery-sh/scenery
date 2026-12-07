@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -43,6 +44,9 @@ type devSupervisor struct {
 	invocationEnvironment []string
 	worktreeControlPaths  *localagent.Paths
 	worktreeRootPaths     *localagent.WorktreePaths
+	browserListener       net.Listener
+	portLease             localagent.PortLease
+	dashboardAddr         string
 	victoriaDesiredEnv    []string
 	// victoriaPlanned are the OTLP endpoints, by signal, of the planned
 	// worktree Victoria components.

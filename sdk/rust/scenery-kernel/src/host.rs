@@ -599,6 +599,7 @@ pub(crate) struct Host {
     pub active_services: BTreeSet<String>,
     pub auth: Authentication,
     pub assistants: crate::assistant::Gateway,
+    pub dev_router: Option<Arc<crate::dev_router::DevRouter>>,
     pub development: bool,
     pub configuration: Value,
     pub telemetry: telemetry::Sink,
@@ -675,6 +676,7 @@ impl Host {
             development,
             auth,
             assistants,
+            dev_router: None,
             generation,
             telemetry,
             audit: crate::audit::AuditStore::new(),
@@ -713,6 +715,11 @@ impl Host {
         target: Option<crate::supervisor::EventTarget>,
     ) -> Self {
         self.event_target = target;
+        self
+    }
+
+    pub(crate) fn with_dev_router(mut self, router: Arc<crate::dev_router::DevRouter>) -> Self {
+        self.dev_router = Some(router);
         self
     }
 

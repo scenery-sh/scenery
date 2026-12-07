@@ -161,13 +161,15 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 		errCh <- nil
 	}()
-	go func() {
-		if err := s.router.Serve(s.routerLn); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
-			errCh <- fmt.Errorf("router server: %w", err)
-			return
-		}
-		errCh <- nil
-	}()
+	if s.router != nil && s.routerLn != nil {
+		go func() {
+			if err := s.router.Serve(s.routerLn); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+				errCh <- fmt.Errorf("router server: %w", err)
+				return
+			}
+			errCh <- nil
+		}()
+	}
 	select {
 	case <-ctx.Done():
 		return s.Close()

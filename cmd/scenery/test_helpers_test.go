@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -430,18 +429,6 @@ func verifySnapshot(path string) (snapshotVerifyResult, error) {
 
 func runStorageCommand(args []string, stdout io.Writer) error {
 	return runStorageCommandContext(context.Background(), args, os.Stdin, stdout)
-}
-
-// listenRouterLoopback binds a router port before the router starts, so no
-// parallel socket can claim it between reservation and use.
-func listenRouterLoopback(t *testing.T) (net.Listener, int) {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-	return ln, ln.Addr().(*net.TCPAddr).Port
 }
 
 func runWorktreeRemoveWithList(ctx context.Context, stdout io.Writer, opts worktreeOptions, listWorktrees func(context.Context, string) ([]worktreeRecord, error)) error {

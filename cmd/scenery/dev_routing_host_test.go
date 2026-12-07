@@ -33,30 +33,6 @@ func TestIsAllowedLoopbackHost(t *testing.T) {
 	}
 }
 
-func TestLocalPathRouterValidateHostBlocksDNSRebinding(t *testing.T) {
-	called := false
-	handler := localPathRouterValidateHost(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		called = true
-		w.WriteHeader(http.StatusOK)
-	}), 4920, nil)
-
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "http://evil.example:4920/runtime", nil)
-	req.Host = "evil.example:4920"
-	handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusForbidden || called {
-		t.Fatalf("expected 403 without invoking next handler, got status=%d called=%v", rec.Code, called)
-	}
-
-	recOK := httptest.NewRecorder()
-	reqOK := httptest.NewRequest(http.MethodGet, "http://localhost:4920/runtime", nil)
-	reqOK.Host = "localhost:4920"
-	handler.ServeHTTP(recOK, reqOK)
-	if recOK.Code != http.StatusOK || !called {
-		t.Fatalf("expected 200 for localhost:4920, got status=%d called=%v", recOK.Code, called)
-	}
-}
-
 func TestDashboardCheckOriginBlocksDNSRebinding(t *testing.T) {
 	t.Setenv("SCENERY_ROUTER_ALLOWED_HOSTS", "")
 	req := httptest.NewRequest(http.MethodGet, "http://evil.example:4920/_scenery/ws", nil)

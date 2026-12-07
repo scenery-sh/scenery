@@ -212,6 +212,12 @@ func TestModuleScaffoldRejectsDirectoryAndEditsCargoMembership(t *testing.T) {
 	}
 }
 
+type routerRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn routerRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return fn(req)
+}
+
 func TestAgentCallSendsInvocationAuthorizationOnlyWithBearer(t *testing.T) {
 	t.Parallel()
 	for bearer, want := range map[string][]string{"": nil, "Bearer user": {"Bearer user"}} {

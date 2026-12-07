@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -311,6 +312,12 @@ func (s *devSupervisor) startHost(ctx context.Context, initial bool, captured *f
 		return nil, metadata, apiEncoding, err
 	}
 	options := workerHostOptions{Root: s.root, Environment: s.env.Name, SessionID: s.currentSessionID(), Victoria: s.victoriaEndpoints()}
+	if tcpListener, ok := s.browserListener.(*net.TCPListener); ok && tcpListener != nil {
+		if routerConfig := buildWorkerDevRouterConfig(s.currentAgentSession(), s.portLease, s.dashboardAddr, "", generation.frontendCSP); routerConfig != nil {
+			options.RouterListener = tcpListener
+			options.Router = routerConfig
+		}
+	}
 	if s.assistants != nil && len(bundle.Host.Assistants) > 0 {
 		if initial {
 			if err := s.assistants.PrepareDescriptors(ctx, dev.compiled); err != nil {

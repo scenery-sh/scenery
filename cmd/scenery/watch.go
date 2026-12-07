@@ -462,6 +462,9 @@ func runWithWatch(listen devListenRequest, verbose, jsonMode, desktop bool, appR
 	supervisor.invocationEnvironment = preparedSession.Environment
 	supervisor.worktreeControlPaths = &preparedSession.Paths
 	supervisor.worktreeRootPaths = &preparedSession.Owner.paths
+	supervisor.browserListener = preparedSession.Owner.browser
+	supervisor.portLease = preparedSession.PortLease
+	supervisor.dashboardAddr = preparedSession.DashboardAddr
 	supervisor.adoptManagedFrontends(preparedSession.FrontendProcesses)
 	defer func() { _ = supervisor.Close() }()
 	if err := supervisor.Start(ctx); err != nil {

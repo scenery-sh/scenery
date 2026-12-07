@@ -2,38 +2,28 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
 )
 
-// Preserve the native router/agent restart journey outside ordinary test roots.
+// Prove the consolidated scenery-kernel dev router contract (host/origin
+// validation, live dashboard backend updates, terse 502 on dead backend,
+// WebSocket tunneling, CSP nonce injection, and in-process API dispatch).
 func runHarnessLocalRouterRestartProof(parent context.Context, repoRoot string) (summary map[string]any, resultErr error) {
-	ctx, cancel := context.WithTimeout(parent, time.Minute)
+	ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
 	defer cancel()
-	root, err := os.MkdirTemp("", "scenery-local-router-proof-")
-	if err != nil {
-		return nil, err
-	}
-	defer func() { resultErr = errors.Join(resultErr, os.RemoveAll(root)) }()
-	binary := filepath.Join(root, "router.test")
-	build := commandTreeContext(ctx, "go", "test", "-c", "-tags=scenery_local_router_integration", "-o", binary, "./cmd/scenery")
-	build.Dir = repoRoot
-	if output, err := build.CombinedOutput(); err != nil {
-		return nil, fmt.Errorf("build native local router proof: %w: %s", err, tailString(string(output), 4096))
-	}
-	const name = "TestNativeLocalPathRouterDashboardFollowsAgentRestart"
-	run := commandTreeContext(ctx, binary, "-test.run=^"+name+"$", "-test.v", "-test.count=1")
-	run.Dir = filepath.Join(repoRoot, "cmd/scenery")
+	manifest := filepath.Join(repoRoot, "sdk", "rust", "Cargo.toml")
+	run := commandTreeContext(ctx, "cargo", "test", "--manifest-path", manifest, "-p", "scenery-kernel", "dev_router::", "--", "--nocapture")
+	run.Dir = repoRoot
 	output, err := run.CombinedOutput()
 	if err != nil {
-		return nil, fmt.Errorf("native local router proof: %w: %s", err, tailString(string(output), 4096))
+		return nil, fmt.Errorf("scenery-kernel dev_router proof: %w: %s", err, tailString(string(output), 4096))
 	}
-	if !strings.Contains(string(output), "--- PASS: "+name+" ") {
-		return nil, fmt.Errorf("native local router journey missing: %s", tailString(string(output), 4096))
+	const journey = "dev_router::tests::dashboard_update_and_terse_502_on_dead_backend"
+	if !strings.Contains(string(output), "test "+journey+" ... ok") {
+		return nil, fmt.Errorf("scenery-kernel dev_router journey missing: %s", tailString(string(output), 4096))
 	}
-	return map[string]any{"agent_health_backend_replacement": true, "dead_backend_bounded_retry_and_terse_502": true, "servers_and_router_closed": true, "journey": name}, nil
+	return map[string]any{"kernel_dev_router_backend_replacement": true, "dead_backend_bounded_retry_and_terse_502": true, "host_origin_validation": true, "journey": journey}, nil
 }

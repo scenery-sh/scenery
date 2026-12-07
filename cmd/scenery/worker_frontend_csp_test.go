@@ -3,9 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -247,52 +245,7 @@ http_gateway "public_api" {
 	}
 }
 
-func TestLocalPathRouterAppliesDevCSPAndNonceToNamedFrontend(t *testing.T) {
-	vite := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if req.Header.Get("If-None-Match") != "" || req.Header.Get("If-Modified-Since") != "" || req.Header.Get("Range") != "" {
-			t.Errorf("conditional/range header leaked to named frontend on %s: inm=%q ims=%q range=%q",
-				req.URL.Path, req.Header.Get("If-None-Match"), req.Header.Get("If-Modified-Since"), req.Header.Get("Range"))
-		}
-		if ae := req.Header.Get("Accept-Encoding"); ae != "" && ae != "identity" {
-			t.Errorf("unexpected Accept-Encoding leaked to named frontend on %s: %q", req.URL.Path, ae)
-		}
-		switch req.URL.Path {
-		case "/admin/":
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.Header().Set("Content-Security-Policy", "default-src 'unsafe-inline'")
-			w.Header().Set("ETag", `"admin-etag"`)
-			w.Header().Set("Last-Modified", "Mon, 01 Jan 2024 00:00:00 GMT")
-			_, _ = io.WriteString(w, `<!doctype html><html><head><script type="module" src="/@vite/client"></script><script nonce="stale">boot()</script></head><body>admin</body></html>`)
-		case "/admin/error":
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.WriteHeader(http.StatusInternalServerError)
-			_, _ = io.WriteString(w, `<!doctype html><html><body><script>alert(1)</script></body></html>`)
-		case "/admin/src/main.tsx":
-			w.Header().Set("Content-Type", "application/javascript")
-			_, _ = io.WriteString(w, `import "/@vite/client";`)
-		default:
-			http.NotFound(w, req)
-		}
-	}))
-	defer vite.Close()
-
-	dashboard := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer dashboard.Close()
-
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer upstream.Close()
-
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	baseURL := fmt.Sprintf("http://localhost:%d", port)
-
+func TestBuildWorkerDevRouterConfigProjectsNamedFrontendAndCSP(t *testing.T) {
 	csp := &workerplan.FrontendCSP{
 		Prod: workerplan.FrontendCSPPolicy{
 			Directives: map[string][]string{
@@ -310,20 +263,22 @@ func TestLocalPathRouterAppliesDevCSPAndNonceToNamedFrontend(t *testing.T) {
 			Nonce: true,
 		},
 	}
-
-	session := localagent.Session{
+	baseURL := "http://localhost:4920"
+	session := &localagent.Session{
 		SessionID: "wt-named-frontend",
 		BaseAppID: "demo",
 		AppRoot:   t.TempDir(),
 		Status:    "running",
 		Backends: map[string]localagent.Backend{
-			"admin": {Network: "tcp", Addr: strings.TrimPrefix(vite.URL, "http://")},
+			"admin": {Network: "tcp", Addr: "127.0.0.1:5175"},
 		},
 		RouteManifest: localagent.RouteManifest{
-			Mode:    localagent.RouteModePath,
-			BaseURL: baseURL,
+			Mode:     localagent.RouteModePath,
+			BaseURL:  baseURL,
+			Worktree: "main",
 			Routes: map[string]localagent.RouteRecord{
 				"root": {Name: "root", Kind: "scenery-index", URL: baseURL + "/", Path: "/"},
+				"api":  {Name: "api", Kind: "api", URL: baseURL + "/api/", Path: "/api/", StripPrefix: "/api", Backend: "api"},
 				"admin": {
 					Name:        "admin",
 					Kind:        "frontend",
@@ -334,123 +289,23 @@ func TestLocalPathRouterAppliesDevCSPAndNonceToNamedFrontend(t *testing.T) {
 				},
 			},
 		},
-		FrontendCSP: csp,
 	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	cleanup, err := startLocalPathRouter(ctx, localPathRouterOptions{
-		Session:          session,
-		PortLease:        localagent.PortLease{Port: port, URL: baseURL},
-		EdgeToken:        "edge-token",
-		UpstreamAddr:     strings.TrimPrefix(upstream.URL, "http://"),
-		DashboardBackend: localagent.Backend{Network: "tcp", Addr: strings.TrimPrefix(dashboard.URL, "http://")},
-		Listener:         ln,
-		ErrorWriter:      io.Discard,
-	})
-	if err != nil {
-		t.Fatal(err)
+	cfg := buildWorkerDevRouterConfig(session, localagent.PortLease{Port: 4920, URL: baseURL}, "127.0.0.1:5900", "", csp)
+	if cfg == nil {
+		t.Fatal("expected non-nil dev router config")
 	}
-	defer cleanup()
-
-	httpClient := &http.Client{Transport: &http.Transport{DisableCompression: true}}
-	extractNonce := func(t *testing.T, headerVal string) string {
-		t.Helper()
-		for _, field := range strings.FieldsFunc(headerVal, func(r rune) bool { return r == ' ' || r == ';' }) {
-			if strings.HasPrefix(field, "'nonce-") && strings.HasSuffix(field, "'") {
-				return strings.TrimSuffix(strings.TrimPrefix(field, "'nonce-"), "'")
-			}
+	if cfg.LeasePort != 4920 || cfg.DashboardAddr != "127.0.0.1:5900" || cfg.FrontendCSP == nil || cfg.FrontendCSP.Dev == nil {
+		t.Fatalf("unexpected dev router config: %+v", cfg)
+	}
+	var adminRoute *workerDevRouterRoute
+	for i := range cfg.Routes {
+		if cfg.Routes[i].Name == "admin" {
+			adminRoute = &cfg.Routes[i]
+			break
 		}
-		t.Fatalf("missing per-request nonce in CSP header %q", headerVal)
-		return ""
 	}
-
-	req1, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/admin/", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	req1.Header.Set("If-None-Match", `"admin-etag"`)
-	req1.Header.Set("If-Modified-Since", "Mon, 01 Jan 2024 00:00:00 GMT")
-	req1.Header.Set("Range", "bytes=0-10")
-	req1.Header.Set("Accept-Encoding", "br, gzip")
-
-	resp1, err := httpClient.Do(req1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	body1Bytes, _ := io.ReadAll(resp1.Body)
-	_ = resp1.Body.Close()
-	body1 := string(body1Bytes)
-	if resp1.StatusCode != http.StatusOK {
-		t.Fatalf("GET /admin/ status = %d, want 200", resp1.StatusCode)
-	}
-	if resp1.Header.Get("Cache-Control") != "no-store" || resp1.Header.Get("ETag") != "" || resp1.Header.Get("Last-Modified") != "" {
-		t.Fatalf("unexpected caching headers on nonced named frontend: %+v", resp1.Header)
-	}
-	csp1 := resp1.Header.Get("Content-Security-Policy")
-	if !strings.Contains(csp1, "connect-src 'self' ws: wss:") || !strings.Contains(csp1, "'unsafe-eval'") {
-		t.Fatalf("expected dev CSP override on named frontend, got %q", csp1)
-	}
-	if strings.Contains(csp1, "'unsafe-inline'") {
-		t.Fatalf("upstream CSP was not stripped: %q", csp1)
-	}
-	nonce1 := extractNonce(t, csp1)
-	if !strings.Contains(body1, `<script nonce="`+nonce1+`" type="module" src="/admin/@vite/client"></script>`) {
-		t.Fatalf("expected prefix-rewritten + nonced script tag, got %s", body1)
-	}
-	if !strings.Contains(body1, `<script nonce="`+nonce1+`">boot()</script>`) || strings.Contains(body1, "stale") {
-		t.Fatalf("expected stale script nonce replaced, got %s", body1)
-	}
-
-	// Second request gets a fresh distinct nonce.
-	resp2, err := httpClient.Get(baseURL + "/admin/")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _ = io.ReadAll(resp2.Body)
-	_ = resp2.Body.Close()
-	nonce2 := extractNonce(t, resp2.Header.Get("Content-Security-Policy"))
-	if nonce1 == nonce2 {
-		t.Fatalf("expected distinct nonces across requests, both were %q", nonce1)
-	}
-
-	// Non-2xx error HTML gets strict CSP header WITHOUT injecting nonce into <script>.
-	errResp, err := httpClient.Get(baseURL + "/admin/error")
-	if err != nil {
-		t.Fatal(err)
-	}
-	errBodyBytes, _ := io.ReadAll(errResp.Body)
-	_ = errResp.Body.Close()
-	errBody := string(errBodyBytes)
-	if errResp.StatusCode != http.StatusInternalServerError {
-		t.Fatalf("GET /admin/error status = %d, want 500", errResp.StatusCode)
-	}
-	if errResp.Header.Get("Cache-Control") != "no-store" {
-		t.Fatalf("expected no-store on error HTML, got %q", errResp.Header.Get("Cache-Control"))
-	}
-	errNonce := extractNonce(t, errResp.Header.Get("Content-Security-Policy"))
-	if strings.Contains(errBody, "nonce=") || strings.Contains(errBody, errNonce) {
-		t.Fatalf("error HTML must not receive injected nonce: %s", errBody)
-	}
-	if !strings.Contains(errBody, `<script>alert(1)</script>`) {
-		t.Fatalf("unexpected error HTML body: %s", errBody)
-	}
-
-	// JS asset still gets root-ref rewriting and no HTML CSP header.
-	jsResp, err := httpClient.Get(baseURL + "/admin/src/main.tsx")
-	if err != nil {
-		t.Fatal(err)
-	}
-	jsBodyBytes, _ := io.ReadAll(jsResp.Body)
-	_ = jsResp.Body.Close()
-	if jsResp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /admin/src/main.tsx status = %d, want 200", jsResp.StatusCode)
-	}
-	if jsResp.Header.Get("Content-Security-Policy") != "" {
-		t.Fatalf("JS response should not receive HTML CSP header: %q", jsResp.Header.Get("Content-Security-Policy"))
-	}
-	if string(jsBodyBytes) != `import "/admin/@vite/client";` {
-		t.Fatalf("unexpected JS body: %s", string(jsBodyBytes))
+	if adminRoute == nil || adminRoute.Upstream != "127.0.0.1:5175" || adminRoute.StripPrefix != "/admin" {
+		t.Fatalf("expected admin frontend upstream in dev router config, got %+v", cfg.Routes)
 	}
 }
 

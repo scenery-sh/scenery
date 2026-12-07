@@ -51,21 +51,26 @@ func ValidateRetainedControlHealth(health HealthResponse, socket string) error {
 	return nil
 }
 
-// NewWorktreeServer embeds the current control and routing handlers in the
-// supervisor. The caller holds the live lock for this server's entire lifetime.
-// No machine edge, trust store or launchd is consulted.
+// NewWorktreeServer embeds the current control (and optional routing) handlers
+// in the supervisor. The caller holds the live lock for this server's entire
+// lifetime. When router is nil, scenery-kernel serves the public worktree
+// router directly and this server handles only the Unix control socket.
 func NewWorktreeServer(paths WorktreePaths, record WorktreeRecord, identity Identity, dashboard Backend, edgeToken string, router net.Listener) (*Server, error) {
 	if err := paths.validateRecord(record, record.AppID); err != nil {
 		return nil, err
 	}
-	if router == nil || edgeToken == "" {
-		return nil, fmt.Errorf("worktree control requires an owned router listener and route token")
+	routerAddr := record.RouterAddress
+	if router != nil {
+		if edgeToken == "" {
+			return nil, fmt.Errorf("worktree control requires a route token when serving an embedded router")
+		}
+		routerAddr = router.Addr().String()
 	}
 	controlPaths := paths.ControlPaths()
 	if err := EnsureDirs(controlPaths); err != nil {
 		return nil, err
 	}
-	registry, err := paths.OpenRegistry(router.Addr().String())
+	registry, err := paths.OpenRegistry(routerAddr)
 	if err != nil {
 		return nil, err
 	}
@@ -80,14 +85,16 @@ func NewWorktreeServer(paths WorktreePaths, record WorktreeRecord, identity Iden
 	}
 	server := &Server{
 		paths: controlPaths, registry: registry, identity: identity,
-		routerAddr: router.Addr().String(), publicRouterAddr: router.Addr().String(),
+		routerAddr: routerAddr, publicRouterAddr: routerAddr,
 		routerScheme: "http", internalRouterScheme: "http",
 		edgeToken: edgeToken, dashboard: normalizeBackend(dashboard),
 		controlLn: control, routerLn: router,
 		worktreeRoot: paths.AppRoot, worktreeAppID: record.AppID,
 	}
 	server.control = &http.Server{Handler: server.controlMux()}
-	server.router = &http.Server{Handler: server.routerMux()}
+	if router != nil {
+		server.router = &http.Server{Handler: server.routerMux()}
+	}
 	return server, nil
 }
 

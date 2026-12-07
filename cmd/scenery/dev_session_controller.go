@@ -3,17 +3,14 @@ package main
 import (
 	"context"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"strconv"
-	"sync"
 	"time"
 
 	localagent "scenery.sh/internal/agent"
 	"scenery.sh/internal/app"
-	"scenery.sh/internal/devtelemetry"
 	"scenery.sh/internal/envpolicy"
 	"scenery.sh/internal/generate"
 )
@@ -47,6 +44,8 @@ type PreparedDevSession struct {
 	Client            *localagent.Client
 	Session           *localagent.Session
 	Backend           devBackend
+	PortLease         localagent.PortLease
+	DashboardAddr     string
 	FrontendProcesses []*managedFrontendProcess
 	FrontendReady     <-chan error
 	Cleanup           func()
@@ -214,61 +213,7 @@ func (c *DevSessionController) Prepare(ctx context.Context) (*PreparedDevSession
 			}
 		}
 	}
-	token, err := ensureEdgeToken(prepared.Paths.EdgeTokenPath)
-	if err != nil {
-		return prepared, err
-	}
-	routerErrorWriter := io.Writer(os.Stderr)
-	if c.console != nil && c.console.json {
-		routerErrorWriter = io.Discard
-	}
-	var proxyFaultMu sync.Mutex
-	proxyFaultLast := map[string]time.Time{}
-	appIdentity := &devtelemetry.App{ID: c.cfg.AppID(), Name: firstNonEmpty(c.cfg.Name, c.cfg.AppID())}
-	onProxyFault := func(backend string, status int, errClass, phase string) {
-		now := time.Now().UTC()
-		key := backend + "\x00" + errClass + "\x00" + phase
-		proxyFaultMu.Lock()
-		last := proxyFaultLast[key]
-		if !last.IsZero() && now.Sub(last) < 5*time.Second {
-			proxyFaultMu.Unlock()
-			return
-		}
-		proxyFaultLast[key] = now
-		proxyFaultMu.Unlock()
-		if c.console != nil {
-			fields := map[string]any{
-				"backend":     backend,
-				"status":      status,
-				"error_class": errClass,
-			}
-			if phase != "" {
-				fields["phase"] = phase
-			}
-			c.console.Event("proxy.fault", fields)
-		}
-		appendTelemetryRecord(devtelemetry.Event{
-			At:   now,
-			Kind: "proxy_fault",
-			App:  appIdentity,
-			ProxyFault: &devtelemetry.ProxyFault{
-				Backend:    backend,
-				Status:     status,
-				ErrorClass: errClass,
-				Phase:      phase,
-			},
-		})
-	}
-	routerCleanup, err := startLocalPathRouter(ctx, localPathRouterOptions{
-		Session: session, PortLease: lease, EdgeToken: token, UpstreamAddr: health.RouterAddr,
-		DashboardBackend: health.DashboardBackend, Agent: client, Listener: owner.browser,
-		ErrorWriter: routerErrorWriter, OnProxyFault: onProxyFault,
-	})
-	if err != nil {
-		_, _ = client.Delete(ctx, session.SessionID, false)
-		return prepared, err
-	}
-	cleanup = append(cleanup, routerCleanup)
 	prepared.Client, prepared.Session, prepared.Backend = client, &session, backend.normalized()
+	prepared.PortLease, prepared.DashboardAddr = lease, health.DashboardBackend.Addr
 	return prepared, nil
 }

@@ -26,6 +26,7 @@ mod database;
 mod dev;
 mod dev_build;
 mod dev_inputs;
+mod dev_router;
 mod durable;
 mod durable_lifecycle;
 mod egress;
@@ -329,8 +330,12 @@ async fn run(mut input: Input) -> Result<()> {
     // A development host exports to its worktree's Victoria; a production
     // host to the collector the standard OTLP variables name, if any.
     let mut export = None;
+    let mut dev_router = None;
     let mut watcher = if let Some((mut config, owned)) = input.dev.take() {
         resources = Some(owned);
+        if let Some(router_config) = config.router.take() {
+            dev_router = Some(Arc::new(dev_router::DevRouter::new(router_config)?));
+        }
         let endpoint = dev::write_endpoint(
             &config,
             &directory.join("control.sock"),
@@ -367,23 +372,25 @@ async fn run(mut input: Input) -> Result<()> {
         Some(export) => export,
         None => otlp::Export::from_env(&|name: &str| std::env::var_os(name))?,
     };
-    let host = Arc::new(
-        Host::new(
-            input.bundle,
-            input.snapshot,
-            export,
-            control.token().into(),
-            watcher
-                .as_ref()
-                .map_or(host::Mode::Production, |w| host::Mode::Development(w.status())),
-            (stop.clone(), assistants),
-            publication.clone(),
-        )?
-        .with_event_target(host_events)
-        .with_role(input.role, resolved.claimed_services)
-        .with_db_pool_limits(db_budget.host_sessions_max, db_budget.host_tx_max)
-        .with_worker_restarts(control.restarts()),
-    );
+    let mut host_builder = Host::new(
+        input.bundle,
+        input.snapshot,
+        export,
+        control.token().into(),
+        watcher
+            .as_ref()
+            .map_or(host::Mode::Production, |w| host::Mode::Development(w.status())),
+        (stop.clone(), assistants),
+        publication.clone(),
+    )?
+    .with_event_target(host_events)
+    .with_role(input.role, resolved.claimed_services)
+    .with_db_pool_limits(db_budget.host_sessions_max, db_budget.host_tx_max)
+    .with_worker_restarts(control.restarts());
+    if let Some(router) = dev_router.take() {
+        host_builder = host_builder.with_dev_router(router);
+    }
+    let host = Arc::new(host_builder);
     host.engine.prepare(&host).await?;
     let control_listener = UnixListener::bind(directory.join("control.sock"))?;
     let capability_listener = UnixListener::bind(directory.join("capabilities.sock"))?;
@@ -436,6 +443,17 @@ async fn run(mut input: Input) -> Result<()> {
             .with_context(|| format!("bind public application listener {}", input.listen))?;
         validate_public_listener_rate_limits(&listener, &host)?;
         let address = listener.address()?;
+        let mut dev_router_task = if let Some(resources) = &mut resources
+            && let Some(router_listener) = resources.router.take()
+        {
+            Some(tokio::spawn(dev_router::serve(
+                TcpListener::from_std(router_listener)?,
+                host.clone(),
+                stop.clone(),
+            )))
+        } else {
+            None
+        };
         if development {
             let mut marker = std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600)
                 .open(directory.join("ready"))?;
@@ -471,6 +489,15 @@ async fn run(mut input: Input) -> Result<()> {
             .then(|| tokio::spawn(auth_delivery::run(host.clone(), stop.clone())));
         let result = tokio::select! {
             result = serve_public(listener, host.clone(), stop.clone()) => result,
+            result = async {
+                match dev_router_task.as_mut() {
+                    Some(task) => task.await?,
+                    None => std::future::pending().await,
+                }
+            } => {
+                dev_router_task = None;
+                result
+            }
             result = &mut supervisor => result?.and_then(|()| {
                 if stop.is_cancelled() { Ok(()) } else { Err(anyhow::anyhow!("worker supervisor stopped")) }
             }),
@@ -480,6 +507,14 @@ async fn run(mut input: Input) -> Result<()> {
             },
         };
         stop.cancel();
+        if let Some(mut task) = dev_router_task.take()
+            && tokio::time::timeout(2 * DRAIN_TIMEOUT, &mut task)
+                .await
+                .is_err()
+        {
+            task.abort();
+            let _ = task.await;
+        }
         // Running durable executions get the drain window, then release
         // their leases; the workers they call stay up until that is done.
         if let Some(mut engine) = engine
@@ -550,6 +585,7 @@ struct DevResources {
     directory: PathBuf,
     _locks: Vec<OwnedFd>,
     reports: Option<std::net::TcpListener>,
+    router: Option<std::net::TcpListener>,
     endpoint: Option<PathBuf>,
     frontend: i32,
     assistants: i32,
@@ -561,6 +597,7 @@ impl DevResources {
             directory,
             _locks: Vec::new(),
             reports: None,
+            router: None,
             endpoint: None,
             frontend: config.frontend_pid,
             assistants: config.assistant_pid,
@@ -571,6 +608,13 @@ impl DevResources {
         let listener = std::net::TcpListener::from(inherit_fd(config.report_fd)?);
         listener.set_nonblocking(true)?;
         resources.reports = Some(listener);
+        if let Some(router_config) = &config.router
+            && router_config.fd > 0
+        {
+            let router_listener = std::net::TcpListener::from(inherit_fd(router_config.fd)?);
+            router_listener.set_nonblocking(true)?;
+            resources.router = Some(router_listener);
+        }
         Ok(resources)
     }
 }

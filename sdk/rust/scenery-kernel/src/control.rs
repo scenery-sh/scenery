@@ -35,6 +35,21 @@ impl Host {
         forward_invocation_authorization(request.headers_mut());
         match path.as_str() {
             "/__scenery/process/v1/shutdown" => crate::dev::shutdown(self.stop.clone()),
+            "/__scenery/process/v1/dev-router" => {
+                let Some(router) = &self.dev_router else {
+                    return empty(StatusCode::NOT_FOUND);
+                };
+                match read(request.into_body(), 1 << 20).await {
+                    Ok(data) => match serde_json::from_slice::<crate::dev_router::Update>(&data) {
+                        Ok(patch) => match router.update(patch) {
+                            Ok(()) => empty(StatusCode::NO_CONTENT),
+                            Err(_) => empty(StatusCode::BAD_REQUEST),
+                        },
+                        Err(_) => empty(StatusCode::BAD_REQUEST),
+                    },
+                    Err(_) => empty(StatusCode::BAD_REQUEST),
+                }
+            }
             "/__scenery/process/v1/worker-reports" => {
                 let result = match read(request.into_body(), 1 << 20).await {
                     Ok(data) => self.telemetry.ingest(&data),

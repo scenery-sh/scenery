@@ -42,6 +42,8 @@ pub(crate) struct Development {
     wait_schema: String,
     #[serde(default)]
     pub worker_idle_timeout_ms: u64,
+    #[serde(default)]
+    pub router: Option<crate::dev_router::Config>,
     rebuild: Plan,
 }
 

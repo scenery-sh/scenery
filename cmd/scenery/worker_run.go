@@ -42,11 +42,13 @@ func setProcessEnvironment(environment []string) error {
 
 // workerHostOptions is what a supervisor decides about one development host.
 type workerHostOptions struct {
-	Root        string
-	Environment string
-	SessionID   string
-	Victoria    map[string]string
-	Assistants  workerAssistantProcess
+	Root           string
+	Environment    string
+	SessionID      string
+	Victoria       map[string]string
+	Assistants     workerAssistantProcess
+	RouterListener *net.TCPListener
+	Router         *workerDevRouterConfig
 	// Held are descriptors the host keeps open for its whole lifetime, such
 	// as the worktree live lock and a storage task lease.
 	Held []*os.File
@@ -61,12 +63,16 @@ type workerHostLaunch struct {
 	Files      []*os.File
 	reports    *net.TCPListener
 	reportFile *os.File
+	routerFile *os.File
 }
 
 // Close releases the launch's private resources after the host exited.
 func (launch *workerHostLaunch) Close() {
 	if launch == nil {
 		return
+	}
+	if launch.routerFile != nil {
+		_ = launch.routerFile.Close()
 	}
 	if launch.reportFile != nil {
 		_ = launch.reportFile.Close()
@@ -117,6 +123,17 @@ func prepareWorkerHost(ctx context.Context, bundle workerBundle, dev *workerDeve
 		return fail(err)
 	}
 	launch.Files = append([]*os.File{launch.reportFile}, options.Held...)
+	var routerConfig *workerDevRouterConfig
+	if options.RouterListener != nil && options.Router != nil {
+		launch.routerFile, err = options.RouterListener.File()
+		if err != nil {
+			return fail(err)
+		}
+		copied := *options.Router
+		copied.FD = 3 + len(launch.Files)
+		launch.Files = append(launch.Files, launch.routerFile)
+		routerConfig = &copied
+	}
 	rebuild, err := dev.project(bundle)
 	if err != nil {
 		return fail(err)
@@ -128,20 +145,21 @@ func prepareWorkerHost(ctx context.Context, bundle workerBundle, dev *workerDeve
 	telemetryPath, _ := cliTelemetryPath()
 	config := struct {
 		workerAssistantProcess
-		Victoria            map[string]string `json:"victoria,omitempty"`
-		TelemetryPath       string            `json:"telemetry_path"`
-		App                 *cliTelemetryApp  `json:"app"`
-		Root                string            `json:"root"`
-		CLI                 string            `json:"cli"`
-		CLIEnvironment      []string          `json:"cli_environment"`
-		Environment         string            `json:"environment"`
-		FrontendPID         int               `json:"frontend_pid"`
-		ReportFD            int               `json:"report_fd"`
-		LockFDs             []int             `json:"lock_fds"`
-		SessionID           string            `json:"session_id"`
-		WaitSchema          string            `json:"wait_schema"`
-		WorkerIdleTimeoutMS int64             `json:"worker_idle_timeout_ms,omitempty"`
-		Rebuild             workerRebuildPlan `json:"rebuild"`
+		Victoria            map[string]string      `json:"victoria,omitempty"`
+		TelemetryPath       string                 `json:"telemetry_path"`
+		App                 *cliTelemetryApp       `json:"app"`
+		Root                string                 `json:"root"`
+		CLI                 string                 `json:"cli"`
+		CLIEnvironment      []string               `json:"cli_environment"`
+		Environment         string                 `json:"environment"`
+		FrontendPID         int                    `json:"frontend_pid"`
+		ReportFD            int                    `json:"report_fd"`
+		LockFDs             []int                  `json:"lock_fds"`
+		SessionID           string                 `json:"session_id"`
+		WaitSchema          string                 `json:"wait_schema"`
+		WorkerIdleTimeoutMS int64                  `json:"worker_idle_timeout_ms,omitempty"`
+		Router              *workerDevRouterConfig `json:"router,omitempty"`
+		Rebuild             workerRebuildPlan      `json:"rebuild"`
 	}{
 		workerAssistantProcess: options.Assistants, Victoria: options.Victoria,
 		TelemetryPath: telemetryPath, App: telemetryInvocationAppFrom(nil, options.Root),
@@ -149,6 +167,7 @@ func prepareWorkerHost(ctx context.Context, bundle workerBundle, dev *workerDeve
 		ReportFD: 3, LockFDs: []int{}, SessionID: options.SessionID,
 		WaitSchema:          newCLIPayloadIdentity(devRuntimeWaitKind).SchemaRevision,
 		WorkerIdleTimeoutMS: dev.cfg.Development.WorkerIdleTimeoutDuration().Milliseconds(),
+		Router:              routerConfig,
 		Rebuild:             rebuild,
 	}
 	for index := range options.Held {

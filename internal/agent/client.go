@@ -153,18 +153,6 @@ func (c *Client) List(ctx context.Context, appRoot string) ([]Session, error) {
 	return out.Sessions, nil
 }
 
-func (c *Client) Delete(ctx context.Context, sessionID string, signal bool) (Session, error) {
-	path := "/v1/sessions/" + url.PathEscape(sessionID)
-	if signal {
-		path += "?signal=1"
-	}
-	var out RegisterResponse
-	if err := c.doJSON(ctx, http.MethodDelete, path, nil, &out); err != nil {
-		return Session{}, err
-	}
-	return out.Session, nil
-}
-
 func (c *Client) DeleteOwned(ctx context.Context, sessionID string, ownerPID int, signal bool) (Session, bool, error) {
 	return c.deleteOwned(ctx, sessionID, ownerPID, Owner{}, false, signal)
 }

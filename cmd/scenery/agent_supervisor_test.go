@@ -16,13 +16,12 @@ import (
 )
 
 // fakeAgentHealthServer serves /v1/health on the agent socket with a
-// controllable PID and dashboard backend, so supervisor cooperation can be
-// tested without spawning real agent processes.
+// controllable PID, so supervisor cooperation can be tested without spawning
+// real agent processes.
 type fakeAgentHealthServer struct {
-	mu        sync.Mutex
-	pid       int
-	dashboard localagent.Backend
-	server    *http.Server
+	mu     sync.Mutex
+	pid    int
+	server *http.Server
 }
 
 func startFakeAgentHealthServer(t *testing.T, socketPath string, pid int) *fakeAgentHealthServer {
@@ -32,11 +31,10 @@ func startFakeAgentHealthServer(t *testing.T, socketPath string, pid int) *fakeA
 	mux.HandleFunc("/v1/health", func(w http.ResponseWriter, req *http.Request) {
 		fake.mu.Lock()
 		health := localagent.HealthResponse{
-			PID:              fake.pid,
-			SocketPath:       socketPath,
-			RouterAddr:       "127.0.0.1:9440",
-			RouterScheme:     "http",
-			DashboardBackend: fake.dashboard,
+			PID:          fake.pid,
+			SocketPath:   socketPath,
+			RouterAddr:   "127.0.0.1:9440",
+			RouterScheme: "http",
 		}
 		fake.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
@@ -59,12 +57,6 @@ func startFakeAgentHealthServer(t *testing.T, socketPath string, pid int) *fakeA
 func (f *fakeAgentHealthServer) setPID(pid int) {
 	f.mu.Lock()
 	f.pid = pid
-	f.mu.Unlock()
-}
-
-func (f *fakeAgentHealthServer) setDashboard(backend localagent.Backend) {
-	f.mu.Lock()
-	f.dashboard = backend
 	f.mu.Unlock()
 }
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -136,4 +137,32 @@ func readWorkerTelemetry(ctx context.Context, client *http.Client, endpoint work
 	}
 	err := workerReadJSON(ctx, client, endpoint.Token, path, &snapshot)
 	return snapshot, err
+}
+
+func updateWorkerDevRouter(ctx context.Context, endpoint workerDevEndpoint, patch workerDevRouterUpdate) error {
+	if endpoint.Control == "" || endpoint.Token == "" {
+		return nil
+	}
+	payload, err := json.Marshal(patch)
+	if err != nil {
+		return err
+	}
+	client := workerControlClient(endpoint.Control)
+	defer client.CloseIdleConnections()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://host/__scenery/process/v1/dev-router", bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+endpoint.Token)
+	req.Header.Set("Content-Type", "application/json")
+	response, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = response.Body.Close() }()
+	if response.StatusCode != http.StatusNoContent {
+		message, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+		return fmt.Errorf("worker dev router update %s: %s", response.Status, message)
+	}
+	return nil
 }

@@ -197,22 +197,12 @@ func acquireWorktreeRuntime(ctx context.Context, machinePaths localagent.Paths, 
 	if err := localagent.EnsureDirs(controlPaths); err != nil {
 		return nil, err
 	}
-	token, err := ensureEdgeToken(controlPaths.EdgeTokenPath)
-	if err != nil {
-		return nil, err
-	}
-	router, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return nil, err
-	}
 	dashboard, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		_ = router.Close()
 		return nil, err
 	}
-	o.server, err = localagent.NewWorktreeServer(paths, record, cliBuildIdentity(), localagent.Backend{Network: "tcp", Addr: dashboard.Addr().String()}, token, router)
+	o.server, err = localagent.NewWorktreeServer(paths, record, cliBuildIdentity(), localagent.Backend{Network: "tcp", Addr: dashboard.Addr().String()}, "", nil)
 	if err != nil {
-		_ = router.Close()
 		_ = dashboard.Close()
 		return nil, err
 	}

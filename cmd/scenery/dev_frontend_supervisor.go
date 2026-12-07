@@ -257,8 +257,29 @@ func (s *devSupervisor) updateManagedFrontendSession(ctx context.Context, name s
 		return err
 	}
 	s.storeAgentSession(&updated)
+	s.syncDevRouterRoutes(ctx, &updated)
 	notifyManagedFrontendSessionUpdated(name, backend, process)
 	return nil
+}
+
+func (s *devSupervisor) syncDevRouterRoutes(ctx context.Context, session *localagent.Session) {
+	if s == nil || session == nil {
+		return
+	}
+	s.mu.RLock()
+	var endpoint workerDevEndpoint
+	if s.host != nil {
+		endpoint = s.host.endpoint
+	}
+	s.mu.RUnlock()
+	if endpoint.Control == "" {
+		return
+	}
+	updateCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	_ = updateWorkerDevRouter(updateCtx, endpoint, workerDevRouterUpdate{
+		Routes: buildWorkerDevRouterRoutes(session),
+	})
 }
 
 func managedFrontendSessionMaps(session localagent.Session, name string, backend localagent.Backend, processPID int) (map[string]localagent.Backend, map[string]localagent.Process) {
