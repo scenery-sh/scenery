@@ -220,8 +220,10 @@ func authoredAttributeType(revision, name string) (map[string]any, string) {
 			return resourceRef("service")
 		case "input":
 			return typeExpression()
-		case "problems":
+		case "problems", "entities", "invalidates_entities":
 			return list("string")
+		case "invalidates":
+			return map[string]any{"collection": "list", "items": map[string]any{"resource_ref": "scenery.operation"}}, "exact"
 		case "audit":
 			return primitive("bool")
 		}
@@ -274,14 +276,21 @@ func authoredAttributeType(revision, name string) (map[string]any, string) {
 			return primitive("string")
 		}
 	case "scenery.source.event":
-		if name == "payload" {
+		switch name {
+		case "payload":
 			return typeExpression()
-		}
-		if name == "client_visible" {
+		case "client_visible":
 			return primitive("bool")
-		}
-		if name == "client_visible_fields" {
+		case "client_visible_fields", "invalidates_entities":
 			return list("string")
+		case "invalidates":
+			return map[string]any{"collection": "list", "items": map[string]any{"resource_ref": "scenery.operation"}}, "exact"
+		default:
+			return primitive("string")
+		}
+	case "scenery.cache.updates":
+		if name == "operation" {
+			return resourceRef("operation")
 		}
 		return primitive("string")
 	case "scenery.source.subscription", "scenery.service.publisher":

@@ -30,6 +30,8 @@ export type LiveTenantEvent<Name extends string = ClientVisibleEventName> =
       }>
     : never;
 
+export type LiveConnectionState = "idle" | "connecting" | "connected" | "reconnecting" | "closed";
+
 export type LiveStreamBaseOptions = {
   baseUrl?: string;
   fetch?: LiveFetch;
@@ -37,6 +39,10 @@ export type LiveStreamBaseOptions = {
   credentials?: RequestCredentials;
   maxRetries?: number;
   reconnectDelayMs?: number;
+  onOpen?: () => void;
+  onReconnect?: () => void;
+  onDisconnect?: (error?: unknown) => void;
+  onStateChange?: (state: LiveConnectionState) => void;
   onError?: (error: unknown) => void;
 };
 
@@ -154,9 +160,16 @@ function openSseLoop(
   if (!fetchImpl) return () => {};
   const controller = new AbortController();
   let closed = false;
+  let state: LiveConnectionState = "idle";
+  const setState = (next: LiveConnectionState) => {
+    if (state === next) return;
+    state = next;
+    options.onStateChange?.(next);
+  };
   const stop = () => {
     if (closed) return;
     closed = true;
+    setState("closed");
     controller.abort();
   };
   const maxRetries = Math.max(0, options.maxRetries ?? 0);
@@ -164,7 +177,9 @@ function openSseLoop(
 
   const run = async () => {
     let attempt = 0;
+    let hasConnected = false;
     while (!closed) {
+      setState(hasConnected ? "reconnecting" : "connecting");
       try {
         const headers: Record<string, string> = { Accept: "text/event-stream" };
         const token = options.getToken ? await options.getToken() : null;
@@ -180,16 +195,27 @@ function openSseLoop(
         if (!response.ok || !response.body) {
           const fatal = response.status === 401 || response.status === 403 || response.status === 404;
           const err = new Error("Live stream failed with status " + String(response.status));
+          options.onDisconnect?.(err);
           if (fatal || attempt >= maxRetries) {
+            setState("closed");
             options.onError?.(err);
             return;
           }
+          setState("reconnecting");
           attempt += 1;
           const delay = Math.min(baseDelayMs * Math.pow(2, attempt - 1), 15000);
           if (!(await waitDelay(delay, controller.signal))) return;
           continue;
         }
         attempt = 0;
+        const reconnected = hasConnected;
+        hasConnected = true;
+        setState("connected");
+        if (reconnected) {
+          options.onReconnect?.();
+        } else {
+          options.onOpen?.();
+        }
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
@@ -207,17 +233,23 @@ function openSseLoop(
           }
         }
         if (closed) return;
+        const endedErr = new Error("Live stream ended unexpectedly");
+        options.onDisconnect?.(endedErr);
         if (attempt >= maxRetries) {
-          options.onError?.(new Error("Live stream ended unexpectedly"));
+          setState("closed");
+          options.onError?.(endedErr);
           return;
         }
       } catch (error) {
         if (closed) return;
+        options.onDisconnect?.(error);
         if (attempt >= maxRetries) {
+          setState("closed");
           options.onError?.(error);
           return;
         }
       }
+      setState("reconnecting");
       attempt += 1;
       const delay = Math.min(baseDelayMs * Math.pow(2, attempt - 1), 15000);
       if (!(await waitDelay(delay, controller.signal))) return;

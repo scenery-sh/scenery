@@ -6,7 +6,7 @@ export const clientMetadata = /* @__PURE__ */ freezeMetadata({
     "inbox/binding/status_http"
   ],
   "compatibilityCatalog": "compatibility-core",
-  "contractRevision": "sha256:ae9da8cb10388a1349b28d33f3ff92f558bf3a5c88d5b8569616c452f943ace0",
+  "contractRevision": "sha256:dc2ea4f9353724b8a375ba8f120e6a6845b72fc16f5a1ffed86bea30d6f4a71e",
   "gateways": [
     "http_gateway.public_api"
   ],

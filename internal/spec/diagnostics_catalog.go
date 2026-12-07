@@ -225,6 +225,8 @@ SCN2313|event_publisher|A service publisher does not resolve to a declared event
 SCN2314|event_subscription|A subscription must target its module's operation and matching durable execution with a unique event and valid policy
 SCN2315|event_subscription_payload|A subscription operation input differs from the event wire payload
 SCN2316|event_client_visible_fields|An event client_visible_fields declaration requires client_visible = true and valid unique payload record fields
+SCN2317|event_sync_contract|An event sync invalidation or cache update declaration requires client_visible = true and valid targets and payload fields
+SCN2318|operation_sync_contract|An operation sync entities, invalidation, or cache update declaration is invalid
 SCN2401|binding_shape|A binding is missing required operation execution delivery or policy fields
 SCN2402|internal_binding_principal|An internal binding does not inherit its principal
 SCN2403|binding_execution_operation|A binding and its execution select different operations

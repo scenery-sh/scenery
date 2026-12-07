@@ -139,6 +139,7 @@ var (
 	operationOutcomeSourceSchema = sourceSchema("scenery.operation.outcome", 1,
 		[]string{"type", "description"}, nil, map[string]authoredChildSchema{"field": repeated(recordFieldSourceSchema)})
 	operationIdempotencySourceSchema = sourceSchema("scenery.operation.idempotency", 0, []string{"mode", "key"}, []string{"mode"}, nil)
+	cacheUpdatesSourceSchema         = sourceSchema("scenery.cache.updates", 1, []string{"operation", "mode", "key", "list_field"}, []string{"operation", "mode"}, nil)
 
 	// MCP is a binding protocol rather than a parallel tool declaration. The
 	// child schemas below keep the authored source shape explicit while the
@@ -290,10 +291,10 @@ var authoredResourceChildren = map[string]map[string]authoredChildSchema{
 	"record":            {"field": repeated(recordFieldSourceSchema)},
 	"enum":              {"value": repeated(enumValueSourceSchema)},
 	"union":             {"variant": repeated(unionVariantSourceSchema)},
-	"operation":         {"handler": singleton(operationHandlerSourceSchema), "input": singleton(operationInlineInputSourceSchema), "result": repeated(operationOutcomeSourceSchema), "error": repeated(operationOutcomeSourceSchema), "idempotency": singleton(operationIdempotencySourceSchema), "http": singleton(operationHTTPSourceSchema)},
+	"operation":         {"handler": singleton(operationHandlerSourceSchema), "input": singleton(operationInlineInputSourceSchema), "result": repeated(operationOutcomeSourceSchema), "error": repeated(operationOutcomeSourceSchema), "idempotency": singleton(operationIdempotencySourceSchema), "http": singleton(operationHTTPSourceSchema), "updates": repeated(cacheUpdatesSourceSchema)},
 	"execution":         {"retry": singleton(executionRetrySourceSchema), "concurrency": singleton(executionConcurrencySourceSchema), "retention": singleton(executionRetentionSourceSchema), "deduplication": singleton(executionDeduplicationSourceSchema), "on_failure": singleton(executionOnFailureSourceSchema)},
 	"binding":           {"http": singleton(httpSourceSchema), "internal": singleton(internalSourceSchema), "mcp": singleton(mcpBindingSourceSchema)},
-	"event":             {"idempotency": singleton(eventIdempotencySourceSchema)},
+	"event":             {"idempotency": singleton(eventIdempotencySourceSchema), "updates": repeated(cacheUpdatesSourceSchema)},
 	"subscription":      {"invoke": singleton(subscriptionInvokeSourceSchema)},
 	"schedule":          {"trigger": singleton(scheduleTriggerSourceSchema), "invoke": singleton(scheduleInvokeSourceSchema), "catchup": singleton(scheduleCatchupSourceSchema)},
 	"page":              {"action": repeated(pageActionSourceSchema), "param": repeated(pageParamSourceSchema)},

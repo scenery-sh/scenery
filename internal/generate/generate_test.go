@@ -84,14 +84,14 @@ func TestGenerateTypeScriptClientsAreStable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(files) != 8 {
+	if len(files) != 9 {
 		t.Fatalf("TS files = %#v", files)
 	}
 	writeRenderedFixture(t, files)
 	if _, err := GenerateTypeScriptClientsFromResult(result, "public_api", true); err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{"types.ts", "runtime.ts", "auth.ts", "client.ts", "live.ts", "metadata.ts", "index.ts", "scenery.typescript-client-generated.json"} {
+	for _, path := range []string{"types.ts", "runtime.ts", "auth.ts", "client.ts", "live.ts", "sync.ts", "metadata.ts", "index.ts", "scenery.typescript-client-generated.json"} {
 		if _, err := os.Stat(filepath.Join(temp, "clients", "generated", "public_api", path)); err != nil {
 			t.Error(err)
 		}
