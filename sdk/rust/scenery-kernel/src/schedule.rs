@@ -103,10 +103,20 @@ pub(crate) async fn run(host: Arc<Host>, stop: CancellationToken) {
 
 /// The coordinator of a host with an application database.
 fn coordinated() -> Option<Slots> {
-    crate::plan::database_configured().then(|| {
-        let owner = random_hex::<16>().unwrap_or_else(|_| std::process::id().to_string());
-        Slots::new(owner, LEASE)
-    })
+    match crate::plan::host_database_configured() {
+        Ok(false) => None,
+        Ok(true) => {
+            let owner = random_hex::<16>().unwrap_or_else(|_| std::process::id().to_string());
+            Some(Slots::new(owner, LEASE))
+        }
+        Err(error) => {
+            // Fail safe when host DB configuration is malformed: keep coordinated
+            // mode so replicas never silently fall back to uncoordinated double-firing.
+            eprintln!("schedule host database configuration error: {error:#}");
+            let owner = random_hex::<16>().unwrap_or_else(|_| std::process::id().to_string());
+            Some(Slots::new(owner, LEASE))
+        }
+    }
 }
 
 fn key(host: &Host, owner: usize, index: usize) -> Key {

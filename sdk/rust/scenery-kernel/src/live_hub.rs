@@ -1,4 +1,5 @@
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -9,7 +10,7 @@ use hyper::StatusCode;
 use hyper::body::Frame;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{Notify, broadcast};
 use tokio::time::{Interval, MissedTickBehavior, interval, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
@@ -20,8 +21,14 @@ const MAX_SNAPSHOTS: usize = 4096;
 const BROADCAST_CAPACITY: usize = 256;
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const RELAY_CHANNEL: &str = "scenery_live_events";
-const RELAY_QUEUE_CAPACITY: usize = 512;
-const MAX_NOTIFY_PAYLOAD_BYTES: usize = 7800;
+const RELAY_QUEUE_CAPACITY: usize = 4096;
+const LIVE_EVENTS_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
+const LIVE_EVENTS_PRUNE_BATCH: i64 = 5_000;
+const LIVE_EVENTS_CATCHUP_BATCH: i64 = 500;
+const LIVE_EVENTS_SAFETY_POLL: Duration = Duration::from_secs(2);
+const LIVE_CURSOR_LOOKBACK: i64 = 64;
+const LIVE_CURSOR_MAX_SEEN: usize = 4096;
+const MAX_STORED_META_BYTES: usize = 64 << 10;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
@@ -74,18 +81,132 @@ pub(crate) struct TenantEvent {
     pub tenant_id: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct RelayEnvelope {
-    origin: String,
-    payload: RelayPayload,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 enum RelayPayload {
     Job(JobProgressEvent),
     TenantEvent(TenantEvent),
     Revocation(LiveRevocation),
+}
+
+impl RelayPayload {
+    fn is_non_terminal_job(&self) -> bool {
+        matches!(self, RelayPayload::Job(job) if !job.is_terminal())
+    }
+
+    fn job_execution_id(&self) -> Option<&str> {
+        match self {
+            RelayPayload::Job(job) => Some(job.execution_id.as_str()),
+            _ => None,
+        }
+    }
+
+    fn into_db_json(mut self) -> Option<Value> {
+        if let RelayPayload::Job(ref mut event) = self
+            && event
+                .meta
+                .as_ref()
+                .and_then(|meta| serde_json::to_string(meta).ok())
+                .is_some_and(|encoded| encoded.len() > MAX_STORED_META_BYTES)
+        {
+            event.meta = None;
+        }
+        serde_json::to_value(&self).ok()
+    }
+}
+
+/// Bounded outbound queue that coalesces non-terminal job progress updates
+/// under backpressure so revocations, domain events, and terminal job states
+/// are never dropped on burst traffic.
+struct RelayQueue {
+    items: VecDeque<RelayPayload>,
+    capacity: usize,
+}
+
+impl RelayQueue {
+    fn new(capacity: usize) -> Self {
+        Self {
+            items: VecDeque::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn push(&mut self, payload: RelayPayload) {
+        if payload.is_non_terminal_job()
+            && let Some(exec_id) = payload.job_execution_id()
+            && let Some(existing) = self
+                .items
+                .iter_mut()
+                .find(|entry| entry.is_non_terminal_job() && entry.job_execution_id() == Some(exec_id))
+        {
+            *existing = payload;
+            return;
+        }
+        if self.items.len() >= self.capacity {
+            if let Some(pos) = self.items.iter().position(RelayPayload::is_non_terminal_job) {
+                self.items.remove(pos);
+            } else if payload.is_non_terminal_job() {
+                return;
+            }
+            // Revocations, terminal job states, and tenant events are preserved
+            // even above the soft cap so critical signals are never lost.
+        }
+        self.items.push_back(payload);
+    }
+
+    fn push_front(&mut self, payload: RelayPayload) {
+        self.items.push_front(payload);
+    }
+
+    fn pop_front(&mut self) -> Option<RelayPayload> {
+        self.items.pop_front()
+    }
+}
+
+/// Monotonic cursor over `scenery.live_events.seq` with a bounded lookback
+/// window and seen-set deduplication so out-of-order PostgreSQL MVCC commits
+/// and reconnect gaps never drop or duplicate live events.
+#[derive(Default)]
+struct LiveCursor {
+    initial_floor: Option<i64>,
+    high_water: i64,
+    seen_order: VecDeque<i64>,
+    seen_set: HashSet<i64>,
+}
+
+impl LiveCursor {
+    fn initialize_if_needed(&mut self, current_max_seq: i64) {
+        if self.initial_floor.is_none() {
+            let floor = current_max_seq.max(0);
+            self.initial_floor = Some(floor);
+            self.high_water = floor;
+        }
+    }
+
+    fn query_after(&self) -> i64 {
+        let floor = self.initial_floor.unwrap_or(0);
+        self.high_water
+            .saturating_sub(LIVE_CURSOR_LOOKBACK)
+            .max(floor)
+    }
+
+    fn accept(&mut self, seq: i64) -> bool {
+        let floor = self.initial_floor.unwrap_or(0);
+        if seq <= floor || self.seen_set.contains(&seq) {
+            return false;
+        }
+        self.seen_set.insert(seq);
+        self.seen_order.push_back(seq);
+        while self.seen_order.len() > LIVE_CURSOR_MAX_SEEN {
+            if let Some(oldest) = self.seen_order.pop_front() {
+                self.seen_set.remove(&oldest);
+            }
+        }
+        if seq > self.high_water {
+            self.high_water = seq;
+        }
+        true
+    }
 }
 
 #[derive(Clone)]
@@ -99,7 +220,9 @@ struct LiveHubInner {
     events_tx: broadcast::Sender<TenantEvent>,
     revocations_tx: broadcast::Sender<LiveRevocation>,
     job_snapshots: Mutex<JobSnapshotStore>,
-    relay_tx: Mutex<Option<mpsc::Sender<RelayPayload>>>,
+    relay_active: AtomicBool,
+    relay_queue: Mutex<RelayQueue>,
+    relay_wake: Notify,
 }
 
 struct JobSnapshotStore {
@@ -147,56 +270,36 @@ impl LiveHub {
                 events_tx,
                 revocations_tx,
                 job_snapshots: Mutex::new(JobSnapshotStore::new()),
-                relay_tx: Mutex::new(None),
+                relay_active: AtomicBool::new(false),
+                relay_queue: Mutex::new(RelayQueue::new(RELAY_QUEUE_CAPACITY)),
+                relay_wake: Notify::new(),
             }),
         }
     }
 
     fn enqueue_relay(&self, payload: RelayPayload) {
-        if let Some(tx) = self
-            .inner
-            .relay_tx
+        if !self.inner.relay_active.load(Ordering::Relaxed) {
+            return;
+        }
+        self.inner
+            .relay_queue
             .lock()
             .expect("live hub relay lock")
-            .as_ref()
-        {
-            let _ = tx.try_send(payload);
-        }
+            .push(payload);
+        self.inner.relay_wake.notify_one();
     }
 
-    fn encode_relay_payload(&self, payload: RelayPayload) -> Option<String> {
-        let mut envelope = RelayEnvelope {
-            origin: self.inner.instance_id.clone(),
-            payload,
-        };
-        if let Ok(encoded) = serde_json::to_string(&envelope)
-            && encoded.len() <= MAX_NOTIFY_PAYLOAD_BYTES
-        {
-            return Some(encoded);
-        }
-        // Job progress metadata can be arbitrarily large; drop optional meta so
-        // progress and terminal state still fit inside PostgreSQL's 8 KiB NOTIFY cap.
-        if let RelayPayload::Job(ref mut event) = envelope.payload
-            && event.meta.take().is_some()
-            && let Ok(encoded) = serde_json::to_string(&envelope)
-            && encoded.len() <= MAX_NOTIFY_PAYLOAD_BYTES
-        {
-            return Some(encoded);
-        }
-        None
-    }
-
-    /// Applies a `NOTIFY` payload received from PostgreSQL. Messages emitted by
-    /// this same replica (`origin == instance_id`) are ignored so local
-    /// subscribers never observe duplicate events.
-    pub(crate) fn apply_remote_message(&self, raw_payload: &str) -> bool {
-        let Ok(envelope) = serde_json::from_str::<RelayEnvelope>(raw_payload) else {
-            return false;
-        };
-        if envelope.origin == self.inner.instance_id {
+    /// Applies one durable `scenery.live_events` row read from PostgreSQL.
+    /// Rows emitted by this same replica (`origin == instance_id`) are ignored
+    /// so local subscribers never observe duplicate events.
+    fn apply_remote_payload(&self, origin: &str, raw_payload: Value) -> bool {
+        if origin == self.inner.instance_id {
             return false;
         }
-        match envelope.payload {
+        let Ok(payload) = serde_json::from_value::<RelayPayload>(raw_payload) else {
+            return false;
+        };
+        match payload {
             RelayPayload::Job(event) => self.publish_job_local(event),
             RelayPayload::TenantEvent(event) => self.publish_tenant_event_local(event),
             RelayPayload::Revocation(revocation) => self.publish_revocation_local(revocation),
@@ -285,97 +388,140 @@ impl LiveHub {
     }
 }
 
-/// Runs the PostgreSQL `LISTEN/NOTIFY` relay for `LiveHub` when PostgreSQL is
-/// configured. All roles publish local job progress, tenant events, and
-/// revocations via `NOTIFY`; roles serving ingress also maintain a reconnecting
-/// `LISTEN` loop that feeds remote replica messages into local SSE streams.
+/// Runs the cursor-backed PostgreSQL `scenery.live_events` + `LISTEN/NOTIFY`
+/// relay for `LiveHub` when a host database is configured. All roles durably
+/// persist local job progress, tenant events, and revocations with a `NOTIFY`
+/// wakeup; roles serving ingress track a monotonic `seq` cursor to catch up
+/// across startup, wakeups, and reconnects without dropping events.
 pub(crate) async fn run_relay(host: Arc<Host>, stop: CancellationToken) {
-    if !crate::plan::database_configured() {
+    if !matches!(crate::plan::host_database_configured(), Ok(true)) {
         return;
     }
-    let (tx, rx) = mpsc::channel(RELAY_QUEUE_CAPACITY);
-    {
-        *host
-            .live_hub
-            .inner
-            .relay_tx
-            .lock()
-            .expect("live hub relay lock") = Some(tx);
-    }
-    let publish_fut = run_relay_publisher(host.clone(), rx, stop.clone());
+    host.live_hub.inner.relay_active.store(true, Ordering::Release);
+    let publish_fut = run_relay_publisher(host.clone(), stop.clone());
     let listen_fut = async {
         if host.role.serves_ingress() {
             run_relay_listener(host.clone(), stop.clone()).await;
         }
     };
-    tokio::join!(publish_fut, listen_fut);
-    *host
-        .live_hub
+    let prune_fut = run_relay_pruner(host.clone(), stop.clone());
+    tokio::join!(publish_fut, listen_fut, prune_fut);
+    host.live_hub
         .inner
-        .relay_tx
-        .lock()
-        .expect("live hub relay lock") = None;
+        .relay_active
+        .store(false, Ordering::Release);
 }
 
-async fn run_relay_publisher(
-    host: Arc<Host>,
-    mut rx: mpsc::Receiver<RelayPayload>,
-    stop: CancellationToken,
-) {
+async fn run_relay_publisher(host: Arc<Host>, stop: CancellationToken) {
+    const INITIAL_BACKOFF: Duration = Duration::from_millis(250);
+    const MAX_BACKOFF: Duration = Duration::from_secs(5);
+    let mut backoff = INITIAL_BACKOFF;
     loop {
-        let next = tokio::select! {
-            biased;
-            msg = rx.recv() => msg,
-            () = stop.cancelled() => {
-                // Flush any queued messages published right before shutdown
-                // (for example, terminal job states during drain).
-                let flush_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-                while tokio::time::Instant::now() < flush_deadline {
-                    let Ok(payload) = rx.try_recv() else {
-                        break;
-                    };
-                    notify_payload(&host, payload).await;
+        let next = host
+            .live_hub
+            .inner
+            .relay_queue
+            .lock()
+            .expect("live hub relay lock")
+            .pop_front();
+        let Some(payload) = next else {
+            tokio::select! {
+                biased;
+                () = host.live_hub.inner.relay_wake.notified() => continue,
+                () = stop.cancelled() => {
+                    // Flush any queued messages published right before shutdown
+                    // (for example, terminal job states during drain).
+                    let flush_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                    while tokio::time::Instant::now() < flush_deadline {
+                        let item = host
+                            .live_hub
+                            .inner
+                            .relay_queue
+                            .lock()
+                            .expect("live hub relay lock")
+                            .pop_front();
+                        let Some(payload) = item else {
+                            break;
+                        };
+                        if !persist_and_notify(&host, &payload).await {
+                            break;
+                        }
+                    }
+                    break;
                 }
-                break;
             }
         };
-        let Some(payload) = next else {
-            break;
-        };
-        notify_payload(&host, payload).await;
+        if persist_and_notify(&host, &payload).await {
+            backoff = INITIAL_BACKOFF;
+        } else {
+            // Re-queue at the front so transient DB errors do not drop events.
+            host.live_hub
+                .inner
+                .relay_queue
+                .lock()
+                .expect("live hub relay lock")
+                .push_front(payload);
+            tokio::select! {
+                () = stop.cancelled() => break,
+                () = sleep(backoff) => {}
+            }
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+        }
     }
 }
 
-async fn notify_payload(host: &Host, payload: RelayPayload) {
-    let Some(encoded) = host.live_hub.encode_relay_payload(payload) else {
-        return;
+async fn persist_and_notify(host: &Host, payload: &RelayPayload) -> bool {
+    const PUBLISH_TIMEOUT: Duration = Duration::from_secs(3);
+    let Some(json_payload) = payload.clone().into_db_json() else {
+        return true;
     };
-    const NOTIFY_TIMEOUT: Duration = Duration::from_secs(3);
-    let client = match timeout(NOTIFY_TIMEOUT, host.engine.connection()).await {
-        Ok(Ok(client)) => client,
+    match timeout(PUBLISH_TIMEOUT, host.engine.ensure_schema()).await {
+        Ok(Ok(())) => {}
         Ok(Err(error)) => {
-            eprintln!("live hub notify connect failed: {error:#}");
-            return;
+            eprintln!("live hub schema ensure failed: {error:#}");
+            return false;
         }
         Err(_) => {
-            eprintln!("live hub notify connect timed out");
-            return;
+            eprintln!("live hub schema ensure timed out");
+            return false;
+        }
+    }
+    let client = match timeout(PUBLISH_TIMEOUT, host.engine.connection()).await {
+        Ok(Ok(client)) => client,
+        Ok(Err(error)) => {
+            eprintln!("live hub publish connect failed: {error:#}");
+            return false;
+        }
+        Err(_) => {
+            eprintln!("live hub publish connect timed out");
+            return false;
         }
     };
+    let origin = host.live_hub.inner.instance_id.as_str();
     match timeout(
-        NOTIFY_TIMEOUT,
-        client.execute("SELECT pg_notify($1, $2)", &[&RELAY_CHANNEL, &encoded]),
+        PUBLISH_TIMEOUT,
+        client.query_one(
+            "WITH inserted AS (
+                INSERT INTO scenery.live_events (origin, payload)
+                VALUES ($1, $2)
+                RETURNING seq
+             )
+             SELECT seq, pg_notify($3, seq::text) FROM inserted",
+            &[&origin, &json_payload, &RELAY_CHANNEL],
+        ),
     )
     .await
     {
-        Ok(Ok(_)) => {}
+        Ok(Ok(_)) => true,
         Ok(Err(error)) => {
-            eprintln!("live hub notify failed: {error}");
+            eprintln!("live hub publish failed: {error}");
             host.engine.reset_connection(&client);
+            false
         }
         Err(_) => {
-            eprintln!("live hub notify timed out");
+            eprintln!("live hub publish timed out");
             host.engine.reset_connection(&client);
+            false
         }
     }
 }
@@ -384,9 +530,23 @@ async fn run_relay_listener(host: Arc<Host>, stop: CancellationToken) {
     const INITIAL_BACKOFF: Duration = Duration::from_millis(250);
     const MAX_BACKOFF: Duration = Duration::from_secs(5);
     let mut backoff = INITIAL_BACKOFF;
+    let mut cursor = LiveCursor::default();
     loop {
         if stop.is_cancelled() {
             break;
+        }
+        let schema_ready = tokio::select! {
+            () = stop.cancelled() => break,
+            result = host.engine.ensure_schema() => result,
+        };
+        if let Err(error) = schema_ready {
+            eprintln!("live hub listener schema ensure failed: {error:#}");
+            tokio::select! {
+                () = stop.cancelled() => break,
+                () = sleep(backoff) => {}
+            }
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+            continue;
         }
         let connected = tokio::select! {
             () = stop.cancelled() => break,
@@ -422,7 +582,43 @@ async fn run_relay_listener(host: Arc<Host>, stop: CancellationToken) {
             backoff = (backoff * 2).min(MAX_BACKOFF);
             continue;
         }
+        if cursor.initial_floor.is_none() {
+            let max_seq = tokio::select! {
+                () = stop.cancelled() => {
+                    driver.abort();
+                    break;
+                }
+                result = client.query_one("SELECT COALESCE(MAX(seq), 0) FROM scenery.live_events", &[]) => result,
+            };
+            match max_seq {
+                Ok(row) => cursor.initialize_if_needed(row.get(0)),
+                Err(error) => {
+                    eprintln!("live hub cursor init failed: {error}");
+                    driver.abort();
+                    tokio::select! {
+                        () = stop.cancelled() => break,
+                        () = sleep(backoff) => {}
+                    }
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                    continue;
+                }
+            }
+        }
+        // Catch up any events persisted while disconnected or before LISTEN completed.
+        if let Err(error) = catch_up_live_events(&host, &client, &mut cursor).await {
+            eprintln!("live hub initial catch-up failed: {error:#}");
+            driver.abort();
+            tokio::select! {
+                () = stop.cancelled() => break,
+                () = sleep(backoff) => {}
+            }
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+            continue;
+        }
         backoff = INITIAL_BACKOFF;
+        let mut safety_poll = interval(LIVE_EVENTS_SAFETY_POLL);
+        safety_poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        safety_poll.tick().await;
         loop {
             tokio::select! {
                 biased;
@@ -433,10 +629,21 @@ async fn run_relay_listener(host: Arc<Host>, stop: CancellationToken) {
                 msg = notifications.recv() => match msg {
                     Some(notification) => {
                         if notification.channel() == RELAY_CHANNEL {
-                            host.live_hub.apply_remote_message(notification.payload());
+                            // Drain burst notifications before running one cursor catch-up.
+                            while notifications.try_recv().is_ok() {}
+                            if let Err(error) = catch_up_live_events(&host, &client, &mut cursor).await {
+                                eprintln!("live hub catch-up failed: {error:#}");
+                                break;
+                            }
                         }
                     }
                     None => break,
+                },
+                _ = safety_poll.tick() => {
+                    if let Err(error) = catch_up_live_events(&host, &client, &mut cursor).await {
+                        eprintln!("live hub safety catch-up failed: {error:#}");
+                        break;
+                    }
                 }
             }
         }
@@ -446,6 +653,73 @@ async fn run_relay_listener(host: Arc<Host>, stop: CancellationToken) {
             () = sleep(backoff) => {}
         }
         backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+}
+
+async fn catch_up_live_events(
+    host: &Host,
+    client: &tokio_postgres::Client,
+    cursor: &mut LiveCursor,
+) -> anyhow::Result<()> {
+    const CATCHUP_TIMEOUT: Duration = Duration::from_secs(5);
+    loop {
+        let after = cursor.query_after();
+        let rows = timeout(
+            CATCHUP_TIMEOUT,
+            client.query(
+                "SELECT seq, origin, payload
+                 FROM scenery.live_events
+                 WHERE seq > $1
+                 ORDER BY seq ASC
+                 LIMIT $2",
+                &[&after, &LIVE_EVENTS_CATCHUP_BATCH],
+            ),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("live events catch-up timed out"))??;
+        let count = rows.len() as i64;
+        for row in rows {
+            let seq: i64 = row.get(0);
+            if !cursor.accept(seq) {
+                continue;
+            }
+            let origin: String = row.get(1);
+            let payload: Value = row.get(2);
+            host.live_hub.apply_remote_payload(&origin, payload);
+        }
+        if count < LIVE_EVENTS_CATCHUP_BATCH {
+            break;
+        }
+    }
+    Ok(())
+}
+
+async fn run_relay_pruner(host: Arc<Host>, stop: CancellationToken) {
+    let mut tick = interval(LIVE_EVENTS_PRUNE_INTERVAL);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    tick.tick().await;
+    loop {
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => break,
+            _ = tick.tick() => {
+                if let Ok(session) = host.sessions.acquire().await {
+                    let _ = timeout(
+                        Duration::from_secs(5),
+                        session.execute(
+                            "DELETE FROM scenery.live_events
+                             WHERE seq IN (
+                                 SELECT seq FROM scenery.live_events
+                                 WHERE created_at <= now() - interval '5 minutes'
+                                 LIMIT $1
+                             )",
+                            &[&LIVE_EVENTS_PRUNE_BATCH],
+                        ),
+                    )
+                    .await;
+                }
+            }
+        }
     }
 }
 
@@ -978,7 +1252,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn relay_envelope_deduplicates_origin_relays_remote_events_and_caps_payload_size() {
+    async fn relay_cursor_catches_up_out_of_order_commits_and_deduplicates_origin() {
         let replica_a = LiveHub::new();
         let replica_b = LiveHub::new();
         let mut b_jobs = replica_b.subscribe_jobs();
@@ -994,16 +1268,15 @@ mod tests {
             progress: 0.5,
             meta: Some(json!({"step": 2})),
         };
-        let encoded_job = replica_a
-            .encode_relay_payload(RelayPayload::Job(job.clone()))
-            .expect("job fits in NOTIFY");
+        let encoded_job = RelayPayload::Job(job.clone()).into_db_json().unwrap();
+        let origin_a = replica_a.inner.instance_id.as_str();
 
         // Self-echo on replica A is ignored so local subscribers are never duplicated.
-        assert!(!replica_a.apply_remote_message(&encoded_job));
+        assert!(!replica_a.apply_remote_payload(origin_a, encoded_job.clone()));
         assert!(replica_a.latest_job("job-remote-1").is_none());
 
         // Remote replica B updates its snapshot and broadcasts to local subscribers.
-        assert!(replica_b.apply_remote_message(&encoded_job));
+        assert!(replica_b.apply_remote_payload(origin_a, encoded_job));
         assert_eq!(replica_b.latest_job("job-remote-1"), Some(job.clone()));
         assert_eq!(b_jobs.recv().await.unwrap(), job);
 
@@ -1013,10 +1286,10 @@ mod tests {
             event: "invoice.paid".into(),
             tenant_id: "tenant-1".into(),
         };
-        let encoded_event = replica_a
-            .encode_relay_payload(RelayPayload::TenantEvent(tenant_event.clone()))
+        let encoded_event = RelayPayload::TenantEvent(tenant_event.clone())
+            .into_db_json()
             .unwrap();
-        assert!(replica_b.apply_remote_message(&encoded_event));
+        assert!(replica_b.apply_remote_payload(origin_a, encoded_event));
         assert_eq!(b_events.recv().await.unwrap(), tenant_event);
 
         for rev in [
@@ -1027,14 +1300,12 @@ mod tests {
                 tenant_id: "tenant-1".into(),
             },
         ] {
-            let encoded_rev = replica_a
-                .encode_relay_payload(RelayPayload::Revocation(rev.clone()))
-                .unwrap();
-            assert!(replica_b.apply_remote_message(&encoded_rev));
+            let encoded_rev = RelayPayload::Revocation(rev.clone()).into_db_json().unwrap();
+            assert!(replica_b.apply_remote_payload(origin_a, encoded_rev));
             assert_eq!(b_rev.recv().await.unwrap(), rev);
         }
 
-        // Oversized job meta is stripped so progress/terminal updates still fit Postgres NOTIFY.
+        // Oversized job meta (> 64 KiB) is stripped while preserving terminal state.
         let huge_job = JobProgressEvent {
             execution_id: "job-huge".into(),
             service: "ml".into(),
@@ -1042,16 +1313,60 @@ mod tests {
             state: "succeeded".into(),
             stage: "done".into(),
             progress: 1.0,
-            meta: Some(json!({"blob": "x".repeat(16_384)})),
+            meta: Some(json!({"blob": "x".repeat(80_000)})),
         };
-        let encoded_huge = replica_a
-            .encode_relay_payload(RelayPayload::Job(huge_job))
-            .expect("stripped meta fits in NOTIFY");
-        assert!(encoded_huge.len() <= MAX_NOTIFY_PAYLOAD_BYTES);
-        assert!(replica_b.apply_remote_message(&encoded_huge));
+        let encoded_huge = RelayPayload::Job(huge_job).into_db_json().unwrap();
+        assert!(replica_b.apply_remote_payload(origin_a, encoded_huge));
         let received = b_jobs.recv().await.unwrap();
         assert_eq!(received.execution_id, "job-huge");
         assert_eq!(received.state, "succeeded");
         assert!(received.meta.is_none());
+
+        // LiveCursor skips pre-startup rows, catches out-of-order MVCC commits,
+        // deduplicates re-scanned rows, and preserves progress across reconnects.
+        let mut cursor = LiveCursor::default();
+        cursor.initialize_if_needed(100);
+        assert!(!cursor.accept(99));
+        assert!(!cursor.accept(100));
+        assert!(cursor.accept(102)); // committed before seq 101
+        assert_eq!(cursor.query_after(), 100); // lookback still covers 101
+        assert!(cursor.accept(101)); // late MVCC commit caught up cleanly
+        assert!(!cursor.accept(101)); // deduplicated
+        assert!(!cursor.accept(102)); // deduplicated
+        cursor.initialize_if_needed(500); // reconnect must NOT advance initial_floor
+        assert!(cursor.accept(103));
+        assert!(cursor.accept(250));
+    }
+
+    #[test]
+    fn relay_queue_coalesces_progress_and_never_drops_revocations_or_terminal_jobs() {
+        let mut queue = RelayQueue::new(2);
+        let mk_job = |id: &str, state: &str, progress: f64| {
+            RelayPayload::Job(JobProgressEvent {
+                execution_id: id.into(),
+                service: "svc".into(),
+                tenant_id: "t1".into(),
+                state: state.into(),
+                stage: String::new(),
+                progress,
+                meta: None,
+            })
+        };
+        queue.push(mk_job("j1", "running", 0.2));
+        queue.push(mk_job("j1", "running", 0.6)); // coalesced in place
+        assert_eq!(queue.items.len(), 1);
+        queue.push(mk_job("j2", "running", 0.1));
+        assert_eq!(queue.items.len(), 2);
+        // Pushing a revocation when full evicts a non-terminal progress event, never the revocation.
+        let rev = RelayPayload::Revocation(LiveRevocation::Session("s1".into()));
+        queue.push(rev.clone());
+        let term = mk_job("j1", "succeeded", 1.0);
+        queue.push(term.clone());
+        let mut drained = Vec::new();
+        while let Some(item) = queue.pop_front() {
+            drained.push(item);
+        }
+        assert!(drained.contains(&rev));
+        assert!(drained.contains(&term));
     }
 }

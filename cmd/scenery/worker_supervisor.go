@@ -26,6 +26,7 @@ func workerProcessEnv(inherited []string, runtime string) []string {
 		minimalAppProcessEnv(inherited),
 		"SCENERY_ROLE",
 		"SCENERY_SERVICES",
+		"SCENERY_REPLICA_COUNT",
 		"SCENERY_LISTEN_NETWORK",
 		"SCENERY_LISTEN_ADDR",
 		"SCENERY_PROCESS_LINK",

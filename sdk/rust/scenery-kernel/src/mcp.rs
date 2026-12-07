@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use tokio::time::Instant as Deadline;
 
-use crate::assistant::{Descriptor, RunKey};
+use crate::assistant::Descriptor;
 use crate::host::{Call, Fault, Host, Reply, empty, header, json_reply};
 use crate::{process, transport, values};
 
@@ -497,15 +497,15 @@ async fn invoke(
     if !input.is_object() {
         return Err(Fault::invalid());
     }
-    let run_key = RunKey::new(
-        &assertion.assistant_address,
-        &assertion.principal,
-        &assertion.conversation_digest,
-        &assertion.run_id,
-    );
-    let run = host
+    let (run_key, run) = host
         .assistants
-        .run_for(host, &run_key)
+        .run_for_mcp(
+            host,
+            &assertion.assistant_address,
+            &assertion.principal,
+            &assertion.conversation_digest,
+            &assertion.run_id,
+        )
         .await
         .ok_or_else(Fault::forbidden)?;
     let (service, binding) = host
@@ -524,6 +524,9 @@ async fn invoke(
         .map_err(Fault::internal)?;
     call.principal = run.principal;
     host.refresh_principal_session(&mut call).await?;
+    if call.tenant_id() != run_key.tenant {
+        return Err(Fault::forbidden());
+    }
     let assistant_plan = host
         .bundle
         .host
@@ -551,6 +554,9 @@ async fn invoke(
                     "invalid_request",
                     "rate limit key unavailable",
                 ));
+            }
+            crate::rate_limit::LimitOutcome::Unavailable => {
+                return Err(Fault::service_unavailable(1));
             }
         }
     }

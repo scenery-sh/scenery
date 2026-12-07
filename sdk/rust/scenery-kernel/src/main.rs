@@ -124,6 +124,7 @@ fn bootstrap() -> Result<()> {
                 .map_err(|_| anyhow::anyhow!("invalid listen address"))?,
             role: config::Role::All,
             services: None,
+            replicas: 1,
             dev: Some((config, resources)),
             token: Some(token),
             directory,
@@ -135,6 +136,7 @@ fn bootstrap() -> Result<()> {
         let lookup = |name: &str| std::env::var_os(name);
         let role = arguments.resolve_role(&lookup)?;
         let services = arguments.resolve_services(&lookup)?;
+        let replicas = arguments.resolve_replicas(&lookup)?;
         let snapshot = config::load_snapshot(arguments.config.as_deref(), &lookup)?;
         storage::validate(&lookup)?;
         let root = std::env::current_exe()?
@@ -164,6 +166,7 @@ fn bootstrap() -> Result<()> {
             listen: arguments.listen_address(&lookup)?,
             role,
             services,
+            replicas,
             dev: None,
             token: None,
             directory: directory.path().into(),
@@ -187,6 +190,7 @@ struct Input {
     listen: String,
     role: config::Role,
     services: Option<std::collections::BTreeSet<String>>,
+    replicas: usize,
     dev: Option<(dev::Development, DevResources)>,
     token: Option<String>,
     directory: PathBuf,
@@ -232,10 +236,9 @@ async fn run(mut input: Input) -> Result<()> {
     });
 
     let directory = &input.directory;
-    let explicit_services = input.services.is_some();
-    let active_services = input
+    let resolved = input
         .bundle
-        .resolve_active_services(input.role, input.services.as_ref())?;
+        .resolve_services(input.role, input.services.as_ref())?;
     let expected = if development {
         input
             .bundle
@@ -251,7 +254,7 @@ async fn run(mut input: Input) -> Result<()> {
     } else {
         input
             .bundle
-            .select_programs(input.role, &active_services, explicit_services)
+            .select_programs(&resolved)
             .into_iter()
             .map(|program| {
                 (
@@ -324,10 +327,8 @@ async fn run(mut input: Input) -> Result<()> {
     let plan = if let Some(watcher) = &watcher {
         watcher.initial(revision.clone())
     } else {
-        let selected = input
-            .bundle
-            .select_programs(input.role, &active_services, explicit_services);
-        let db_budget = input.bundle.db_pool_budget_for(&selected)?;
+        let selected = input.bundle.select_programs(&resolved);
+        let db_budget = input.bundle.db_pool_budget_for_replicas(input.replicas)?;
         LaunchPlan {
             contract_revision: revision.clone(),
             programs: selected
@@ -355,7 +356,7 @@ async fn run(mut input: Input) -> Result<()> {
             publication.clone(),
         )?
         .with_event_target(host_events)
-        .with_role(input.role, active_services),
+        .with_role(input.role, resolved.claimed_services),
     );
     host.engine.prepare(&host).await?;
     let control_listener = UnixListener::bind(directory.join("control.sock"))?;
@@ -426,6 +427,10 @@ async fn run(mut input: Input) -> Result<()> {
         eprintln!("application ready on {address} (role={})", host.role.as_str());
         let relay_stop = CancellationToken::new();
         let mut live_relay = tokio::spawn(live_hub::run_relay(host.clone(), relay_stop.clone()));
+        let mut rate_limit_cleanup = host
+            .role
+            .serves_ingress()
+            .then(|| tokio::spawn(rate_limit::run_cleanup(host.clone(), relay_stop.clone())));
         let engine = host
             .role
             .runs_workers()
@@ -466,6 +471,14 @@ async fn run(mut input: Input) -> Result<()> {
         // Flush any terminal job progress or event notifications published
         // during graceful drain before tearing down the relay task.
         relay_stop.cancel();
+        if let Some(mut cleanup) = rate_limit_cleanup.take()
+            && tokio::time::timeout(std::time::Duration::from_secs(2), &mut cleanup)
+                .await
+                .is_err()
+        {
+            cleanup.abort();
+            let _ = cleanup.await;
+        }
         if tokio::time::timeout(std::time::Duration::from_secs(3), &mut live_relay)
             .await
             .is_err()

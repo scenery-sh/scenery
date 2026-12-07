@@ -607,6 +607,41 @@ fn staged_helpers_hash_tokens_and_bound_ttl() {
     assert!(SCHEMA.contains("scenery.commit_staged_event"));
 }
 
+#[test]
+fn incremental_v7_schema_does_not_touch_live_durable_tables() {
+    assert_eq!(SCHEMA_LOCK_TIMEOUT_SQL, "SET LOCAL lock_timeout = '5s'");
+    for expected in [
+        "scenery.live_events",
+        "scenery.assistant_conversations",
+        "scenery.assistant_runs",
+        "scenery.assistant_approvals",
+        "scenery.assistant_commands",
+        "scenery.rate_limit_buckets",
+    ] {
+        assert!(
+            DURABLE_SCHEMA_V7_SQL.contains(expected),
+            "DURABLE_SCHEMA_V7_SQL missing {expected}"
+        );
+        assert!(
+            !SCHEMA.contains(expected),
+            "base v1..v6 SCHEMA must not contain v7 table {expected}"
+        );
+    }
+    for live_table in [
+        "durable_jobs",
+        "durable_tasks",
+        "durable_job_events",
+        "durable_worker_tokens",
+        "schedule_slots",
+        "domain_events",
+    ] {
+        assert!(
+            !DURABLE_SCHEMA_V7_SQL.contains(live_table),
+            "incremental v7 migration must not touch live table {live_table}"
+        );
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires a local PostgreSQL database in DATABASE_URL"]
 async fn postgres_staged_jobs_and_events_commit_and_rollback_atomically() -> Result<()> {

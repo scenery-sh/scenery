@@ -28,16 +28,127 @@ use crate::process::{DRAIN_TIMEOUT, random_hex};
 use crate::{transport, values};
 
 const SCHEMA: &str = include_str!("durable_schema.sql");
+const SCHEMA_V6_VERSION: i32 = 6;
+const SCHEMA_V6_CHECKSUM: &str = "durable-postgres-v6";
 const SCHEMA_VERSION: i32 = 7;
 const SCHEMA_NAME: &str = "multi_replica_state";
 const SCHEMA_CHECKSUM: &str = "durable-postgres-v7";
+const SCHEMA_LOCK_TIMEOUT_SQL: &str = "SET LOCAL lock_timeout = '5s'";
 const DEFAULT_STAGE_TTL_SECS: u32 = 60;
 const MAX_STAGE_TTL_SECS: u32 = 300;
+
+/// Incremental schema v7 DDL applied on top of a verified v6 database without
+/// re-executing v1..v6 DDL or acquiring exclusive locks on live durable tables.
+pub(crate) const DURABLE_SCHEMA_V7_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS scenery.live_events (
+  seq BIGSERIAL PRIMARY KEY,
+  origin TEXT NOT NULL,
+  payload JSONB NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS live_events_created_at_idx
+ON scenery.live_events(created_at);
+
+CREATE TABLE IF NOT EXISTS scenery.assistant_conversations (
+  conversation_digest TEXT PRIMARY KEY,
+  assistant_address TEXT NOT NULL DEFAULT '',
+  principal_id TEXT NOT NULL DEFAULT '',
+  tenant_id TEXT NOT NULL DEFAULT '',
+  owner_replica TEXT NOT NULL DEFAULT '',
+  continuation_token TEXT NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS assistant_conversations_updated_idx
+ON scenery.assistant_conversations(updated_at);
+
+CREATE TABLE IF NOT EXISTS scenery.assistant_runs (
+  assistant_address TEXT NOT NULL,
+  principal_id TEXT NOT NULL,
+  tenant_id TEXT NOT NULL DEFAULT '',
+  conversation_digest TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  owner_replica TEXT NOT NULL DEFAULT '',
+  principal_json JSONB,
+  traceparent TEXT,
+  started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  last_active_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (assistant_address, principal_id, tenant_id, conversation_digest, run_id)
+);
+
+CREATE INDEX IF NOT EXISTS assistant_runs_last_active_idx
+ON scenery.assistant_runs(last_active_at);
+
+CREATE INDEX IF NOT EXISTS assistant_runs_lookup_idx
+ON scenery.assistant_runs(assistant_address, principal_id, conversation_digest, run_id);
+
+CREATE TABLE IF NOT EXISTS scenery.assistant_approvals (
+  assistant_address TEXT NOT NULL,
+  principal_id TEXT NOT NULL,
+  tenant_id TEXT NOT NULL DEFAULT '',
+  conversation_digest TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  approval_id TEXT NOT NULL,
+  token TEXT NOT NULL,
+  capability TEXT NOT NULL,
+  input_json JSONB,
+  local_tool BOOLEAN NOT NULL DEFAULT false,
+  decision TEXT NOT NULL CHECK (decision IN ('pending', 'resolving_approve', 'resolving_deny', 'approved', 'consumed', 'denied')),
+  delivered_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (assistant_address, principal_id, tenant_id, conversation_digest, run_id, approval_id),
+  FOREIGN KEY (assistant_address, principal_id, tenant_id, conversation_digest, run_id)
+    REFERENCES scenery.assistant_runs(assistant_address, principal_id, tenant_id, conversation_digest, run_id)
+    ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS assistant_approvals_run_decision_idx
+ON scenery.assistant_approvals(assistant_address, principal_id, tenant_id, conversation_digest, run_id, decision);
+
+CREATE TABLE IF NOT EXISTS scenery.assistant_commands (
+  id TEXT PRIMARY KEY,
+  target_replica TEXT NOT NULL,
+  assistant_address TEXT NOT NULL,
+  command_type TEXT NOT NULL CHECK (command_type IN ('approval.resolve', 'run.cancel')),
+  payload_json JSONB NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'completed', 'failed')),
+  error_code TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  completed_at TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS assistant_commands_target_pending_idx
+ON scenery.assistant_commands(target_replica, created_at)
+WHERE status = 'pending';
+
+CREATE INDEX IF NOT EXISTS assistant_commands_created_at_idx
+ON scenery.assistant_commands(created_at);
+
+CREATE TABLE IF NOT EXISTS scenery.rate_limit_buckets (
+  route_key TEXT NOT NULL,
+  subject_key TEXT NOT NULL,
+  tokens DOUBLE PRECISION NOT NULL,
+  last_refill TIMESTAMPTZ NOT NULL,
+  full_at TIMESTAMPTZ NOT NULL,
+  last_allowed BOOLEAN NOT NULL DEFAULT true,
+  retry_after_secs BIGINT NOT NULL DEFAULT 0,
+  PRIMARY KEY (route_key, subject_key)
+);
+
+CREATE INDEX IF NOT EXISTS rate_limit_buckets_full_at_idx
+ON scenery.rate_limit_buckets(full_at);
+
+CREATE INDEX IF NOT EXISTS rate_limit_buckets_route_full_at_idx
+ON scenery.rate_limit_buckets(route_key, full_at);
+"#;
 
 type ActiveCancelMap = std::sync::Mutex<std::collections::HashMap<(String, String), Call>>;
 
 pub(crate) struct Engine {
     client: std::sync::Mutex<Option<Arc<Client>>>,
+    connect_gate: tokio::sync::Mutex<()>,
     pub(crate) tx_pool: crate::events::TxPool,
     wake: Notify,
     active_cancels: Arc<ActiveCancelMap>,
@@ -48,6 +159,7 @@ impl Engine {
     pub(crate) fn new() -> Self {
         Self {
             client: std::sync::Mutex::new(None),
+            connect_gate: tokio::sync::Mutex::new(()),
             tx_pool: crate::events::TxPool::new(),
             wake: Notify::new(),
             active_cancels: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -80,6 +192,15 @@ impl Engine {
     }
 
     pub(crate) async fn connection(&self) -> Result<Arc<Client>> {
+        {
+            let pool = self.client.lock().expect("durable client cache");
+            if let Some(client) = pool.as_ref().filter(|client| !client.is_closed()) {
+                return Ok(client.clone());
+            }
+        }
+        // Serialize reconnects so concurrent callers with an empty cache do
+        // not open a connection storm against PostgreSQL.
+        let _guard = self.connect_gate.lock().await;
         {
             let pool = self.client.lock().expect("durable client cache");
             if let Some(client) = pool.as_ref().filter(|client| !client.is_closed()) {
@@ -967,12 +1088,17 @@ pub(crate) async fn stage_job(
     Ok((job, true, expires_at))
 }
 
-/// Installs the durable and schedule tables. Once the current schema version is
-/// recorded in `scenery.durable_schema_migrations`, startup skips DDL so live
-/// consumers and schedulers never contend with `ALTER TABLE` or index locks.
+/// Installs the durable, schedule, and multi-replica tables.
+/// - Once v7 is recorded in `scenery.durable_schema_migrations`, startup skips DDL.
+/// - Upgrading a verified v6 database executes ONLY `DURABLE_SCHEMA_V7_SQL`
+///   with a bounded `lock_timeout` so live `durable_jobs` tables are never locked.
+/// - Fresh (v0) or older (< v6) databases execute the base schema followed by v7.
 pub(crate) async fn install_schema(client: &mut Client) -> Result<()> {
     let tx = client
         .transaction()
+        .await
+        .context("initialize durable schema")?;
+    tx.batch_execute(SCHEMA_LOCK_TIMEOUT_SQL)
         .await
         .context("initialize durable schema")?;
     tx.execute(
@@ -989,6 +1115,7 @@ pub(crate) async fn install_schema(client: &mut Client) -> Result<()> {
         .await
         .context("initialize durable schema")?
         .get(0);
+    let mut verified_v6 = false;
     if ledger_exists {
         let installed: bool = tx
             .query_one(
@@ -1005,10 +1132,26 @@ pub(crate) async fn install_schema(client: &mut Client) -> Result<()> {
             tx.commit().await.context("initialize durable schema")?;
             return Ok(());
         }
+        verified_v6 = tx
+            .query_one(
+                "SELECT EXISTS (
+                    SELECT 1 FROM scenery.durable_schema_migrations
+                    WHERE version = $1 AND checksum = $2
+                )",
+                &[&SCHEMA_V6_VERSION, &SCHEMA_V6_CHECKSUM],
+            )
+            .await
+            .context("initialize durable schema")?
+            .get(0);
     }
-    tx.batch_execute(SCHEMA)
+    if !verified_v6 {
+        tx.batch_execute(SCHEMA)
+            .await
+            .context("initialize durable schema")?;
+    }
+    tx.batch_execute(DURABLE_SCHEMA_V7_SQL)
         .await
-        .context("initialize durable schema")?;
+        .context("initialize durable schema v7")?;
     tx.execute(
         "INSERT INTO scenery.durable_schema_migrations(version,name,checksum)
          VALUES($1,$2,$3) ON CONFLICT(version) DO NOTHING",

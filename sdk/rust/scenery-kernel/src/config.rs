@@ -28,6 +28,8 @@ pub(crate) const LISTEN_NETWORK: &str = "SCENERY_LISTEN_NETWORK";
 pub(crate) const ROLE: &str = "SCENERY_ROLE";
 /// Optional comma-separated list of services to run in this process.
 pub(crate) const SERVICES: &str = "SCENERY_SERVICES";
+/// Optional replica count divisor for shared PostgreSQL connection budgeting.
+pub(crate) const REPLICA_COUNT: &str = "SCENERY_REPLICA_COUNT";
 
 /// Runtime role determining which subsystems a kernel instance runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -88,8 +90,8 @@ pub(crate) type Lookup<'a> = &'a dyn Fn(&str) -> Option<OsString>;
 
 /// The arguments of a production host: `--listen <address>`,
 /// `--port <port>` (loopback only), `--config <path>`, `--role <all|ingress|worker>`,
-/// and `--services <svc1,svc2>`. Each also takes the `--name=value` form and Go's
-/// single-dash spelling.
+/// `--services <svc1,svc2>`, and `--replicas <count>`. Each also takes the
+/// `--name=value` form and Go's single-dash spelling.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Arguments {
     pub listen: Option<String>,
@@ -97,6 +99,7 @@ pub(crate) struct Arguments {
     pub config: Option<PathBuf>,
     pub role: Option<Role>,
     pub services: Option<BTreeSet<String>>,
+    pub replicas: Option<usize>,
 }
 
 impl Arguments {
@@ -109,7 +112,9 @@ impl Arguments {
                 .split_once('=')
                 .map_or((arg.as_str(), None), |(key, value)| (key, Some(value)));
             let name = name.strip_prefix("--").or_else(|| name.strip_prefix('-'));
-            let Some(name @ ("listen" | "port" | "config" | "role" | "services")) = name else {
+            let Some(name @ ("listen" | "port" | "config" | "role" | "services" | "replicas")) =
+                name
+            else {
                 bail!("unknown host argument {arg}");
             };
             let value = match assigned {
@@ -131,6 +136,11 @@ impl Arguments {
                     .services
                     .replace(parse_services_list(&value)?)
                     .is_some(),
+                "replicas" => {
+                    let count: usize = value.parse().context("invalid --replicas")?;
+                    ensure!(count > 0, "--replicas must be at least 1");
+                    parsed.replicas.replace(count).is_some()
+                }
                 _ => parsed.config.replace(PathBuf::from(value)).is_some(),
             };
             ensure!(!duplicate, "--{name} is given more than once");
@@ -140,6 +150,28 @@ impl Arguments {
             "--listen and --port are mutually exclusive"
         );
         Ok(parsed)
+    }
+
+    /// Resolves the replica count divisor from `--replicas`, then `SCENERY_REPLICA_COUNT`,
+    /// defaulting to `1`.
+    pub(crate) fn resolve_replicas(&self, lookup: Lookup) -> Result<usize> {
+        if let Some(replicas) = self.replicas {
+            return Ok(replicas);
+        }
+        if let Some(raw) = lookup(REPLICA_COUNT) {
+            let text = raw
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("invalid {REPLICA_COUNT} environment variable"))?;
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                let count: usize = trimmed
+                    .parse()
+                    .with_context(|| format!("invalid {REPLICA_COUNT} value {trimmed:?}"))?;
+                ensure!(count > 0, "{REPLICA_COUNT} must be at least 1");
+                return Ok(count);
+            }
+        }
+        Ok(1)
     }
 
     /// Resolves the runtime role from `--role`, then `SCENERY_ROLE`, defaulting to `Role::All`.
@@ -471,21 +503,30 @@ mod tests {
         let parse = |args: &[&str]| Arguments::parse(args.iter().map(OsString::from));
         let none = environment(&[]);
 
-        // Defaults: role=all, services=None.
+        // Defaults: role=all, services=None, replicas=1.
         let empty = parse(&[]).unwrap();
         assert_eq!(empty.resolve_role(&none).unwrap(), Role::All);
         assert_eq!(empty.resolve_services(&none).unwrap(), None);
+        assert_eq!(empty.resolve_replicas(&none).unwrap(), 1);
 
         // Env fallbacks.
-        let env = environment(&[(ROLE, "worker"), (SERVICES, "billing, emails")]);
+        let env = environment(&[
+            (ROLE, "worker"),
+            (SERVICES, "billing, emails"),
+            (REPLICA_COUNT, "3"),
+        ]);
         assert_eq!(empty.resolve_role(&env).unwrap(), Role::Worker);
         assert_eq!(
             empty.resolve_services(&env).unwrap(),
             Some(BTreeSet::from(["billing".into(), "emails".into()]))
         );
+        assert_eq!(empty.resolve_replicas(&env).unwrap(), 3);
 
         // CLI flags override env fallbacks and accept both --flag=value and -flag value.
-        let cli = parse(&["--role=ingress", "-services", "api"]).unwrap();
+        let cli = parse(&["--role=ingress", "-services", "api", "--replicas=4"]).unwrap();
+        assert_eq!(cli.resolve_replicas(&env).unwrap(), 4);
+        assert!(parse(&["--replicas", "0"]).is_err());
+        assert!(empty.resolve_replicas(&environment(&[(REPLICA_COUNT, "0")])).is_err());
         assert_eq!(cli.resolve_role(&env).unwrap(), Role::Ingress);
         assert_eq!(
             cli.resolve_services(&env).unwrap(),

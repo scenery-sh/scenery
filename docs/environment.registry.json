@@ -1254,6 +1254,26 @@
       "docs": []
     },
     {
+      "name": "SCENERY_REPLICA_COUNT",
+      "match": "exact",
+      "scope": "runtime",
+      "direction": "injected",
+      "category": "app.identity",
+      "stability": "injected",
+      "secret": false,
+      "allowed_in": [
+        "code",
+        "docs",
+        "tests"
+      ],
+      "owner": "scenery runtime",
+      "rationale": "Optional replica count divisor fallback for per-replica PostgreSQL connection pool budgeting when `--replicas` is omitted; stripped from child worker environments.",
+      "preferred_surface": "--replicas CLI flag on scenery-kernel",
+      "replacement": "",
+      "sunset": "",
+      "docs": []
+    },
+    {
       "name": "SCENERY_PROCESS_LINK",
       "match": "exact",
       "scope": "runtime",

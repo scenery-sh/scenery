@@ -104,23 +104,112 @@ fn probe_reply(status: StatusCode, method: &Method, payload: &Value) -> Reply {
     reply
 }
 
-async fn check_database_ready(host: &Host) -> bool {
-    const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-    let Ok(Ok(client)) = tokio::time::timeout(PROBE_TIMEOUT, host.engine.connection()).await else {
-        return false;
-    };
-    match tokio::time::timeout(PROBE_TIMEOUT, client.simple_query("SELECT 1")).await {
-        Ok(Ok(_)) => true,
-        _ => {
-            host.engine.reset_connection(&client);
-            false
+const DB_PROBE_TTL: Duration = Duration::from_secs(1);
+const DB_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct ProbeState {
+    connection: Option<(tokio_postgres::Client, tokio::task::JoinHandle<()>)>,
+    last_checked: Option<Instant>,
+    last_ok: bool,
+}
+
+/// Singleflight, short-TTL PostgreSQL readiness probe using its own dedicated
+/// connection so concurrent `/readyz` requests coalesce onto at most one
+/// in-flight check and never tear down the shared application `Engine` client.
+pub(crate) struct ReadinessProbe {
+    state: tokio::sync::Mutex<ProbeState>,
+    ttl: Duration,
+}
+
+impl ReadinessProbe {
+    pub(crate) fn new() -> Self {
+        Self::with_ttl(DB_PROBE_TTL)
+    }
+
+    pub(crate) fn with_ttl(ttl: Duration) -> Self {
+        Self {
+            state: tokio::sync::Mutex::new(ProbeState {
+                connection: None,
+                last_checked: None,
+                last_ok: false,
+            }),
+            ttl,
         }
+    }
+
+    pub(crate) async fn check(&self) -> bool {
+        let mut state = self.state.lock().await;
+        if let Some(last) = state.last_checked
+            && last.elapsed() < self.ttl
+        {
+            return state.last_ok;
+        }
+        let ok = self.probe_locked(&mut state).await;
+        state.last_checked = Some(Instant::now());
+        state.last_ok = ok;
+        ok
+    }
+
+    async fn probe_locked(&self, state: &mut ProbeState) -> bool {
+        let existing = state.connection.take();
+        let (client, driver) = match existing {
+            Some((client, driver)) if !client.is_closed() => (client, driver),
+            Some((_, driver)) => {
+                driver.abort();
+                match tokio::time::timeout(DB_PROBE_TIMEOUT, crate::durable::connect()).await {
+                    Ok(Ok(conn)) => conn,
+                    _ => return false,
+                }
+            }
+            None => match tokio::time::timeout(DB_PROBE_TIMEOUT, crate::durable::connect()).await {
+                Ok(Ok(conn)) => conn,
+                _ => return false,
+            },
+        };
+        match tokio::time::timeout(DB_PROBE_TIMEOUT, client.simple_query("SELECT 1")).await {
+            Ok(Ok(_)) => {
+                state.connection = Some((client, driver));
+                true
+            }
+            _ => {
+                driver.abort();
+                false
+            }
+        }
+    }
+
+    #[cfg(test)]
+    async fn check_with<F, Fut>(&self, probe: F) -> bool
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        let mut state = self.state.lock().await;
+        if let Some(last) = state.last_checked
+            && last.elapsed() < self.ttl
+        {
+            return state.last_ok;
+        }
+        let ok = probe().await;
+        state.last_checked = Some(Instant::now());
+        state.last_ok = ok;
+        ok
     }
 }
 
 /// Serves standard liveness (`/healthz`) and readiness (`/readyz`) probes across
 /// all roles, bypassing application authentication and frontend routing.
 pub(crate) async fn health_probe(host: &Host, method: &Method, path: &str) -> Option<Reply> {
+    health_probe_with_db_configured(host, method, path, crate::plan::host_database_configured())
+        .await
+}
+
+async fn health_probe_with_db_configured(
+    host: &Host,
+    method: &Method,
+    path: &str,
+    db_configured: anyhow::Result<bool>,
+) -> Option<Reply> {
     if path != "/healthz" && path != "/readyz" {
         return None;
     }
@@ -163,12 +252,24 @@ pub(crate) async fn health_probe(host: &Host, method: &Method, path: &str) -> Op
             &json!({"status": "not_ready", "role": role, "reason": "worker_unhealthy"}),
         ));
     }
-    if crate::plan::database_configured() && !check_database_ready(host).await {
-        return Some(probe_reply(
-            StatusCode::SERVICE_UNAVAILABLE,
-            method,
-            &json!({"status": "not_ready", "role": role, "reason": "database_unavailable"}),
-        ));
+    match db_configured {
+        Ok(false) => {}
+        Err(_) => {
+            return Some(probe_reply(
+                StatusCode::SERVICE_UNAVAILABLE,
+                method,
+                &json!({"status": "not_ready", "role": role, "reason": "database_unavailable"}),
+            ));
+        }
+        Ok(true) => {
+            if !host.db_readiness.check().await {
+                return Some(probe_reply(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    method,
+                    &json!({"status": "not_ready", "role": role, "reason": "database_unavailable"}),
+                ));
+            }
+        }
     }
     Some(probe_reply(
         StatusCode::OK,
@@ -785,6 +886,7 @@ async fn apply_rate_limit(
         crate::rate_limit::LimitOutcome::ClientIpUnavailable => Err(Fault::internal(
             "client IP could not be resolved for IP rate limiting",
         )),
+        crate::rate_limit::LimitOutcome::Unavailable => Err(Fault::service_unavailable(1)),
     }
 }
 
@@ -1434,7 +1536,7 @@ mod tests {
             retired: CancellationToken::new(),
         });
         tx.send_replace(Some(generation));
-        if !crate::plan::database_configured() {
+        if matches!(crate::plan::host_database_configured(), Ok(false)) {
             let ready = health_probe(&host, &Method::GET, "/readyz").await.unwrap();
             assert_eq!(ready.status(), StatusCode::OK);
             let ready_body: Value =
@@ -1442,6 +1544,38 @@ mod tests {
                     .unwrap();
             assert_eq!(ready_body, json!({"status": "ok", "role": "worker"}));
         }
+
+        // Service-only SCENERY_DATABASE_JSON (no host DB URL) keeps /readyz at 200 OK,
+        // while malformed SCENERY_DATABASE_JSON fails readiness with 503.
+        let service_only_json = json!({
+            "schemas": [
+                {"service": "orders", "schema": "orders", "url": "postgres://u:p@127.0.0.1:5432/orders?sslmode=disable"}
+            ]
+        })
+        .to_string();
+        let service_only_configured = crate::plan::host_database_configured_from(|key| {
+            (key == "SCENERY_DATABASE_JSON").then(|| service_only_json.clone())
+        });
+        assert!(!service_only_configured.as_ref().unwrap());
+        let service_only_ready = health_probe_with_db_configured(
+            &host,
+            &Method::GET,
+            "/readyz",
+            service_only_configured,
+        )
+        .await
+        .unwrap();
+        assert_eq!(service_only_ready.status(), StatusCode::OK);
+
+        let malformed_configured = crate::plan::host_database_configured_from(|key| {
+            (key == "SCENERY_DATABASE_JSON").then(|| "{bad-json".to_owned())
+        });
+        assert!(malformed_configured.is_err());
+        let malformed_ready =
+            health_probe_with_db_configured(&host, &Method::GET, "/readyz", malformed_configured)
+                .await
+                .unwrap();
+        assert_eq!(malformed_ready.status(), StatusCode::SERVICE_UNAVAILABLE);
 
         // Cancelling stop (graceful shutdown drain) flips /readyz to 503 while /healthz stays 200.
         stop.cancel();
@@ -1524,5 +1658,46 @@ mod tests {
         assert!(route(&host, "/orders", "GET").is_some());
         let filtered = host.with_role(crate::config::Role::Ingress, Default::default());
         assert!(route(&filtered, "/orders", "GET").is_none());
+    }
+
+    #[tokio::test]
+    async fn readiness_probe_coalesces_concurrent_checks_and_caches_within_ttl() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let probe = Arc::new(ReadinessProbe::with_ttl(Duration::from_millis(80)));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..20 {
+            let probe = probe.clone();
+            let calls = calls.clone();
+            tasks.push(tokio::spawn(async move {
+                probe
+                    .check_with(|| async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        true
+                    })
+                    .await
+            }));
+        }
+        for task in tasks {
+            assert!(task.await.unwrap());
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "concurrent /readyz probes must coalesce onto a single in-flight check"
+        );
+
+        // After TTL expires, a new check executes once.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let ok = probe
+            .check_with(|| async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                false
+            })
+            .await;
+        assert!(!ok);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

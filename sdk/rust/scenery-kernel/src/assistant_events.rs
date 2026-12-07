@@ -79,12 +79,14 @@ impl Error {
 
 const MAX_EVENT: usize = 1 << 20;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn stream(
     host: &Arc<Host>,
     plan: &Plan,
     claims: Claims<Conversation>,
     conversation_id: &str,
     principal: &str,
+    tenant_id: &str,
     after: u64,
     sse: bool,
 ) -> Result<Reply, Error> {
@@ -138,6 +140,7 @@ pub(super) async fn stream(
         claims,
         conversation_id: conversation_id.into(),
         principal: principal.into(),
+        tenant_id: tenant_id.into(),
         capability_revision: plan.capability_revision.clone(),
         runtime_revision: plan.runtime_revision.clone(),
         name: plan.address.rsplit('/').next().unwrap_or_default().into(),
@@ -257,6 +260,7 @@ struct EventStream {
     claims: Claims<Conversation>,
     conversation_id: String,
     principal: String,
+    tenant_id: String,
     capability_revision: String,
     runtime_revision: String,
     name: String,
@@ -291,6 +295,7 @@ impl EventStream {
         let run = RunKey::new(
             &event.assistant_address,
             &self.principal,
+            &self.tenant_id,
             &self.claims.conversation_digest,
             &event.run_id,
         );
@@ -431,12 +436,14 @@ impl EventStream {
                     "SELECT token, capability, input_json FROM scenery.assistant_approvals
                      WHERE assistant_address = $1
                        AND principal_id = $2
-                       AND conversation_digest = $3
-                       AND run_id = $4
-                       AND approval_id = $5",
+                       AND tenant_id = $3
+                       AND conversation_digest = $4
+                       AND run_id = $5
+                       AND approval_id = $6",
                     &[
                         &run.assistant,
                         &run.principal,
+                        &run.tenant,
                         &run.conversation,
                         &run.run,
                         &private_id,
@@ -456,16 +463,18 @@ impl EventStream {
                     let _ = db
                         .execute(
                             "UPDATE scenery.assistant_approvals
-                             SET input_json = $6, updated_at = now()
+                             SET input_json = $7, updated_at = now()
                              WHERE assistant_address = $1
                                AND principal_id = $2
-                               AND conversation_digest = $3
-                               AND run_id = $4
-                               AND approval_id = $5
+                               AND tenant_id = $3
+                               AND conversation_digest = $4
+                               AND run_id = $5
+                               AND approval_id = $6
                                AND input_json IS NULL",
                             &[
                                 &run.assistant,
                                 &run.principal,
+                                &run.tenant,
                                 &run.conversation,
                                 &run.run,
                                 &private_id,
@@ -496,23 +505,25 @@ impl EventStream {
             let row = db
                 .query_opt(
                     "INSERT INTO scenery.assistant_approvals (
-                        assistant_address, principal_id, conversation_digest, run_id,
+                        assistant_address, principal_id, tenant_id, conversation_digest, run_id,
                         approval_id, token, capability, input_json, local_tool, decision
                      )
-                     SELECT r.assistant_address, r.principal_id, r.conversation_digest, r.run_id,
-                            $5, $6, $7, $8, $9, 'pending'
+                     SELECT r.assistant_address, r.principal_id, r.tenant_id, r.conversation_digest, r.run_id,
+                            $6, $7, $8, $9, $10, 'pending'
                      FROM scenery.assistant_runs r
                      WHERE r.assistant_address = $1
                        AND r.principal_id = $2
-                       AND r.conversation_digest = $3
-                       AND r.run_id = $4
-                     ON CONFLICT (assistant_address, principal_id, conversation_digest, run_id, approval_id)
+                       AND r.tenant_id = $3
+                       AND r.conversation_digest = $4
+                       AND r.run_id = $5
+                     ON CONFLICT (assistant_address, principal_id, tenant_id, conversation_digest, run_id, approval_id)
                      DO UPDATE SET input_json = COALESCE(scenery.assistant_approvals.input_json, excluded.input_json),
                                    updated_at = now()
                      RETURNING token",
                     &[
                         &run.assistant,
                         &run.principal,
+                        &run.tenant,
                         &run.conversation,
                         &run.run,
                         &private_id,
@@ -567,6 +578,7 @@ impl EventStream {
                     input: if approved_tool { input } else { None },
                     local_tool: approved_tool,
                     decision: Decision::Pending,
+                    delivered_at: None,
                 },
             );
         }
@@ -832,6 +844,7 @@ mod tests {
                     RunKey::new(
                         &plan.address,
                         "user-one",
+                        "tenant-one",
                         "conv",
                         &format!("run_{index:04}"),
                     ),
@@ -851,7 +864,7 @@ mod tests {
         ));
 
         // An active pending approval shields an idle run from 30s eviction until resolved.
-        let oldest = RunKey::new(&plan.address, "user-one", "conv", "run_0000");
+        let oldest = RunKey::new(&plan.address, "user-one", "tenant-one", "conv", "run_0000");
         {
             let mut state = gateway.state.lock().unwrap();
             state.runs.get_mut(&oldest).unwrap().last_active = now - Duration::from_secs(35);
@@ -863,6 +876,7 @@ mod tests {
                     input: None,
                     local_tool: false,
                     decision: Decision::Pending,
+                    delivered_at: None,
                 },
             );
         }
@@ -892,7 +906,7 @@ mod tests {
         }
 
         // Making one entry exceed 900s sweeps it during `start` without needing eviction.
-        let expired = RunKey::new(&plan.address, "user-one", "conv", "run_0001");
+        let expired = RunKey::new(&plan.address, "user-one", "tenant-one", "conv", "run_0001");
         gateway
             .state
             .lock()
@@ -910,7 +924,13 @@ mod tests {
         assert!(!gateway.state.lock().unwrap().runs.contains_key(&expired));
 
         // A run with a pending approval must survive the 900s idle sweep and eviction.
-        let pending_key = RunKey::new(&plan.address, "user-one", "conv", "run_pending");
+        let pending_key = RunKey::new(
+            &plan.address,
+            "user-one",
+            "tenant-one",
+            "conv",
+            "run_pending",
+        );
         {
             let mut state = gateway.state.lock().unwrap();
             state.runs.insert(
@@ -931,6 +951,7 @@ mod tests {
                     input: None,
                     local_tool: false,
                     decision: Decision::Pending,
+                    delivered_at: None,
                 },
             );
         }
@@ -955,27 +976,64 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelling_in_flight_approve_revokes_approved_decision() -> anyhow::Result<()> {
+    async fn approval_resolution_supports_idempotent_retry_and_rejects_conflicts()
+    -> anyhow::Result<()> {
         let dir = tempfile::Builder::new()
-            .prefix("asst-cancel-")
+            .prefix("asst-retry-")
             .tempdir_in("/tmp")?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
-        let stalled_server = tokio::spawn(async move {
-            let Ok((socket, _)) = listener.accept().await else {
-                return;
-            };
-            let service = hyper::service::service_fn(|_request| async {
-                std::future::pending::<()>().await;
-                #[allow(unreachable_code)]
-                Ok::<_, std::convert::Infallible>(crate::transport::response(
-                    StatusCode::OK,
-                    String::new(),
-                ))
-            });
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(hyper_util::rt::TokioIo::new(socket), service)
-                .await;
+        let allow_ack = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_allow_ack = allow_ack.clone();
+        let helper_server = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let allow_ack = server_allow_ack.clone();
+                tokio::spawn(async move {
+                    let service = hyper::service::service_fn(move |request| {
+                        let allow_ack = allow_ack.clone();
+                        async move {
+                            let body = crate::transport::read(request.into_body(), 16 << 10)
+                                .await
+                                .unwrap();
+                            if !allow_ack.load(std::sync::atomic::Ordering::Relaxed) {
+                                // Simulate transient helper failure before ack.
+                                return Ok::<_, std::convert::Infallible>(
+                                    crate::transport::response(
+                                        StatusCode::SERVICE_UNAVAILABLE,
+                                        String::new(),
+                                    ),
+                                );
+                            }
+                            let input: Value = serde_json::from_slice(&body).unwrap();
+                            let reply = json!({
+                                "kind": "scenery.assistant.control.response",
+                                "schema_revision": "sha256:8b0cefb8d74e4097e7c058205e55b26675c671e2922b9df8fcd8a86403390e4d",
+                                "type": "approval.resolved",
+                                "request_id": input["request_id"],
+                                "assistant_address": input["assistant_address"],
+                                "runtime_revision": input["runtime_revision"],
+                                "capability_revision": input["capability_revision"],
+                                "private_session_id": input["private_session_id"],
+                                "continuation_token": input["continuation_token"],
+                                "run_id": input["run_id"],
+                                "approval_id": input["approval_id"],
+                                "decision": input["decision"],
+                            })
+                            .to_string();
+                            Ok::<_, std::convert::Infallible>(crate::transport::response(
+                                StatusCode::OK,
+                                reply,
+                            ))
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(socket), service)
+                        .await;
+                });
+            }
         });
 
         let plan = test_plan();
@@ -991,7 +1049,7 @@ mod tests {
             workers: BTreeMap::new(),
             retired: CancellationToken::new(),
         });
-        let owner = token::owner("user-one");
+        let owner = token::owner("user-one", "tenant-one");
         let conv_digest = token::conversation("conv-1");
         let sealing_key = gateway.key.as_ref().unwrap();
         let conv_tok = sealing_key
@@ -1020,10 +1078,12 @@ mod tests {
         let conv_claims = sealing_key
             .open::<token::Conversation>(&conv_tok, &plan.address, &owner)
             .unwrap();
-        let apr_claims = sealing_key
-            .open::<token::Approval>(&apr_tok, &plan.address, &owner)
-            .unwrap();
-        let run_key = RunKey::new(&plan.address, "user-one", &conv_digest, "run_1");
+        let open_apr = || {
+            sealing_key
+                .open::<token::Approval>(&apr_tok, &plan.address, &owner)
+                .unwrap()
+        };
+        let run_key = RunKey::new(&plan.address, "user-one", "tenant-one", &conv_digest, "run_1");
         let now = Instant::now();
         {
             let mut state = gateway.state.lock().unwrap();
@@ -1040,27 +1100,120 @@ mod tests {
             state.approvals.insert(
                 (run_key.clone(), "apr_1".into()),
                 PendingApproval {
-                    token: apr_tok,
+                    token: apr_tok.clone(),
                     capability: "write".into(),
                     input: Some(json!({})),
                     local_tool: true,
                     decision: Decision::Pending,
+                    delivered_at: None,
                 },
             );
         }
 
-        let outcome = tokio::time::timeout(
-            Duration::from_millis(40),
-            gateway.approve(&plan, &conv_claims, "user-one", apr_claims, true),
-        )
-        .await;
-        assert!(outcome.is_err());
-        assert!(
-            gateway.state.lock().unwrap().approvals[&(run_key, "apr_1".into())].decision
-                == Decision::Denied
-        );
-        stalled_server.abort();
+        // First attempt fails before helper ack: approval stays in ResolvingApprove (undelivered).
+        let first = gateway
+            .approve(&plan, &conv_claims, "user-one", "tenant-one", open_apr(), true)
+            .await;
+        assert!(first.is_err());
+        {
+            let state = gateway.state.lock().unwrap();
+            let entry = &state.approvals[&(run_key.clone(), "apr_1".into())];
+            assert_eq!(entry.decision, Decision::ResolvingApprove);
+            assert!(entry.delivered_at.is_none());
+        }
+
+        // Conflicting decision (`deny`) while ResolvingApprove must fail with 409 Conflict.
+        let conflict = gateway
+            .approve(&plan, &conv_claims, "user-one", "tenant-one", open_apr(), false)
+            .await;
+        assert!(matches!(conflict, Err(Error::Conflict)));
+
+        // Retrying the SAME decision (`approve`) once helper recovers succeeds and marks delivered.
+        allow_ack.store(true, std::sync::atomic::Ordering::Relaxed);
+        gateway
+            .approve(&plan, &conv_claims, "user-one", "tenant-one", open_apr(), true)
+            .await
+            .expect("idempotent retry must succeed");
+        {
+            let state = gateway.state.lock().unwrap();
+            let entry = &state.approvals[&(run_key.clone(), "apr_1".into())];
+            assert_eq!(entry.decision, Decision::Approved);
+            assert!(entry.delivered_at.is_some());
+        }
+
+        // Any further attempt after delivery returns 409 Conflict.
+        let duplicate = gateway
+            .approve(&plan, &conv_claims, "user-one", "tenant-one", open_apr(), true)
+            .await;
+        assert!(matches!(duplicate, Err(Error::Conflict)));
+
+        helper_server.abort();
         Ok(())
+    }
+
+    #[test]
+    fn owner_token_isolates_same_user_across_tenants() {
+        let dir = tempfile::Builder::new()
+            .prefix("asst-tenant-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let plan = test_plan();
+        let gateway = test_gateway(dir.path(), "http://127.0.0.1:9999", &plan).unwrap();
+        let key = gateway.key.as_ref().unwrap();
+        let owner_t1 = token::owner("user-one", "tenant-a");
+        let owner_t2 = token::owner("user-one", "tenant-b");
+        assert_ne!(owner_t1, owner_t2);
+
+        let conv_digest = token::conversation("conv-tenant");
+        let conv_tok = key
+            .seal(
+                &plan.address,
+                &owner_t1,
+                &conv_digest,
+                token::Conversation {
+                    private_session_id: "sess".into(),
+                    continuation_token: "cont".into(),
+                },
+            )
+            .unwrap();
+        assert!(key.open::<token::Conversation>(&conv_tok, &plan.address, &owner_t1).is_some());
+        assert!(key.open::<token::Conversation>(&conv_tok, &plan.address, &owner_t2).is_none());
+
+        let apr_tok = key
+            .seal(
+                &plan.address,
+                &owner_t1,
+                &conv_digest,
+                token::Approval {
+                    run_id: "run_1".into(),
+                    approval_id: "apr_1".into(),
+                    decision_context: "ctx".into(),
+                },
+            )
+            .unwrap();
+        assert!(key.open::<token::Approval>(&apr_tok, &plan.address, &owner_t1).is_some());
+        assert!(key.open::<token::Approval>(&apr_tok, &plan.address, &owner_t2).is_none());
+    }
+
+    #[test]
+    fn remote_command_payload_and_error_codes_round_trip() {
+        let payload = RemoteCommandPayload {
+            principal: "user-one".into(),
+            tenant_id: "tenant-a".into(),
+            conversation_digest: "sha256:abc".into(),
+            private_session_id: "sess-1".into(),
+            continuation_token: "cont-1".into(),
+            run_id: "run_1".into(),
+            approval_id: "apr_1".into(),
+            decision: "allow".into(),
+        };
+        let encoded = serde_json::to_value(&payload).unwrap();
+        let decoded: RemoteCommandPayload = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, payload);
+        assert!(matches!(error_from_remote_code(Some(error_to_remote_code(&Error::Conflict))), Error::Conflict));
+        assert!(matches!(error_from_remote_code(Some(error_to_remote_code(&Error::NotFound))), Error::NotFound));
+        assert!(matches!(error_from_remote_code(Some(error_to_remote_code(&Error::Unavailable))), Error::Unavailable));
+        assert!(matches!(error_from_remote_code(None), Error::Unavailable));
     }
 
     #[test]

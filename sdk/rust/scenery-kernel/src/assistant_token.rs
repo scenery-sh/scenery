@@ -225,8 +225,17 @@ fn digest(domain: &[u8], identity: &str) -> String {
     format!("sha256:{}", hex(&hash.finalize()))
 }
 
-pub(crate) fn owner(principal: &str) -> String {
-    digest(b"scenery.assistant-owner\0", principal)
+/// Derives the handle owner digest scoped to both `(tenant_id, principal)` so
+/// switching active tenant under the same `user_id` can never open handles
+/// belonging to another tenant.
+pub(crate) fn owner(principal: &str, tenant_id: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"scenery.assistant-owner\0");
+    hash.update((tenant_id.len() as u64).to_be_bytes());
+    hash.update(tenant_id.as_bytes());
+    hash.update(b"\0");
+    hash.update(principal.as_bytes());
+    format!("sha256:{}", hex(&hash.finalize()))
 }
 
 pub(crate) fn conversation(id: &str) -> String {

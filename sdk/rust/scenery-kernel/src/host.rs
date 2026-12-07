@@ -94,6 +94,16 @@ impl Fault {
         fault
     }
 
+    pub(crate) fn service_unavailable(retry_after: u64) -> Self {
+        let mut fault = Self::new(
+            503,
+            "service_unavailable",
+            "rate limit backend is temporarily unavailable",
+        );
+        fault.retry_after = Some(retry_after.max(1));
+        fault
+    }
+
     pub(crate) fn invalid() -> Self {
         Self::new(
             400,
@@ -384,6 +394,13 @@ impl Call {
             .map(|identity| identity.user.as_str())
     }
 
+    pub(crate) fn tenant_id(&self) -> &str {
+        self.principal
+            .as_ref()
+            .map(|identity| identity.tenant.as_str())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn wire_deadline(&self) -> String {
         let remaining = self.deadline.saturating_duration_since(Instant::now());
         stamp(OffsetDateTime::now_utc() + remaining)
@@ -489,6 +506,7 @@ pub(crate) struct Host {
     pub authz_cache: crate::authz_cache::AuthzCache,
     pub origins: gateway::Origins,
     pub sessions: crate::database::Pool,
+    pub db_readiness: crate::gateway::ReadinessProbe,
     pub rate_limiter: crate::rate_limit::RateLimiter,
     pub body_budget: crate::http_codec::BodyBudget,
     pub api_key_auth_permits: Arc<tokio::sync::Semaphore>,
@@ -552,6 +570,7 @@ impl Host {
             live_hub: crate::live_hub::LiveHub::new(),
             authz_cache: crate::authz_cache::AuthzCache::new(),
             sessions: crate::database::Pool::new(),
+            db_readiness: crate::gateway::ReadinessProbe::new(),
             rate_limiter: crate::rate_limit::RateLimiter::default(),
             body_budget: crate::http_codec::BodyBudget::from_env(),
             api_key_auth_permits: Arc::new(tokio::sync::Semaphore::new(4)),
