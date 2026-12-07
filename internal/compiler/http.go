@@ -272,6 +272,8 @@ func validateHTTPWireLabels(binding Resource, httpSpec map[string]any) []Diagnos
 
 func validateHTTPEffectiveLimits(byAddress map[string]Resource, binding, gateway Resource, httpSpec map[string]any) []Diagnostic {
 	var diagnostics []Diagnostic
+	body, _ := httpSpec["body"].(map[string]any)
+	streamedBytesRoute := body != nil && stringValue(body["codec"]) == "bytes" && bindingSupportsStreamedBytesRequest(byAddress, binding, body)
 	for _, group := range []string{"request_limit", "response_limit"} {
 		gatewayValues, _ := gateway.Spec[group].(map[string]any)
 		bindingValues, ok := httpSpec[group].(map[string]any)
@@ -299,6 +301,9 @@ func validateHTTPEffectiveLimits(byAddress map[string]Resource, binding, gateway
 				continue
 			}
 			if bindingLimit > gatewayLimit {
+				if streamedBytesRoute && group == "request_limit" && (name == "body_bytes" || name == "decompressed_body_bytes") {
+					continue
+				}
 				diagnostics = append(diagnostics, Diagnostic{Code: "SCN2121", Severity: "error", Message: "HTTP binding limit " + name + " cannot widen its gateway", Address: binding.Address})
 			}
 		}
@@ -378,8 +383,12 @@ func authorizationInspectsStreamedField(byAddress map[string]Resource, binding, 
 }
 
 func bindingSupportsStreamedBytesRequest(byAddress map[string]Resource, binding Resource, body map[string]any) bool {
-	if stringValue(binding.Spec["execution"]) != "" || refString(binding.Spec["execution"]) != "" {
-		return false
+	if execRef := refOrString(binding.Spec["execution"]); execRef != "" {
+		execAddr := resolveResourceRef(binding, execRef, "execution")
+		execRes, ok := byAddress[execAddr]
+		if !ok || stringValue(execRes.Spec["mode"]) != "direct" {
+			return false
+		}
 	}
 	delivery := stringValue(binding.Spec["delivery"])
 	if delivery != "" && delivery != "call" && delivery != "sync" && delivery != "direct" && delivery != "stream" && delivery != "stream_out" {
