@@ -76,6 +76,11 @@ func validateOperation(resource Resource, resources map[string]Resource) []Diagn
 	if refString(resource.Spec["service"]) == "" {
 		diagnostics = append(diagnostics, resourceDiagnostic("SCN2004", "operation requires a service owner", resource))
 	}
+	if rawAudit, present := resource.Spec["audit"]; present && rawAudit != nil {
+		if _, ok := rawAudit.(bool); !ok {
+			diagnostics = append(diagnostics, resourceDiagnostic("SCN2006", "operation audit must be a boolean", resource))
+		}
+	}
 	raw, present := resource.Spec["idempotency"]
 	if !present {
 		return diagnostics

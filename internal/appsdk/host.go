@@ -33,6 +33,9 @@ type Host interface {
 	WakeEvent(ctx context.Context, eventName, eventID string) error
 	SealSecret(ctx context.Context, purpose, aad, tenantID string, plaintext []byte) ([]byte, error)
 	OpenSecret(ctx context.Context, purpose, aad, tenantID string, ciphertext []byte) ([]byte, error)
+	RecordAuditEvent(ctx context.Context, payload []byte) ([]byte, error)
+	QueryAuditEvents(ctx context.Context, rawQuery string) ([]byte, error)
+	GetTelemetrySummary(ctx context.Context, window string) ([]byte, error)
 }
 
 // Auth is the authenticated principal of the current request.

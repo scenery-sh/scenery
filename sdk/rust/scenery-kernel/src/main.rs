@@ -3,6 +3,9 @@ mod assistant;
 #[cfg(test)]
 mod assistant_test;
 mod assistant_token;
+mod audit;
+#[cfg(test)]
+mod audit_telemetry_test;
 
 mod auth;
 mod auth_api_keys;
@@ -49,6 +52,7 @@ mod schedule_slots;
 mod storage;
 mod supervisor;
 mod telemetry;
+mod telemetry_summary;
 mod test_mode;
 mod transport;
 mod values;
@@ -327,7 +331,8 @@ async fn run(mut input: Input) -> Result<()> {
             (stop.clone(), assistants),
             publication.clone(),
         )?
-        .with_event_target(host_events),
+        .with_event_target(host_events)
+        .with_worker_restarts(control.restarts()),
     );
     host.engine.prepare(&host).await?;
     let control_listener = UnixListener::bind(directory.join("control.sock"))?;

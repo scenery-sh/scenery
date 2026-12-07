@@ -225,7 +225,16 @@ pub(crate) async fn ingress(
                     asked.as_str(),
                 )
             } else {
-                crate::browser_auth::serve(host, route, request, mount).await
+                let started = Instant::now();
+                let resp = crate::browser_auth::serve(host, route, request, mount).await;
+                host.telemetry.record_http_metric(
+                    "auth",
+                    started.elapsed(),
+                    resp.status().as_u16(),
+                    None,
+                    None,
+                );
+                resp
             };
             add_same_origin_cors(
                 response.headers_mut(),
@@ -245,7 +254,16 @@ pub(crate) async fn ingress(
                 request.headers(),
             )
         } else {
-            crate::browser_auth::serve(host, route, request, mount).await
+            let started = Instant::now();
+            let resp = crate::browser_auth::serve(host, route, request, mount).await;
+            host.telemetry.record_http_metric(
+                "auth",
+                started.elapsed(),
+                resp.status().as_u16(),
+                None,
+                None,
+            );
+            resp
         };
         add_cors(
             response.headers_mut(),

@@ -45,6 +45,7 @@ pub(crate) struct Sink {
     reports: ReportIdentity,
     working_directory: String,
     recent: Option<Mutex<Recent>>,
+    window: crate::telemetry_summary::WindowAggregator,
 }
 
 #[derive(Default)]
@@ -115,7 +116,30 @@ impl Sink {
                 .map(|path| path.to_string_lossy().into_owned())
                 .unwrap_or_default(),
             recent: development.then(|| Mutex::new(Recent::default())),
+            window: crate::telemetry_summary::WindowAggregator::new(),
         })
+    }
+
+    pub(crate) fn record_http_metric(
+        &self,
+        service: &str,
+        duration: Duration,
+        status_code: u16,
+        actor_id: Option<&str>,
+        tenant_id: Option<&str>,
+    ) {
+        self.window
+            .record_http(service, duration, status_code, actor_id, tenant_id);
+    }
+
+    pub(crate) fn window_summary(
+        &self,
+        window: crate::telemetry_summary::Window,
+    ) -> (
+        crate::telemetry_summary::HttpSummary,
+        crate::telemetry_summary::ActivitySummary,
+    ) {
+        self.window.summarize(window)
     }
 
     /// Whether any consumer takes request records: the development report
@@ -398,6 +422,13 @@ impl Sink {
         status_code: u16,
         code: &str,
     ) {
+        self.record_http_metric(
+            &service.name,
+            duration,
+            status_code,
+            call.principal_id(),
+            call.principal.as_ref().map(|p| p.tenant.as_str()),
+        );
         if !self.tracing.allows(&service.name, operation, &call.path) || !self.records() {
             return;
         }
@@ -872,6 +903,7 @@ mod tests {
             },
             working_directory: "/srv/app".into(),
             recent: None,
+            window: crate::telemetry_summary::WindowAggregator::new(),
         }
     }
 

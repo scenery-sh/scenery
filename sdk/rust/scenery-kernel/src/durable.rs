@@ -28,9 +28,9 @@ use crate::process::{DRAIN_TIMEOUT, random_hex};
 use crate::{transport, values};
 
 const SCHEMA: &str = include_str!("durable_schema.sql");
-const SCHEMA_VERSION: i32 = 6;
-const SCHEMA_NAME: &str = "staged_transactional_enqueue";
-const SCHEMA_CHECKSUM: &str = "durable-postgres-v6";
+const SCHEMA_VERSION: i32 = 7;
+const SCHEMA_NAME: &str = "unified_tenant_audit";
+const SCHEMA_CHECKSUM: &str = "durable-postgres-v7";
 const DEFAULT_STAGE_TTL_SECS: u32 = 60;
 const MAX_STAGE_TTL_SECS: u32 = 300;
 
@@ -107,7 +107,63 @@ impl Engine {
         // Reconciliation needs a transaction of its own, which the shared
         // pipelined connection cannot provide.
         let (mut client, _driver) = connect().await?;
-        reconcile(&mut client, &registrations).await
+        reconcile(&mut client, &registrations).await?;
+        host.audit.mark_schema_ready();
+        Ok(())
+    }
+
+    /// Returns a best-effort snapshot of durable queue depth counts by state.
+    /// Returns `available: false` when PostgreSQL or the durable table is not
+    /// configured.
+    pub(crate) async fn queue_depth_snapshot(&self) -> crate::telemetry_summary::DurableQueueSummary {
+        let mut summary = crate::telemetry_summary::DurableQueueSummary::default();
+        if crate::plan::resolve_app_database_url().is_err() {
+            return summary;
+        }
+        let Ok(client) = self.connection().await else {
+            return summary;
+        };
+        let exists = client
+            .query_one(
+                "SELECT to_regclass('scenery.durable_jobs') IS NOT NULL",
+                &[],
+            )
+            .await
+            .ok()
+            .is_some_and(|row| row.get::<_, bool>(0));
+        if !exists {
+            return summary;
+        }
+        let Ok(rows) = client
+            .query(
+                "SELECT state, count(*)::bigint,
+                        count(*) FILTER (WHERE state = 'failed' AND attempt >= max_attempts)::bigint
+                 FROM scenery.durable_jobs
+                 GROUP BY state",
+                &[],
+            )
+            .await
+        else {
+            return summary;
+        };
+        summary.available = true;
+        for row in rows {
+            let state: String = row.get(0);
+            let count = row.get::<_, i64>(1).max(0) as u64;
+            let dead = row.get::<_, i64>(2).max(0) as u64;
+            match state.as_str() {
+                "staged" => summary.staged = count,
+                "queued" => summary.queued = count,
+                "running" => summary.running = count,
+                "failed" => {
+                    summary.failed = count;
+                    summary.dead_letter = dead;
+                }
+                "canceled" => summary.canceled = count,
+                _ => {}
+            }
+        }
+        summary
     }
 
     pub(crate) async fn run(host: Arc<Host>, stopping: CancellationToken) {

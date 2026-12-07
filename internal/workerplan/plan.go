@@ -64,6 +64,7 @@ type WorkerClientPlan struct {
 type WorkerOperationPlan struct {
 	Input    string
 	Outcomes map[string]string
+	Audit    bool `json:",omitempty"`
 }
 
 type WorkerBindingPlan struct {

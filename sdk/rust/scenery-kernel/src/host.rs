@@ -482,6 +482,9 @@ pub(crate) struct Host {
     pub development: bool,
     pub configuration: Value,
     pub telemetry: telemetry::Sink,
+    pub audit: crate::audit::AuditStore,
+    pub started_at: std::time::Instant,
+    pub worker_restarts: Arc<crate::telemetry_summary::WorkerRestartCounters>,
     pub engine: Engine,
     pub live_hub: crate::live_hub::LiveHub,
     pub authz_cache: crate::authz_cache::AuthzCache,
@@ -538,6 +541,9 @@ impl Host {
             assistants,
             generation,
             telemetry,
+            audit: crate::audit::AuditStore::new(),
+            started_at: std::time::Instant::now(),
+            worker_restarts: Arc::new(crate::telemetry_summary::WorkerRestartCounters::default()),
             engine: Engine::new(),
             live_hub: crate::live_hub::LiveHub::new(),
             authz_cache: crate::authz_cache::AuthzCache::new(),
@@ -564,6 +570,22 @@ impl Host {
     ) -> Self {
         self.event_target = target;
         self
+    }
+
+    pub(crate) fn with_worker_restarts(
+        mut self,
+        restarts: Arc<crate::telemetry_summary::WorkerRestartCounters>,
+    ) -> Self {
+        self.worker_restarts = restarts;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_scope(&self, id: String, scope: Arc<Scope>) {
+        self.capability_scopes
+            .lock()
+            .expect("scope mutex")
+            .insert(id, scope);
     }
 
     /// Records a sanitized runtime fault (such as a Postgres deadlock or lease
@@ -966,7 +988,9 @@ impl Host {
                 anyhow::ensure!(current, "connection schema requires explicit migration");
             }
             tx.batch_execute(&plan.bootstrap_sql).await?;
+            tx.batch_execute(crate::audit::AUDIT_SCHEMA_SQL).await?;
             tx.commit().await?;
+            self.audit.mark_schema_ready();
             Ok::<_, anyhow::Error>(())
         }).await?;
         Ok(())
@@ -1283,47 +1307,72 @@ impl Host {
             .operations
             .get(&binding.operation)
             .ok_or_else(|| Fault::internal("operation is not declared"))?;
+        let audit_enabled = operation.audit;
         let input = values::normalize(&self.bundle.types, &operation.input, input)
             .map_err(|_| Fault::invalid())?;
-        Self::authorize(call, &binding.policy, &input)?;
-        if let Some(check) = &binding.policy.authz_check {
-            self.evaluate_authz_check(call, &binding.address, check, &input)
-                .await?;
-        }
-        let mut child = call.descend(&binding.address, Some(&binding.policy))?;
-        child.caller.clone_from(&binding.address);
-        if binding.delivery == "enqueue"
-            || binding.delivery == "wait"
-            || (binding.mcp && service.durable.contains_key(&binding.execution))
-        {
-            if binary.is_some() {
-                return Err(Fault::new(
-                    413,
-                    "transport.payload_too_large",
-                    "streamed binary request bodies are not supported for durable enqueue bindings",
-                ));
+        let outcome = async {
+            Self::authorize(call, &binding.policy, &input)?;
+            if let Some(check) = &binding.policy.authz_check {
+                self.evaluate_authz_check(call, &binding.address, check, &input)
+                    .await?;
             }
-            let plan = service
-                .durable
-                .get(&binding.execution)
-                .ok_or_else(|| Fault::internal("execution is not declared"))?;
-            let delivery = if binding.delivery == "enqueue" {
-                "enqueue"
-            } else {
-                "wait"
-            };
-            return self.engine.dispatch(&child, plan, delivery, &input).await;
+            let mut child = call.descend(&binding.address, Some(&binding.policy))?;
+            child.caller.clone_from(&binding.address);
+            if binding.delivery == "enqueue"
+                || binding.delivery == "wait"
+                || (binding.mcp && service.durable.contains_key(&binding.execution))
+            {
+                if binary.is_some() {
+                    return Err(Fault::new(
+                        413,
+                        "transport.payload_too_large",
+                        "streamed binary request bodies are not supported for durable enqueue bindings",
+                    ));
+                }
+                let plan = service
+                    .durable
+                    .get(&binding.execution)
+                    .ok_or_else(|| Fault::internal("execution is not declared"))?;
+                let delivery = if binding.delivery == "enqueue" {
+                    "enqueue"
+                } else {
+                    "wait"
+                };
+                return self.engine.dispatch(&child, plan, delivery, &input).await;
+            }
+            self.invoke_with_binary(
+                &child,
+                service,
+                &binding.operation,
+                Some(&binding.address),
+                "direct",
+                &input,
+                binary,
+            )
+            .await
         }
-        self.invoke_with_binary(
-            &child,
-            service,
-            &binding.operation,
-            Some(&binding.address),
-            "direct",
-            &input,
-            binary,
-        )
-        .await
+        .await;
+        if audit_enabled {
+            let (audit_outcome, detail) = match &outcome {
+                Ok(out) if out.kind == "result" => ("success", Some(out.name.as_str())),
+                Ok(out) => ("error", Some(out.name.as_str())),
+                Err(fault) if fault.status == StatusCode::FORBIDDEN => ("denied", Some(fault.code)),
+                Err(fault) => ("failure", Some(fault.code)),
+            };
+            crate::audit::record_operation_audit(
+                self,
+                call,
+                service,
+                &binding.operation,
+                &binding.address,
+                &binding.delivery,
+                &input,
+                audit_outcome,
+                detail,
+            )
+            .await;
+        }
+        outcome
     }
 
     pub(crate) async fn invoke(
@@ -1627,6 +1676,15 @@ impl Host {
             }
             (Method::POST, "/host/v1/crypto/open") => {
                 crate::crypto::serve_open(self, scope, service, request.into_body()).await
+            }
+            (Method::POST, "/host/v1/audit") => {
+                crate::audit::serve_record(self, scope, service, request.into_body()).await
+            }
+            (Method::GET, "/host/v1/audit") => {
+                crate::audit::serve_query(self, scope, request.uri().query()).await
+            }
+            (Method::GET, "/host/v1/telemetry/summary") => {
+                crate::telemetry_summary::serve_summary(self, scope, request.uri().query()).await
             }
             (Method::POST, "/host/v1/binding/invoke" | "/host/v1/durable/enqueue") => {
                 let enqueue = path.ends_with("/enqueue");
