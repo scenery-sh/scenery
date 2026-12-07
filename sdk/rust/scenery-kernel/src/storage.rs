@@ -207,6 +207,255 @@ async fn serve_store(
     ))
 }
 
+/// Streams an authorized storage object directly from local or S3 storage to
+/// the HTTP client (zero-copy pass-through), supporting conditional GET
+/// (`If-None-Match` -> `304 Not Modified`) and RFC 9110 byte ranges
+/// (`Range` / `If-Range` -> `206 Partial Content` / `416 Range Not Satisfiable`).
+pub(crate) async fn serve_direct_object(
+    service: &Service,
+    call: &crate::host::Call,
+    object_ref: &scenery_wire::ObjectRef,
+    plan: &crate::plan::ResponsePlan,
+    request_headers: &hyper::HeaderMap,
+) -> Result<Reply, Fault> {
+    let store_name = service
+        .stores
+        .get(object_ref.store.trim())
+        .ok_or_else(Fault::forbidden)?;
+    if object_ref.key.trim().is_empty() {
+        return Err(Fault::invalid());
+    }
+    let configuration = config().map_err(Fault::internal)?;
+    let store = configuration["stores"]
+        .get(store_name)
+        .ok_or_else(Fault::forbidden)?;
+    let tenant = resolve_tenant(
+        store,
+        object_ref.tenant_id.as_deref(),
+        call.principal.as_ref(),
+    )?;
+
+    let empty_query = std::collections::BTreeMap::new();
+    let head_reply = read_backend_object(
+        &configuration,
+        store,
+        store_name,
+        tenant,
+        &object_ref.key,
+        &empty_query,
+        true,
+    )
+    .await?;
+    let meta = decode_object_header(head_reply.headers())?;
+    let size = meta["size_bytes"].as_u64().unwrap_or(0);
+    let etag = meta["etag"].as_str().unwrap_or_default();
+    let modified_at = meta["modified_at"]
+        .as_str()
+        .and_then(|s| time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok())
+        .map(|dt| httpdate::fmt_http_date(std::time::SystemTime::from(dt)));
+
+    if plan.options.max_bytes > 0 && size > plan.options.max_bytes {
+        return Err(Fault::internal("response stream exceeds body limit"));
+    }
+
+    let content_type = object_ref
+        .content_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| meta["content_type"].as_str().filter(|s| !s.is_empty()))
+        .unwrap_or("application/octet-stream");
+    let cache_control = object_ref
+        .cache_control
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("private, no-store");
+
+    let apply_common = |headers: &mut hyper::HeaderMap| {
+        header(headers, "cache-control", cache_control);
+        header(headers, "accept-ranges", "bytes");
+        if !etag.is_empty() {
+            header(headers, "etag", etag);
+        }
+        if let Some(ref lm) = modified_at {
+            header(headers, "last-modified", lm);
+        }
+        if let Some(disp) = object_ref
+            .content_disposition
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            header(headers, "content-disposition", disp);
+        }
+    };
+
+    if let Some(if_none_match) = request_headers
+        .get("if-none-match")
+        .and_then(|v| v.to_str().ok())
+        && etag_matches(if_none_match, etag)
+    {
+        let mut reply = crate::host::empty(hyper::StatusCode::NOT_MODIFIED);
+        apply_common(reply.headers_mut());
+        return Ok(reply);
+    }
+
+    let range_request = request_headers
+        .get("range")
+        .and_then(|v| v.to_str().ok())
+        .filter(|_| {
+            request_headers
+                .get("if-range")
+                .and_then(|v| v.to_str().ok())
+                .is_none_or(|cond| !etag.is_empty() && etag_matches(cond, etag))
+        });
+
+    let mut read_query = std::collections::BTreeMap::new();
+    let mut range_bounds: Option<(u64, u64)> = None;
+    if let Some(raw_range) = range_request {
+        match parse_byte_range(raw_range, size) {
+            Some((start, end)) => {
+                let len = end - start + 1;
+                read_query.insert("offset".into(), vec![start.to_string()]);
+                read_query.insert("length".into(), vec![len.to_string()]);
+                range_bounds = Some((start, end));
+            }
+            None => {
+                let mut reply = crate::host::empty(hyper::StatusCode::RANGE_NOT_SATISFIABLE);
+                header(reply.headers_mut(), "content-range", &format!("bytes */{size}"));
+                apply_common(reply.headers_mut());
+                return Ok(reply);
+            }
+        }
+    }
+
+    let mut reply = read_backend_object(
+        &configuration,
+        store,
+        store_name,
+        tenant,
+        &object_ref.key,
+        &read_query,
+        false,
+    )
+    .await?;
+    reply.headers_mut().remove("x-storage-object");
+    header(reply.headers_mut(), "content-type", content_type);
+    apply_common(reply.headers_mut());
+    if let Some((start, end)) = range_bounds {
+        *reply.status_mut() = hyper::StatusCode::PARTIAL_CONTENT;
+        header(
+            reply.headers_mut(),
+            "content-range",
+            &format!("bytes {start}-{end}/{size}"),
+        );
+        header(
+            reply.headers_mut(),
+            "content-length",
+            &(end - start + 1).to_string(),
+        );
+    } else {
+        let status = hyper::StatusCode::from_u16(plan.status).unwrap_or(hyper::StatusCode::OK);
+        *reply.status_mut() = status;
+        header(reply.headers_mut(), "content-length", &size.to_string());
+    }
+    Ok(reply)
+}
+
+async fn read_backend_object(
+    configuration: &serde_json::Value,
+    store: &serde_json::Value,
+    name: &str,
+    tenant: &str,
+    key: &str,
+    query: &std::collections::BTreeMap<String, Vec<String>>,
+    head_only: bool,
+) -> Result<Reply, Fault> {
+    let selection = crate::local_storage::Selection {
+        config: configuration,
+        store,
+        name,
+        tenant,
+        key: Some(key),
+        recursive: false,
+        query,
+    };
+    if store["kind"] == "local" {
+        return crate::local_storage::read_object(selection, head_only).await;
+    }
+    if store["kind"] == "s3" {
+        let method = if head_only { Method::HEAD } else { Method::GET };
+        let req = Request::builder()
+            .method(method)
+            .uri("/read")
+            .body(http_body_util::Empty::<bytes::Bytes>::new())
+            .map_err(Fault::internal)?;
+        return crate::s3_storage::serve(req, selection).await;
+    }
+    Err(Fault::new(
+        503,
+        "unavailable",
+        "direct object streaming requires local or s3 storage",
+    ))
+}
+
+fn decode_object_header(headers: &hyper::HeaderMap) -> Result<serde_json::Value, Fault> {
+    use base64::Engine as _;
+    let encoded = headers
+        .get("x-storage-object")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| Fault::internal("storage backend omitted object metadata"))?;
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(encoded)
+        .map_err(Fault::internal)?;
+    values::parse(&raw).map_err(Fault::internal)
+}
+
+pub(crate) fn etag_matches(header_value: &str, etag: &str) -> bool {
+    if etag.is_empty() {
+        return false;
+    }
+    let want = etag.trim().strip_prefix("W/").unwrap_or(etag.trim());
+    for candidate in header_value.split(',') {
+        let trimmed = candidate.trim();
+        if trimmed == "*" || trimmed.strip_prefix("W/").unwrap_or(trimmed) == want {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn parse_byte_range(value: &str, length: u64) -> Option<(u64, u64)> {
+    if length == 0 {
+        return None;
+    }
+    let spec = value.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (start, end) = spec.split_once('-')?;
+    let (start, end) = (start.trim(), end.trim());
+    if start.is_empty() {
+        let suffix: u64 = end.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let take = suffix.min(length);
+        return Some((length - take, length - 1));
+    }
+    let start: u64 = start.parse().ok()?;
+    if start >= length {
+        return None;
+    }
+    let end = if end.is_empty() {
+        length - 1
+    } else {
+        end.parse::<u64>().ok()?.min(length - 1)
+    };
+    (start <= end).then_some((start, end))
+}
+
 pub(crate) fn failure(host: &Host, fault: Fault) -> Reply {
     let (code, diagnostic) = match fault.code {
         "system.internal" => ("internal", "SCN9000"),
@@ -504,5 +753,22 @@ mod tests {
         // Proxy forwarding strips store, key, and tenant while keeping list/delete options.
         let proxy_query = values::query_pairs(Some("store=app&key=old/&tenant=shared-weather&recursive=true"));
         assert_eq!(proxy_query_options(&proxy_query), "recursive=1");
+    }
+
+    #[test]
+    fn direct_object_etag_and_byte_ranges() {
+        assert!(etag_matches("*", "\"abc\""));
+        assert!(etag_matches("W/\"abc\"", "\"abc\""));
+        assert!(etag_matches("\"other\", \"abc\"", "\"abc\""));
+        assert!(!etag_matches("\"other\"", "\"abc\""));
+        assert!(!etag_matches("*", ""));
+
+        assert_eq!(parse_byte_range("bytes=0-9", 100), Some((0, 9)));
+        assert_eq!(parse_byte_range("bytes=50-", 100), Some((50, 99)));
+        assert_eq!(parse_byte_range("bytes=-10", 100), Some((90, 99)));
+        assert_eq!(parse_byte_range("bytes=0-999", 100), Some((0, 99)));
+        assert_eq!(parse_byte_range("bytes=100-", 100), None);
+        assert_eq!(parse_byte_range("bytes=-0", 100), None);
+        assert_eq!(parse_byte_range("bytes=0-1,2-3", 100), None);
     }
 }

@@ -129,6 +129,7 @@ async fn response_projects_exact_header_numbers_and_cookie_defaults() {
         payload: values::parse(br#"{"cookie":"two words","data":{"ids":[9007199254740993,2]}}"#)
             .unwrap(),
         stream: None,
+        object: None,
         events: None,
         worker: None,
     };
@@ -202,6 +203,7 @@ async fn streaming_responses_negotiate_gzip_and_reject_unacceptable_encodings() 
         name: "ok".into(),
         payload: json!(null),
         stream: Some(crate::abi::Stream::for_test(incoming, raw.len() as u64)),
+        object: None,
         events: None,
         worker: None,
     };
@@ -223,6 +225,7 @@ async fn streaming_responses_negotiate_gzip_and_reject_unacceptable_encodings() 
         name: "ok".into(),
         payload: json!(null),
         stream: Some(crate::abi::Stream::for_test(incoming, raw.len() as u64)),
+        object: None,
         events: None,
         worker: None,
     };
@@ -292,6 +295,7 @@ async fn request_and_response_media_type_parameters_are_matched() -> Result<()> 
         name: "ok".into(),
         payload: values::parse(br#"{"data":{"ok":true}}"#).unwrap(),
         stream: None,
+        object: None,
         events: None,
         worker: None,
     };
@@ -433,6 +437,7 @@ async fn mime_structured_suffix_and_encoding_negotiation_match_contract_rules() 
         payload: values::parse(br#"{"data":{"detail":"long enough for compression threshold"}}"#)
             .unwrap(),
         stream: None,
+        object: None,
         events: None,
         worker: None,
     };
@@ -567,18 +572,33 @@ async fn decode_body_rejects_oversize_content_length_stream_and_gzip_as_413() ->
         "Fields": []
     }))?;
 
-    // 1. A Content-Length above the worker envelope cap for base64 bytes returns 413 before buffering.
+    let budget = BodyBudget::with_bytes(DEFAULT_BODY_BUDGET_BYTES);
+    // 1. A Content-Length above the declared 200 MiB bytes limit returns 413 before buffering.
     let incoming = incoming_bytes(Bytes::new()).await?;
-    let oversized_len = (MAX_ENVELOPE_RAW_BYTES + 1).to_string();
+    let oversized_len = (209715200_usize + 1).to_string();
     let req = hyper::Request::post("http://localhost/upload")
         .header("content-type", "application/octet-stream")
         .header("content-length", oversized_len)
         .body(incoming)?;
-    let Err(fault) = decode_body(req, &bytes_plan).await else {
-        panic!("expected 413 payload_too_large for Content-Length above envelope cap");
+    let Err(fault) = decode_body_with_budget(req, &bytes_plan, &budget).await else {
+        panic!("expected 413 payload_too_large for Content-Length above declared 200 MiB limit");
     };
     assert_eq!(fault.status, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(fault.code, "transport.payload_too_large");
+
+    // 1b. Exhausted host-wide body budget returns 503 overloaded before buffering.
+    let tiny_budget = BodyBudget::with_bytes(1024);
+    let _held = tiny_budget.try_acquire(1024).ok().expect("acquire full tiny budget");
+    let incoming = incoming_bytes(Bytes::from_static(b"hello")).await?;
+    let req = hyper::Request::post("http://localhost/upload")
+        .header("content-type", "application/octet-stream")
+        .header("content-length", "5")
+        .body(incoming)?;
+    let Err(fault) = decode_body_with_budget(req, &bytes_plan, &tiny_budget).await else {
+        panic!("expected 503 transport.overloaded when body budget is exhausted");
+    };
+    assert_eq!(fault.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(fault.code, "transport.overloaded");
 
     // 2. A streamed body exceeding MaxDecompressedBytes returns 413.
     let small_plan: crate::plan::BodyPlan = serde_json::from_value(json!({
@@ -598,7 +618,7 @@ async fn decode_body_rejects_oversize_content_length_stream_and_gzip_as_413() ->
     let req = hyper::Request::post("http://localhost/upload")
         .header("content-type", "application/octet-stream")
         .body(incoming)?;
-    let Err(fault) = decode_body(req, &small_plan).await else {
+    let Err(fault) = decode_body_with_budget(req, &small_plan, &budget).await else {
         panic!("expected 413 for streamed body above limit");
     };
     assert_eq!(fault.status, StatusCode::PAYLOAD_TOO_LARGE);
@@ -614,7 +634,7 @@ async fn decode_body_rejects_oversize_content_length_stream_and_gzip_as_413() ->
         .header("content-type", "application/octet-stream")
         .header("content-encoding", "gzip")
         .body(incoming)?;
-    let Err(fault) = decode_body(req, &small_plan).await else {
+    let Err(fault) = decode_body_with_budget(req, &small_plan, &budget).await else {
         panic!("expected 413 for gzip body expanding past decompressed limit");
     };
     assert_eq!(fault.status, StatusCode::PAYLOAD_TOO_LARGE);

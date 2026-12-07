@@ -469,6 +469,7 @@ pub(crate) struct Host {
     pub origins: gateway::Origins,
     pub sessions: crate::database::Pool,
     pub rate_limiter: crate::rate_limit::RateLimiter,
+    pub body_budget: crate::http_codec::BodyBudget,
     pub api_key_auth_permits: Arc<tokio::sync::Semaphore>,
     generation: watch::Receiver<Option<Arc<Generation>>>,
     capability_scopes: Scopes,
@@ -521,6 +522,7 @@ impl Host {
             engine: Engine::new(),
             sessions: crate::database::Pool::new(),
             rate_limiter: crate::rate_limit::RateLimiter::default(),
+            body_budget: crate::http_codec::BodyBudget::from_env(),
             api_key_auth_permits: Arc::new(tokio::sync::Semaphore::new(4)),
             origins: gateway::Origins::new(
                 &std::env::var("SCENERY_CORS_ALLOW_ORIGINS").unwrap_or_default(),
@@ -986,6 +988,18 @@ impl Host {
         binding: &Binding,
         input: Value,
     ) -> Result<Outcome, Fault> {
+        self.dispatch_with_binary(call, service, binding, input, None)
+            .await
+    }
+
+    pub(crate) async fn dispatch_with_binary(
+        &self,
+        call: &Call,
+        service: &Service,
+        binding: &Binding,
+        input: Value,
+        binary: Option<(String, Bytes)>,
+    ) -> Result<Outcome, Fault> {
         let operation = service
             .operations
             .get(&binding.operation)
@@ -999,6 +1013,13 @@ impl Host {
             || binding.delivery == "wait"
             || (binding.mcp && service.durable.contains_key(&binding.execution))
         {
+            if binary.is_some() {
+                return Err(Fault::new(
+                    413,
+                    "transport.payload_too_large",
+                    "streamed binary request bodies are not supported for durable enqueue bindings",
+                ));
+            }
             let plan = service
                 .durable
                 .get(&binding.execution)
@@ -1010,13 +1031,14 @@ impl Host {
             };
             return self.engine.dispatch(&child, plan, delivery, &input).await;
         }
-        self.invoke(
+        self.invoke_with_binary(
             &child,
             service,
             &binding.operation,
             Some(&binding.address),
             "direct",
             &input,
+            binary,
         )
         .await
     }
@@ -1029,6 +1051,21 @@ impl Host {
         binding: Option<&str>,
         mode: &str,
         input: &Value,
+    ) -> Result<Outcome, Fault> {
+        self.invoke_with_binary(call, service, address, binding, mode, input, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn invoke_with_binary(
+        &self,
+        call: &Call,
+        service: &Service,
+        address: &str,
+        binding: Option<&str>,
+        mode: &str,
+        input: &Value,
+        binary: Option<(String, Bytes)>,
     ) -> Result<Outcome, Fault> {
         if call.cancel.is_cancelled() || Instant::now() >= call.deadline {
             return Err(Fault::deadline());
@@ -1102,7 +1139,7 @@ impl Host {
             input: RawValue::from_string(values::encode(input)).map_err(Fault::internal)?,
         };
         let started = Instant::now();
-        let invoke_fut = worker.invoke(invocation, guard);
+        let invoke_fut = worker.invoke_with_binary(invocation, binary, guard);
         tokio::pin!(invoke_fut);
         let result = tokio::select! {
             () = abi::cancelled(call.cancel.clone(), call.deadline) => {

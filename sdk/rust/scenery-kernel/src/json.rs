@@ -6,14 +6,22 @@ use anyhow::{Result, bail, ensure};
 use serde_json::{Map, Number, Value};
 
 const MAX_DEPTH: usize = 128;
+const MAX_VALUES: usize = 2_000_000;
 
 /// Parses one JSON document in a single pass over its bytes. Numbers keep
-/// their source text, duplicate object keys are rejected and nesting is
-/// bounded, so the cost is linear in the input whatever its shape.
+/// their source text, duplicate object keys are rejected and both nesting
+/// depth and value count are bounded so `arbitrary_precision` inputs cannot
+/// exhaust host memory.
 pub(crate) fn parse(bytes: &[u8]) -> Result<Value> {
+    parse_with_value_limit(bytes, MAX_VALUES)
+}
+
+pub(crate) fn parse_with_value_limit(bytes: &[u8], max_values: usize) -> Result<Value> {
     let mut reader = Reader {
         text: std::str::from_utf8(bytes)?,
         at: 0,
+        values: 0,
+        max_values,
     };
     let value = reader.value(0)?;
     reader.space();
@@ -24,6 +32,8 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Value> {
 struct Reader<'a> {
     text: &'a str,
     at: usize,
+    values: usize,
+    max_values: usize,
 }
 
 impl Reader<'_> {
@@ -39,6 +49,11 @@ impl Reader<'_> {
 
     fn value(&mut self, depth: usize) -> Result<Value> {
         ensure!(depth < MAX_DEPTH, "JSON exceeds nesting limit");
+        self.values += 1;
+        ensure!(
+            self.values <= self.max_values,
+            "JSON exceeds value count limit"
+        );
         self.space();
         match self.peek() {
             Some(b'{') => {
@@ -500,5 +515,20 @@ mod tests {
         let value = parse(document.as_bytes()).unwrap();
         assert!(started.elapsed() < std::time::Duration::from_millis(500));
         assert_eq!(encode(&value).len(), document.len());
+    }
+
+    #[test]
+    fn value_count_limit_rejects_amplification_arrays() {
+        let mut doc = String::from("[");
+        for i in 0..20 {
+            if i > 0 {
+                doc.push(',');
+            }
+            doc.push('0');
+        }
+        doc.push(']');
+        assert!(parse_with_value_limit(doc.as_bytes(), 21).is_ok());
+        let err = parse_with_value_limit(doc.as_bytes(), 10).expect_err("must reject excess values");
+        assert!(err.to_string().contains("value count limit"));
     }
 }

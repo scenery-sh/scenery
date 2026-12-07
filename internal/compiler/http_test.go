@@ -442,12 +442,16 @@ func TestHTTPValidationRejectsNonStreamedBodyLimitsAboveWorkerEnvelope(t *testin
 		return resources
 	}
 
-	// bytes body with 24 MiB (base64 = 32 MiB, zero headroom) or 200 MiB fails SCN2120.
+	// Streamed bytes body allows 24 MiB and 200 MiB (carried out-of-band as a
+	// worker stream), while limits above the 2 GiB streamed cap fail SCN2120.
 	for _, limit := range []string{"25165824", "209715200"} {
 		res := makeBinding("209715200", limit, map[string]any{"codec": "bytes"})
-		if !hasDiagnostic(validateHTTPResources(res), "SCN2120") {
-			t.Fatalf("expected SCN2120 for bytes body limit %s", limit)
+		if hasDiagnostic(validateHTTPResources(res), "SCN2120") {
+			t.Fatalf("streamed bytes body limit %s should pass", limit)
 		}
+	}
+	if !hasDiagnostic(validateHTTPResources(makeBinding("3221225472", "3221225472", map[string]any{"codec": "bytes"})), "SCN2120") {
+		t.Fatal("expected SCN2120 for 3 GiB bytes body limit")
 	}
 	// bytes body with 16 MiB passes.
 	if hasDiagnostic(validateHTTPResources(makeBinding("209715200", "16777216", map[string]any{"codec": "bytes"})), "SCN2120") {

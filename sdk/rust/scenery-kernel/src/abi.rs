@@ -9,7 +9,8 @@ use hyper::{Method, StatusCode};
 use scenery_wire::{
     CANCEL_PATH, CONTRACT_HEADER, CancelCause, CancelRequest, Delivery, EVENTS_MEDIA_TYPE,
     IMPLEMENTATION_HEADER, INVOKE_PATH, Invocation, InvocationOutcome, MAX_METADATA,
-    STREAM_MEDIA_TYPE, STREAM_SIZE_HEADER,
+    OBJECT_MEDIA_TYPE, ObjectInvocationOutcome, ObjectRef, STREAM_FIELD_HEADER, STREAM_MEDIA_TYPE,
+    STREAM_SIZE_HEADER,
 };
 use serde_json::Value;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
@@ -24,13 +25,14 @@ pub(crate) struct Outcome {
     pub name: String,
     pub payload: Value,
     pub stream: Option<Stream>,
+    pub object: Option<ObjectRef>,
     pub events: Option<EventStream>,
     pub worker: Option<(u32, String)>,
 }
 
 impl Outcome {
     pub(crate) fn is_streamed(&self) -> bool {
-        self.stream.is_some() || self.events.is_some()
+        self.stream.is_some() || self.object.is_some() || self.events.is_some()
     }
 
     pub(crate) fn json(&self) -> Value {
@@ -58,9 +60,10 @@ impl Worker {
         .await;
     }
 
-    pub(crate) async fn invoke(
+    pub(crate) async fn invoke_with_binary(
         &self,
         invitation: Invocation,
+        binary: Option<(String, Bytes)>,
         guard: ScopeGuard,
     ) -> Result<Outcome, Fault> {
         let data = serde_json::to_vec(&invitation).map_err(Fault::internal)?;
@@ -71,11 +74,33 @@ impl Worker {
                 "request exceeds the worker invocation limit",
             ));
         }
-        let reply = self
-            .client
-            .exchange(Method::POST, INVOKE_PATH, data)
-            .await
-            .map_err(|(delivery, _)| Fault::unavailable(delivery))?;
+        let reply = if let Some((field, raw_bytes)) = binary {
+            let meta_len = u32::try_from(data.len()).map_err(Fault::internal)?;
+            let mut framed = Vec::with_capacity(4 + data.len() + raw_bytes.len());
+            framed.extend_from_slice(&meta_len.to_be_bytes());
+            framed.extend_from_slice(&data);
+            framed.extend_from_slice(&raw_bytes);
+            let size_str = raw_bytes.len().to_string();
+            let extra = [
+                (STREAM_SIZE_HEADER, size_str.as_str()),
+                (STREAM_FIELD_HEADER, field.as_str()),
+            ];
+            self.client
+                .exchange_with_headers(
+                    Method::POST,
+                    INVOKE_PATH,
+                    STREAM_MEDIA_TYPE,
+                    &extra,
+                    framed.into(),
+                )
+                .await
+                .map_err(|(delivery, _)| Fault::unavailable(delivery))?
+        } else {
+            self.client
+                .exchange(Method::POST, INVOKE_PATH, data)
+                .await
+                .map_err(|(delivery, _)| Fault::unavailable(delivery))?
+        };
         let identity = &self.launch.identity;
         for (name, expected) in [
             (CONTRACT_HEADER, &identity.contract_revision),
@@ -104,12 +129,31 @@ impl Worker {
             .get("content-type")
             .and_then(|header| header.to_str().ok())
             .and_then(|value| value.split(';').next());
-        let (data, stream, events) = match media {
+        let (data, stream, object, events) = match media {
             Some("application/json") => {
                 let data = read(body, MAX_METADATA)
                     .await
                     .map_err(|_| Fault::unavailable(Delivery::Unknown))?;
-                (data, None, None)
+                (data, None, None, None)
+            }
+            Some(OBJECT_MEDIA_TYPE) => {
+                let data = read(body, MAX_METADATA)
+                    .await
+                    .map_err(|_| Fault::unavailable(Delivery::Unknown))?;
+                let decoded: ObjectInvocationOutcome = serde_json::from_slice(&data)
+                    .map_err(|_| Fault::unavailable(Delivery::Unknown))?;
+                let (kind, name, payload) = scenery_wire::decode_outcome(&decoded.outcome)
+                    .map_err(|_| Fault::unavailable(Delivery::Unknown))?;
+                let payload = values::parse(payload.get().as_bytes()).map_err(Fault::internal)?;
+                return Ok(Outcome {
+                    kind,
+                    name,
+                    payload,
+                    stream: None,
+                    object: Some(decoded.object),
+                    events: None,
+                    worker: Some((self.pid(), identity.implementation_revision.clone())),
+                });
             }
             Some(STREAM_MEDIA_TYPE) => {
                 let length = parts
@@ -133,7 +177,7 @@ impl Worker {
                     retired: Box::pin(self.retired.clone().cancelled_owned()),
                     deadline,
                 };
-                (data, Some(stream), None)
+                (data, Some(stream), None, None)
             }
             Some(EVENTS_MEDIA_TYPE) => {
                 let (data, body, pending) = stream_metadata(body)
@@ -151,7 +195,7 @@ impl Worker {
                     retired: Box::pin(self.retired.clone().cancelled_owned()),
                     deadline,
                 };
-                (data, None, Some(events))
+                (data, None, None, Some(events))
             }
             _ => return Err(Fault::unavailable(Delivery::Unknown)),
         };
@@ -165,6 +209,7 @@ impl Worker {
             name,
             payload,
             stream,
+            object,
             events,
             worker: Some((self.pid(), identity.implementation_revision.clone())),
         })

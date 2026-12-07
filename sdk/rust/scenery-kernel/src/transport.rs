@@ -54,12 +54,28 @@ impl Client {
         path: &str,
         data: Vec<u8>,
     ) -> std::result::Result<Response<Incoming>, (Delivery, anyhow::Error)> {
-        let request = Request::builder()
+        self.exchange_with_headers(method, path, "application/json", &[], data.into())
+            .await
+    }
+
+    pub(crate) async fn exchange_with_headers(
+        &self,
+        method: Method,
+        path: &str,
+        content_type: &str,
+        extra_headers: &[(&str, &str)],
+        data: Bytes,
+    ) -> std::result::Result<Response<Incoming>, (Delivery, anyhow::Error)> {
+        let mut builder = Request::builder()
             .method(method)
             .uri(format!("http://worker{path}"))
             .header(AUTHORIZATION, &self.authorization)
-            .header(CONTENT_TYPE, "application/json")
-            .body(Full::new(data.into()))
+            .header(CONTENT_TYPE, content_type);
+        for (name, value) in extra_headers {
+            builder = builder.header(*name, *value);
+        }
+        let request = builder
+            .body(Full::new(data))
             .map_err(|error| (Delivery::NotSent, error.into()))?;
         let mut pool = self.sender.lock().await;
         if pool.as_ref().is_none_or(SendRequest::is_closed) {

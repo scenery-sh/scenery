@@ -353,13 +353,27 @@ const (
 	maxWorkerEnvelopeBytes     int64 = 32 << 20
 	maxWorkerEnvelopeBodyBytes int64 = maxWorkerEnvelopeBytes - (256 << 10)
 	maxWorkerEnvelopeRawBytes  int64 = (maxWorkerEnvelopeBodyBytes / 4) * 3
+	maxStreamedRequestBytes    int64 = 2 << 30
 )
 
 func validateHTTPRequestBodyEnvelopeLimit(binding Resource, httpSpec, body map[string]any) []Diagnostic {
 	requestLimits, _ := httpSpec["request_limit"].(map[string]any)
 	codec := stringValue(body["codec"])
+	if codec == "bytes" {
+		compressed := effectiveBodyLimit(body, requestLimits, "max_compressed_bytes", "body_bytes", 8<<20)
+		decompressed := effectiveBodyLimit(body, requestLimits, "max_decompressed_bytes", "decompressed_body_bytes", 16<<20)
+		if decompressed > maxStreamedRequestBytes || compressed > maxStreamedRequestBytes {
+			return []Diagnostic{{
+				Code:     "SCN2120",
+				Severity: "error",
+				Message:  fmt.Sprintf("HTTP bytes request body limit exceeds the 2 GiB streamed request limit (maximum %d bytes)", maxStreamedRequestBytes),
+				Address:  binding.Address,
+			}}
+		}
+		return nil
+	}
 	envelopeMax := maxWorkerEnvelopeBodyBytes
-	if codec == "bytes" || (codec == "multipart" && multipartBodyHasBinaryPart(body)) {
+	if codec == "multipart" && multipartBodyHasBinaryPart(body) {
 		envelopeMax = maxWorkerEnvelopeRawBytes
 	}
 	var compressed, decompressed int64

@@ -25,8 +25,32 @@ pub const CONTRACT_HEADER: &str = "x-worker-contract";
 pub const IMPLEMENTATION_HEADER: &str = "x-worker-implementation";
 pub const SCOPE_HEADER: &str = "x-worker-scope";
 pub const STREAM_SIZE_HEADER: &str = "x-worker-stream-size";
+pub const STREAM_FIELD_HEADER: &str = "x-worker-stream-field";
 pub const STREAM_MEDIA_TYPE: &str = "application/vnd.worker.stream";
+pub const OBJECT_MEDIA_TYPE: &str = "application/vnd.worker.object";
 pub const EVENTS_MEDIA_TYPE: &str = "application/vnd.worker.events";
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObjectRef {
+    pub store: String,
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_control: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_disposition: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObjectInvocationOutcome {
+    pub outcome: Box<RawValue>,
+    pub object: ObjectRef,
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

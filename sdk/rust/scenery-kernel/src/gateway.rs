@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::abi::Outcome;
 use crate::host::{Call, Fault, Host, Reply, body, empty, header, json_reply};
-use crate::http_codec::{decode_piece, decode_request, encode_response};
+use crate::http_codec::{decode_piece, decode_request_with_budget, encode_response};
 use crate::plan::{Binding, Policy, Route, Service};
 use crate::supervisor::Generation;
 use crate::transport::read;
@@ -543,10 +543,24 @@ async fn serve_route(
         apply_rate_limit(host, policy, limit, call.principal.as_ref(), peer_ip, headers)?;
     }
     let reply_headers = headers.clone();
-    let input = decode_request(request, &selected.path, &selected.route.request, call).await?;
+    let decoded = decode_request_with_budget(
+        request,
+        &selected.path,
+        &selected.route.request,
+        call,
+        &host.body_budget,
+    )
+    .await?;
     let outcome = host
-        .dispatch(call, selected.service, selected.binding, input)
+        .dispatch_with_binary(
+            call,
+            selected.service,
+            selected.binding,
+            decoded.input,
+            decoded.binary_stream,
+        )
         .await?;
+    drop(decoded._budget);
     let key = if outcome.name == "dispatch.enqueued" {
         outcome.name.clone()
     } else {
@@ -569,7 +583,7 @@ async fn serve_route(
                 "worker's response mode differs from mapping",
             ));
         };
-        if outcome.stream.is_some() {
+        if outcome.stream.is_some() || outcome.object.is_some() {
             return Err(Fault::internal(
                 "worker's response mode differs from mapping",
             ));
@@ -582,6 +596,20 @@ async fn serve_route(
             .cloned()
             .ok_or_else(|| Fault::internal("event stream outcome has no declared type"))?;
         crate::http_sse::encode_sse_response(host, response, event_type, events, &reply_headers)?
+    } else if let Some(ref obj_ref) = outcome.object {
+        if !response.stream {
+            return Err(Fault::internal(
+                "worker's response mode differs from mapping",
+            ));
+        }
+        crate::storage::serve_direct_object(
+            selected.service,
+            call,
+            obj_ref,
+            response,
+            &reply_headers,
+        )
+        .await?
     } else {
         encode_response(response, outcome, &reply_headers)?
     };

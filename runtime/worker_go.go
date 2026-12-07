@@ -208,7 +208,18 @@ func invokeGoWorker(ctx context.Context, invocation workerabi.Invocation) (worke
 		return workerabi.Result{Outcome: outcome, Events: events}, err
 	}
 	outcome, stream, err := operation(ctx, invocation.Input)
-	return workerabi.Result{Outcome: outcome, Stream: stream.Reader, StreamSize: stream.Size}, err
+	var objRef *workerabi.ObjectRef
+	if stream.ObjectRef != nil {
+		objRef = &workerabi.ObjectRef{
+			Store:              stream.ObjectRef.Store,
+			Key:                stream.ObjectRef.Key,
+			TenantID:           stream.ObjectRef.TenantID,
+			CacheControl:       stream.ObjectRef.CacheControl,
+			ContentDisposition: stream.ObjectRef.ContentDisposition,
+			ContentType:        stream.ObjectRef.ContentType,
+		}
+	}
+	return workerabi.Result{Outcome: outcome, Stream: stream.Reader, StreamSize: stream.Size, ObjectRef: objRef}, err
 }
 
 func goWorkerContext(ctx context.Context, invocation workerabi.Invocation) (context.Context, *requestState, error) {

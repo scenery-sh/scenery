@@ -90,12 +90,22 @@ func (c *Client) Ready(ctx context.Context) error {
 	return nil
 }
 
+type ObjectRef struct {
+	Store              string `json:"store"`
+	Key                string `json:"key"`
+	TenantID           string `json:"tenant_id,omitempty"`
+	CacheControl       string `json:"cache_control,omitempty"`
+	ContentDisposition string `json:"content_disposition,omitempty"`
+	ContentType        string `json:"content_type,omitempty"`
+}
+
 // Result owns the HTTP/2 stream until Stream is closed when the worker streams
 // bytes. The caller must close it even when it rejects the outcome.
 type Result struct {
 	Outcome                json.RawMessage
 	Stream                 io.ReadCloser
 	StreamSize             int64
+	ObjectRef              *ObjectRef
 	Events                 func(ctx context.Context, emit func(data []byte, id, event string) error) error
 	ProcessID              int
 	ImplementationRevision string

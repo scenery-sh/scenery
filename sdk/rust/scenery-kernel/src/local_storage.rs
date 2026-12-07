@@ -39,6 +39,75 @@ pub(crate) struct Selection<'a> {
     pub query: &'a BTreeMap<String, Vec<String>>,
 }
 
+/// Reads an object (or only its metadata when `head_only` is true) directly
+/// from local storage without requiring an incoming worker HTTP request.
+pub(crate) async fn read_object(selection: Selection<'_>, head_only: bool) -> Result<Reply, Fault> {
+    let Selection {
+        config,
+        store,
+        name,
+        tenant,
+        key,
+        recursive,
+        query,
+    } = selection;
+    if tenant.len() > 256
+        || tenant.chars().any(char::is_control)
+        || key.is_some_and(|key| !path_valid(key, recursive))
+    {
+        return Err(Fault::invalid());
+    }
+    let Some(key) = key else {
+        return Err(Fault::invalid());
+    };
+    let owner = Namespace::open(store, &config["namespace"])
+        .await
+        .map_err(Fault::internal)?;
+    let partition = Partition::new(&owner, name, tenant);
+    let reference = partition.reference_path(key);
+    let current = partition
+        .current(&reference, key)
+        .map_err(Fault::internal)?
+        .ok_or_else(|| Fault::new(404, "not_found", "storage object is unavailable"))?;
+    let mut reply = object_reply(&current["object"])?;
+    if !head_only {
+        let version = current["version_id"]
+            .as_str()
+            .ok_or_else(|| Fault::internal("missing storage version"))?;
+        let payload = partition.version_path(key, version);
+        let file =
+            open_file(&owner.generation, &payload, OFlags::RDONLY).map_err(Fault::internal)?;
+        let size = current["object"]["size_bytes"]
+            .as_u64()
+            .ok_or_else(|| Fault::internal("invalid storage object size"))?;
+        if file.metadata().map_err(Fault::internal)?.len() != size {
+            return Err(Fault::internal(
+                "storage payload length does not match its reference",
+            ));
+        }
+        let offset = get_usize(query, "offset")?.unwrap_or(0);
+        let length = get_usize(query, "length")?.unwrap_or(u64::MAX);
+        if offset > size {
+            return Err(Fault::invalid());
+        }
+        let length = (size - offset).min(length);
+        let mut file = tokio::fs::File::from_std(file);
+        file.seek(io::SeekFrom::Start(offset))
+            .await
+            .map_err(Fault::internal)?;
+        header(reply.headers_mut(), "content-length", &length.to_string());
+        let stream = futures_util::StreamExt::map(
+            ReaderStream::new(file.take(length)),
+            move |chunk| {
+                let _keep_lease = &owner;
+                chunk.map(Frame::data)
+            },
+        );
+        *reply.body_mut() = StreamBody::new(stream).boxed_unsync();
+    }
+    Ok(reply)
+}
+
 pub(crate) async fn serve(
     request: Request<Incoming>,
     selection: Selection<'_>,

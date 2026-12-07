@@ -3,6 +3,7 @@ package workerabi
 import (
 	"context"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
@@ -93,12 +94,73 @@ func (launch Launch) serveCancel(w http.ResponseWriter, request *http.Request, a
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func readStreamedInvocation(w http.ResponseWriter, request *http.Request) (Invocation, error) {
+	var sizeBuf [4]byte
+	if _, err := io.ReadFull(request.Body, sizeBuf[:]); err != nil {
+		return Invocation{}, err
+	}
+	metaLen := int64(binary.BigEndian.Uint32(sizeBuf[:]))
+	if metaLen <= 0 || metaLen > MaxMetadataBytes {
+		return Invocation{}, fmt.Errorf("invalid streamed invocation metadata length")
+	}
+	meta := make([]byte, metaLen)
+	if _, err := io.ReadFull(request.Body, meta); err != nil {
+		return Invocation{}, err
+	}
+	var invocation Invocation
+	if err := jsonv2.Unmarshal(meta, &invocation, jsonv2.RejectUnknownMembers(true)); err != nil || len(invocation.Input) == 0 {
+		return Invocation{}, fmt.Errorf("invalid streamed invocation metadata")
+	}
+	streamSize, err := strconv.ParseInt(strings.TrimSpace(request.Header.Get(StreamSizeHeader)), 10, 64)
+	if err != nil || streamSize < 0 || streamSize > MaxStreamedBodyBytes {
+		return Invocation{}, fmt.Errorf("invalid streamed body size")
+	}
+	raw := make([]byte, streamSize)
+	if _, err := io.ReadFull(http.MaxBytesReader(w, request.Body, streamSize+1), raw); err != nil {
+		return Invocation{}, err
+	}
+	encoded := base64.StdEncoding.EncodeToString(raw)
+	field := strings.TrimSpace(request.Header.Get(StreamFieldHeader))
+	if field == "" {
+		encodedJSON, err := json.Marshal(encoded)
+		if err != nil {
+			return Invocation{}, err
+		}
+		invocation.Input = encodedJSON
+		return invocation, nil
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(invocation.Input, &obj); err != nil || obj == nil {
+		return Invocation{}, fmt.Errorf("streamed invocation input must be an object")
+	}
+	encodedJSON, err := json.Marshal(encoded)
+	if err != nil {
+		return Invocation{}, err
+	}
+	obj[field] = encodedJSON
+	merged, err := json.Marshal(obj)
+	if err != nil {
+		return Invocation{}, err
+	}
+	invocation.Input = merged
+	return invocation, nil
+}
+
 func (launch Launch) serveInvocation(w http.ResponseWriter, request *http.Request, invoke func(context.Context, Invocation) (Result, error), active *sync.Map) {
 	var invocation Invocation
-	body, err := io.ReadAll(http.MaxBytesReader(w, request.Body, MaxMetadataBytes))
-	if err != nil || jsonv2.Unmarshal(body, &invocation, jsonv2.RejectUnknownMembers(true)) != nil || len(invocation.Input) == 0 {
-		writeFault(w, http.StatusBadRequest)
-		return
+	if strings.HasPrefix(strings.TrimSpace(request.Header.Get("Content-Type")), StreamMediaType) {
+		var err error
+		invocation, err = readStreamedInvocation(w, request)
+		if err != nil {
+			writeFault(w, http.StatusBadRequest)
+			return
+		}
+	} else {
+		body, err := io.ReadAll(http.MaxBytesReader(w, request.Body, MaxMetadataBytes))
+		if err != nil || jsonv2.Unmarshal(body, &invocation, jsonv2.RejectUnknownMembers(true)) != nil || len(invocation.Input) == 0 {
+			writeFault(w, http.StatusBadRequest)
+			return
+		}
 	}
 	if invocation.Service != launch.Identity.Service || invocation.Context.ContractRevision != launch.Identity.ContractRevision {
 		writeFault(w, http.StatusConflict)
@@ -131,12 +193,26 @@ func (launch Launch) serveInvocation(w http.ResponseWriter, request *http.Reques
 		writeFault(w, http.StatusInternalServerError)
 		return
 	}
-	if len(result.Outcome) == 0 || result.Stream != nil && result.StreamSize < 0 || result.Stream != nil && result.Events != nil {
+	if len(result.Outcome) == 0 || result.Stream != nil && result.StreamSize < 0 || result.Stream != nil && result.Events != nil || result.ObjectRef != nil && (result.Stream != nil || result.Events != nil) {
 		logInvocationFailure(ctx, invocation, "worker returned invalid invocation result", fmt.Errorf(
-			"outcome_bytes=%d has_stream=%t stream_size=%d has_events=%t",
-			len(result.Outcome), result.Stream != nil, result.StreamSize, result.Events != nil,
+			"outcome_bytes=%d has_stream=%t stream_size=%d has_events=%t has_object=%t",
+			len(result.Outcome), result.Stream != nil, result.StreamSize, result.Events != nil, result.ObjectRef != nil,
 		))
 		writeFault(w, http.StatusInternalServerError)
+		return
+	}
+	if result.ObjectRef != nil {
+		objectMetadata, err := jsonv2.Marshal(struct {
+			Outcome json.RawMessage `json:"outcome"`
+			Object  *ObjectRef      `json:"object"`
+		}{Outcome: result.Outcome, Object: result.ObjectRef})
+		if err != nil || len(objectMetadata) > MaxMetadataBytes {
+			logInvocationFailure(ctx, invocation, "worker failed to encode object response metadata", err)
+			writeFault(w, http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", ObjectMediaType)
+		_, _ = w.Write(objectMetadata)
 		return
 	}
 	metadata, err := jsonv2.Marshal(struct {

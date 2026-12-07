@@ -17,9 +17,12 @@ const (
 	ImplementationHeader = "X-Worker-Implementation"
 	ScopeHeader          = "X-Worker-Scope"
 	StreamSizeHeader     = "X-Worker-Stream-Size"
+	StreamFieldHeader    = "X-Worker-Stream-Field"
 	StreamMediaType      = "application/vnd.worker.stream"
+	ObjectMediaType      = "application/vnd.worker.object"
 	EventsMediaType      = "application/vnd.worker.events"
 	MaxMetadataBytes     = 32 << 20
+	MaxStreamedBodyBytes = 2 << 30
 )
 
 type Identity struct {

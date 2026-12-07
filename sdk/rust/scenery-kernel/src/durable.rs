@@ -253,6 +253,7 @@ impl Engine {
                 name: name.into(),
                 payload,
                 stream: None,
+                object: None,
                 events: None,
                 worker: None,
             });
@@ -261,6 +262,7 @@ impl Engine {
             kind: "result".into(),
             name: "dispatch.enqueued".into(),
             stream: None,
+            object: None,
             events: None,
             worker: None,
             payload: json!({

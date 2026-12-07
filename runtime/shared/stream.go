@@ -5,15 +5,33 @@ import (
 	"io"
 )
 
+// ObjectRef instructs the Host to stream an authorized storage object directly
+// to the HTTP client without routing its bytes through the worker process.
+type ObjectRef struct {
+	Store              string `json:"store"`
+	Key                string `json:"key"`
+	TenantID           string `json:"tenant_id,omitempty"`
+	CacheControl       string `json:"cache_control,omitempty"`
+	ContentDisposition string `json:"content_disposition,omitempty"`
+	ContentType        string `json:"content_type,omitempty"`
+}
+
 // ByteStream is an exact-length response body whose reader ownership
-// transfers to Scenery after a successful streaming handler return.
+// transfers to Scenery after a successful streaming handler return, or a
+// Host-served ObjectRef for zero-copy streaming with native ETag/Range.
 type ByteStream struct {
-	Reader io.ReadCloser
-	Size   int64
+	Reader    io.ReadCloser
+	Size      int64
+	ObjectRef *ObjectRef
 }
 
 func NewByteStream(reader io.ReadCloser, size int64) ByteStream {
 	return ByteStream{Reader: reader, Size: size}
+}
+
+func NewObjectStream(ref ObjectRef) ByteStream {
+	cp := ref
+	return ByteStream{ObjectRef: &cp}
 }
 
 func (stream *ByteStream) Close() error {

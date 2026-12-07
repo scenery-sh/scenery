@@ -7,12 +7,48 @@ import (
 	"scenery.sh/runtime/shared"
 )
 
-// ByteStream is an exact-length HTTP response body. A successful streaming
-// handler transfers ownership of Reader to Scenery, which always closes it.
+// ByteStream is an exact-length HTTP response body or a zero-copy Host-served
+// storage object reference. A successful streaming handler transfers ownership
+// of Reader to Scenery, which always closes it.
 type ByteStream = shared.ByteStream
+
+// ObjectRef describes a storage object served directly by the Host with native
+// ETag/304 and HTTP Range (206) support.
+type ObjectRef = shared.ObjectRef
+
+// ObjectStreamOption customizes a Host-served ObjectStream.
+type ObjectStreamOption func(*ObjectRef)
+
+func WithObjectTenant(tenantID string) ObjectStreamOption {
+	return func(r *ObjectRef) { r.TenantID = tenantID }
+}
+
+func WithObjectCacheControl(cacheControl string) ObjectStreamOption {
+	return func(r *ObjectRef) { r.CacheControl = cacheControl }
+}
+
+func WithObjectContentDisposition(disposition string) ObjectStreamOption {
+	return func(r *ObjectRef) { r.ContentDisposition = disposition }
+}
+
+func WithObjectContentType(contentType string) ObjectStreamOption {
+	return func(r *ObjectRef) { r.ContentType = contentType }
+}
 
 func NewByteStream(reader io.ReadCloser, size int64) ByteStream {
 	return shared.NewByteStream(reader, size)
+}
+
+// NewObjectStream returns a ByteStream that delegates streaming of (store, key)
+// directly to the Scenery Host with native conditional GET and byte-range support.
+func NewObjectStream(store, key string, opts ...ObjectStreamOption) ByteStream {
+	ref := ObjectRef{Store: store, Key: key}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&ref)
+		}
+	}
+	return shared.NewObjectStream(ref)
 }
 
 // Event is a single typed server-sent event item emitted by a stream_out operation.
