@@ -153,8 +153,11 @@ func writeDBLifecycleJSON(stdout io.Writer, result any, resultErr error) error {
 
 // autoDiscoverMigrationBaseDirs returns the ordered, deduplicated workspace
 // base directories checked for `<dir>/db/migrations` for one SQL binding:
-// first the compiled source directories of its consuming services (supporting
-// nested modules such as `solar/designs`), then `<binding.Name>` at root.
+//  1. compiled consumer service directories whose basename matches `binding.Name`
+//     (so a shared binding like `projects` read by `solar/designs` resolves to
+//     `solar/projects`, never `solar/designs`),
+//  2. `<binding.Name>` at the application root,
+//  3. a sole consumer service directory when only one service consumes the binding.
 func autoDiscoverMigrationBaseDirs(binding compiler.SQLBinding) []string {
 	seen := map[string]bool{}
 	var out []string
@@ -167,9 +170,15 @@ func autoDiscoverMigrationBaseDirs(binding compiler.SQLBinding) []string {
 		out = append(out, dir)
 	}
 	for _, dir := range binding.Dirs {
-		add(dir)
+		slash := filepath.ToSlash(strings.TrimSpace(dir))
+		if slash != "" && filepath.Base(slash) == binding.Name {
+			add(slash)
+		}
 	}
 	add(binding.Name)
+	if len(binding.Dirs) == 1 {
+		add(binding.Dirs[0])
+	}
 	return out
 }
 
