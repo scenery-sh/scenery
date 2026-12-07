@@ -1,7 +1,7 @@
 {
   "compatibility_catalog": "scenery.compatibility-core",
-  "content_digest": "sha256:82e32835b609565b86d4f9c8da14fce41860c1c531c1511a39182b6fa7fcf350",
-  "contract_revision": "sha256:74ee9c16ca86ffc4dd35d874022ae1d59c00dfe78ff475a1654679b0dca81d67",
+  "content_digest": "sha256:3b9d68712e56ae6d2b0d8b8b367adafe36cb3edc0de030a79d380b882f2643ae",
+  "contract_revision": "sha256:8c738aee4b711ab72200fab30507292f8d72fa1dd587fbad4c55b279cd5188ba",
   "covered_bindings": [
     "library/binding/borrow_http",
     "library/binding/create_http",
@@ -37,24 +37,24 @@
   ],
   "generator": "scenery.generate.typescript",
   "http_surface_revisions": {
-    "app/http_gateway/public_api": "sha256:3cedc4189fadfe204373f2a908fba2c94ce0978aa083ff19fd2b2271535c4b70"
+    "app/http_gateway/public_api": "sha256:4d825704fbdfd0e0f4890756d1c2179b305e7611395875862b75b01038d24c40"
   },
   "javascript_target": null,
   "kind": "scenery.typescript-client-generated",
   "openapi_revisions": {
-    "app/http_gateway/public_api": "sha256:29cbaee25f02f7065606191c3951d18a1e8dc740a347cce99467a5c468e08bd9"
+    "app/http_gateway/public_api": "sha256:6791fc48e3bea5ac835e267197c588f5af85fea1818566b182071a4098bf3dd0"
   },
   "package": "@example/library-client",
   "producer": {
-    "version": "v0.3.7-0.20261207102145-3c4fd0b2792c+dirty",
-    "commit": "3c4fd0b2792cc69bd273beefc99334a40bc38bcd",
-    "built_at": "2026-12-07T10:21:45Z",
+    "version": "v0.3.7-0.20261207122006-8a1f9e0295e4+dirty",
+    "commit": "8a1f9e0295e47eabb96f26e52354b52fa5072030",
+    "built_at": "2026-12-07T12:20:06Z",
     "toolchain": {
       "go_version": "go1.27.0"
     }
   },
   "schema_revision": "sha256:02994dd4a50ed41bdbeab0ba09020de6d9b8366353b2d44bd7022981ca17e801",
-  "spec_revision": "sha256:cd7128ef05a61e2e2c152cd7b69a72dfbd7f63e81644e4d6cbf0caf0810c3ffe",
+  "spec_revision": "sha256:48807864f09cc371ff3210617d6a8199d15c8cab145132f3e2ba6914c8b04107",
   "target": "app/typescript_client/public_api",
   "typescript_client_revision": "sha256:39488ecd9c46128fab719a61cf495a28349c453f636beb309b5f1f79971a3fd3",
   "typescript_version": null,

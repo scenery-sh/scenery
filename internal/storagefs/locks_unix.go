@@ -4,6 +4,7 @@ package storagefs
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"os"
 	"sync"
@@ -58,4 +59,24 @@ func (l *fileLease) Close() error {
 	}
 	l.once.Do(func() { l.err = errors.Join(syscall.Flock(int(l.file.Fd()), syscall.LOCK_UN), l.file.Close()) })
 	return l.err
+}
+
+// bumpMutationSeq increments the 8-byte cross-process mutation sequence inside
+// mutation.lock while the caller holds the exclusive flock so Rust and Go hosts
+// sharing a local storage root observe each other's quota mutations.
+func (l *fileLease) bumpMutationSeq() {
+	if l == nil || l.file == nil {
+		return
+	}
+	var buf [8]byte
+	var current uint64
+	if n, err := l.file.ReadAt(buf[:], 0); err == nil && n == 8 {
+		current = binary.BigEndian.Uint64(buf[:])
+	}
+	next := current + 1
+	if next == 0 {
+		next = 1
+	}
+	binary.BigEndian.PutUint64(buf[:], next)
+	_, _ = l.file.WriteAt(buf[:], 0)
 }

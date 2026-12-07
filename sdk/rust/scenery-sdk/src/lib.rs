@@ -31,7 +31,7 @@ use tokio::task::JoinSet;
 use tokio_util::io::ReaderStream;
 
 mod storage;
-pub use storage::{StorageRead, StorageWriteOptions};
+pub use storage::{StorageError, StorageQuotaExceeded, StorageRead, StorageWriteOptions};
 
 pub use scenery_wire::{
     BindingFailure, ConfigSnapshot, ContractBytes, Decimal, DispatchReceipt, Duration, Error,
@@ -231,6 +231,18 @@ impl Context {
 
     pub fn staged_upload(&self) -> Option<&StagedObjectRef> {
         self.invocation.staged_object.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_with_host(socket: &std::path::Path, token: &str, scope: &str) -> Self {
+        let mut ctx = Self::standalone();
+        ctx.invocation.scope = scope.to_owned();
+        ctx.host = Host {
+            socket: Arc::new(socket.to_path_buf()),
+            token: Arc::from(token),
+            sender: Arc::new(Mutex::new(None)),
+        };
+        ctx
     }
 
     pub async fn canceled(&mut self) {

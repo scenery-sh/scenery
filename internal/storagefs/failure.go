@@ -31,7 +31,26 @@ func DescribeError(err error) (Failure, bool) {
 	var purge *PurgeRecoveryError
 	var uncertain *atomicfile.PublicationError
 	var recovery *RecoveryError
+	var quotaErr *QuotaExceededError
 	switch {
+	case errors.As(err, &quotaErr):
+		return Failure{
+			Code:       "storage_quota_exceeded",
+			Diagnostic: "SCN8014",
+			Message:    "tenant storage quota exceeded",
+			Details: map[string]any{
+				"store":     quotaErr.Store,
+				"tenant_id": quotaErr.TenantID,
+				"resource":  quotaErr.Resource,
+				"quota":     quotaErr.Resource,
+				"limit":     quotaErr.Limit,
+				"current":   quotaErr.Current,
+				"requested": quotaErr.Requested,
+				"projected": quotaErr.Requested,
+			},
+			HTTPStatus: http.StatusRequestEntityTooLarge,
+			ExitCode:   3,
+		}, true
 	case errors.As(err, &recovery):
 		return Failure{Code: "storage_recovery_required", Diagnostic: "SCN8008", Message: recovery.Error(), Details: recovery.Info, HTTPStatus: 409, ExitCode: 3}, true
 	case errors.As(err, &partialDelete):

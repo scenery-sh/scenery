@@ -131,6 +131,7 @@ func (s *Store) ApplyDelete(ctx context.Context, prefix, expected string) (Delet
 	if preview.SelectionRevision != expected {
 		return DeleteResult{}, fmt.Errorf("%w: destructive selection changed; preview again", ErrPrecondition)
 	}
+	mutation.bumpMutationSeq()
 	return s.deletePrefixRun(ctx, lease, run)
 }
 
@@ -157,6 +158,7 @@ func (s *Store) DeletePrefix(ctx context.Context, prefix string) error {
 	if run != nil {
 		defer func() { _ = run.Remove() }()
 	}
+	mutation.bumpMutationSeq()
 	_, err = s.deletePrefixRun(ctx, lease, run)
 	return err
 }

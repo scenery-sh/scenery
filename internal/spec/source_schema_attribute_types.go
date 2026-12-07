@@ -423,6 +423,8 @@ func authoredAttributeType(revision, name string) (map[string]any, string) {
 			return list("string")
 		case "max_compressed_bytes", "max_decompressed_bytes", "max_parts":
 			return primitive("non_negative_int")
+		case "staged":
+			return primitive("bool")
 		default:
 			return primitive("string")
 		}

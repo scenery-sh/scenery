@@ -101,6 +101,9 @@ func validateHeadlessStorageRuntimeConfig(raw string) error {
 		return fmt.Errorf("headless storage cannot acquire managed worktree authority; use scenery up or an explicit external root")
 	}
 	for name, store := range cfg.Stores {
+		if (store.MaxTenantBytes > 0 || store.MaxTenantObjects > 0) && !store.TenantScoped {
+			return fmt.Errorf("headless storage store %q defines per-tenant quotas but is not tenant_scoped", name)
+		}
 		switch strings.TrimSpace(store.Kind) {
 		case "local":
 			root := strings.TrimSpace(store.Root)

@@ -275,3 +275,32 @@ func TestConditionalAbsenceAndSizeLimit(t *testing.T) {
 		t.Fatalf("oversized upload published: %v", err)
 	}
 }
+
+func TestReclaimRecognizesOrphanedHexStagedUploads(t *testing.T) {
+	s := testStore(t)
+	owner, err := Discover(context.Background(), s.namespace.Path, s.namespace.Binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	orphan := filepath.Join(s.namespace.Path, generationPath(owner.Generation), "staging", "0123456789abcdef0123456789abcdef")
+	if err := os.WriteFile(orphan, []byte("abandoned-host-staged-upload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	preview, err := s.namespace.PreviewReclaim(context.Background())
+	if err != nil {
+		t.Fatalf("PreviewReclaim failed on 32-hex staged upload: %v", err)
+	}
+	if preview.Files != 1 || len(preview.Sample) != 1 || preview.Sample[0].Kind != "abandoned_upload" {
+		t.Fatalf("expected 1 abandoned upload, got %+v", preview)
+	}
+	res, err := s.namespace.ApplyReclaim(context.Background(), preview.SelectionRevision)
+	if err != nil {
+		t.Fatalf("ApplyReclaim failed: %v", err)
+	}
+	if res.Files != 1 {
+		t.Fatalf("expected 1 reclaimed file, got %+v", res)
+	}
+	if _, err := os.Stat(orphan); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected orphaned staged upload to be removed, stat err=%v", err)
+	}
+}

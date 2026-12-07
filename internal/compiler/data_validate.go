@@ -83,6 +83,7 @@ func validateObjectDataSourceQuotas(resource Resource) []Diagnostic {
 		return nil
 	}
 	var diagnostics []Diagnostic
+	hasPositiveQuota := false
 	for _, field := range []string{"max_tenant_bytes", "max_tenant_objects"} {
 		raw, present := config[field]
 		if !present || raw == nil {
@@ -91,6 +92,15 @@ func validateObjectDataSourceQuotas(resource Resource) []Diagnostic {
 		value, ok := integerValue(raw)
 		if !ok || value < 0 {
 			diagnostics = append(diagnostics, dataDiagnostic("SCN2505", "object data source config."+field+" must be a non-negative integer", resource))
+		} else if value > 0 {
+			hasPositiveQuota = true
+		}
+	}
+	if hasPositiveQuota {
+		if rawScoped, present := config["tenant_scoped"]; present {
+			if scoped, ok := rawScoped.(bool); ok && !scoped {
+				diagnostics = append(diagnostics, dataDiagnostic("SCN2505", "object data source per-tenant storage quotas require tenant_scoped = true", resource))
+			}
 		}
 	}
 	return diagnostics

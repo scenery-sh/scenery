@@ -111,6 +111,10 @@ fn bootstrap() -> Result<()> {
         } = serde_json::from_reader(BufReader::new(file.take(36 << 20)))?;
         let resources = DevResources::inherit(&config, directory.clone())?;
         std::fs::remove_file(plan)?;
+        storage::validate_with_plan(
+            &|name: &str| std::env::var_os(name),
+            &bundle.host.storage_quotas,
+        )?;
         if let Some(frontend) = &mut bundle.frontend
             && frontend.upstream.is_none()
         {
@@ -132,13 +136,13 @@ fn bootstrap() -> Result<()> {
         let arguments = config::Arguments::parse(args)?;
         let lookup = |name: &str| std::env::var_os(name);
         let snapshot = config::load_snapshot(arguments.config.as_deref(), &lookup)?;
-        storage::validate(&lookup)?;
         let root = std::env::current_exe()?
             .parent()
             .context("invalid bundle path")?
             .canonicalize()?;
         let file = File::open(root.join("manifest.json"))?;
         let mut bundle: Bundle = serde_json::from_reader(BufReader::new(file.take(32 << 20)))?;
+        storage::validate_with_plan(&lookup, &bundle.host.storage_quotas)?;
         if let Some(frontend) = &mut bundle.frontend {
             ensure!(
                 frontend.upstream.is_none(),

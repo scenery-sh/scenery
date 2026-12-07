@@ -59,19 +59,34 @@ type DeleteOptions struct{ IfMatch string }
 type GetOptions struct{ Offset, Length *int64 }
 
 type Store struct {
-	namespace *Namespace
-	scope     Scope
-	maxBytes  int64
+	namespace        *Namespace
+	scope            Scope
+	maxBytes         int64
+	maxTenantBytes   int64
+	maxTenantObjects int64
 }
 
 func (n *Namespace) Store(scope Scope, maxBytes int64) (*Store, error) {
+	return n.StoreWithQuota(scope, maxBytes, 0, 0)
+}
+
+func (n *Namespace) StoreWithQuota(scope Scope, maxBytes, maxTenantBytes, maxTenantObjects int64) (*Store, error) {
 	if err := scope.validate(); err != nil {
 		return nil, err
 	}
 	if maxBytes < 0 {
 		return nil, fmt.Errorf("%w: negative object size limit", ErrInvalid)
 	}
-	return &Store{namespace: n, scope: scope, maxBytes: maxBytes}, nil
+	if maxTenantBytes < 0 || maxTenantObjects < 0 {
+		return nil, fmt.Errorf("%w: negative tenant quota limit", ErrInvalid)
+	}
+	return &Store{
+		namespace:        n,
+		scope:            scope,
+		maxBytes:         maxBytes,
+		maxTenantBytes:   maxTenantBytes,
+		maxTenantObjects: maxTenantObjects,
+	}, nil
 }
 
 func (s Scope) validate() error {

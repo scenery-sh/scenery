@@ -141,7 +141,7 @@ var (
 	httpMultipartPartSourceSchema  = wireLabelSchema(sourceSchema("scenery.binding.http.multipart-part", 1,
 		[]string{"to", "kind", "media_types", "max_bytes", "multiple", "retain_filename"}, []string{"to", "kind"}, nil), multipartLabelPattern, "multipart_field_name")
 	httpBodySourceSchema = sourceSchema("scenery.binding.http.body", 0,
-		[]string{"codec", "to", "from", "include", "except", "accepted_media_types", "produced_media_types", "content_encodings", "max_compressed_bytes", "max_decompressed_bytes", "max_parts"}, []string{"codec"},
+		[]string{"codec", "to", "from", "include", "except", "accepted_media_types", "produced_media_types", "content_encodings", "max_compressed_bytes", "max_decompressed_bytes", "max_parts", "staged"}, []string{"codec"},
 		map[string]authoredChildSchema{"part": repeated(httpMultipartPartSourceSchema)})
 	httpResponseBodySourceSchema = sourceSchema("scenery.binding.http.response-body", 0,
 		[]string{"codec", "from", "produced_media_types", "content_encodings", "max_compressed_bytes", "max_decompressed_bytes"}, []string{"codec", "from"}, nil)

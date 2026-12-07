@@ -395,6 +395,20 @@ impl Call {
     }
 }
 
+fn extract_resource_key(input: &Value, key: &str) -> Option<String> {
+    let mut cursor = input;
+    for part in key.split('.') {
+        if part.is_empty() {
+            continue;
+        }
+        cursor = cursor.get(part)?;
+    }
+    cursor
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 fn trace_parent(source: &str) -> Option<(&str, &str)> {
     let mut parts = source.split('-');
     let (version, trace, span, flags) =
@@ -416,6 +430,7 @@ pub(crate) fn stamp(at: OffsetDateTime) -> String {
 }
 
 pub(crate) struct Scope {
+    pub id: String,
     pub call: Call,
     pub service: String,
     pub operation: String,
@@ -463,6 +478,7 @@ impl ScopeGuard {
             scopes: Arc::new(Mutex::new(HashMap::new())),
             id: "test".into(),
             scope: Arc::new(Scope {
+                id: "test".into(),
                 call,
                 service: String::new(),
                 operation: String::new(),
@@ -494,6 +510,7 @@ pub(crate) struct Host {
     pub sessions: crate::database::Pool,
     pub rate_limiter: crate::rate_limit::RateLimiter,
     pub body_budget: crate::http_codec::BodyBudget,
+    pub staging_budget: crate::storage::StagingBudget,
     pub storage_quotas: crate::storage::QuotaTracker,
     pub staged_uploads: crate::storage::StagedUploads,
     pub api_key_auth_permits: Arc<tokio::sync::Semaphore>,
@@ -551,6 +568,7 @@ impl Host {
             sessions: crate::database::Pool::new(),
             rate_limiter: crate::rate_limit::RateLimiter::default(),
             body_budget: crate::http_codec::BodyBudget::from_env(),
+            staging_budget: crate::storage::StagingBudget::from_env(),
             storage_quotas: crate::storage::QuotaTracker::default(),
             staged_uploads: crate::storage::StagedUploads::default(),
             api_key_auth_permits: Arc::new(tokio::sync::Semaphore::new(4)),
@@ -1056,18 +1074,8 @@ impl Host {
         if principal.user.is_empty() || principal.tenant.is_empty() {
             return Err(Fault::forbidden());
         }
-        let mut cursor = input;
-        for part in check.resource_key.split('.') {
-            if part.is_empty() {
-                continue;
-            }
-            cursor = cursor.get(part).ok_or_else(Fault::forbidden)?;
-        }
-        // Preserve the exact string passed to the target operation (no trimming).
-        let resource_id = cursor
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(Fault::forbidden)?;
+        let resource_id =
+            extract_resource_key(input, &check.resource_key).ok_or_else(Fault::forbidden)?;
         let mut scopes = principal.scopes.clone();
         scopes.sort();
         scopes.dedup();
@@ -1280,6 +1288,25 @@ impl Host {
         self.engine.stage(&child, plan, &input, ttl_seconds).await
     }
 
+    /// Performs body-independent binding authorization (strategy, policy rules,
+    /// and non-body `authz_check`) before opening a staged upload writer so
+    /// unauthorized callers cannot consume Host staging disk/S3/budget.
+    pub(crate) async fn pre_authorize_http(
+        &self,
+        call: &Call,
+        binding: &Binding,
+        pre_input: &Value,
+        allow_authz_check: bool,
+    ) -> Result<Option<String>, Fault> {
+        Self::authorize(call, &binding.policy, pre_input)?;
+        if allow_authz_check && let Some(check) = &binding.policy.authz_check {
+            self.evaluate_authz_check(call, &binding.address, check, pre_input)
+                .await?;
+            return Ok(extract_resource_key(pre_input, &check.resource_key));
+        }
+        Ok(None)
+    }
+
     pub(crate) async fn dispatch_with_upload(
         &self,
         call: &Call,
@@ -1289,6 +1316,29 @@ impl Host {
         binary: Option<(String, Vec<Bytes>, usize)>,
         staged_object: Option<scenery_wire::StagedObjectRef>,
     ) -> Result<Outcome, Fault> {
+        self.dispatch_with_prechecked_upload(
+            call,
+            service,
+            binding,
+            input,
+            binary,
+            staged_object,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn dispatch_with_prechecked_upload(
+        &self,
+        call: &Call,
+        service: &Service,
+        binding: &Binding,
+        input: Value,
+        binary: Option<(String, Vec<Bytes>, usize)>,
+        staged_object: Option<scenery_wire::StagedObjectRef>,
+        pre_checked_resource_id: Option<&str>,
+    ) -> Result<Outcome, Fault> {
         let operation = service
             .operations
             .get(&binding.operation)
@@ -1297,8 +1347,13 @@ impl Host {
             .map_err(|_| Fault::invalid())?;
         Self::authorize(call, &binding.policy, &input)?;
         if let Some(check) = &binding.policy.authz_check {
-            self.evaluate_authz_check(call, &binding.address, check, &input)
-                .await?;
+            let current_resource = extract_resource_key(&input, &check.resource_key);
+            let already_checked = pre_checked_resource_id.is_some()
+                && current_resource.as_deref() == pre_checked_resource_id;
+            if !already_checked {
+                self.evaluate_authz_check(call, &binding.address, check, &input)
+                    .await?;
+            }
         }
         let mut child = call.descend(&binding.address, Some(&binding.policy))?;
         child.caller.clone_from(&binding.address);
@@ -1424,7 +1479,12 @@ impl Host {
             return Err(Fault::unavailable(Delivery::NotSent));
         }
         let scope_id = random_hex::<32>().map_err(Fault::internal)?;
+        if let Some(ref staged) = staged_object {
+            self.staged_uploads
+                .bind_scope(&staged.staging_id, &scope_id, &service.address)?;
+        }
         let scope = Arc::new(Scope {
+            id: scope_id.clone(),
             call: call.clone(),
             service: service.address.clone(),
             operation: address.into(),

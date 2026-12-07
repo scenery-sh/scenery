@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -26,7 +27,11 @@ func (bundle *workerBundle) projectConfig(result *compiler.Result, env *app.Reso
 		return err
 	}
 	bundle.Host.DatabaseMaxConnections = cfg.Database.MaxConnections
-	bundle.Host.StorageQuotas = projectStorageQuotas(cfg, result.Manifest)
+	storageQuotas, err := projectStorageQuotas(cfg, result.Manifest)
+	if err != nil {
+		return err
+	}
+	bundle.Host.StorageQuotas = storageQuotas
 	bundle.Host.Observability = workerplan.ObservabilityConfig{
 		Logs:    workerplan.EndpointFilterConfig(cfg.Observability.Logs),
 		Tracing: workerplan.EndpointFilterConfig(cfg.Observability.Tracing),
@@ -151,10 +156,13 @@ func projectWorkerConfig(base *workerruntime.ConfigSnapshot, consumer string, ke
 	return &projected
 }
 
-func projectStorageQuotas(cfg app.Config, manifest *graph.Manifest) map[string]workerplan.StorageQuota {
+func projectStorageQuotas(cfg app.Config, manifest *graph.Manifest) (map[string]workerplan.StorageQuota, error) {
 	quotas := make(map[string]workerplan.StorageQuota)
 	for name, store := range cfg.Storage.Stores {
 		if store.MaxTenantBytes > 0 || store.MaxTenantObjects > 0 {
+			if !store.TenantScoped {
+				return nil, fmt.Errorf("storage store %q defines per-tenant quotas but is not tenant_scoped", name)
+			}
 			quotas[name] = workerplan.StorageQuota{
 				MaxTenantBytes:   store.MaxTenantBytes,
 				MaxTenantObjects: store.MaxTenantObjects,
@@ -194,12 +202,15 @@ func projectStorageQuotas(cfg app.Config, manifest *graph.Manifest) map[string]w
 				q.MaxTenantObjects = int64(v)
 			}
 			if q.MaxTenantBytes > 0 || q.MaxTenantObjects > 0 {
+				if store, ok := cfg.Storage.Stores[storeName]; ok && !store.TenantScoped {
+					return nil, fmt.Errorf("storage store %q defines per-tenant quotas but is not tenant_scoped", storeName)
+				}
 				quotas[storeName] = q
 			}
 		}
 	}
 	if len(quotas) == 0 {
-		return nil
+		return nil, nil
 	}
-	return quotas
+	return quotas, nil
 }

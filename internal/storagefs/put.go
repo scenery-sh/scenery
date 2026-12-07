@@ -103,6 +103,44 @@ func (s *Store) Put(ctx context.Context, key string, body io.Reader, opts PutOpt
 	if err := checkCondition(current, readErr, opts.IfNoneMatch, opts.IfMatch); err != nil {
 		return nil, err
 	}
+	if s.maxTenantBytes > 0 || s.maxTenantObjects > 0 {
+		var curBytes, curObjects int64
+		if err := scanReferences(ctx, lease, s.scope, func(existing reference) error {
+			curObjects++
+			curBytes += existing.Object.SizeBytes
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		var nextObjects, nextBytes int64
+		if readErr == nil {
+			nextObjects = curObjects
+			nextBytes = max(curBytes-current.Object.SizeBytes, 0) + size
+		} else {
+			nextObjects = curObjects + 1
+			nextBytes = curBytes + size
+		}
+		if s.maxTenantObjects > 0 && nextObjects > s.maxTenantObjects {
+			return nil, &QuotaExceededError{
+				Store:     s.scope.Store,
+				TenantID:  s.scope.Tenant,
+				Resource:  "objects",
+				Limit:     s.maxTenantObjects,
+				Current:   curObjects,
+				Requested: nextObjects,
+			}
+		}
+		if s.maxTenantBytes > 0 && nextBytes > s.maxTenantBytes {
+			return nil, &QuotaExceededError{
+				Store:     s.scope.Store,
+				TenantID:  s.scope.Tenant,
+				Resource:  "bytes",
+				Limit:     s.maxTenantBytes,
+				Current:   curBytes,
+				Requested: nextBytes,
+			}
+		}
+	}
 	refPath := s.scope.refPath(lease.owner.Generation, key)
 	if err := s.namespace.io.makeParents(lease.root, refPath); err != nil {
 		return nil, err
@@ -110,6 +148,7 @@ func (s *Store) Put(ctx context.Context, key string, body io.Reader, opts PutOpt
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	mutation.bumpMutationSeq()
 	if err := s.namespace.io.writeRecord(lease.root, refPath, ref); err != nil {
 		return nil, err
 	}

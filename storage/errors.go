@@ -41,6 +41,19 @@ func adaptError(err error, store, key string, ifAbsent bool) error {
 		}
 		return &PreconditionError{Store: store, Key: key}
 	}
+	var quotaErr *storagefs.QuotaExceededError
+	if errors.As(err, &quotaErr) {
+		return &QuotaExceededError{
+			Store:     quotaErr.Store,
+			TenantID:  quotaErr.TenantID,
+			Resource:  quotaErr.Resource,
+			Quota:     quotaErr.Resource,
+			Limit:     quotaErr.Limit,
+			Current:   quotaErr.Current,
+			Requested: quotaErr.Requested,
+			Message:   quotaErr.Error(),
+		}
+	}
 	return err
 }
 
@@ -119,9 +132,14 @@ func (e *TenantRequiredError) Error() string {
 }
 
 type QuotaExceededError struct {
-	Store   string
-	Quota   string
-	Message string
+	Store     string
+	TenantID  string
+	Resource  string
+	Quota     string
+	Limit     int64
+	Current   int64
+	Requested int64
+	Message   string
 }
 
 func (e *QuotaExceededError) Error() string {

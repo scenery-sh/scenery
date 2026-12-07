@@ -4,6 +4,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use http_body_util::{BodyExt, StreamBody};
 use hyper::body::{Frame, Incoming};
 use hyper::{Method, Request, Response, StatusCode};
@@ -13,6 +15,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::io::ReaderStream;
 
 use crate::config::Lookup;
@@ -40,15 +43,28 @@ pub(crate) struct TenantUsage {
     pub objects: u64,
 }
 
+/// Cached per-tenant usage paired with a backend-specific mutation version
+/// (for local storage, the cross-process sequence written to `mutation.lock`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CachedTenantUsage {
+    pub usage: TenantUsage,
+    pub version: u64,
+}
+
 /// Serializes quota-checked storage mutations per `(backend, store, tenant)`
 /// partition and caches live `(bytes, objects)` usage after initial scan.
 #[derive(Clone, Default)]
 pub(crate) struct QuotaTracker {
-    partitions: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<TenantUsage>>>>>>,
+    partitions:
+        Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<CachedTenantUsage>>>>>>,
+    pg_quota_schema: Arc<tokio::sync::OnceCell<()>>,
 }
 
 impl QuotaTracker {
-    pub(crate) fn partition_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<Option<TenantUsage>>> {
+    pub(crate) fn partition_lock(
+        &self,
+        key: &str,
+    ) -> Arc<tokio::sync::Mutex<Option<CachedTenantUsage>>> {
         let mut map = self.partitions.lock().expect("quota tracker mutex");
         map.entry(key.to_owned())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)))
@@ -60,6 +76,10 @@ impl QuotaTracker {
             .lock()
             .expect("quota tracker mutex")
             .contains_key(key)
+    }
+
+    pub(crate) fn pg_quota_schema(&self) -> &tokio::sync::OnceCell<()> {
+        &self.pg_quota_schema
     }
 
     pub(crate) fn apply_write(
@@ -79,6 +99,8 @@ impl QuotaTracker {
     }
 
     pub(crate) fn check_write(
+        store: &str,
+        tenant_id: &str,
         quota: StorageQuota,
         current: TenantUsage,
         old_size: Option<u64>,
@@ -87,7 +109,14 @@ impl QuotaTracker {
         let next_objects = match old_size {
             Some(_) => current.objects,
             None => current.objects.checked_add(1).ok_or_else(|| {
-                quota_exceeded("objects", quota.max_tenant_objects, current.objects, u64::MAX)
+                quota_exceeded(
+                    store,
+                    tenant_id,
+                    "objects",
+                    quota.max_tenant_objects,
+                    current.objects,
+                    u64::MAX,
+                )
             })?,
         };
         let base_bytes = match old_size {
@@ -95,10 +124,19 @@ impl QuotaTracker {
             None => current.bytes,
         };
         let next_bytes = base_bytes.checked_add(new_size).ok_or_else(|| {
-            quota_exceeded("bytes", quota.max_tenant_bytes, current.bytes, u64::MAX)
+            quota_exceeded(
+                store,
+                tenant_id,
+                "bytes",
+                quota.max_tenant_bytes,
+                current.bytes,
+                u64::MAX,
+            )
         })?;
         if quota.max_tenant_objects > 0 && next_objects > quota.max_tenant_objects {
             return Err(quota_exceeded(
+                store,
+                tenant_id,
                 "objects",
                 quota.max_tenant_objects,
                 current.objects,
@@ -107,6 +145,8 @@ impl QuotaTracker {
         }
         if quota.max_tenant_bytes > 0 && next_bytes > quota.max_tenant_bytes {
             return Err(quota_exceeded(
+                store,
+                tenant_id,
                 "bytes",
                 quota.max_tenant_bytes,
                 current.bytes,
@@ -137,11 +177,26 @@ pub(crate) fn resolve_quota(store: &Value, plan_quota: Option<StorageQuota>) -> 
     }
 }
 
+pub(crate) fn resolve_validated_quota(
+    store: &Value,
+    plan_quota: Option<StorageQuota>,
+) -> Result<StorageQuota, Fault> {
+    let quota = resolve_quota(store, plan_quota);
+    if quota.is_enabled() && store["tenant_scoped"] != true {
+        return Err(Fault::internal(
+            "per-tenant storage quota requires a tenant_scoped store",
+        ));
+    }
+    Ok(quota)
+}
+
 pub(crate) fn quota_exceeded(
-    dimension: &'static str,
+    store: &str,
+    tenant_id: &str,
+    resource: &'static str,
     limit: u64,
     current: u64,
-    projected: u64,
+    requested: u64,
 ) -> Fault {
     Fault::new(
         413,
@@ -149,11 +204,123 @@ pub(crate) fn quota_exceeded(
         "tenant storage quota exceeded",
     )
     .with_details(json!({
-        "quota": dimension,
+        "store": store,
+        "tenant_id": tenant_id,
+        "resource": resource,
+        "quota": resource,
         "limit": limit,
         "current": current,
-        "projected": projected,
+        "requested": requested,
+        "projected": requested,
     }))
+}
+
+const DEFAULT_MAX_CONCURRENT_STAGED_UPLOADS: usize = 32;
+const DEFAULT_STAGING_BUDGET_BYTES: usize = 1 << 30;
+const MIN_STAGING_BUDGET_BYTES: usize = 1 << 20;
+
+/// Host-wide resource budget bounding both concurrent staged uploads and total
+/// host-wide staged bytes (local staging disk or S3 multipart buffers). Permits
+/// are reserved before opening any staging writer and held until commit or discard.
+#[derive(Clone)]
+pub(crate) struct StagingBudget {
+    concurrency: Arc<Semaphore>,
+    bytes_kib: Arc<Semaphore>,
+    capacity_kib: u32,
+}
+
+pub(crate) struct StagingPermit {
+    budget: StagingBudget,
+    _slot: OwnedSemaphorePermit,
+    bytes_permit: Option<OwnedSemaphorePermit>,
+    reserved_kib: u32,
+}
+
+impl StagingBudget {
+    pub(crate) fn from_env() -> Self {
+        let max_concurrent = std::env::var("SCENERY_MAX_CONCURRENT_STAGED_UPLOADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|v| v.max(1))
+            .unwrap_or(DEFAULT_MAX_CONCURRENT_STAGED_UPLOADS);
+        let max_bytes = std::env::var("SCENERY_MAX_STAGED_UPLOAD_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|v| v.max(MIN_STAGING_BUDGET_BYTES))
+            .unwrap_or(DEFAULT_STAGING_BUDGET_BYTES);
+        Self::with_limits(max_concurrent, max_bytes)
+    }
+
+    pub(crate) fn with_limits(max_concurrent: usize, max_bytes: usize) -> Self {
+        let slots = max_concurrent.max(1);
+        let kib = max_bytes.div_ceil(1024).clamp(1, u32::MAX as usize) as u32;
+        Self {
+            concurrency: Arc::new(Semaphore::new(slots)),
+            bytes_kib: Arc::new(Semaphore::new(kib as usize)),
+            capacity_kib: kib,
+        }
+    }
+
+    pub(crate) fn try_acquire(&self, initial_bytes: u64) -> Result<StagingPermit, Fault> {
+        let slot = self
+            .concurrency
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| staging_overloaded())?;
+        let mut permit = StagingPermit {
+            budget: self.clone(),
+            _slot: slot,
+            bytes_permit: None,
+            reserved_kib: 0,
+        };
+        if initial_bytes > 0 {
+            permit.try_grow_to(initial_bytes)?;
+        }
+        Ok(permit)
+    }
+}
+
+impl Default for StagingBudget {
+    fn default() -> Self {
+        Self::with_limits(
+            DEFAULT_MAX_CONCURRENT_STAGED_UPLOADS,
+            DEFAULT_STAGING_BUDGET_BYTES,
+        )
+    }
+}
+
+impl StagingPermit {
+    pub(crate) fn try_grow_to(&mut self, total_bytes: u64) -> Result<(), Fault> {
+        let need = total_bytes.div_ceil(1024);
+        let need_u32 = u32::try_from(need).unwrap_or(u32::MAX);
+        if need_u32 <= self.reserved_kib {
+            return Ok(());
+        }
+        if need_u32 > self.budget.capacity_kib {
+            return Err(staging_overloaded());
+        }
+        let delta = need_u32 - self.reserved_kib;
+        let extra = self
+            .budget
+            .bytes_kib
+            .clone()
+            .try_acquire_many_owned(delta)
+            .map_err(|_| staging_overloaded())?;
+        match &mut self.bytes_permit {
+            Some(existing) => existing.merge(extra),
+            None => self.bytes_permit = Some(extra),
+        }
+        self.reserved_kib = need_u32;
+        Ok(())
+    }
+}
+
+fn staging_overloaded() -> Fault {
+    Fault::new(
+        503,
+        "transport.overloaded",
+        "server staging upload budget is exhausted",
+    )
 }
 
 #[derive(Clone)]
@@ -163,6 +330,8 @@ pub(crate) enum StagedBackend {
         store_root: Option<PathBuf>,
         generation_id: Option<String>,
         staging_name: Option<String>,
+        #[allow(dead_code)]
+        lease: Option<Arc<crate::local_storage::StagingLease>>,
     },
     S3Object {
         bucket: Arc<crate::s3_storage::Bucket>,
@@ -177,7 +346,7 @@ impl StagedBackend {
                 let _ = tokio::fs::remove_file(path).await;
             }
             Self::S3Object { bucket, object_key } => {
-                let _ = bucket.delete_raw(object_key).await;
+                crate::s3_storage::delete_raw_with_retry(bucket.clone(), object_key.clone()).await;
             }
         }
     }
@@ -188,32 +357,54 @@ impl StagedBackend {
                 let _ = std::fs::remove_file(path);
             }
             Self::S3Object { bucket, object_key } => {
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    let bucket = bucket.clone();
-                    let object_key = object_key.clone();
-                    handle.spawn(async move {
-                        let _ = bucket.delete_raw(&object_key).await;
-                    });
-                }
+                crate::s3_storage::enqueue_delete_raw(bucket.clone(), object_key.clone());
             }
         }
     }
 }
 
 struct StagedEntry {
-    invocation_id: String,
+    scope_id: Option<String>,
     service: String,
     meta: scenery_wire::StagedObjectRef,
     backend: StagedBackend,
+    _permit: Option<StagingPermit>,
 }
 
 struct StagedSlot {
     entry: StagedEntry,
     in_flight: bool,
+    cleanup_pending: bool,
 }
 
-/// Host registry of active invocation-scoped staged HTTP uploads awaiting
-/// worker authorization and commit or automatic cleanup on request end.
+/// RAII checkout guard for an in-flight `commit_staged` capability call.
+/// Automatically releases `in_flight` (and triggers deferred cleanup if the
+/// owning request already ended) if the commit fails or is cancelled.
+pub(crate) struct StagedCommitCheckout {
+    uploads: StagedUploads,
+    staging_id: String,
+    pub meta: scenery_wire::StagedObjectRef,
+    pub backend: StagedBackend,
+    committed: bool,
+}
+
+impl StagedCommitCheckout {
+    pub(crate) fn commit(mut self) -> Option<StagedBackend> {
+        self.committed = true;
+        self.uploads.finish_commit(&self.staging_id)
+    }
+}
+
+impl Drop for StagedCommitCheckout {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.uploads.release_checkout(&self.staging_id);
+        }
+    }
+}
+
+/// Host registry of active scope-bound staged HTTP uploads awaiting worker
+/// authorization and commit or automatic cleanup on request end.
 #[derive(Clone, Default)]
 pub(crate) struct StagedUploads {
     entries: Arc<std::sync::Mutex<HashMap<String, StagedSlot>>>,
@@ -222,22 +413,25 @@ pub(crate) struct StagedUploads {
 impl StagedUploads {
     pub(crate) fn register(
         &self,
-        invocation_id: String,
+        scope_id: Option<String>,
         service: String,
         meta: scenery_wire::StagedObjectRef,
         backend: StagedBackend,
+        permit: Option<StagingPermit>,
     ) -> StagedUploadGuard {
         let staging_id = meta.staging_id.clone();
         self.entries.lock().expect("staged uploads mutex").insert(
             staging_id.clone(),
             StagedSlot {
                 entry: StagedEntry {
-                    invocation_id,
+                    scope_id,
                     service,
                     meta: meta.clone(),
                     backend,
+                    _permit: permit,
                 },
                 in_flight: false,
+                cleanup_pending: false,
             },
         );
         StagedUploadGuard {
@@ -247,12 +441,14 @@ impl StagedUploads {
         }
     }
 
-    fn checkout(
+    /// Binds a newly staged upload to the exact non-inheritable capability
+    /// `scope_id` created for its target direct worker invocation.
+    pub(crate) fn bind_scope(
         &self,
         staging_id: &str,
-        invocation_id: &str,
+        scope_id: &str,
         service: &str,
-    ) -> Result<(scenery_wire::StagedObjectRef, StagedBackend), Fault> {
+    ) -> Result<(), Fault> {
         let mut map = self.entries.lock().expect("staged uploads mutex");
         let Some(slot) = map.get_mut(staging_id) else {
             return Err(Fault::new(
@@ -261,7 +457,44 @@ impl StagedUploads {
                 "staged upload is unavailable",
             ));
         };
-        if slot.entry.invocation_id != invocation_id || slot.entry.service != service {
+        if slot.entry.service != service || slot.cleanup_pending {
+            return Err(Fault::new(
+                404,
+                "not_found",
+                "staged upload is unavailable",
+            ));
+        }
+        if let Some(existing) = &slot.entry.scope_id
+            && existing != scope_id
+        {
+            return Err(Fault::new(
+                404,
+                "not_found",
+                "staged upload is unavailable",
+            ));
+        }
+        slot.entry.scope_id = Some(scope_id.to_owned());
+        Ok(())
+    }
+
+    pub(crate) fn checkout(
+        &self,
+        staging_id: &str,
+        scope_id: &str,
+        service: &str,
+    ) -> Result<StagedCommitCheckout, Fault> {
+        let mut map = self.entries.lock().expect("staged uploads mutex");
+        let Some(slot) = map.get_mut(staging_id) else {
+            return Err(Fault::new(
+                404,
+                "not_found",
+                "staged upload is unavailable",
+            ));
+        };
+        if slot.entry.scope_id.as_deref() != Some(scope_id)
+            || slot.entry.service != service
+            || slot.cleanup_pending
+        {
             return Err(Fault::new(
                 404,
                 "not_found",
@@ -276,7 +509,13 @@ impl StagedUploads {
             ));
         }
         slot.in_flight = true;
-        Ok((slot.entry.meta.clone(), slot.entry.backend.clone()))
+        Ok(StagedCommitCheckout {
+            uploads: self.clone(),
+            staging_id: staging_id.to_owned(),
+            meta: slot.entry.meta.clone(),
+            backend: slot.entry.backend.clone(),
+            committed: false,
+        })
     }
 
     fn finish_commit(&self, staging_id: &str) -> Option<StagedBackend> {
@@ -288,20 +527,28 @@ impl StagedUploads {
     }
 
     fn release_checkout(&self, staging_id: &str) {
-        if let Some(slot) = self
-            .entries
-            .lock()
-            .expect("staged uploads mutex")
-            .get_mut(staging_id)
-        {
-            slot.in_flight = false;
+        let deferred_cleanup = {
+            let mut map = self.entries.lock().expect("staged uploads mutex");
+            if let Some(slot) = map.get_mut(staging_id) {
+                slot.in_flight = false;
+                if slot.cleanup_pending {
+                    map.remove(staging_id).map(|slot| slot.entry.backend)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(backend) = deferred_cleanup {
+            backend.delete_sync_or_spawn();
         }
     }
 
     pub(crate) async fn discard(
         &self,
         staging_id: &str,
-        invocation_id: &str,
+        scope_id: &str,
         service: &str,
     ) -> Result<(), Fault> {
         let removed = {
@@ -309,7 +556,7 @@ impl StagedUploads {
             match map.get(staging_id) {
                 None => None,
                 Some(slot)
-                    if slot.entry.invocation_id != invocation_id
+                    if slot.entry.scope_id.as_deref() != Some(scope_id)
                         || slot.entry.service != service =>
                 {
                     return Err(Fault::new(
@@ -337,11 +584,15 @@ impl StagedUploads {
     pub(crate) async fn cleanup_uncommitted(&self, staging_id: &str) {
         let removed = {
             let mut map = self.entries.lock().expect("staged uploads mutex");
-            match map.get(staging_id) {
+            match map.get_mut(staging_id) {
                 Some(slot) if !slot.in_flight => {
                     map.remove(staging_id).map(|slot| slot.entry.backend)
                 }
-                _ => None,
+                Some(slot) => {
+                    slot.cleanup_pending = true;
+                    None
+                }
+                None => None,
             }
         };
         if let Some(backend) = removed {
@@ -352,11 +603,15 @@ impl StagedUploads {
     fn cleanup_sync(&self, staging_id: &str) {
         let removed = {
             let mut map = self.entries.lock().expect("staged uploads mutex");
-            match map.get(staging_id) {
+            match map.get_mut(staging_id) {
                 Some(slot) if !slot.in_flight => {
                     map.remove(staging_id).map(|slot| slot.entry.backend)
                 }
-                _ => None,
+                Some(slot) => {
+                    slot.cleanup_pending = true;
+                    None
+                }
+                None => None,
             }
         };
         if let Some(backend) = removed {
@@ -399,6 +654,8 @@ enum StagingSink {
         store_root: Option<PathBuf>,
         generation_id: Option<String>,
         staging_name: Option<String>,
+        #[allow(dead_code)]
+        lease: Option<Arc<crate::local_storage::StagingLease>>,
         hash: Sha256,
         size: u64,
     },
@@ -407,7 +664,7 @@ enum StagingSink {
 
 /// Streams incoming HTTP upload chunks directly to Host staging storage (local
 /// staging file or S3 object/multipart upload) while incrementally computing
-/// `size` and `sha256` with constant memory overhead.
+/// `size` and `sha256` with constant memory overhead and enforcing `StagingBudget`.
 pub(crate) struct StagingWriter {
     staging_id: String,
     store_alias: Option<String>,
@@ -415,15 +672,20 @@ pub(crate) struct StagingWriter {
     content_type: String,
     filename: Option<String>,
     sink: Option<StagingSink>,
+    permit: Option<StagingPermit>,
+    staged_bytes: u64,
 }
 
 impl StagingWriter {
     pub(crate) async fn open(
         service: &Service,
+        budget: &StagingBudget,
+        initial_bytes: u64,
         content_type: String,
         filename: Option<String>,
         tenant_id: Option<String>,
     ) -> Result<Self, Fault> {
+        let permit = budget.try_acquire(initial_bytes)?;
         let staging_id = random_hex::<16>().map_err(Fault::internal)?;
         let mut store_alias = None;
         if let Ok(configuration) = config()
@@ -433,7 +695,7 @@ impl StagingWriter {
         {
             match store["kind"].as_str() {
                 Some("local") => {
-                    if let Ok((file, path, root, gen_id, name)) =
+                    if let Ok((file, path, root, gen_id, name, lease)) =
                         crate::local_storage::open_staging_file(
                             store,
                             &configuration["namespace"],
@@ -453,9 +715,12 @@ impl StagingWriter {
                                 store_root: Some(root),
                                 generation_id: Some(gen_id),
                                 staging_name: Some(name),
+                                lease: Some(Arc::new(lease)),
                                 hash: Sha256::new(),
                                 size: 0,
                             }),
+                            permit: Some(permit),
+                            staged_bytes: 0,
                         });
                     }
                 }
@@ -477,6 +742,8 @@ impl StagingWriter {
                                 object_key,
                                 content_type,
                             ))),
+                            permit: Some(permit),
+                            staged_bytes: 0,
                         });
                     }
                 }
@@ -485,7 +752,14 @@ impl StagingWriter {
                 }
             }
         }
-        Self::open_temp_file(staging_id, store_alias, content_type, filename, tenant_id)
+        Self::open_temp_file(
+            staging_id,
+            store_alias,
+            content_type,
+            filename,
+            tenant_id,
+            permit,
+        )
     }
 
     fn open_temp_file(
@@ -494,6 +768,7 @@ impl StagingWriter {
         content_type: String,
         filename: Option<String>,
         tenant_id: Option<String>,
+        permit: StagingPermit,
     ) -> Result<Self, Fault> {
         use std::os::unix::fs::OpenOptionsExt;
         let dir = private_staging_temp_dir().map_err(Fault::internal)?;
@@ -516,15 +791,25 @@ impl StagingWriter {
                 store_root: None,
                 generation_id: None,
                 staging_name: None,
+                lease: None,
                 hash: Sha256::new(),
                 size: 0,
             }),
+            permit: Some(permit),
+            staged_bytes: 0,
         })
     }
 
     pub(crate) async fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), Fault> {
         if chunk.is_empty() {
             return Ok(());
+        }
+        let next_bytes = self
+            .staged_bytes
+            .checked_add(chunk.len() as u64)
+            .ok_or_else(Fault::invalid)?;
+        if let Some(permit) = self.permit.as_mut() {
+            permit.try_grow_to(next_bytes)?;
         }
         let Some(sink) = self.sink.as_mut() else {
             return Err(Fault::internal("staging writer is closed"));
@@ -533,35 +818,51 @@ impl StagingWriter {
             StagingSink::Local {
                 file, hash, size, ..
             } => {
-                *size = size
-                    .checked_add(chunk.len() as u64)
-                    .ok_or_else(Fault::invalid)?;
                 file.write_all(chunk).await.map_err(Fault::internal)?;
                 hash.update(chunk);
+                *size = next_bytes;
+                self.staged_bytes = next_bytes;
                 Ok(())
             }
-            StagingSink::S3(writer) => writer.write_chunk(chunk).await,
+            StagingSink::S3(writer) => {
+                writer.write_chunk(chunk).await?;
+                self.staged_bytes = next_bytes;
+                Ok(())
+            }
         }
     }
 
     pub(crate) async fn finish(
         mut self,
-    ) -> Result<(scenery_wire::StagedObjectRef, StagedBackend), Fault> {
+    ) -> Result<
+        (
+            scenery_wire::StagedObjectRef,
+            StagedBackend,
+            Option<StagingPermit>,
+        ),
+        Fault,
+    > {
+        // Keep `self.sink` intact while flushing and syncing a local staging
+        // file so any error or future cancellation still drops `self` with the
+        // file guarded for automatic unlink and lease release.
+        if let Some(StagingSink::Local { file, .. }) = self.sink.as_mut() {
+            file.flush().await.map_err(Fault::internal)?;
+            file.sync_all().await.map_err(Fault::internal)?;
+        }
         let Some(sink) = self.sink.take() else {
             return Err(Fault::internal("staging writer is closed"));
         };
         let (size, sha256, backend) = match sink {
             StagingSink::Local {
-                mut file,
+                file,
                 path,
                 store_root,
                 generation_id,
                 staging_name,
+                lease,
                 hash,
                 size,
             } => {
-                file.flush().await.map_err(Fault::internal)?;
-                file.sync_all().await.map_err(Fault::internal)?;
                 drop(file);
                 (
                     size,
@@ -571,6 +872,7 @@ impl StagingWriter {
                         store_root,
                         generation_id,
                         staging_name,
+                        lease,
                     },
                 )
             }
@@ -579,6 +881,7 @@ impl StagingWriter {
                 (size, sha256, StagedBackend::S3Object { bucket, object_key })
             }
         };
+        let permit = self.permit.take();
         let meta = scenery_wire::StagedObjectRef {
             staging_id: self.staging_id.clone(),
             store: self.store_alias.clone(),
@@ -588,21 +891,23 @@ impl StagingWriter {
             content_type: self.content_type.clone(),
             filename: self.filename.clone(),
         };
-        Ok((meta, backend))
+        Ok((meta, backend, permit))
     }
 
     pub(crate) async fn abort(mut self) {
         if let Some(sink) = self.sink.take() {
             match sink {
-                StagingSink::Local { file, path, .. } => {
+                StagingSink::Local { file, path, lease, .. } => {
                     drop(file);
                     let _ = tokio::fs::remove_file(&path).await;
+                    drop(lease);
                 }
                 StagingSink::S3(writer) => {
                     writer.abort().await;
                 }
             }
         }
+        self.permit.take();
     }
 }
 
@@ -610,15 +915,17 @@ impl Drop for StagingWriter {
     fn drop(&mut self) {
         if let Some(sink) = self.sink.take() {
             match sink {
-                StagingSink::Local { file, path, .. } => {
+                StagingSink::Local { file, path, lease, .. } => {
                     drop(file);
                     let _ = std::fs::remove_file(&path);
+                    drop(lease);
                 }
                 StagingSink::S3(writer) => {
                     drop(writer);
                 }
             }
         }
+        self.permit.take();
     }
 }
 
@@ -750,7 +1057,7 @@ async fn serve_discard(
         return Err(Fault::invalid());
     }
     host.staged_uploads
-        .discard(&req.staging_id, &scope.call.invocation_id, &scope.service)
+        .discard(&req.staging_id, &scope.id, &scope.service)
         .await?;
     Ok(empty(StatusCode::NO_CONTENT))
 }
@@ -815,12 +1122,17 @@ async fn serve_commit(
     }
     let explicit_tenant = strict_tenant_param(raw_query.as_deref())?;
     let tenant = resolve_tenant(store, explicit_tenant.as_deref(), scope.call.principal.as_ref())?;
-    let quota = resolve_quota(store, host.bundle.host.storage_quotas.get(name).copied());
-    let (staged_ref, staged_backend) = host.staged_uploads.checkout(
-        &req.staging_id,
-        &scope.call.invocation_id,
-        &scope.service,
-    )?;
+    let quota =
+        resolve_validated_quota(store, host.bundle.host.storage_quotas.get(name).copied())?;
+    let checkout = host
+        .staged_uploads
+        .checkout(&req.staging_id, &scope.id, &scope.service)?;
+    // On a tenant-scoped store, strictly require that the target tenant matches
+    // the staged upload's bound tenant so a caller-supplied `?tenant=` can never
+    // commit one tenant's staged upload into another tenant's partition.
+    if store["tenant_scoped"] == true && checkout.meta.tenant_id.as_deref() != Some(tenant) {
+        return Err(Fault::forbidden());
+    }
     let opts = CommitOptions {
         content_type: req.content_type,
         metadata: req.metadata,
@@ -837,14 +1149,16 @@ async fn serve_commit(
         query,
         quota,
         quota_tracker: Some(&host.storage_quotas),
+        db: Some(&host.sessions),
     };
-    let result = match store["kind"].as_str() {
+    let (reply, moved_in_place) = match store["kind"].as_str() {
         Some("local") => {
-            crate::local_storage::commit_staged(selection, &staged_ref, &staged_backend, &opts)
-                .await
+            crate::local_storage::commit_staged(selection, &checkout.meta, &checkout.backend, &opts)
+                .await?
         }
         Some("s3") => {
-            crate::s3_storage::commit_staged(selection, &staged_ref, &staged_backend, &opts).await
+            crate::s3_storage::commit_staged(selection, &checkout.meta, &checkout.backend, &opts)
+                .await?
         }
         Some("proxy") => {
             commit_staged_proxy(
@@ -853,33 +1167,27 @@ async fn serve_commit(
                 name,
                 tenant,
                 key,
-                &staged_ref,
-                &staged_backend,
+                &checkout.meta,
+                &checkout.backend,
                 &opts,
             )
-            .await
+            .await?
         }
-        _ => Err(Fault::new(
-            503,
-            "unavailable",
-            "storage backend is unavailable",
-        )),
+        _ => {
+            return Err(Fault::new(
+                503,
+                "unavailable",
+                "storage backend is unavailable",
+            ));
+        }
     };
-    match result {
-        Ok((reply, moved_in_place)) => {
-            let backend = host.staged_uploads.finish_commit(&req.staging_id);
-            if !moved_in_place
-                && let Some(backend) = backend
-            {
-                backend.delete_async().await;
-            }
-            Ok(reply)
-        }
-        Err(fault) => {
-            host.staged_uploads.release_checkout(&req.staging_id);
-            Err(fault)
-        }
+    let backend = checkout.commit();
+    if !moved_in_place
+        && let Some(backend) = backend
+    {
+        backend.delete_async().await;
     }
+    Ok(reply)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -963,15 +1271,65 @@ async fn commit_staged_proxy(
         .await
         .map_err(Fault::internal)?
         .into_parts();
-    let reply = Response::from_parts(parts, body.map_err(io::Error::other).boxed_unsync());
-    if !reply.status().is_success() {
-        return Err(Fault::new(
-            reply.status().as_u16(),
-            "storage_error",
-            "storage proxy rejected commit",
-        ));
+    if !parts.status.is_success() {
+        let fault = decode_proxy_error(&parts.headers, parts.status, body).await;
+        return Err(fault);
     }
+    let reply = Response::from_parts(parts, body.map_err(io::Error::other).boxed_unsync());
     Ok((reply, false))
+}
+
+async fn decode_proxy_error(
+    headers: &hyper::HeaderMap,
+    status: StatusCode,
+    body: Incoming,
+) -> Fault {
+    let parsed: Option<Value> = headers
+        .get("x-storage-error")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| URL_SAFE_NO_PAD.decode(raw.trim()).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let envelope = match parsed {
+        Some(v) => Some(v),
+        None => http_body_util::Limited::new(body, 16 << 10)
+            .collect()
+            .await
+            .ok()
+            .and_then(|c| serde_json::from_slice(&c.to_bytes()).ok()),
+    };
+    if let Some(env) = envelope {
+        let code = env["code"].as_str().unwrap_or_default();
+        let details = env.get("details").cloned().unwrap_or(Value::Null);
+        let mut fault = match code {
+            "storage_quota_exceeded" => Fault::new(
+                413,
+                "storage_quota_exceeded",
+                "tenant storage quota exceeded",
+            ),
+            "failed_precondition" | "already_exists" => {
+                Fault::new(412, "failed_precondition", "storage precondition failed")
+            }
+            "not_found" => Fault::new(404, "not_found", "storage object is unavailable"),
+            "permission_denied" => Fault::forbidden(),
+            "tenant_required" => Fault::new(403, "tenant_required", "storage requires a tenant"),
+            "invalid_argument" => Fault::invalid(),
+            "capability_unavailable" => Fault::new(503, "unavailable", "storage backend is unavailable"),
+            _ => Fault::new(
+                status.as_u16(),
+                "storage_error",
+                "storage proxy rejected commit",
+            ),
+        };
+        if !details.is_null() {
+            fault = fault.with_details(details);
+        }
+        return fault;
+    }
+    Fault::new(
+        status.as_u16(),
+        "storage_error",
+        "storage proxy rejected commit",
+    )
 }
 
 async fn serve_store(
@@ -1017,7 +1375,8 @@ async fn serve_store(
         .ok_or_else(Fault::forbidden)?;
     let explicit_tenant = strict_tenant_param(request.uri().query())?;
     let tenant = resolve_tenant(store, explicit_tenant.as_deref(), scope.call.principal.as_ref())?;
-    let quota = resolve_quota(store, host.bundle.host.storage_quotas.get(name).copied());
+    let quota =
+        resolve_validated_quota(store, host.bundle.host.storage_quotas.get(name).copied())?;
     let selection = crate::local_storage::Selection {
         config: &configuration,
         store,
@@ -1028,6 +1387,7 @@ async fn serve_store(
         query,
         quota,
         quota_tracker: Some(&host.storage_quotas),
+        db: Some(&host.sessions),
     };
     if store["kind"] == "local" {
         return crate::local_storage::serve(request, selection).await;
@@ -1276,6 +1636,7 @@ pub(crate) async fn serve_direct_object(
         query: &empty_query,
         quota: StorageQuota::default(),
         quota_tracker: None,
+        db: None,
     };
     let read = match store["kind"].as_str() {
         Some("local") => {
@@ -1425,6 +1786,7 @@ pub(crate) async fn read_direct_object_bytes_with_config(
         query: &empty_query,
         quota: StorageQuota::default(),
         quota_tracker: None,
+        db: None,
     };
     let read_result = match store["kind"].as_str() {
         Some("local") => {
@@ -1590,8 +1952,16 @@ fn load(lookup: Lookup) -> Result<Option<serde_json::Value>> {
 }
 
 /// Checks a production host's storage configuration once at startup, so a
-/// missing secret or a malformed bucket stops the host before it serves.
+/// missing secret, malformed bucket, or per-tenant quota on an unscoped store
+/// stops the host before it serves.
 pub(crate) fn validate(lookup: Lookup) -> Result<()> {
+    validate_with_plan(lookup, &std::collections::BTreeMap::new())
+}
+
+pub(crate) fn validate_with_plan(
+    lookup: Lookup,
+    plan_quotas: &std::collections::BTreeMap<String, StorageQuota>,
+) -> Result<()> {
     let Some(config) = load(lookup)? else {
         return Ok(());
     };
@@ -1607,6 +1977,11 @@ pub(crate) fn validate(lookup: Lookup) -> Result<()> {
             Some("local" | "proxy") => {}
             _ => anyhow::bail!("storage store {name} has an unsupported kind"),
         }
+        let quota = resolve_quota(store, plan_quotas.get(name).copied());
+        ensure!(
+            !quota.is_enabled() || store["tenant_scoped"] == true,
+            "storage store {name} defines per-tenant quotas but is not tenant_scoped"
+        );
     }
     Ok(())
 }
@@ -1894,32 +2269,44 @@ mod tests {
             max_tenant_bytes: 100,
             max_tenant_objects: 2,
         };
-        let u1 = QuotaTracker::check_write(quota, TenantUsage::default(), None, 60)
+        let u1 = QuotaTracker::check_write("files", "tenant-a", quota, TenantUsage::default(), None, 60)
             .ok()
             .unwrap();
         assert_eq!(u1, TenantUsage { bytes: 60, objects: 1 });
         // Overwrite replaces 60 bytes with 90 bytes (+30 delta, 0 object delta).
-        let u2 = QuotaTracker::check_write(quota, u1, Some(60), 90)
+        let u2 = QuotaTracker::check_write("files", "tenant-a", quota, u1, Some(60), 90)
             .ok()
             .unwrap();
         assert_eq!(u2, TenantUsage { bytes: 90, objects: 1 });
         // Exceeding bytes quota returns 413 storage_quota_exceeded with meta details.
-        let err = QuotaTracker::check_write(quota, u2, None, 20).err().unwrap();
+        let err = QuotaTracker::check_write("files", "tenant-a", quota, u2, None, 20)
+            .err()
+            .unwrap();
         assert_eq!(err.status, StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(err.code, "storage_quota_exceeded");
         let env = err.envelope();
+        assert_eq!(env["meta"]["store"], "files");
+        assert_eq!(env["meta"]["tenant_id"], "tenant-a");
+        assert_eq!(env["meta"]["resource"], "bytes");
         assert_eq!(env["meta"]["quota"], "bytes");
         assert_eq!(env["meta"]["limit"], 100);
         assert_eq!(env["meta"]["current"], 90);
+        assert_eq!(env["meta"]["requested"], 110);
         assert_eq!(env["meta"]["projected"], 110);
 
-        // Exceeding objects quota returns 413 storage_quota_exceeded with quota = "objects".
-        let u3 = QuotaTracker::check_write(quota, u2, None, 5).ok().unwrap();
+        // Exceeding objects quota returns 413 storage_quota_exceeded with resource = "objects".
+        let u3 = QuotaTracker::check_write("files", "tenant-a", quota, u2, None, 5)
+            .ok()
+            .unwrap();
         assert_eq!(u3, TenantUsage { bytes: 95, objects: 2 });
-        let err = QuotaTracker::check_write(quota, u3, None, 0).err().unwrap();
+        let err = QuotaTracker::check_write("files", "tenant-a", quota, u3, None, 0)
+            .err()
+            .unwrap();
         assert_eq!(err.status, StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(err.code, "storage_quota_exceeded");
+        assert_eq!(err.envelope()["meta"]["resource"], "objects");
         assert_eq!(err.envelope()["meta"]["quota"], "objects");
+        assert_eq!(err.envelope()["meta"]["requested"], 3);
 
         // resolve_quota prefers runtime config override and falls back to declarative HostPlan quota.
         let plan_quota = StorageQuota {
@@ -1934,5 +2321,159 @@ mod tests {
                 max_tenant_objects: 10,
             }
         );
+    }
+
+    #[test]
+    fn validate_rejects_tenant_quotas_on_non_tenant_scoped_stores() {
+        let unscoped_runtime = json!({
+            "kind": "scenery.storage.runtime",
+            "stores": {
+                "app": {
+                    "kind": "local",
+                    "root": "/tmp/scenery-test",
+                    "tenant_scoped": false,
+                    "max_tenant_bytes": 1024
+                }
+            }
+        });
+        let raw = unscoped_runtime.to_string();
+        let lookup = |name: &str| (name == STORAGE_CONFIG).then(|| std::ffi::OsString::from(&raw));
+        let err = validate(&lookup).unwrap_err();
+        assert!(
+            err.to_string().contains("not tenant_scoped"),
+            "unexpected error: {err}"
+        );
+
+        // Plan-level quota against an unscoped store must also be rejected.
+        let unscoped_no_inline = json!({
+            "kind": "scenery.storage.runtime",
+            "stores": {
+                "app": {
+                    "kind": "local",
+                    "root": "/tmp/scenery-test",
+                    "tenant_scoped": false
+                }
+            }
+        })
+        .to_string();
+        let lookup2 = |name: &str| {
+            (name == STORAGE_CONFIG).then(|| std::ffi::OsString::from(&unscoped_no_inline))
+        };
+        let mut plan_quotas = std::collections::BTreeMap::new();
+        plan_quotas.insert(
+            "app".to_owned(),
+            StorageQuota {
+                max_tenant_bytes: 0,
+                max_tenant_objects: 5,
+            },
+        );
+        let err = validate_with_plan(&lookup2, &plan_quotas).unwrap_err();
+        assert!(
+            err.to_string().contains("not tenant_scoped"),
+            "unexpected plan quota error: {err}"
+        );
+
+        // Runtime helper resolve_validated_quota also fails closed on unscoped stores.
+        let fault = resolve_validated_quota(
+            &json!({"tenant_scoped": false, "max_tenant_objects": 2}),
+            None,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(fault.status, StatusCode::INTERNAL_SERVER_ERROR);
+
+        // Tenant-scoped store with quotas passes cleanly.
+        let scoped = json!({"tenant_scoped": true, "max_tenant_bytes": 1024});
+        assert_eq!(
+            resolve_validated_quota(&scoped, None).ok().unwrap().max_tenant_bytes,
+            1024
+        );
+    }
+
+    #[test]
+    fn staging_budget_enforces_concurrency_and_bytes_and_releases_on_drop() {
+        let budget = StagingBudget::with_limits(2, 4096);
+        let mut p1 = budget.try_acquire(2048).ok().unwrap();
+        let p2 = budget.try_acquire(2048).ok().unwrap();
+        // Concurrency exhausted (2/2).
+        let err = budget.try_acquire(0).err().unwrap();
+        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(err.code, "transport.overloaded");
+        // Byte budget exhausted (4096/4096).
+        let err = p1.try_grow_to(3072).err().unwrap();
+        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(err.code, "transport.overloaded");
+        // Dropping p2 frees both a concurrency slot and 2048 bytes.
+        drop(p2);
+        assert!(p1.try_grow_to(3072).is_ok());
+        let p3 = budget.try_acquire(1024).ok().unwrap();
+        assert!(budget.try_acquire(1024).is_err());
+        drop(p3);
+        drop(p1);
+        assert!(budget.try_acquire(4096).is_ok());
+    }
+
+    #[tokio::test]
+    async fn staged_commit_checkout_raii_guard_and_scope_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("staged-guard.tmp");
+        std::fs::write(&path, b"hello").unwrap();
+
+        let uploads = StagedUploads::default();
+        let budget = StagingBudget::with_limits(1, 4096);
+        let permit = budget.try_acquire(1024).ok().unwrap();
+        let meta = scenery_wire::StagedObjectRef {
+            staging_id: "0123456789abcdef0123456789abcdef".into(),
+            store: Some("files".into()),
+            tenant_id: Some("tenant-a".into()),
+            size: 5,
+            sha256: "abc".into(),
+            content_type: "application/octet-stream".into(),
+            filename: None,
+        };
+        let guard = uploads.register(
+            None,
+            "svc/a".into(),
+            meta.clone(),
+            StagedBackend::LocalFile {
+                path: path.clone(),
+                store_root: None,
+                generation_id: None,
+                staging_name: None,
+                lease: None,
+            },
+            Some(permit),
+        );
+        // Unbound upload cannot be checked out yet.
+        assert_eq!(
+            uploads.checkout(&meta.staging_id, "scope-1", "svc/a").err().unwrap().status,
+            StatusCode::NOT_FOUND
+        );
+        // Bind strictly to scope-1; nested child scope-2 is rejected.
+        uploads.bind_scope(&meta.staging_id, "scope-1", "svc/a").ok().unwrap();
+        assert_eq!(
+            uploads.checkout(&meta.staging_id, "scope-2", "svc/a").err().unwrap().status,
+            StatusCode::NOT_FOUND
+        );
+        // Checkout sets in_flight; concurrent checkout returns 409.
+        let checkout = uploads.checkout(&meta.staging_id, "scope-1", "svc/a").ok().unwrap();
+        assert_eq!(
+            uploads.checkout(&meta.staging_id, "scope-1", "svc/a").err().unwrap().status,
+            StatusCode::CONFLICT
+        );
+        // Budget slot is still held while registered.
+        assert!(budget.try_acquire(0).is_err());
+
+        // Dropping checkout (simulating capability deadline cancellation) releases in_flight.
+        drop(checkout);
+        let checkout2 = uploads.checkout(&meta.staging_id, "scope-1", "svc/a").ok().unwrap();
+
+        // If the owning request guard cleans up while checkout2 is in_flight, cleanup is deferred
+        // until checkout2 drops without committing, then deletes the file and releases the budget!
+        guard.cleanup().await;
+        assert!(path.exists(), "file remains readable while checkout is in_flight");
+        drop(checkout2);
+        assert!(!path.exists(), "deferred cleanup must delete staged file on checkout drop");
+        assert!(budget.try_acquire(1024).is_ok(), "staging budget released after cleanup");
     }
 }

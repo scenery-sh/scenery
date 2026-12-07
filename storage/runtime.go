@@ -41,6 +41,9 @@ func loadRuntimeConfig() (storageconfig.RuntimeConfig, error) {
 }
 
 func newRuntimeStore(name string, cfg storageconfig.RuntimeStoreConfig, namespace *storageconfig.Namespace) (Store, error) {
+	if (cfg.MaxTenantBytes > 0 || cfg.MaxTenantObjects > 0) && !cfg.TenantScoped {
+		return nil, fmt.Errorf("storage store %q defines per-tenant quotas but is not tenant_scoped", name)
+	}
 	var store Store
 	switch strings.TrimSpace(cfg.Kind) {
 	case "local":
@@ -458,11 +461,33 @@ func proxyFailureError(failure storagefs.Failure, store, key string) error {
 	case "tenant_required":
 		return &TenantRequiredError{Store: store}
 	case "storage_quota_exceeded":
-		quota := ""
+		qerr := &QuotaExceededError{Store: store, Message: failure.Message}
 		if details, ok := failure.Details.(map[string]any); ok {
-			quota, _ = details["quota"].(string)
+			if s, ok := details["store"].(string); ok && s != "" {
+				qerr.Store = s
+			}
+			qerr.TenantID, _ = details["tenant_id"].(string)
+			qerr.Resource, _ = details["resource"].(string)
+			qerr.Quota, _ = details["quota"].(string)
+			if qerr.Resource == "" {
+				qerr.Resource = qerr.Quota
+			}
+			if qerr.Quota == "" {
+				qerr.Quota = qerr.Resource
+			}
+			if v, ok := details["limit"].(float64); ok {
+				qerr.Limit = int64(v)
+			}
+			if v, ok := details["current"].(float64); ok {
+				qerr.Current = int64(v)
+			}
+			if v, ok := details["requested"].(float64); ok {
+				qerr.Requested = int64(v)
+			} else if v, ok := details["projected"].(float64); ok {
+				qerr.Requested = int64(v)
+			}
 		}
-		return &QuotaExceededError{Store: store, Quota: quota, Message: failure.Message}
+		return qerr
 	case "invalid_argument":
 		return &InvalidKeyError{Key: key, Reason: failure.Message}
 	default:

@@ -94,7 +94,13 @@ func startManagedStorageProxy(ctx context.Context, cfg appcfg.Config, session *l
 	descriptor := storageconfig.Namespace{Root: plan.Root, Binding: plan.Binding, Incarnation: namespace.Incarnation}
 	mux := http.NewServeMux()
 	mux.Handle("/v1/stores/", storageProxyHandler(cfg.Storage.Stores, descriptor.ProxyBinding(), func(name, tenant string) (publicstorage.Store, error) {
-		return namespace.Store(storagefs.Scope{Store: name, Tenant: tenant}, cfg.Storage.Stores[name].MaxObjectBytes)
+		storeCfg := cfg.Storage.Stores[name]
+		return namespace.StoreWithQuota(
+			storagefs.Scope{Store: name, Tenant: tenant},
+			storeCfg.MaxObjectBytes,
+			storeCfg.MaxTenantBytes,
+			storeCfg.MaxTenantObjects,
+		)
 	}))
 	server := &http.Server{
 		Handler:           mux,

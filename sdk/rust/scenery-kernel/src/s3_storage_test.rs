@@ -225,6 +225,12 @@ struct Mock {
     version: u64,
     multiparts: BTreeMap<String, (String, HeaderMap, BTreeMap<u32, (Bytes, String)>)>,
     aborted_uploads: Vec<String>,
+    complete_multipart_200_body: Option<String>,
+    copy_object_200_body: Option<String>,
+    fail_next_put_after_store: bool,
+    fail_next_delete_after_remove: bool,
+    fail_delete_remaining: usize,
+    list_count: usize,
 }
 
 type Shared = Arc<Mutex<Mock>>;
@@ -327,6 +333,7 @@ fn answer(
         if path != "/media" {
             return error(404, "NoSuchBucket");
         }
+        state.list_count += 1;
         return list(&state, parts.uri.query().unwrap_or_default());
     };
     let query_map: BTreeMap<String, String> =
@@ -369,6 +376,9 @@ fn answer(
     if parts.method == Method::POST
         && let Some(upload_id) = query_map.get("uploadId")
     {
+        if let Some(override_body) = state.complete_multipart_200_body.take() {
+            return reply(200, &[], override_body);
+        }
         let Some((key, stored_headers, parts_map)) = state.multiparts.remove(upload_id) else {
             return error(404, "NoSuchUpload");
         };
@@ -397,6 +407,10 @@ fn answer(
     if parts.method == Method::DELETE
         && let Some(upload_id) = query_map.get("uploadId")
     {
+        if state.fail_delete_remaining > 0 {
+            state.fail_delete_remaining -= 1;
+            return error(500, "InternalError");
+        }
         state.multiparts.remove(upload_id);
         state.aborted_uploads.push(upload_id.clone());
         return reply(204, &[], "");
@@ -424,6 +438,9 @@ fn answer(
                 .get("x-amz-copy-source")
                 .and_then(|v| v.to_str().ok())
             {
+                if let Some(override_body) = state.copy_object_200_body.take() {
+                    return reply(200, &[], override_body);
+                }
                 let Some(src_key) = copy_source.strip_prefix("/media/").map(decode) else {
                     return error(404, "NoSuchKey");
                 };
@@ -479,9 +496,17 @@ fn answer(
                     headers: stored,
                 },
             );
+            if state.fail_next_put_after_store {
+                state.fail_next_put_after_store = false;
+                return error(500, "InternalError");
+            }
             reply(200, &[("etag", etag)], "")
         }
         Method::DELETE => {
+            if state.fail_delete_remaining > 0 {
+                state.fail_delete_remaining -= 1;
+                return error(500, "InternalError");
+            }
             if let Some(expected) = parts
                 .headers
                 .get("if-match")
@@ -491,6 +516,10 @@ fn answer(
                 return error(412, "PreconditionFailed");
             }
             state.objects.remove(&object);
+            if state.fail_next_delete_after_remove {
+                state.fail_next_delete_after_remove = false;
+                return error(500, "InternalError");
+            }
             reply(204, &[], "")
         }
         Method::GET | Method::HEAD => {
@@ -633,6 +662,7 @@ impl Store {
             query: &query,
             quota: crate::storage::resolve_quota(&self.store, None),
             quota_tracker: None,
+            db: None,
         };
         match serve(request, selection).await {
             Ok(reply) => {
@@ -1023,6 +1053,7 @@ async fn s3_tenant_quotas_and_streaming_multipart_staged_commit() {
                 query: &qmap,
                 quota: crate::storage::resolve_quota(&store_cfg, None),
                 quota_tracker: Some(&tracker),
+                db: None,
             };
             serve(req, sel).await
         }
@@ -1096,6 +1127,7 @@ async fn s3_tenant_quotas_and_streaming_multipart_staged_commit() {
             query: &empty_q,
             quota: crate::storage::resolve_quota(&store.store, None),
             quota_tracker: Some(&tracker),
+            db: None,
         },
         &staged_ref,
         &backend,
@@ -1160,4 +1192,253 @@ async fn s3_tenant_quotas_and_streaming_multipart_staged_commit() {
     aborted.write_chunk(b"123").await.ok().unwrap();
     aborted.abort().await;
     assert_eq!(state.lock().unwrap().aborted_uploads.len(), 1);
+}
+
+#[tokio::test]
+async fn complete_multipart_and_copy_object_200_error_xml_and_missing_etag_are_rejected() {
+    let (endpoint, state) = mock_s3().await;
+    let store = Store::new(
+        &endpoint,
+        json!({
+            "tenant_scoped": true,
+            "max_tenant_bytes": 100,
+            "max_tenant_objects": 5,
+        }),
+    );
+    let bucket = Arc::new(Bucket::from_config(&store.store, &|_: &str| None).unwrap());
+    let tracker = crate::storage::QuotaTracker::default();
+
+    // 1. CompleteMultipartUpload returning HTTP 200 with <Error> XML must fail
+    //    AND keep upload_id intact so Drop aborts the multipart upload!
+    for bad_xml in [
+        "<Error><Code>InternalError</Code><Message>try again</Message></Error>",
+        "<CompleteMultipartUploadResult></CompleteMultipartUploadResult>",
+    ] {
+        state.lock().unwrap().aborted_uploads.clear();
+        state.lock().unwrap().complete_multipart_200_body = Some(bad_xml.to_owned());
+        let key = bucket.staging_object_key("stage-bad-complete");
+        let mut writer = S3StagingWriter::with_part_size(
+            bucket.clone(),
+            key.clone(),
+            "application/octet-stream".into(),
+            2,
+        );
+        writer.write_chunk(b"abcd").await.ok().unwrap();
+        let err = writer.finish().await.err().expect("must reject bad 200 XML");
+        assert!(
+            err.status == StatusCode::SERVICE_UNAVAILABLE
+                || err.status == StatusCode::INTERNAL_SERVER_ERROR,
+            "unexpected status {} for {bad_xml}",
+            err.status
+        );
+        // Wait briefly for the Drop-enqueued abort to reach mock_s3.
+        for _ in 0..40 {
+            if !state.lock().unwrap().aborted_uploads.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            state.lock().unwrap().aborted_uploads.len(),
+            1,
+            "failed CompleteMultipartUpload must still abort multipart upload ({bad_xml})"
+        );
+    }
+
+    // 2. CopyObject returning HTTP 200 with <Error> XML or missing <ETag> must
+    //    reject the commit without crediting quota or deleting the staged object.
+    let staging_key = bucket.staging_object_key("stage-copy-err");
+    let mut writer = S3StagingWriter::with_part_size(
+        bucket.clone(),
+        staging_key.clone(),
+        "application/octet-stream".into(),
+        64,
+    );
+    writer.write_chunk(b"payload").await.ok().unwrap();
+    let (size, digest, _, _) = writer.finish().await.ok().unwrap();
+    let staged_ref = scenery_wire::StagedObjectRef {
+        staging_id: "stage-copy-err".into(),
+        store: Some("files".into()),
+        tenant_id: Some("acme".into()),
+        size,
+        sha256: digest,
+        content_type: "application/octet-stream".into(),
+        filename: None,
+    };
+    let backend = crate::storage::StagedBackend::S3Object {
+        bucket: bucket.clone(),
+        object_key: staging_key.clone(),
+    };
+    let empty_q = BTreeMap::new();
+    for bad_xml in [
+        "<Error><Code>InternalError</Code><Message>copy failed</Message></Error>",
+        "<CopyObjectResult></CopyObjectResult>",
+    ] {
+        state.lock().unwrap().copy_object_200_body = Some(bad_xml.to_owned());
+        let err = commit_staged(
+            Selection {
+                config: &store.config,
+                store: &store.store,
+                name: "files",
+                tenant: "acme",
+                key: Some("dest.bin"),
+                recursive: false,
+                query: &empty_q,
+                quota: crate::storage::resolve_quota(&store.store, None),
+                quota_tracker: Some(&tracker),
+                db: None,
+            },
+            &staged_ref,
+            &backend,
+            &crate::storage::CommitOptions {
+                content_type: None,
+                metadata: None,
+                if_match: None,
+                if_none_match: false,
+            },
+        )
+        .await
+        .err()
+        .expect("CopyObject 200 error/missing ETag must fail");
+        assert!(
+            err.status == StatusCode::SERVICE_UNAVAILABLE
+                || err.status == StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert!(
+            state.lock().unwrap().objects.contains_key(&staging_key),
+            "staged object must remain intact on CopyObject failure"
+        );
+        // Quota cache slot must remain dirty (None) after the failed mutation.
+        let part = Partition::new(&bucket, "files", "acme").unwrap();
+        let lock = tracker.partition_lock(&part.quota_key());
+        assert!(
+            lock.lock().await.is_none(),
+            "failed CopyObject must leave quota slot dirty (None)"
+        );
+    }
+}
+
+#[tokio::test]
+async fn s3_cleanup_retry_and_dirty_quota_invalidation_on_failed_mutations() {
+    let (endpoint, state) = mock_s3().await;
+    let store = Store::new(
+        &endpoint,
+        json!({
+            "tenant_scoped": true,
+            "max_tenant_bytes": 10,
+            "max_tenant_objects": 5,
+        }),
+    );
+    let bucket = Arc::new(Bucket::from_config(&store.store, &|_: &str| None).unwrap());
+    let tracker = crate::storage::QuotaTracker::default();
+
+    // 1. Retryable S3 cleanup retries transient 500s on DeleteObject and succeeds.
+    let key = bucket.staging_object_key("stage-retry");
+    let mut writer = S3StagingWriter::with_part_size(
+        bucket.clone(),
+        key.clone(),
+        "application/octet-stream".into(),
+        64,
+    );
+    writer.write_chunk(b"retry").await.ok().unwrap();
+    writer.finish().await.ok().unwrap();
+    state.lock().unwrap().fail_delete_remaining = 2;
+    let ok = run_s3_cleanup_with_retry(
+        S3CleanupTask::DeleteObject {
+            bucket: bucket.clone(),
+            object_key: key.clone(),
+        },
+        4,
+        Duration::from_millis(5),
+    )
+    .await;
+    assert!(ok, "retryable S3 cleanup must succeed after transient failures");
+    assert!(!state.lock().unwrap().objects.contains_key(&key));
+
+    // 2. Dirty invalidation on uncertain PUT error: S3 stores the 6-byte object
+    //    but returns 500. The next 5-byte PUT must rescan S3 and reject with 413
+    //    (6 + 5 = 11 > 10) instead of trusting a stale 0-byte cache!
+    let put_with_tracker = |k: &'static str, body: &'static [u8]| {
+        let store_cfg = store.store.clone();
+        let config = store.config.clone();
+        let tracker = tracker.clone();
+        async move {
+            let mut qmap: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            qmap.insert("key".into(), vec![k.into()]);
+            let req = Request::builder()
+                .method("PUT")
+                .uri("/host/v1/storage/write")
+                .body(Full::new(Bytes::from_static(body)))
+                .unwrap();
+            serve(
+                req,
+                Selection {
+                    config: &config,
+                    store: &store_cfg,
+                    name: "files",
+                    tenant: "acme",
+                    key: Some(k),
+                    recursive: false,
+                    query: &qmap,
+                    quota: crate::storage::resolve_quota(&store_cfg, None),
+                    quota_tracker: Some(&tracker),
+                    db: None,
+                },
+            )
+            .await
+        }
+    };
+    state.lock().unwrap().fail_next_put_after_store = true;
+    let err = put_with_tracker("uncertain.bin", b"123456")
+        .await
+        .err()
+        .expect("injected 500 PUT must fail");
+    assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+    let lists_before = state.lock().unwrap().list_count;
+    let quota_err = put_with_tracker("next.bin", b"12345")
+        .await
+        .err()
+        .expect("rescan after dirty invalidation must enforce 10-byte quota");
+    assert_eq!(quota_err.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(quota_err.code, "storage_quota_exceeded");
+    assert!(
+        state.lock().unwrap().list_count > lists_before,
+        "next quota check must perform authoritative S3 ListObjectsV2 rescan"
+    );
+
+    // 3. Dirty invalidation on uncertain DELETE error: S3 removes the 6-byte
+    //    object but returns 500. The next 8-byte PUT must rescan S3 (seeing 0
+    //    bytes) and succeed!
+    state.lock().unwrap().fail_next_delete_after_remove = true;
+    let mut del_q = BTreeMap::new();
+    del_q.insert("key".into(), vec!["uncertain.bin".into()]);
+    let del_req = Request::builder()
+        .method("DELETE")
+        .uri("/host/v1/storage/delete")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let del_err = serve(
+        del_req,
+        Selection {
+            config: &store.config,
+            store: &store.store,
+            name: "files",
+            tenant: "acme",
+            key: Some("uncertain.bin"),
+            recursive: false,
+            query: &del_q,
+            quota: crate::storage::resolve_quota(&store.store, None),
+            quota_tracker: Some(&tracker),
+            db: None,
+        },
+    )
+    .await
+    .err()
+    .expect("injected 500 DELETE must fail");
+    assert_eq!(del_err.status, StatusCode::SERVICE_UNAVAILABLE);
+    let reply = put_with_tracker("after-del.bin", b"12345678")
+        .await
+        .ok()
+        .expect("rescan after dirty delete must observe freed quota");
+    assert_eq!(reply.status(), StatusCode::CREATED);
 }

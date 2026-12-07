@@ -238,11 +238,132 @@ func TestProjectStorageQuotasFromConfigAndManifest(t *testing.T) {
 			},
 		},
 	}
-	quotas := projectStorageQuotas(cfg, manifest)
+	quotas, err := projectStorageQuotas(cfg, manifest)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if quotas["uploads"].MaxTenantBytes != 100<<20 || quotas["uploads"].MaxTenantObjects != 1000 {
 		t.Fatalf("unexpected uploads quota: %+v", quotas["uploads"])
 	}
 	if quotas["archive"].MaxTenantBytes != 50<<20 || quotas["archive"].MaxTenantObjects != 250 {
 		t.Fatalf("unexpected archive quota: %+v", quotas["archive"])
+	}
+
+	// Non-tenant-scoped store with positive per-tenant quota must fail cleanly.
+	unscopedCfg := appcfg.Config{
+		Storage: appcfg.StorageConfig{
+			Stores: map[string]appcfg.StorageStoreConfig{
+				"public": {
+					Kind:           "local",
+					TenantScoped:   false,
+					MaxTenantBytes: 1024,
+				},
+			},
+		},
+	}
+	if _, err := projectStorageQuotas(unscopedCfg, nil); err == nil || !strings.Contains(err.Error(), "not tenant_scoped") {
+		t.Fatalf("expected non-tenant-scoped error, got %v", err)
+	}
+}
+
+func TestManagedStorageProxyEnforcesTenantQuotasWithStructured413(t *testing.T) {
+	parent := t.TempDir()
+	if err := os.Chmod(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(parent, "storage")
+	binding := storagefs.Binding{AppID: "quota-app", AppRoot: parent, UserID: os.Getuid()}
+	ns, err := storagefs.Allocate(context.Background(), dir, binding)
+	if err != nil {
+		t.Fatalf("allocate namespace: %v", err)
+	}
+	stores := map[string]appcfg.StorageStoreConfig{
+		"uploads": {
+			Kind:             "local",
+			TenantScoped:     true,
+			MaxObjectBytes:   1024,
+			MaxTenantBytes:   10,
+			MaxTenantObjects: 2,
+		},
+	}
+	desc := storageconfig.Namespace{Root: dir, Binding: binding, Incarnation: ns.Incarnation}
+	handler := storageProxyHandler(stores, desc.ProxyBinding(), func(name, tenant string) (publicstorage.Store, error) {
+		sc := stores[name]
+		return ns.StoreWithQuota(storagefs.Scope{Store: name, Tenant: tenant}, sc.MaxObjectBytes, sc.MaxTenantBytes, sc.MaxTenantObjects)
+	})
+	putObj := func(tenant, key, data string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPut, "/v1/stores/uploads/objects/"+key, strings.NewReader(data))
+		req.Header.Set("X-Scenery-Storage-Namespace", desc.ProxyBinding())
+		req.Header.Set("X-Scenery-Storage-Tenant", base64.RawURLEncoding.EncodeToString([]byte(tenant)))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// First 6-byte object succeeds.
+	if rec := putObj("tenant-a", "a.bin", "123456"); rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for first put, got %d: %s", rec.Code, rec.Body.String())
+	}
+	// Second 6-byte object exceeds 10-byte quota -> 413 storage_quota_exceeded with structured metadata.
+	rec := putObj("tenant-a", "b.bin", "123456")
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for byte quota overflow, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var failure storagefs.Failure
+	if err := json.Unmarshal(rec.Body.Bytes(), &failure); err != nil {
+		t.Fatalf("decode quota failure JSON: %v", err)
+	}
+	if failure.Code != "storage_quota_exceeded" || failure.Diagnostic != "SCN8014" {
+		t.Fatalf("unexpected quota failure envelope: %+v", failure)
+	}
+	details, _ := failure.Details.(map[string]any)
+	if details["store"] != "uploads" || details["tenant_id"] != "tenant-a" || details["resource"] != "bytes" ||
+		int64(details["limit"].(float64)) != 10 || int64(details["current"].(float64)) != 6 || int64(details["requested"].(float64)) != 12 {
+		t.Fatalf("unexpected quota details: %+v", details)
+	}
+
+	// 4-byte second object fits (10/10 bytes, 2/2 objects); 3rd object hits max_tenant_objects.
+	if rec := putObj("tenant-a", "b.bin", "1234"); rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for exact byte quota fit, got %d: %s", rec.Code, rec.Body.String())
+	}
+	objRec := putObj("tenant-a", "c.bin", "")
+	if objRec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for object quota overflow, got %d: %s", objRec.Code, objRec.Body.String())
+	}
+	var objFailure storagefs.Failure
+	if err := json.Unmarshal(objRec.Body.Bytes(), &objFailure); err != nil {
+		t.Fatalf("decode object quota failure JSON: %v", err)
+	}
+	objDetails, _ := objFailure.Details.(map[string]any)
+	if objDetails["resource"] != "objects" || int64(objDetails["limit"].(float64)) != 2 || int64(objDetails["requested"].(float64)) != 3 {
+		t.Fatalf("unexpected object quota details: %+v", objDetails)
+	}
+}
+
+func TestWorkerPlanProjectsStagedHTTPBody(t *testing.T) {
+	op := graph.Resource{
+		Address: "drive/operation/upload",
+		Kind:    "scenery.operation",
+		Name:    "upload",
+		Spec: map[string]any{
+			"input": "bytes",
+		},
+	}
+	p := workerPlanProjection{
+		resources: map[string]graph.Resource{op.Address: op},
+	}
+	spec := map[string]any{
+		"body": map[string]any{
+			"codec":  "bytes",
+			"to":     map[string]any{"$ref": "operation.upload.input"},
+			"staged": true,
+		},
+	}
+	reqPlan, err := p.httpRequest(spec, op)
+	if err != nil {
+		t.Fatalf("httpRequest failed: %v", err)
+	}
+	if reqPlan.Body == nil || !reqPlan.Body.Staged {
+		t.Fatalf("expected Body.Staged = true, got %+v", reqPlan.Body)
 	}
 }

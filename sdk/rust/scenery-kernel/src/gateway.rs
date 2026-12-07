@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use crate::abi::Outcome;
 use crate::host::{Call, Fault, Host, Reply, body, empty, header, json_reply};
 use crate::http_codec::{
-    MAX_ENVELOPE_RAW_BYTES, StagingOptions, decode_piece, decode_request_with_staging,
+    StagingOptions, decode_piece, decode_request_metadata, decode_request_with_staging,
     encode_response,
 };
 use crate::plan::{Binding, Policy, Route, Service};
@@ -584,7 +584,7 @@ async fn serve_route(
         .as_ref()
         .map(|b| b.target.trim())
         .unwrap_or_default();
-    let authz_inspects_body = selected
+    let rule_inspects_body = selected
         .binding
         .policy
         .authorization_rules
@@ -596,40 +596,55 @@ async fn serve_route(
                 rule.expression.contains(&format!("input.{body_target}"))
             }
         });
+    let check_inspects_body = selected
+        .binding
+        .policy
+        .authz_check
+        .as_ref()
+        .is_some_and(|check| {
+            let key = check.resource_key.trim();
+            body_target.is_empty()
+                || key == body_target
+                || key.starts_with(&format!("{body_target}."))
+        });
+    let authz_inspects_body = rule_inspects_body || check_inspects_body;
     let allow_streamed_bytes = (selected.service.runtime.is_empty()
         || selected.service.runtime == "go"
         || selected.service.runtime == "rust")
         && selected.binding.execution.is_empty()
         && selected.binding.delivery != "durable"
         && !authz_inspects_body;
-    let staging_opts = allow_streamed_bytes.then(|| {
-        let body_staged = selected
-            .route
-            .request
-            .body
+    let body_staged = selected
+        .route
+        .request
+        .body
+        .as_ref()
+        .is_some_and(|b| b.staged && b.codec == "bytes");
+    let staging_opts = (allow_streamed_bytes && body_staged).then(|| StagingOptions {
+        uploads: &host.staged_uploads,
+        budget: &host.staging_budget,
+        service: selected.service,
+        tenant_id: call
+            .principal
             .as_ref()
-            .is_some_and(|b| b.staged);
-        let inline_threshold = if body_staged {
-            0
-        } else {
-            std::env::var("SCENERY_STAGED_UPLOAD_THRESHOLD_BYTES")
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .map(|v| v.min(MAX_ENVELOPE_RAW_BYTES))
-                .unwrap_or(MAX_ENVELOPE_RAW_BYTES)
-        };
-        StagingOptions {
-            uploads: &host.staged_uploads,
-            service: selected.service,
-            invocation_id: call.invocation_id.clone(),
-            tenant_id: call
-                .principal
-                .as_ref()
-                .map(|p| p.tenant.clone())
-                .filter(|t| !t.is_empty()),
-            inline_threshold,
-        }
+            .map(|p| p.tenant.clone())
+            .filter(|t| !t.is_empty()),
     });
+    // Perform body-independent binding authorization BEFORE opening a staged
+    // upload writer or consuming Host staging budget.
+    let pre_checked_resource = if staging_opts.is_some() {
+        let pre_mapped =
+            decode_request_metadata(&request, &selected.path, &selected.route.request, call)?;
+        host.pre_authorize_http(
+            call,
+            selected.binding,
+            &Value::Object(pre_mapped),
+            !check_inspects_body,
+        )
+        .await?
+    } else {
+        None
+    };
     let decoded = decode_request_with_staging(
         request,
         &selected.path,
@@ -643,13 +658,14 @@ async fn serve_route(
     let mut staged_guard = decoded.staged_upload;
     let staged_ref = staged_guard.as_ref().map(|guard| guard.meta.clone());
     let dispatch_result = host
-        .dispatch_with_upload(
+        .dispatch_with_prechecked_upload(
             call,
             selected.service,
             selected.binding,
             decoded.input,
             decoded.binary_stream,
             staged_ref,
+            pre_checked_resource.as_deref(),
         )
         .await;
     drop(decoded._budget);

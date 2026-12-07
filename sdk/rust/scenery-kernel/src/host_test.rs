@@ -1327,7 +1327,7 @@ async fn staged_upload_e2e_passes_staged_ref_over_uds_and_cleans_up_uncommitted(
         filename: Some("mesh.glb".into()),
     };
     let guard = host.staged_uploads.register(
-        call.invocation_id.clone(),
+        None,
         "drive/service/drive".into(),
         staged_ref.clone(),
         crate::storage::StagedBackend::LocalFile {
@@ -1335,7 +1335,9 @@ async fn staged_upload_e2e_passes_staged_ref_over_uds_and_cleans_up_uncommitted(
             store_root: None,
             generation_id: None,
             staging_name: None,
+            lease: None,
         },
+        None,
     );
 
     let svc = &host.bundle.host.workers[0];
@@ -1368,4 +1370,271 @@ async fn staged_upload_e2e_passes_staged_ref_over_uds_and_cleans_up_uncommitted(
 
     warm_worker.stop_process();
     server_task.abort();
+}
+
+#[tokio::test]
+async fn pre_staging_authz_and_strict_scope_and_tenant_binding_on_commit() {
+    use http_body_util::BodyExt;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use sha2::{Digest, Sha256};
+
+    let service: crate::plan::Service = serde_json::from_value(json!({
+        "Address": "drive/service/drive",
+        "Module": "drive",
+        "Name": "drive",
+        "Process": "drive",
+        "Runtime": "go",
+        "Operations": {
+            "drive/operation/upload": {"Input": "json", "Outcomes": {"result.ok": "json"}}
+        },
+        "Clients": {},
+        "Bindings": [{
+            "Address": "drive/binding/upload",
+            "Operation": "drive/operation/upload",
+            "Visibility": "public",
+            "Delivery": "call",
+            "Execution": "",
+            "Policy": {
+                "BindingAddress": "drive/binding/upload",
+                "AuthorizationStrategy": "org_owner",
+                "AuthorizationRules": [],
+                "TotalInvocationTimeoutNanos": 5_000_000_000u64,
+                "MaxRequestHeaderBytes": 0,
+                "CORS": "none",
+                "AllowedOrigins": [],
+                "TransportStatuses": {}
+            }
+        }],
+        "Durable": {},
+        "Schedules": [],
+        "Stores": {"files": "app"}
+    }))
+    .unwrap();
+    let bundle = crate::plan::Bundle {
+        version: 1,
+        contract_revision: "contract".into(),
+        host: crate::plan::HostPlan {
+            name: "demo".into(),
+            observability: Default::default(),
+            security_headers: Default::default(),
+            database_max_connections: 0,
+            storage_quotas: Default::default(),
+            workers: vec![service],
+            events: vec![],
+            mcp_servers: Default::default(),
+            assistants: vec![],
+        },
+        types: Default::default(),
+        programs: vec![],
+        frontend: None,
+        assets: vec![],
+        auth: None,
+        host_config_keys: vec![],
+        reports: crate::plan::ReportIdentity {
+            schema_revision: "sha256:test".into(),
+            producer_version: "v1.0.0".into(),
+        },
+    };
+    let generation = Arc::new(Generation {
+        number: 1,
+        identity: crate::process::BuildIdentity {
+            contract_revision: "contract".into(),
+            implementation_revision: "implementation".into(),
+            build_input_digest: "inputs".into(),
+            go_target: "test".into(),
+        },
+        workers: std::collections::BTreeMap::new(),
+        retired: CancellationToken::new(),
+    });
+    let (_gen_tx, gen_rx) = watch::channel(Some(generation.clone()));
+    let stop = CancellationToken::new();
+    let host = Host::new(
+        bundle,
+        json!({}),
+        crate::otlp::Export::default(),
+        "control".into(),
+        Mode::Production,
+        (
+            stop.clone(),
+            crate::assistant::Gateway::new(None, None, &[]).unwrap(),
+        ),
+        gen_rx,
+    )
+    .unwrap();
+
+    // 1. Pre-staging authorization rejects non-owner caller with 403 BEFORE staging opens.
+    let mut call = Call::new(
+        generation.clone(),
+        &HeaderMap::new(),
+        "POST",
+        "/drive/upload",
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    call.principal = Some(crate::auth::Claims {
+        user: "u1".into(),
+        tenant: "tenant-a".into(),
+        org_role: "member".into(),
+        ..Default::default()
+    });
+    let binding = &host.bundle.host.workers[0].bindings[0];
+    let err = host
+        .pre_authorize_http(&call, binding, &json!({}), true)
+        .await
+        .err()
+        .expect("non-owner must fail pre-staging authz");
+    assert_eq!(err.status, StatusCode::FORBIDDEN);
+    // Owner passes pre-staging authz.
+    call.principal.as_mut().unwrap().org_role = "owner".into();
+    assert!(
+        host.pre_authorize_http(&call, binding, &json!({}), true)
+            .await
+            .is_ok()
+    );
+
+    // 2. Non-inheritable scope_id + strict tenant match on /host/v1/storage/commit.
+    let dir = tempfile::tempdir().unwrap();
+    let staged_file = dir.path().join("staged.tmp");
+    std::fs::write(&staged_file, b"secret-tenant-a-data").unwrap();
+    let staged_ref = scenery_wire::StagedObjectRef {
+        staging_id: "0123456789abcdef0123456789abcdef".into(),
+        store: Some("files".into()),
+        tenant_id: Some("tenant-a".into()),
+        size: 20,
+        sha256: crate::process::hex(&Sha256::digest(b"secret-tenant-a-data")),
+        content_type: "application/octet-stream".into(),
+        filename: None,
+    };
+    let _guard = host.staged_uploads.register(
+        Some("parent-scope-id".into()),
+        "drive/service/drive".into(),
+        staged_ref.clone(),
+        crate::storage::StagedBackend::LocalFile {
+            path: staged_file.clone(),
+            store_root: None,
+            generation_id: None,
+            staging_name: None,
+            lease: None,
+        },
+        None,
+    );
+
+    // Register parent scope and a descended nested child scope sharing the SAME
+    // invocation_id and service address, but with a distinct non-inheritable scope.id.
+    let child_call = call.descend("drive/binding/child", None).ok().unwrap();
+    assert_eq!(child_call.invocation_id, call.invocation_id);
+    host.capability_scopes.lock().unwrap().insert(
+        "parent-scope-id".into(),
+        Arc::new(Scope {
+            id: "parent-scope-id".into(),
+            call: call.clone(),
+            service: "drive/service/drive".into(),
+            operation: "drive/operation/upload".into(),
+            endpoint: "drive/binding/upload".into(),
+            token: "tok".into(),
+            cancel: CancellationToken::new(),
+        }),
+    );
+    host.capability_scopes.lock().unwrap().insert(
+        "child-scope-id".into(),
+        Arc::new(Scope {
+            id: "child-scope-id".into(),
+            call: child_call,
+            service: "drive/service/drive".into(),
+            operation: "drive/operation/helper".into(),
+            endpoint: "drive/binding/child".into(),
+            token: "tok".into(),
+            cancel: CancellationToken::new(),
+        }),
+    );
+
+    // Helper to send a capability POST /host/v1/storage/commit request through Hyper Incoming.
+    let send_cap = |uri: String, scope_hdr: String, body_json: Value| async move {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let tx = std::sync::Mutex::new(Some(tx));
+            let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                if let Some(tx) = tx.lock().unwrap().take() {
+                    let _ = tx.send(req);
+                }
+                async { Ok::<_, std::convert::Infallible>(empty(StatusCode::OK)) }
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(socket), svc)
+                .await;
+        });
+        tokio::spawn(async move {
+            let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                .await
+                .unwrap();
+            tokio::spawn(conn);
+            let req = hyper::Request::post(format!("http://localhost{uri}"))
+                .header("authorization", "Bearer tok")
+                .header(scenery_wire::SCOPE_HEADER, scope_hdr)
+                .header("content-type", "application/json")
+                .body(http_body_util::Full::new(Bytes::from(
+                    serde_json::to_vec(&body_json).unwrap(),
+                )))
+                .unwrap();
+            let _ = sender.send_request(req).await;
+        });
+        rx.await.unwrap()
+    };
+
+    // Configure an isolated runtime storage config for this test (tenant_scoped: true).
+    let storage_cfg = json!({
+        "kind": "scenery.storage.runtime",
+        "stores": {
+            "app": {
+                "kind": "local",
+                "root": dir.path().to_string_lossy(),
+                "tenant_scoped": true
+            }
+        }
+    })
+    .to_string();
+    // SAFETY: test-scoped env var read by storage::config().
+    unsafe {
+        std::env::set_var("SCENERY_STORAGE_CONFIG", &storage_cfg);
+    }
+
+    // Nested child scope (same invocation_id, same service, different scope_id) MUST be rejected with 404.
+    let child_req = send_cap(
+        "/host/v1/storage/commit?store=files&key=stolen.bin".into(),
+        "child-scope-id".into(),
+        json!({"staging_id": staged_ref.staging_id}),
+    )
+    .await;
+    let child_reply = host.capability(child_req).await;
+    assert_eq!(
+        child_reply.status(),
+        StatusCode::NOT_FOUND,
+        "nested child scope must NOT access parent scope's staged upload"
+    );
+
+    // Parent scope attempting cross-tenant commit (`?tenant=tenant-victim`) MUST be rejected with 403!
+    let cross_tenant_req = send_cap(
+        "/host/v1/storage/commit?store=files&key=pwn.bin&tenant=tenant-victim".into(),
+        "parent-scope-id".into(),
+        json!({"staging_id": staged_ref.staging_id}),
+    )
+    .await;
+    let cross_tenant_reply = host.capability(cross_tenant_req).await;
+    let status = cross_tenant_reply.status();
+    let body_bytes = cross_tenant_reply.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "cross-tenant commit must be rejected with 403, body: {}",
+        String::from_utf8_lossy(&body_bytes)
+    );
+
+    unsafe {
+        std::env::remove_var("SCENERY_STORAGE_CONFIG");
+    }
 }
