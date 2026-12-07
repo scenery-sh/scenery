@@ -119,20 +119,22 @@ pub(crate) async fn create(
             ));
         }
     }
+    let sso_tenant_id = (!claims.sso_tenant_id.is_empty()).then_some(claims.sso_tenant_id.as_str());
     let row = tx
         .query_one(
             "INSERT INTO scenery.scenery_auth_api_keys
-                (tenant_id, created_by_user_id, profile, name, key_prefix, key_hash, scopes, expires_at)
+                (tenant_id, created_by_user_id, profile, sso_tenant_id, name, key_prefix, key_hash, scopes, expires_at)
              VALUES (
                 $1::text::uuid,
                 $2::text::uuid,
                 $3,
-                $4,
+                $4::text::uuid,
                 $5,
                 $6,
                 $7,
-                CASE WHEN $8::bigint IS NULL THEN NULL
-                     ELSE now() + make_interval(days => $8::bigint::int)
+                $8,
+                CASE WHEN $9::bigint IS NULL THEN NULL
+                     ELSE now() + make_interval(days => $9::bigint::int)
                 END
              )
              RETURNING id::text, name, profile, key_prefix, scopes, created_by_user_id::text,
@@ -144,6 +146,7 @@ pub(crate) async fn create(
                 &claims.tenant,
                 &claims.user,
                 &profile.name,
+                &sso_tenant_id,
                 &name,
                 &display_prefix,
                 &key_hash,
@@ -258,7 +261,8 @@ pub(crate) async fn authenticate_api_key(host: &Host, raw_key: &str) -> Result<C
                     k.profile,
                     k.scopes,
                     m.role,
-                    (k.last_used_at IS NULL OR k.last_used_at < now() - interval '1 minute')
+                    (k.last_used_at IS NULL OR k.last_used_at < now() - interval '1 minute'),
+                    COALESCE(k.sso_tenant_id::text, '')
              FROM scenery.scenery_auth_api_keys AS k
              JOIN scenery.scenery_auth_users AS u ON u.id = k.created_by_user_id
              JOIN scenery.scenery_auth_organization_memberships AS m
@@ -284,6 +288,7 @@ pub(crate) async fn authenticate_api_key(host: &Host, raw_key: &str) -> Result<C
     let stored_scopes: Vec<String> = row.get(4);
     let member_role: String = row.get(5);
     let touch_last_used: bool = row.get(6);
+    let sso_tenant_id: String = row.get(7);
     let Some(profile) = host.api_key_profile(&profile_name) else {
         return Err(invalid());
     };
@@ -306,7 +311,7 @@ pub(crate) async fn authenticate_api_key(host: &Host, raw_key: &str) -> Result<C
         superadmin: false,
         operator_mode: false,
         org_role: member_role,
-        sso_tenant_id: String::new(),
+        sso_tenant_id,
         auth_method: "api_key".into(),
         api_key_id: key_id.clone(),
         api_key_profile: profile.name.to_owned(),

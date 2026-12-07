@@ -28,6 +28,8 @@ BEGIN
 END $$;
 
 ALTER TABLE scenery.scenery_auth_api_keys ADD COLUMN IF NOT EXISTS profile text NOT NULL DEFAULT 'default';
+ALTER TABLE scenery.scenery_auth_api_keys
+  ADD COLUMN IF NOT EXISTS sso_tenant_id uuid REFERENCES scenery.scenery_auth_tenants (id) ON DELETE CASCADE;
 CREATE INDEX IF NOT EXISTS api_keys_tenant_profile_idx
   ON scenery.scenery_auth_api_keys (tenant_id, profile)
   WHERE revoked_at IS NULL;

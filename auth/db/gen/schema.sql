@@ -249,6 +249,7 @@ CREATE TABLE IF NOT EXISTS scenery.scenery_auth_api_keys (
   tenant_id uuid NOT NULL REFERENCES scenery.scenery_auth_tenants (id) ON DELETE CASCADE,
   created_by_user_id uuid NOT NULL REFERENCES scenery.scenery_auth_users (id) ON DELETE CASCADE,
   profile text NOT NULL DEFAULT 'default',
+  sso_tenant_id uuid REFERENCES scenery.scenery_auth_tenants (id) ON DELETE CASCADE,
   name text NOT NULL,
   key_prefix text NOT NULL,
   key_hash text NOT NULL UNIQUE,
@@ -259,6 +260,8 @@ CREATE TABLE IF NOT EXISTS scenery.scenery_auth_api_keys (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 ALTER TABLE scenery.scenery_auth_api_keys ADD COLUMN IF NOT EXISTS profile text NOT NULL DEFAULT 'default';
+ALTER TABLE scenery.scenery_auth_api_keys
+  ADD COLUMN IF NOT EXISTS sso_tenant_id uuid REFERENCES scenery.scenery_auth_tenants (id) ON DELETE CASCADE;
 CREATE INDEX IF NOT EXISTS api_keys_tenant_id_idx ON scenery.scenery_auth_api_keys (tenant_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS api_keys_created_by_user_id_idx ON scenery.scenery_auth_api_keys (created_by_user_id);
 CREATE INDEX IF NOT EXISTS api_keys_tenant_profile_idx ON scenery.scenery_auth_api_keys (tenant_id, profile) WHERE revoked_at IS NULL;

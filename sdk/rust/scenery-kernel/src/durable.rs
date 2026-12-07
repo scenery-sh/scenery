@@ -687,6 +687,8 @@ pub(crate) fn dispatch_memo(call: &Call) -> Value {
         "workload": call.workload,
         "schedule_target": call.schedule_target,
         "tenant_id": call.principal.as_ref().map(|claims| &claims.tenant),
+        "session_id": call.principal.as_ref().map(|claims| &claims.session),
+        "sso_tenant_id": call.principal.as_ref().map(|claims| &claims.sso_tenant_id),
         "auth_method": call.principal.as_ref().map(|claims| &claims.auth_method),
         "api_key_id": call.principal.as_ref().map(|claims| &claims.api_key_id),
         "api_key_profile": call.principal.as_ref().map(|claims| &claims.api_key_profile),
@@ -1232,9 +1234,19 @@ async fn execute_next(
                     .collect()
             })
             .unwrap_or_default();
+        let session = job.memo["session_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let sso_tenant_id = job.memo["sso_tenant_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
         call.principal = Some(Claims {
             user: user.into(),
             tenant: job.memo["tenant_id"].as_str().unwrap_or_default().into(),
+            session,
+            sso_tenant_id,
             auth_method,
             api_key_id,
             api_key_profile,

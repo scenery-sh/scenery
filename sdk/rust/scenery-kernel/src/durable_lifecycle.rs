@@ -86,6 +86,8 @@ pub(crate) async fn enqueue_on_failure(
         "caller_binding": format!("{}:on_failure", plan.registration.address),
         "principal": original_memo.get("principal").cloned().unwrap_or(Value::Null),
         "tenant_id": original_memo.get("tenant_id").cloned().unwrap_or(Value::Null),
+        "session_id": original_memo.get("session_id").cloned().unwrap_or(Value::Null),
+        "sso_tenant_id": original_memo.get("sso_tenant_id").cloned().unwrap_or(Value::Null),
         "auth_method": original_memo.get("auth_method").cloned().unwrap_or(Value::Null),
         "api_key_id": original_memo.get("api_key_id").cloned().unwrap_or(Value::Null),
         "api_key_profile": original_memo.get("api_key_profile").cloned().unwrap_or(Value::Null),
