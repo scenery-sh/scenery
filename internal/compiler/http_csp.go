@@ -444,32 +444,83 @@ func containsInvalidCSPHeaderChars(value string) bool {
 	return false
 }
 
-func validateResolvedCSPPolicy(address, scope string, policy ResolvedFrontendCSPPolicy) []Diagnostic {
-	var diagnostics []Diagnostic
-	hasPlaceholder := false
-	for _, tokens := range policy.Directives {
-		for _, tok := range tokens {
-			if strings.EqualFold(tok, "'nonce'") {
-				hasPlaceholder = true
-			}
+var cspNoncePlaceholderDirectives = map[string]bool{
+	"default-src":     true,
+	"script-src":      true,
+	"script-src-elem": true,
+	"style-src":       true,
+	"style-src-elem":  true,
+}
+
+func cspTokensContainNonce(tokens []string) bool {
+	for _, tok := range tokens {
+		if strings.EqualFold(tok, "'nonce'") {
+			return true
 		}
 	}
-	if hasPlaceholder && !policy.Nonce {
+	return false
+}
+
+func cspTokensAreNone(tokens []string) bool {
+	return len(tokens) == 1 && strings.EqualFold(tokens[0], "'none'")
+}
+
+func effectiveCSPScriptDirective(directives map[string][]string) (string, []string, bool) {
+	for _, name := range []string{"script-src-elem", "script-src", "default-src"} {
+		if tokens, ok := directives[name]; ok {
+			return name, tokens, true
+		}
+	}
+	return "", nil, false
+}
+
+func validateResolvedCSPPolicy(address, scope string, policy ResolvedFrontendCSPPolicy) []Diagnostic {
+	var diagnostics []Diagnostic
+	addErr := func(msg string) {
 		diagnostics = append(diagnostics, Diagnostic{
 			Code:     "SCN2124",
 			Severity: "error",
-			Message:  fmt.Sprintf("%s uses 'nonce' placeholder without nonce = true", scope),
+			Message:  msg,
 			Address:  address,
 		})
 	}
-	if policy.Nonce && !hasPlaceholder {
-		if scriptSrc, ok := policy.Directives["script-src"]; ok && len(scriptSrc) == 1 && strings.EqualFold(scriptSrc[0], "'none'") {
-			diagnostics = append(diagnostics, Diagnostic{
-				Code:     "SCN2124",
-				Severity: "error",
-				Message:  fmt.Sprintf("%s cannot enable nonce = true when script_src is ['none']", scope),
-				Address:  address,
-			})
+
+	names := slices.Collect(maps.Keys(policy.Directives))
+	sort.Strings(names)
+	hasPlaceholder := false
+	for _, name := range names {
+		tokens := policy.Directives[name]
+		if !cspTokensContainNonce(tokens) {
+			continue
+		}
+		hasPlaceholder = true
+		if !cspNoncePlaceholderDirectives[name] {
+			addErr(fmt.Sprintf("%s cannot use 'nonce' placeholder in non-element directive %q", scope, name))
+		}
+	}
+	if hasPlaceholder && !policy.Nonce {
+		addErr(fmt.Sprintf("%s uses 'nonce' placeholder without nonce = true", scope))
+	}
+
+	scriptElem, hasScriptElem := policy.Directives["script-src-elem"]
+	scriptSrc, hasScriptSrc := policy.Directives["script-src"]
+	styleElem, hasStyleElem := policy.Directives["style-src-elem"]
+	styleSrc, hasStyleSrc := policy.Directives["style-src"]
+	defaultSrc, hasDefaultSrc := policy.Directives["default-src"]
+
+	if hasScriptSrc && cspTokensContainNonce(scriptSrc) && hasScriptElem && !cspTokensContainNonce(scriptElem) {
+		addErr(fmt.Sprintf("%s uses shadowed 'nonce' placeholder in script-src while script-src-elem overrides it without 'nonce'", scope))
+	}
+	if hasStyleSrc && cspTokensContainNonce(styleSrc) && hasStyleElem && !cspTokensContainNonce(styleElem) {
+		addErr(fmt.Sprintf("%s uses shadowed 'nonce' placeholder in style-src while style-src-elem overrides it without 'nonce'", scope))
+	}
+	if hasDefaultSrc && cspTokensContainNonce(defaultSrc) && (hasScriptElem || hasScriptSrc) && (hasStyleElem || hasStyleSrc) {
+		addErr(fmt.Sprintf("%s uses shadowed 'nonce' placeholder in default-src while both script and style directives override it", scope))
+	}
+
+	if policy.Nonce {
+		if effectiveName, tokens, ok := effectiveCSPScriptDirective(policy.Directives); ok && cspTokensAreNone(tokens) {
+			addErr(fmt.Sprintf("%s cannot enable nonce = true when effective script directive %s is ['none']", scope, effectiveName))
 		}
 	}
 	return diagnostics

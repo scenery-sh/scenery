@@ -169,6 +169,7 @@ pub(crate) async fn response(
                     "application/javascript"
                         | "application/x-javascript"
                         | "application/json"
+                        | "application/xhtml+xml"
                         | "image/svg+xml"
                 )
                 || media.ends_with("+json"))
@@ -200,35 +201,76 @@ pub(crate) async fn response(
         parts.headers.remove("content-security-policy");
         parts.headers.remove("content-security-policy-report-only");
     }
+    if is_head {
+        if let Some(policy) = html_csp {
+            if policy.nonce {
+                parts.headers.remove("etag");
+                parts.headers.remove("last-modified");
+                parts.headers.remove("content-length");
+                parts.headers.remove("content-encoding");
+                header(&mut parts.headers, "cache-control", "no-store");
+                let nonce = crate::csp::generate_nonce()?;
+                crate::csp::attach_host_authored_csp(
+                    &mut parts.headers,
+                    &mut parts.extensions,
+                    policy,
+                    Some(&nonce),
+                );
+            } else {
+                crate::csp::attach_host_authored_csp(
+                    &mut parts.headers,
+                    &mut parts.extensions,
+                    policy,
+                    None,
+                );
+            }
+        }
+        return Ok(Reply::from_parts(parts, body(Bytes::new())));
+    }
     if bodyless_status {
+        if status == hyper::StatusCode::NOT_MODIFIED
+            && csp.is_some_and(|policy| policy.nonce)
+            && (is_html || media.is_none())
+        {
+            anyhow::bail!("refusing 304 Not Modified response when CSP nonce injection is enabled");
+        }
         if let Some(policy) = html_csp {
             if policy.nonce {
                 parts.headers.remove("etag");
                 parts.headers.remove("last-modified");
                 header(&mut parts.headers, "cache-control", "no-store");
                 let nonce = crate::csp::generate_nonce()?;
-                header(
+                crate::csp::attach_host_authored_csp(
                     &mut parts.headers,
-                    policy.header_name(),
-                    &policy.header_value(Some(&nonce)),
+                    &mut parts.extensions,
+                    policy,
+                    Some(&nonce),
                 );
             } else {
-                header(
+                crate::csp::attach_host_authored_csp(
                     &mut parts.headers,
-                    policy.header_name(),
-                    &policy.header_value(None),
+                    &mut parts.extensions,
+                    policy,
+                    None,
                 );
             }
         }
         return Ok(Reply::from_parts(parts, body(Bytes::new())));
     }
-    let content_encoding = parts
-        .headers
-        .get("content-encoding")
-        .and_then(|value| value.to_str().ok())
-        .map(|value| value.trim().to_ascii_lowercase());
-    let has_content_encoding = content_encoding.is_some();
+    let encoding_headers: Vec<_> = parts.headers.get_all("content-encoding").iter().collect();
+    let content_encoding = match encoding_headers.as_slice() {
+        [] => None,
+        [single] => single
+            .to_str()
+            .ok()
+            .map(|value| value.trim().to_ascii_lowercase()),
+        _ => Some("multiple".to_owned()),
+    };
+    let has_content_encoding = !encoding_headers.is_empty()
+        && content_encoding.as_deref() != Some("")
+        && content_encoding.as_deref() != Some("identity");
     let has_content_range = parts.headers.contains_key("content-range");
+    let is_partial = status == hyper::StatusCode::PARTIAL_CONTENT || has_content_range;
     if is_error && has_content_encoding {
         parts.headers.remove("content-encoding");
         parts.headers.remove("content-length");
@@ -241,30 +283,27 @@ pub(crate) async fn response(
             body(Bytes::from_static(b"upstream error")),
         ));
     }
-    let decompress_gzip_html = !is_error
-        && html_csp.is_some_and(|policy| policy.nonce)
-        && content_encoding.as_deref() == Some("gzip")
-        && !has_content_range;
-    if !is_error && !decompress_gzip_html && (!textual || has_content_encoding || has_content_range)
-    {
+    let nonced_html = html_csp.is_some_and(|policy| policy.nonce);
+    if nonced_html {
+        if is_partial {
+            anyhow::bail!("refusing partial HTML response when CSP nonce injection is enabled");
+        }
+        if has_content_encoding && content_encoding.as_deref() != Some("gzip") {
+            anyhow::bail!(
+                "refusing unsupported content-encoding for HTML response when CSP nonce injection is enabled"
+            );
+        }
+    }
+    let decompress_gzip_html =
+        !is_error && nonced_html && content_encoding.as_deref() == Some("gzip");
+    if !is_error && !decompress_gzip_html && (!textual || has_content_encoding || is_partial) {
         if let Some(policy) = html_csp {
-            if policy.nonce {
-                parts.headers.remove("etag");
-                parts.headers.remove("last-modified");
-                header(&mut parts.headers, "cache-control", "no-store");
-                let nonce = crate::csp::generate_nonce()?;
-                header(
-                    &mut parts.headers,
-                    policy.header_name(),
-                    &policy.header_value(Some(&nonce)),
-                );
-            } else {
-                header(
-                    &mut parts.headers,
-                    policy.header_name(),
-                    &policy.header_value(None),
-                );
-            }
+            crate::csp::attach_host_authored_csp(
+                &mut parts.headers,
+                &mut parts.extensions,
+                policy,
+                None,
+            );
         }
         return Ok(Reply::from_parts(
             parts,
@@ -313,36 +352,37 @@ pub(crate) async fn response(
     };
     if let Some(policy) = html_csp {
         if policy.nonce {
+            let Ok(text) = std::str::from_utf8(&output) else {
+                anyhow::bail!(
+                    "refusing non-UTF-8 HTML response when CSP nonce injection is enabled"
+                );
+            };
             let nonce = crate::csp::generate_nonce()?;
-            if let Ok(text) = std::str::from_utf8(&output) {
-                output = Bytes::from(crate::csp::inject_html_nonce(
-                    text,
-                    &nonce,
-                    policy.needs_style_nonce(),
-                ));
-            }
+            output = Bytes::from(crate::csp::inject_html_nonce(
+                text,
+                &nonce,
+                policy.needs_style_nonce(),
+            ));
             parts.headers.remove("etag");
             parts.headers.remove("last-modified");
             header(&mut parts.headers, "cache-control", "no-store");
-            if is_head {
-                parts.headers.remove("content-length");
-            } else {
-                header(
-                    &mut parts.headers,
-                    "content-length",
-                    &output.len().to_string(),
-                );
-            }
             header(
                 &mut parts.headers,
-                policy.header_name(),
-                &policy.header_value(Some(&nonce)),
+                "content-length",
+                &output.len().to_string(),
+            );
+            crate::csp::attach_host_authored_csp(
+                &mut parts.headers,
+                &mut parts.extensions,
+                policy,
+                Some(&nonce),
             );
         } else {
-            header(
+            crate::csp::attach_host_authored_csp(
                 &mut parts.headers,
-                policy.header_name(),
-                &policy.header_value(None),
+                &mut parts.extensions,
+                policy,
+                None,
             );
         }
     }
@@ -1009,6 +1049,197 @@ mod tests {
         assert_eq!(js_resp.text().await?, "console.log('mod');");
 
         vite_task.abort();
+        proxy_task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dev_proxy_handles_gzip_head_and_fails_closed_on_unrewritable_nonced_html()
+    -> anyhow::Result<()> {
+        use hyper::StatusCode;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use std::collections::BTreeMap;
+        use std::convert::Infallible;
+        use tokio::net::TcpListener;
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await?;
+        let host = TcpListener::bind("127.0.0.1:0").await?;
+        let front_address = host.local_addr()?;
+        let csp = crate::csp::FrontendCsp {
+            prod: FrontendCspPolicy {
+                directives: BTreeMap::from([
+                    ("default-src".into(), vec!["'self'".into()]),
+                    ("script-src".into(), vec!["'self'".into()]),
+                ]),
+                report_only: false,
+                nonce: true,
+            },
+            dev: None,
+        };
+        let front = crate::plan::Frontend {
+            root: "/unused".into(),
+            reserved: vec!["/api".into()],
+            upstream: Some(upstream.local_addr()?.to_string()),
+            csp: Some(csp),
+        };
+
+        let upstream_task = tokio::spawn(async move {
+            while let Ok((socket, _)) = upstream.accept().await {
+                tokio::spawn(async move {
+                    let service = service_fn(|request: Request<Incoming>| async move {
+                        // Conditional and range headers must be stripped unconditionally
+                        // on non-upgrade requests whenever nonce injection is enabled.
+                        assert!(!request.headers().contains_key("if-none-match"));
+                        assert!(!request.headers().contains_key("if-modified-since"));
+                        assert!(!request.headers().contains_key("range"));
+
+                        let response = match request.uri().path() {
+                            "/gzip-head" => {
+                                let mut resp = crate::transport::response(StatusCode::OK, "");
+                                crate::host::header(
+                                    resp.headers_mut(),
+                                    "content-type",
+                                    "text/html; charset=utf-8",
+                                );
+                                crate::host::header(resp.headers_mut(), "content-encoding", "gzip");
+                                crate::host::header(resp.headers_mut(), "content-length", "512");
+                                crate::host::header(resp.headers_mut(), "etag", "\"gz\"");
+                                crate::host::header(
+                                    resp.headers_mut(),
+                                    "last-modified",
+                                    "Mon, 01 Jan 2024 00:00:00 GMT",
+                                );
+                                resp
+                            }
+                            "/partial-html" => {
+                                let mut resp = crate::transport::response(
+                                    StatusCode::PARTIAL_CONTENT,
+                                    "<script>x()</script>",
+                                );
+                                crate::host::header(
+                                    resp.headers_mut(),
+                                    "content-type",
+                                    "text/html",
+                                );
+                                crate::host::header(
+                                    resp.headers_mut(),
+                                    "content-range",
+                                    "bytes 0-19/100",
+                                );
+                                resp
+                            }
+                            "/brotli-html" => {
+                                let mut resp =
+                                    crate::transport::response(StatusCode::OK, "fake-brotli-bytes");
+                                crate::host::header(
+                                    resp.headers_mut(),
+                                    "content-type",
+                                    "text/html",
+                                );
+                                crate::host::header(resp.headers_mut(), "content-encoding", "br");
+                                resp
+                            }
+                            "/not-modified-html" => {
+                                let mut resp =
+                                    crate::transport::response(StatusCode::NOT_MODIFIED, "");
+                                crate::host::header(
+                                    resp.headers_mut(),
+                                    "content-type",
+                                    "text/html",
+                                );
+                                resp
+                            }
+                            "/invalid-utf8.html" => {
+                                let mut resp = hyper::Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "text/html")
+                                    .body(http_body_util::Full::new(Bytes::from_static(&[
+                                        b'<', b's', b'c', b'r', b'i', b'p', b't', b'>', 0xff, 0xfe,
+                                    ])))
+                                    .unwrap();
+                                crate::host::header(resp.headers_mut(), "etag", "\"raw\"");
+                                resp
+                            }
+                            other => panic!("unexpected path {other}"),
+                        };
+                        Ok::<_, Infallible>(response)
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(socket), service)
+                        .await;
+                });
+            }
+        });
+
+        let proxy_task = tokio::spawn(async move {
+            let front = std::sync::Arc::new(front);
+            while let Ok((socket, _)) = host.accept().await {
+                let front = front.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(|request: Request<Incoming>| async {
+                        Ok::<_, Infallible>(
+                            crate::frontend::serve(Some(&front), true, request).await,
+                        )
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(socket), service)
+                        .await;
+                });
+            }
+        });
+
+        let http = reqwest::Client::builder().no_gzip().no_brotli().build()?;
+
+        // Gzip HEAD must succeed without attempting to decompress an empty body.
+        let head = http
+            .head(format!("http://{front_address}/gzip-head"))
+            .header("if-none-match", "\"gz\"")
+            .header("if-modified-since", "Mon, 01 Jan 2024 00:00:00 GMT")
+            .header("range", "bytes=0-10")
+            .send()
+            .await?;
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(head.headers()["cache-control"], "no-store");
+        assert!(head.headers().get("etag").is_none());
+        assert!(head.headers().get("last-modified").is_none());
+        assert!(head.headers().get("content-encoding").is_none());
+        assert!(head.headers().get("content-length").is_none());
+        assert!(
+            head.headers()["content-security-policy"]
+                .to_str()?
+                .contains("'nonce-'")
+                || head.headers()["content-security-policy"]
+                    .to_str()?
+                    .contains("'nonce-")
+        );
+        assert!(head.bytes().await?.is_empty());
+
+        // Partial 206, br-encoded, 304, and invalid-UTF-8 HTML must fail closed with 502.
+        for path in [
+            "/partial-html",
+            "/brotli-html",
+            "/not-modified-html",
+            "/invalid-utf8.html",
+        ] {
+            let resp = http
+                .get(format!("http://{front_address}{path}"))
+                .header("if-none-match", "\"cached\"")
+                .header("range", "bytes=0-19")
+                .send()
+                .await?;
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_GATEWAY,
+                "expected 502 fail-closed for {path}"
+            );
+            assert!(
+                resp.headers().get("content-security-policy").is_none(),
+                "must not emit CSP nonce header on failed {path}"
+            );
+        }
+
+        upstream_task.abort();
         proxy_task.abort();
         Ok(())
     }

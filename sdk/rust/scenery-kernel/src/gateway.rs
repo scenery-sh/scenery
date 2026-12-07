@@ -325,20 +325,7 @@ pub(crate) async fn ingress(
     let Some(selected) = select_route(match_method) else {
         let mut response =
             crate::frontend::serve(host.bundle.frontend.as_ref(), host.development, request).await;
-        let frontend_owns_csp = host
-            .bundle
-            .frontend
-            .as_ref()
-            .is_some_and(|frontend| frontend.csp.is_some())
-            && !is_json_response(&response);
-        if frontend_owns_csp {
-            apply_security_headers_excluding_csp(
-                response.headers_mut(),
-                &host.bundle.host.security_headers,
-            );
-        } else {
-            apply_security_headers(response.headers_mut(), &host.bundle.host.security_headers);
-        }
+        apply_frontend_security_headers(&mut response, &host.bundle.host.security_headers);
         return attest(response, &generation, None);
     };
     let policy = &selected.binding.policy;
@@ -480,24 +467,19 @@ fn apply_security_headers_filtered(
     }
 }
 
-fn is_json_response(response: &Reply) -> bool {
-    response
-        .headers()
-        .get("content-type")
-        .and_then(|value| value.to_str().ok())
-        .map(|value| {
-            value
-                .split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase()
-        })
-        .is_some_and(|media| {
-            media == "application/json"
-                || media == "application/problem+json"
-                || media.ends_with("+json")
-        })
+fn apply_frontend_security_headers(
+    response: &mut Reply,
+    security_headers: &BTreeMap<String, String>,
+) {
+    let frontend_owns_csp = response
+        .extensions()
+        .get::<crate::csp::HostAuthoredCsp>()
+        .is_some();
+    if frontend_owns_csp {
+        apply_security_headers_excluding_csp(response.headers_mut(), security_headers);
+    } else {
+        apply_security_headers(response.headers_mut(), security_headers);
+    }
 }
 
 /// Describes the admitted request to workers, as the invocation metadata
@@ -819,6 +801,9 @@ async fn call_binding(
 }
 
 fn attest(mut response: Reply, generation: &Generation, worker: Option<(u32, String)>) -> Reply {
+    let host_csp = response
+        .extensions_mut()
+        .remove::<crate::csp::HostAuthoredCsp>();
     let headers = response.headers_mut();
     for (key, value) in [
         ("x-app-generation", generation.number.to_string()),
@@ -874,6 +859,9 @@ fn attest(mut response: Reply, generation: &Generation, worker: Option<(u32, Str
                 headers.append(key.clone(), value);
             }
         }
+    }
+    if let Some(csp) = host_csp {
+        header(response.headers_mut(), csp.name, &csp.value);
     }
     response
 }
@@ -1321,7 +1309,19 @@ mod tests {
     }
 
     #[test]
-    fn separates_frontend_csp_headers_from_json_api_security_headers() {
+    fn preserves_host_authored_frontend_csp_containing_scenery_and_retains_gateway_csp_for_non_html()
+     {
+        let generation = Generation {
+            number: 1,
+            identity: crate::process::BuildIdentity {
+                contract_revision: "c".into(),
+                implementation_revision: "i".into(),
+                build_input_digest: "d".into(),
+                go_target: "worker".into(),
+            },
+            workers: Default::default(),
+            retired: CancellationToken::new(),
+        };
         let gateway_headers = BTreeMap::from([
             (
                 "content-security-policy".to_owned(),
@@ -1331,38 +1331,179 @@ mod tests {
             ("x-frame-options".to_owned(), "DENY".to_owned()),
         ]);
 
-        // Frontend HTML with report-only frontend CSP must not inherit the API's
-        // enforcing CSP, while still receiving non-CSP security headers.
+        // Host-authored frontend HTML CSP (including one referencing api.scenery.sh)
+        // must survive `attest()` and must not inherit the API's enforcing CSP.
+        let policy = crate::csp::FrontendCspPolicy {
+            directives: BTreeMap::from([
+                ("default-src".into(), vec!["'self'".into()]),
+                (
+                    "connect-src".into(),
+                    vec!["'self'".into(), "https://api.scenery.sh".into()],
+                ),
+                ("report-uri".into(), vec!["/csp-scenery".into()]),
+            ]),
+            report_only: true,
+            nonce: true,
+        };
         let mut html_reply = empty(StatusCode::OK);
         header(html_reply.headers_mut(), "content-type", "text/html");
-        header(
-            html_reply.headers_mut(),
-            "content-security-policy-report-only",
-            "default-src 'self'; script-src 'self' 'nonce-abc'",
-        );
-        assert!(!is_json_response(&html_reply));
-        apply_security_headers_excluding_csp(html_reply.headers_mut(), &gateway_headers);
+        header(html_reply.headers_mut(), "x-scenery-leak", "should-strip");
+        crate::csp::attach_host_authored_csp_reply(&mut html_reply, &policy, Some("abc"));
+        apply_frontend_security_headers(&mut html_reply, &gateway_headers);
+        let html_reply = attest(html_reply, &generation, None);
         assert!(
             html_reply
                 .headers()
                 .get("content-security-policy")
                 .is_none()
         );
-        assert_eq!(
-            html_reply.headers()["content-security-policy-report-only"],
-            "default-src 'self'; script-src 'self' 'nonce-abc'"
-        );
+        assert!(html_reply.headers().get("x-scenery-leak").is_none());
+        let ro = html_reply.headers()["content-security-policy-report-only"]
+            .to_str()
+            .unwrap();
+        assert!(ro.contains("https://api.scenery.sh"), "{ro}");
+        assert!(ro.contains("/csp-scenery"), "{ro}");
+        assert!(ro.contains("'nonce-abc'"), "{ro}");
         assert_eq!(html_reply.headers()["x-content-type-options"], "nosniff");
         assert_eq!(html_reply.headers()["x-frame-options"], "DENY");
 
-        // JSON API / 404 responses keep the full gateway security headers including API CSP.
-        let mut api_reply = json_reply(StatusCode::NOT_FOUND, &json!({"code": "not_found"}));
-        assert!(is_json_response(&api_reply));
-        apply_security_headers(api_reply.headers_mut(), &gateway_headers);
-        assert_eq!(
-            api_reply.headers()["content-security-policy"],
-            "default-src 'none'; frame-ancestors 'none'"
+        // Unmarked upstream CSP containing "scenery" is still scrubbed by `attest()`.
+        let mut upstream_leak = empty(StatusCode::OK);
+        header(
+            upstream_leak.headers_mut(),
+            "content-security-policy",
+            "default-src https://leak.scenery.internal",
         );
-        assert_eq!(api_reply.headers()["x-content-type-options"], "nosniff");
+        let upstream_leak = attest(upstream_leak, &generation, None);
+        assert!(
+            upstream_leak
+                .headers()
+                .get("content-security-policy")
+                .is_none()
+        );
+
+        // Non-HTML frontend assets (SVG, JS workers) have no HostAuthoredCsp extension,
+        // so they retain the gateway's default security headers including CSP.
+        for (media, body_label) in [
+            ("image/svg+xml", "svg"),
+            ("application/javascript", "js"),
+            ("application/json", "json"),
+        ] {
+            let mut reply = empty(StatusCode::OK);
+            header(reply.headers_mut(), "content-type", media);
+            apply_frontend_security_headers(&mut reply, &gateway_headers);
+            let reply = attest(reply, &generation, None);
+            assert_eq!(
+                reply.headers()["content-security-policy"],
+                "default-src 'none'; frame-ancestors 'none'",
+                "expected gateway default CSP for {body_label}"
+            );
+            assert_eq!(reply.headers()["x-content-type-options"], "nosniff");
+        }
+    }
+
+    #[tokio::test]
+    async fn gateway_frontend_pipeline_applies_frontend_csp_to_html_and_default_csp_to_svg_and_js()
+    -> anyhow::Result<()> {
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use std::convert::Infallible;
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        std::fs::write(
+            root.join("index.html"),
+            "<!doctype html><html><body><script>ok()</script></body></html>",
+        )?;
+        std::fs::write(root.join("icon.svg"), "<svg></svg>")?;
+        std::fs::write(root.join("worker.js"), "self.onmessage = () => {};")?;
+
+        let frontend = Arc::new(crate::plan::Frontend {
+            root,
+            reserved: vec!["/api".into()],
+            upstream: None,
+            csp: Some(crate::csp::FrontendCsp {
+                prod: crate::csp::FrontendCspPolicy {
+                    directives: BTreeMap::from([
+                        ("default-src".into(), vec!["'self'".into()]),
+                        (
+                            "connect-src".into(),
+                            vec!["'self'".into(), "https://api.scenery.sh".into()],
+                        ),
+                    ]),
+                    report_only: false,
+                    nonce: true,
+                },
+                dev: None,
+            }),
+        });
+        let gateway_headers = Arc::new(BTreeMap::from([
+            (
+                "content-security-policy".to_owned(),
+                "default-src 'none'; frame-ancestors 'none'".to_owned(),
+            ),
+            ("x-content-type-options".to_owned(), "nosniff".to_owned()),
+        ]));
+        let generation = Arc::new(Generation {
+            number: 1,
+            identity: crate::process::BuildIdentity {
+                contract_revision: "c".into(),
+                implementation_revision: "i".into(),
+                build_input_digest: "d".into(),
+                go_target: "worker".into(),
+            },
+            workers: Default::default(),
+            retired: CancellationToken::new(),
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let frontend = frontend.clone();
+                let gateway_headers = gateway_headers.clone();
+                let generation = generation.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(move |request: Request<Incoming>| {
+                        let frontend = frontend.clone();
+                        let gateway_headers = gateway_headers.clone();
+                        let generation = generation.clone();
+                        async move {
+                            let mut reply =
+                                crate::frontend::serve(Some(&frontend), false, request).await;
+                            apply_frontend_security_headers(&mut reply, &gateway_headers);
+                            Ok::<_, Infallible>(attest(reply, &generation, None))
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(socket), service)
+                        .await;
+                });
+            }
+        });
+
+        let http = reqwest::Client::new();
+
+        let html = http.get(format!("http://{addr}/")).send().await?;
+        assert_eq!(html.status(), StatusCode::OK);
+        let html_csp = html.headers()["content-security-policy"].to_str()?;
+        assert!(html_csp.contains("https://api.scenery.sh"), "{html_csp}");
+        assert!(html_csp.contains("'nonce-"), "{html_csp}");
+        assert_eq!(html.headers()["x-content-type-options"], "nosniff");
+
+        for asset in ["/icon.svg", "/worker.js"] {
+            let resp = http.get(format!("http://{addr}{asset}")).send().await?;
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                resp.headers()["content-security-policy"],
+                "default-src 'none'; frame-ancestors 'none'",
+                "expected gateway default CSP for {asset}"
+            );
+            assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+        }
+
+        server.abort();
+        Ok(())
     }
 }

@@ -147,11 +147,7 @@ pub(crate) async fn serve(
         header(reply.headers_mut(), "vary", "Accept-Encoding");
     }
     if let Some(policy) = active_csp {
-        header(
-            reply.headers_mut(),
-            policy.header_name(),
-            &policy.header_value(None),
-        );
+        crate::csp::attach_host_authored_csp_reply(&mut reply, policy, None);
     }
     if request
         .headers()
@@ -235,22 +231,18 @@ async fn serve_nonced_html(
     let Ok(nonce) = crate::csp::generate_nonce() else {
         return empty(StatusCode::INTERNAL_SERVER_ERROR);
     };
-    let output = match String::from_utf8(raw) {
-        Ok(html) => Bytes::from(crate::csp::inject_html_nonce(
-            &html,
-            &nonce,
-            policy.needs_style_nonce(),
-        )),
-        Err(err) => Bytes::from(err.into_bytes()),
+    let Ok(html) = String::from_utf8(raw) else {
+        return empty(StatusCode::INTERNAL_SERVER_ERROR);
     };
+    let output = Bytes::from(crate::csp::inject_html_nonce(
+        &html,
+        &nonce,
+        policy.needs_style_nonce(),
+    ));
     let mut reply = empty(StatusCode::OK);
     header(reply.headers_mut(), "cache-control", "no-store");
     header(reply.headers_mut(), "content-type", content_type);
-    header(
-        reply.headers_mut(),
-        policy.header_name(),
-        &policy.header_value(Some(&nonce)),
-    );
+    crate::csp::attach_host_authored_csp_reply(&mut reply, policy, Some(&nonce));
     header(
         reply.headers_mut(),
         "content-length",
@@ -378,12 +370,6 @@ async fn proxy(
         return Ok(not_found());
     };
     crate::frontend_dev::prepare(&mut request, uri);
-    // Avoid upstream 304 Not Modified on HTML navigations when nonce injection
-    // is active so every HTML response gets a fresh body and matching nonce.
-    if csp.is_some_and(|policy| policy.nonce) && may_request_html(&request) {
-        request.headers_mut().remove("if-none-match");
-        request.headers_mut().remove("if-modified-since");
-    }
     let upgrade = request
         .headers()
         .contains_key("upgrade")
@@ -395,6 +381,14 @@ async fn proxy(
         .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
     if upgrade.is_none() {
         strip_hop_headers(request.headers_mut());
+        // Unconditionally drop conditional and range headers on non-upgrade
+        // requests when nonce injection is active so any response turning out
+        // to be HTML arrives as a complete 200 representation.
+        if csp.is_some_and(|policy| policy.nonce) {
+            request.headers_mut().remove("if-none-match");
+            request.headers_mut().remove("if-modified-since");
+            request.headers_mut().remove("range");
+        }
     } else if is_websocket {
         request.headers_mut().remove("sec-websocket-extensions");
     }
@@ -438,26 +432,6 @@ async fn proxy(
         strip_hop_headers(response.headers_mut());
     }
     crate::frontend_dev::response(response, csp, is_head).await
-}
-
-fn may_request_html(request: &Request<Incoming>) -> bool {
-    let path = request.uri().path();
-    let ext = Path::new(path)
-        .extension()
-        .and_then(|value| value.to_str())
-        .map(str::to_ascii_lowercase);
-    if matches!(ext.as_deref(), Some("html" | "htm" | "xhtml")) {
-        return true;
-    }
-    if ext.is_some() {
-        return false;
-    }
-    let accept = request
-        .headers()
-        .get("accept")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
-    accept.is_empty() || accept.contains("text/html") || accept.contains("*/*")
 }
 
 fn strip_scenery_headers(headers: &mut hyper::HeaderMap) {
@@ -898,9 +872,12 @@ mod tests {
             "{first_body}"
         );
         assert!(
-            first_body.contains("<script nonce=\"prebuilt-keep\" src=\"/keep.js\">"),
+            first_body.contains(&format!(
+                "<script nonce=\"{first_nonce}\" src=\"/keep.js\">"
+            )),
             "{first_body}"
         );
+        assert!(!first_body.contains("prebuilt-keep"), "{first_body}");
 
         let second = client
             .get(format!("http://{addr}/"))

@@ -42,7 +42,83 @@ impl FrontendCsp {
     }
 }
 
+/// Marks a host-authored, validated frontend CSP header attached to a `Reply`
+/// via `response.extensions()`.
+///
+/// The gateway uses this marker to avoid overlaying default API CSP headers on
+/// frontend HTML responses and to preserve legitimate host-authored directives
+/// (such as `https://api.scenery.sh`) across `attest()` header scrubbing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HostAuthoredCsp {
+    pub name: &'static str,
+    pub value: String,
+}
+
+/// Attaches a validated host-authored frontend CSP header and records it in
+/// response extensions for downstream gateway handling.
+pub(crate) fn attach_host_authored_csp(
+    headers: &mut hyper::HeaderMap,
+    extensions: &mut hyper::http::Extensions,
+    policy: &FrontendCspPolicy,
+    nonce: Option<&str>,
+) {
+    let name = policy.header_name();
+    let value = policy.header_value(nonce);
+    crate::host::header(headers, name, &value);
+    extensions.insert(HostAuthoredCsp { name, value });
+}
+
+/// Convenience wrapper for `Reply` values where headers and extensions cannot
+/// be borrowed mutably at the same time through `Response` methods.
+pub(crate) fn attach_host_authored_csp_reply(
+    reply: &mut crate::host::Reply,
+    policy: &FrontendCspPolicy,
+    nonce: Option<&str>,
+) {
+    let name = policy.header_name();
+    let value = policy.header_value(nonce);
+    crate::host::header(reply.headers_mut(), name, &value);
+    reply
+        .extensions_mut()
+        .insert(HostAuthoredCsp { name, value });
+}
+
+fn is_nonce_placeholder_directive(name: &str) -> bool {
+    matches!(
+        name,
+        "default-src" | "script-src" | "script-src-elem" | "style-src" | "style-src-elem"
+    )
+}
+
+fn tokens_contain_nonce(tokens: &[String]) -> bool {
+    tokens
+        .iter()
+        .any(|token| token.eq_ignore_ascii_case("'nonce'"))
+}
+
+fn tokens_are_none(tokens: &[String]) -> bool {
+    tokens.len() == 1 && tokens[0].eq_ignore_ascii_case("'none'")
+}
+
 impl FrontendCspPolicy {
+    fn effective_script_directive(&self) -> Option<(&'static str, &[String])> {
+        for name in ["script-src-elem", "script-src", "default-src"] {
+            if let Some(tokens) = self.directives.get(name) {
+                return Some((name, tokens.as_slice()));
+            }
+        }
+        None
+    }
+
+    fn effective_style_directive(&self) -> Option<(&'static str, &[String])> {
+        for name in ["style-src-elem", "style-src", "default-src"] {
+            if let Some(tokens) = self.directives.get(name) {
+                return Some((name, tokens.as_slice()));
+            }
+        }
+        None
+    }
+
     pub(crate) fn verify(&self) -> Result<()> {
         ensure!(
             !self.directives.is_empty(),
@@ -63,6 +139,10 @@ impl FrontendCspPolicy {
                     "invalid frontend CSP directive token in {name}"
                 );
                 if token.eq_ignore_ascii_case("'nonce'") {
+                    ensure!(
+                        is_nonce_placeholder_directive(name),
+                        "frontend CSP cannot use 'nonce' placeholder in non-element directive {name}"
+                    );
                     has_placeholder = true;
                 }
             }
@@ -71,6 +151,43 @@ impl FrontendCspPolicy {
             !has_placeholder || self.nonce,
             "frontend CSP uses 'nonce' placeholder without nonce enabled"
         );
+
+        let script_elem = self.directives.get("script-src-elem");
+        let script_src = self.directives.get("script-src");
+        let style_elem = self.directives.get("style-src-elem");
+        let style_src = self.directives.get("style-src");
+        let default_src = self.directives.get("default-src");
+
+        if script_src.is_some_and(|t| tokens_contain_nonce(t))
+            && script_elem.is_some_and(|t| !tokens_contain_nonce(t))
+        {
+            anyhow::bail!(
+                "frontend CSP uses shadowed 'nonce' placeholder in script-src while script-src-elem overrides it without 'nonce'"
+            );
+        }
+        if style_src.is_some_and(|t| tokens_contain_nonce(t))
+            && style_elem.is_some_and(|t| !tokens_contain_nonce(t))
+        {
+            anyhow::bail!(
+                "frontend CSP uses shadowed 'nonce' placeholder in style-src while style-src-elem overrides it without 'nonce'"
+            );
+        }
+        if default_src.is_some_and(|t| tokens_contain_nonce(t))
+            && (script_elem.is_some() || script_src.is_some())
+            && (style_elem.is_some() || style_src.is_some())
+        {
+            anyhow::bail!(
+                "frontend CSP uses shadowed 'nonce' placeholder in default-src while both script and style directives override it"
+            );
+        }
+        if self.nonce
+            && let Some((effective_name, tokens)) = self.effective_script_directive()
+        {
+            ensure!(
+                !tokens_are_none(tokens),
+                "frontend CSP cannot enable nonce when effective script directive {effective_name} is ['none']"
+            );
+        }
         Ok(())
     }
 
@@ -82,40 +199,39 @@ impl FrontendCspPolicy {
         }
     }
 
-    /// Returns true when a style directive explicitly declares the `'nonce'`
-    /// placeholder so `<style>` elements should also receive the request nonce.
+    /// Returns true when the effective style-element directive (`style-src-elem`
+    /// > `style-src` > `default-src`) explicitly declares the `'nonce'`
+    /// placeholder so `<style>` elements also receive the request nonce.
     pub(crate) fn needs_style_nonce(&self) -> bool {
-        if !self.nonce {
-            return false;
-        }
-        ["style-src", "style-src-elem"].iter().any(|name| {
-            self.directives.get(*name).is_some_and(|tokens| {
-                tokens
-                    .iter()
-                    .any(|token| token.eq_ignore_ascii_case("'nonce'"))
-            })
-        })
+        self.nonce
+            && self
+                .effective_style_directive()
+                .is_some_and(|(_, tokens)| tokens_contain_nonce(tokens))
     }
 
-    /// Serializes the policy into an HTTP header value, substituting or
-    /// appending `'nonce-<value>'` when nonce injection is enabled.
+    /// Serializes the policy into an HTTP header value, substituting all
+    /// `'nonce'` placeholders and auto-appending `'nonce-<value>'` to the
+    /// effective script-element directive when it did not receive a nonce.
     pub(crate) fn header_value(&self, nonce: Option<&str>) -> String {
         let mut directives = self.directives.clone();
         if self.nonce
             && let Some(nonce_val) = nonce
         {
             let nonce_token = format!("'nonce-{nonce_val}'");
-            let mut replaced = false;
+            let effective_script_has_placeholder = self
+                .effective_script_directive()
+                .is_some_and(|(_, tokens)| tokens_contain_nonce(tokens));
             for tokens in directives.values_mut() {
                 for token in tokens.iter_mut() {
                     if token.eq_ignore_ascii_case("'nonce'") {
                         *token = nonce_token.clone();
-                        replaced = true;
                     }
                 }
             }
-            if !replaced {
-                if let Some(script_src) = directives.get_mut("script-src") {
+            if !effective_script_has_placeholder {
+                if let Some(script_src_elem) = directives.get_mut("script-src-elem") {
+                    script_src_elem.push(nonce_token);
+                } else if let Some(script_src) = directives.get_mut("script-src") {
                     script_src.push(nonce_token);
                 } else {
                     let mut inherited: Vec<String> = directives
@@ -160,14 +276,21 @@ pub(crate) fn generate_nonce() -> Result<String> {
 }
 
 /// Injects `nonce="<nonce>"` into `<script ...>` opening tags (and `<style ...>`
-/// tags when `inject_styles` is true) while preserving existing attributes,
-/// avoiding duplicate `nonce` attributes, and ignoring HTML comments and
-/// raw-text element bodies (`<script>`, `<style>`, `<textarea>`, `<title>`).
+/// tags when `inject_styles` is true), replacing any existing stale/empty `nonce`
+/// attributes so every targeted element matches the per-request CSP header.
+///
+/// Performs HTML5-aware tag/attribute/comment/CDATA scanning so quoted
+/// attribute values containing `<script>` are untouched, raw-text elements
+/// (`<script>`, `<style>`, `<textarea>`, `<title>`) are skipped properly, and
+/// `/` self-closing syntax is honored on those elements only inside `<svg>` /
+/// `<math>` foreign content.
 pub(crate) fn inject_html_nonce(html: &str, nonce: &str, inject_styles: bool) -> String {
     let bytes = html.as_bytes();
     let mut out = String::with_capacity(html.len() + 64);
     let mut last_copied = 0usize;
     let mut i = 0usize;
+    let mut foreign_depth = 0usize;
+    let mut nonce_spans: Vec<(usize, usize)> = Vec::new();
 
     while i < bytes.len() {
         let Some(rel) = bytes[i..].iter().position(|&b| b == b'<') else {
@@ -175,69 +298,146 @@ pub(crate) fn inject_html_nonce(html: &str, nonce: &str, inject_styles: bool) ->
         };
         let lt = i + rel;
 
-        // Skip HTML comments (`<!-- ... -->`).
+        // Skip HTML comments (`<!-- ... -->`, including abrupt `<!-->` and `<!--->`).
         if bytes[lt..].starts_with(b"<!--") {
-            i = find_subslice(&bytes[lt + 4..], b"-->").map_or(bytes.len(), |end| lt + 4 + end + 3);
+            let after_open = lt + 4;
+            if bytes[after_open..].starts_with(b">") {
+                i = after_open + 1;
+            } else if bytes[after_open..].starts_with(b"->") {
+                i = after_open + 2;
+            } else {
+                i = find_subslice(&bytes[after_open..], b"-->")
+                    .map_or(bytes.len(), |end| after_open + end + 3);
+            }
+            continue;
+        }
+
+        // Skip CDATA sections (`<![CDATA[ ... ]]>`).
+        if bytes[lt..].starts_with(b"<![CDATA[") {
+            let after_open = lt + 9;
+            i = find_subslice(&bytes[after_open..], b"]]>")
+                .map_or(bytes.len(), |end| after_open + end + 3);
             continue;
         }
 
         let after_lt = lt + 1;
-        if let Some((tag_name, should_inject)) =
-            match_raw_text_tag(&bytes[after_lt..], inject_styles)
-        {
-            let name_end = after_lt + tag_name.len();
-            let Some((tag_end, has_nonce, self_closing)) = scan_open_tag(bytes, name_end) else {
-                break;
-            };
-            if should_inject && !has_nonce {
-                out.push_str(&html[last_copied..name_end]);
-                out.push_str(" nonce=\"");
-                out.push_str(nonce);
-                out.push('"');
-                last_copied = name_end;
-            }
-            i = tag_end + 1;
-            if !self_closing {
-                i = skip_until_close_tag(bytes, i, tag_name);
-            }
+        if after_lt >= bytes.len() {
+            break;
+        }
+
+        // Skip declarations and processing instructions (`<!...>`, `<?...>`).
+        if matches!(bytes[after_lt], b'!' | b'?') {
+            i = bytes[after_lt..]
+                .iter()
+                .position(|&b| b == b'>')
+                .map_or(bytes.len(), |gt| after_lt + gt + 1);
             continue;
         }
 
-        i = after_lt;
+        // Skip end tags (`</...>`) and track leaving foreign content.
+        if bytes[after_lt] == b'/' {
+            let name_start = after_lt + 1;
+            let mut name_end = name_start;
+            while name_end < bytes.len() && !is_tag_name_delimiter(bytes[name_end]) {
+                name_end += 1;
+            }
+            let close_name = &bytes[name_start..name_end];
+            if (close_name.eq_ignore_ascii_case(b"svg") || close_name.eq_ignore_ascii_case(b"math"))
+                && foreign_depth > 0
+            {
+                foreign_depth -= 1;
+            }
+            i = bytes[name_end..]
+                .iter()
+                .position(|&b| b == b'>')
+                .map_or(bytes.len(), |gt| name_end + gt + 1);
+            continue;
+        }
+
+        // Only ASCII alphabetic characters start an HTML/SVG opening tag name.
+        if !bytes[after_lt].is_ascii_alphabetic() {
+            i = after_lt;
+            continue;
+        }
+
+        let mut name_end = after_lt + 1;
+        while name_end < bytes.len() && !is_tag_name_delimiter(bytes[name_end]) {
+            name_end += 1;
+        }
+        let tag_name = &bytes[after_lt..name_end];
+        let is_script = tag_name.eq_ignore_ascii_case(b"script");
+        let is_style = tag_name.eq_ignore_ascii_case(b"style");
+        let is_textarea = tag_name.eq_ignore_ascii_case(b"textarea");
+        let is_title = tag_name.eq_ignore_ascii_case(b"title");
+        let should_inject = is_script || (is_style && inject_styles);
+        let is_raw_text = is_script || is_style || is_textarea || is_title;
+
+        nonce_spans.clear();
+        let Some((tag_end, self_closing)) =
+            scan_open_tag(bytes, name_end, should_inject.then_some(&mut nonce_spans))
+        else {
+            break;
+        };
+
+        if (tag_name.eq_ignore_ascii_case(b"svg") || tag_name.eq_ignore_ascii_case(b"math"))
+            && !self_closing
+        {
+            foreign_depth += 1;
+        }
+
+        if should_inject {
+            out.push_str(&html[last_copied..name_end]);
+            out.push_str(" nonce=\"");
+            out.push_str(nonce);
+            out.push('"');
+            let mut cursor = name_end;
+            for (idx, &(span_start, span_end)) in nonce_spans.iter().enumerate() {
+                if span_start > cursor {
+                    out.push_str(&html[cursor..span_start]);
+                }
+                let next_start = nonce_spans.get(idx + 1).map(|&(s, _)| s);
+                if next_start != Some(span_end)
+                    && span_end < tag_end
+                    && !is_html_space(bytes[span_end])
+                    && bytes[span_end] != b'>'
+                    && bytes[span_end] != b'/'
+                    && !out
+                        .ends_with(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c' | '/'))
+                {
+                    out.push(' ');
+                }
+                cursor = span_end;
+            }
+            last_copied = cursor;
+        }
+
+        i = tag_end + 1;
+        if is_raw_text && !(self_closing && foreign_depth > 0) {
+            i = skip_until_close_tag(bytes, i, tag_name);
+        }
     }
 
     out.push_str(&html[last_copied..]);
     out
 }
 
-fn match_raw_text_tag(rest: &[u8], inject_styles: bool) -> Option<(&'static [u8], bool)> {
-    for (name, inject) in [
-        (b"script".as_slice(), true),
-        (b"style".as_slice(), inject_styles),
-        (b"textarea".as_slice(), false),
-        (b"title".as_slice(), false),
-    ] {
-        if rest.len() > name.len()
-            && rest[..name.len()].eq_ignore_ascii_case(name)
-            && is_tag_name_delimiter(rest[name.len()])
-        {
-            return Some((name, inject));
-        }
-    }
-    None
-}
-
 fn is_tag_name_delimiter(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c | b'>' | b'/')
 }
 
-/// Scans attributes of an opening HTML tag starting right after the tag name.
-/// Returns `(gt_index, has_nonce_attr, self_closing)` or `None` if unclosed.
-fn scan_open_tag(bytes: &[u8], mut i: usize) -> Option<(usize, bool, bool)> {
-    let mut has_nonce = false;
+/// Scans attributes of an opening HTML/SVG tag starting right after the tag
+/// name. Returns `(gt_index, self_closing)` or `None` if unclosed.
+/// When `nonce_spans` is `Some`, appends `(ws_start, attr_end)` byte ranges
+/// for every `nonce` attribute so callers can replace stale values cleanly.
+fn scan_open_tag(
+    bytes: &[u8],
+    mut i: usize,
+    mut nonce_spans: Option<&mut Vec<(usize, usize)>>,
+) -> Option<(usize, bool)> {
     let mut self_closing = false;
 
     while i < bytes.len() {
+        let ws_start = i;
         while i < bytes.len() && is_html_space(bytes[i]) {
             i += 1;
         }
@@ -245,7 +445,7 @@ fn scan_open_tag(bytes: &[u8], mut i: usize) -> Option<(usize, bool, bool)> {
             return None;
         }
         if bytes[i] == b'>' {
-            return Some((i, has_nonce, self_closing));
+            return Some((i, self_closing));
         }
         if bytes[i] == b'/' {
             self_closing = true;
@@ -261,11 +461,11 @@ fn scan_open_tag(bytes: &[u8], mut i: usize) -> Option<(usize, bool, bool)> {
             i += 1;
         }
         let attr_name = &bytes[attr_start..i];
-        if attr_name.eq_ignore_ascii_case(b"nonce") {
-            has_nonce = true;
-        }
+        let is_nonce = attr_name.eq_ignore_ascii_case(b"nonce");
+        let mut attr_end = i;
 
         // Skip whitespace before optional `=`.
+        let after_name = i;
         while i < bytes.len() && is_html_space(bytes[i]) {
             i += 1;
         }
@@ -284,9 +484,10 @@ fn scan_open_tag(bytes: &[u8], mut i: usize) -> Option<(usize, bool, bool)> {
                     while i < bytes.len() && bytes[i] != quote {
                         i += 1;
                     }
-                    if i < bytes.len() {
-                        i += 1;
+                    if i >= bytes.len() {
+                        return None;
                     }
+                    i += 1;
                 }
                 _ => {
                     while i < bytes.len() && !is_html_space(bytes[i]) && bytes[i] != b'>' {
@@ -294,6 +495,13 @@ fn scan_open_tag(bytes: &[u8], mut i: usize) -> Option<(usize, bool, bool)> {
                     }
                 }
             }
+            attr_end = i;
+        } else {
+            i = after_name;
+        }
+
+        if is_nonce && let Some(spans) = nonce_spans.as_deref_mut() {
+            spans.push((ws_start, attr_end));
         }
     }
     None
@@ -373,19 +581,21 @@ mod tests {
     }
 
     #[test]
-    fn injects_nonce_into_scripts_while_preserving_attributes_and_avoiding_duplicates() {
+    fn injects_nonce_into_scripts_replacing_stale_nonces_and_preserving_other_attributes() {
         let html = concat!(
             "<!doctype html><html><head>",
             "<!-- <script>commented()</script> -->",
             "<script data-theme-bootstrap>const s = '<script>fake</script>'; applyTheme();</script>",
             "<script type=\"module\" crossorigin src=\"/assets/index-abc12345.js\"></script>",
-            "<script nonce=\"existing-keep\" defer src=\"/vendor.js\"></script>",
+            "<script nonce=\"existing-stale\" defer src=\"/vendor.js\"></script>",
+            "<script defer nonce=\"\" nonce='dup' src=\"/empty.js\"></script>",
+            "<script nonce src=\"/bool.js\"></script>",
             "<script data-nonce=\"not-real\" data-expr=\"a > b\">ok()</script>",
             "<SCRIPT\n  async\n  src=\"/upper.js\"></SCRIPT>",
             "<scripture>not a script tag</scripture>",
             "<textarea><script>inside textarea</script></textarea>",
             "<title><script>inside title</script></title>",
-            "<style>.a { color: red; }</style>",
+            "<style nonce=\"keep-when-style-off\">.a { color: red; }</style>",
             "</head><body></body></html>"
         );
         let injected = inject_html_nonce(html, "NONCE123", false);
@@ -397,9 +607,20 @@ mod tests {
             "<script nonce=\"NONCE123\" type=\"module\" crossorigin src=\"/assets/index-abc12345.js\"></script>"
         ));
         assert!(
-            injected.contains("<script nonce=\"existing-keep\" defer src=\"/vendor.js\"></script>")
+            injected.contains("<script nonce=\"NONCE123\" defer src=\"/vendor.js\"></script>"),
+            "{injected}"
         );
-        assert!(!injected.contains("nonce=\"NONCE123\" nonce=\"existing-keep\""));
+        assert!(!injected.contains("existing-stale"), "{injected}");
+        assert!(
+            injected.contains("<script nonce=\"NONCE123\" defer src=\"/empty.js\"></script>"),
+            "{injected}"
+        );
+        assert!(!injected.contains("nonce=\"\""), "{injected}");
+        assert!(!injected.contains("nonce='dup'"), "{injected}");
+        assert!(
+            injected.contains("<script nonce=\"NONCE123\" src=\"/bool.js\"></script>"),
+            "{injected}"
+        );
         assert!(injected.contains(
             "<script nonce=\"NONCE123\" data-nonce=\"not-real\" data-expr=\"a > b\">ok()</script>"
         ));
@@ -409,12 +630,40 @@ mod tests {
         assert!(injected.contains("<scripture>not a script tag</scripture>"));
         assert!(injected.contains("<textarea><script>inside textarea</script></textarea>"));
         assert!(injected.contains("<title><script>inside title</script></title>"));
-        assert!(injected.contains("<style>.a { color: red; }</style>"));
+        assert!(
+            injected.contains("<style nonce=\"keep-when-style-off\">.a { color: red; }</style>")
+        );
     }
 
     #[test]
-    fn injects_style_nonce_only_when_enabled() {
-        let html = "<style data-critical>body{margin:0}</style><script>x()</script>";
+    fn html5_scanner_preserves_attributes_cdata_and_distinguishes_html_vs_svg_self_closing() {
+        let attr_html = "<div title=\"<script>x</script>\"><script>real()</script></div>";
+        assert_eq!(
+            inject_html_nonce(attr_html, "N1", false),
+            "<div title=\"<script>x</script>\"><script nonce=\"N1\">real()</script></div>"
+        );
+
+        // In HTML namespace, `<script src="a.js" />` is NOT self-closing:
+        // everything until `</script>` is raw script text.
+        let html_slash =
+            "<script src=\"a.js\" /><script>inside()</script></script><script>after()</script>";
+        assert_eq!(
+            inject_html_nonce(html_slash, "N2", false),
+            "<script nonce=\"N2\" src=\"a.js\" /><script>inside()</script></script><script nonce=\"N2\">after()</script>"
+        );
+
+        // Inside `<svg>` foreign content, `<script ... />` IS self-closing,
+        // and CDATA sections are skipped intact.
+        let svg_html = "<svg><![CDATA[<script>cdata()</script>]]><script href=\"a.js\" /><script>ok()</script></svg>";
+        assert_eq!(
+            inject_html_nonce(svg_html, "N3", false),
+            "<svg><![CDATA[<script>cdata()</script>]]><script nonce=\"N3\" href=\"a.js\" /><script nonce=\"N3\">ok()</script></svg>"
+        );
+    }
+
+    #[test]
+    fn injects_style_nonce_only_when_enabled_and_replaces_stale_style_nonce() {
+        let html = "<style nonce=\"old\" data-critical>body{margin:0}</style><script>x()</script>";
         let with_style = inject_html_nonce(html, "ABC", true);
         assert_eq!(
             with_style,
@@ -423,7 +672,7 @@ mod tests {
     }
 
     #[test]
-    fn formats_header_with_auto_script_nonce_and_explicit_placeholders() {
+    fn formats_header_with_effective_element_directives_and_independent_style_placeholders() {
         let auto = sample_policy(true, false);
         assert_eq!(auto.header_name(), "content-security-policy");
         assert_eq!(
@@ -454,6 +703,46 @@ mod tests {
             "default-src 'self'; script-src 'self' 'nonce-XYZ' 'strict-dynamic'; style-src 'self' 'nonce-XYZ'; upgrade-insecure-requests"
         );
 
+        // When script-src-elem is present, auto-nonce targets script-src-elem (not script-src).
+        let script_elem = FrontendCspPolicy {
+            directives: BTreeMap::from([
+                ("default-src".into(), vec!["'self'".into()]),
+                ("script-src".into(), vec!["'none'".into()]),
+                (
+                    "script-src-elem".into(),
+                    vec!["'self'".into(), "https://cdn.example".into()],
+                ),
+            ]),
+            report_only: false,
+            nonce: true,
+        };
+        assert!(script_elem.verify().is_ok());
+        assert!(!script_elem.needs_style_nonce());
+        assert_eq!(
+            script_elem.header_value(Some("XYZ")),
+            "default-src 'self'; script-src 'none'; script-src-elem 'self' https://cdn.example 'nonce-XYZ'"
+        );
+
+        // Style-only `'nonce'` placeholder still auto-appends nonce to effective script directive.
+        let style_only_placeholder = FrontendCspPolicy {
+            directives: BTreeMap::from([
+                ("default-src".into(), vec!["'self'".into()]),
+                ("script-src".into(), vec!["'self'".into()]),
+                (
+                    "style-src-elem".into(),
+                    vec!["'self'".into(), "'nonce'".into()],
+                ),
+            ]),
+            report_only: false,
+            nonce: true,
+        };
+        assert!(style_only_placeholder.verify().is_ok());
+        assert!(style_only_placeholder.needs_style_nonce());
+        assert_eq!(
+            style_only_placeholder.header_value(Some("XYZ")),
+            "default-src 'self'; script-src 'self' 'nonce-XYZ'; style-src-elem 'self' 'nonce-XYZ'"
+        );
+
         // When script-src is omitted, inherit default-src (minus 'none') and append nonce.
         let default_only = FrontendCspPolicy {
             directives: BTreeMap::from([("default-src".into(), vec!["'self'".into()])]),
@@ -464,6 +753,71 @@ mod tests {
             default_only.header_value(Some("XYZ")),
             "default-src 'self'; script-src 'self' 'nonce-XYZ'"
         );
+
+        // `'nonce'` in default-src applies to style when only script-src overrides default-src.
+        let default_nonce_for_style = FrontendCspPolicy {
+            directives: BTreeMap::from([
+                (
+                    "default-src".into(),
+                    vec!["'self'".into(), "'nonce'".into()],
+                ),
+                ("script-src".into(), vec!["'self'".into()]),
+            ]),
+            report_only: false,
+            nonce: true,
+        };
+        assert!(default_nonce_for_style.verify().is_ok());
+        assert!(default_nonce_for_style.needs_style_nonce());
+        assert_eq!(
+            default_nonce_for_style.header_value(Some("XYZ")),
+            "default-src 'self' 'nonce-XYZ'; script-src 'self' 'nonce-XYZ'"
+        );
+    }
+
+    #[test]
+    fn verify_rejects_ineffective_non_element_shadowed_and_none_nonce_policies() {
+        let invalid_cases = [
+            // Non-element directive
+            BTreeMap::from([("img-src".into(), vec!["'self'".into(), "'nonce'".into()])]),
+            BTreeMap::from([("script-src-attr".into(), vec!["'nonce'".into()])]),
+            // Shadowed script-src placeholder
+            BTreeMap::from([
+                ("script-src".into(), vec!["'self'".into(), "'nonce'".into()]),
+                ("script-src-elem".into(), vec!["'self'".into()]),
+            ]),
+            // Shadowed style-src placeholder
+            BTreeMap::from([
+                ("style-src".into(), vec!["'self'".into(), "'nonce'".into()]),
+                ("style-src-elem".into(), vec!["'self'".into()]),
+            ]),
+            // Shadowed default-src placeholder
+            BTreeMap::from([
+                (
+                    "default-src".into(),
+                    vec!["'self'".into(), "'nonce'".into()],
+                ),
+                ("script-src".into(), vec!["'self'".into()]),
+                ("style-src".into(), vec!["'self'".into()]),
+            ]),
+            // Effective script directive is ['none']
+            BTreeMap::from([
+                ("script-src".into(), vec!["'self'".into()]),
+                ("script-src-elem".into(), vec!["'none'".into()]),
+            ]),
+            BTreeMap::from([("default-src".into(), vec!["'none'".into()])]),
+        ];
+        for directives in invalid_cases {
+            let policy = FrontendCspPolicy {
+                directives,
+                report_only: false,
+                nonce: true,
+            };
+            assert!(
+                policy.verify().is_err(),
+                "expected policy verification failure for {:?}",
+                policy.directives
+            );
+        }
     }
 
     #[test]

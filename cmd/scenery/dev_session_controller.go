@@ -194,6 +194,11 @@ func (c *DevSessionController) Prepare(ctx context.Context) (*PreparedDevSession
 		}
 	}
 	req.Processes = frontendSessionProcesses(prepared.FrontendProcesses)
+	if snapshot, scanErr, done := owner.startupScan.peek(); done && scanErr == nil && snapshot.contract != nil && snapshot.contract.Manifest != nil {
+		if csp, cspErr := projectWorkerFrontendCSP(snapshot.contract.Manifest); cspErr == nil {
+			req.FrontendCSP = csp
+		}
+	}
 	var session localagent.Session
 	if err := c.runPhase("Registering worktree routes", func() error {
 		var err error

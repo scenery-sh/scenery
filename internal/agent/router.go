@@ -18,6 +18,7 @@ import (
 
 	"scenery.sh/internal/machine"
 	"scenery.sh/internal/spec"
+	"scenery.sh/internal/workerplan"
 )
 
 var htmlRootRefRE = regexp.MustCompile(`\b(src|href)="(/[^"]*)"`)
@@ -90,6 +91,7 @@ func (s *Server) handleFrontendRoute(w http.ResponseWriter, req *http.Request, s
 	}
 	s.proxyBackendWithOptions(w, req, backend, proxyBackendOptions{
 		spaFallback: shouldUseSPAFallback(req),
+		frontendCSP: activeDevFrontendCSP(session.FrontendCSP),
 	})
 }
 
@@ -117,6 +119,7 @@ type proxyBackendOptions struct {
 	baseURL     string
 	publicURL   string
 	htmlPrefix  string
+	frontendCSP *workerplan.FrontendCSPPolicy
 }
 
 func (s *Server) proxyBackend(w http.ResponseWriter, req *http.Request, backend Backend, stripPrefix string) {
@@ -178,8 +181,14 @@ func (s *Server) proxyBackendWithOptions(w http.ResponseWriter, req *http.Reques
 		if opts.publicURL != "" {
 			out.Header.Set("X-Scenery-Public-URL", opts.publicURL)
 		}
+		if opts.frontendCSP != nil && opts.frontendCSP.Nonce && !isUpgradeRequest(request.In) {
+			out.Header.Del("Accept-Encoding")
+			out.Header.Del("If-None-Match")
+			out.Header.Del("If-Modified-Since")
+			out.Header.Del("Range")
+		}
 	}
-	if opts.spaFallback || opts.htmlPrefix != "" {
+	if opts.spaFallback || opts.htmlPrefix != "" || opts.frontendCSP != nil {
 		proxy.ModifyResponse = func(resp *http.Response) error {
 			if opts.spaFallback && resp.StatusCode == http.StatusNotFound && resp.Request != nil && resp.Request.URL != nil {
 				fallbackReq := resp.Request.Clone(req.Context())
@@ -203,6 +212,9 @@ func (s *Server) proxyBackendWithOptions(w http.ResponseWriter, req *http.Reques
 				resp.ContentLength = fallbackResp.ContentLength
 				resp.TransferEncoding = fallbackResp.TransferEncoding
 				resp.Trailer = fallbackResp.Trailer
+			}
+			if opts.frontendCSP != nil {
+				return applyFrontendCSPResponse(resp, opts.frontendCSP, opts.htmlPrefix)
 			}
 			if opts.htmlPrefix == "" || !strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/html") {
 				return nil
@@ -467,7 +479,14 @@ func (s *Server) handlePathModeRoute(w http.ResponseWriter, req *http.Request, s
 			http.NotFound(w, req)
 			return
 		}
-		s.proxyBackendWithOptions(w, req, backend, pathProxyOptions(session, record).withSPAFallback(shouldUseSPAFallback(req)))
+		s.proxyBackendWithOptions(
+			w,
+			req,
+			backend,
+			pathProxyOptions(session, record).
+				withSPAFallback(shouldUseSPAFallback(req)).
+				withFrontendCSP(activeDevFrontendCSP(session.FrontendCSP)),
+		)
 		return
 	}
 	s.proxyBackendWithOptions(w, req, backend, pathProxyOptions(session, record))
@@ -609,6 +628,11 @@ func rewriteHTMLRootRefs(body []byte, prefix string) []byte {
 
 func (opts proxyBackendOptions) withSPAFallback(enabled bool) proxyBackendOptions {
 	opts.spaFallback = enabled
+	return opts
+}
+
+func (opts proxyBackendOptions) withFrontendCSP(policy *workerplan.FrontendCSPPolicy) proxyBackendOptions {
+	opts.frontendCSP = policy
 	return opts
 }
 

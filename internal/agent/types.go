@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"scenery.sh/internal/machine"
+	"scenery.sh/internal/workerplan"
 )
 
 const (
@@ -60,25 +61,26 @@ type Owner struct {
 
 type Session struct {
 	machine.ArtifactIdentity
-	SessionID      string             `json:"session_id"`
-	BaseAppID      string             `json:"base_app_id"`
-	Environment    string             `json:"environment"`
-	RuntimeAppID   string             `json:"runtime_app_id"`
-	RouteNamespace RouteNamespace     `json:"route_namespace"`
-	AppRoot        string             `json:"app_root"`
-	StateRoot      string             `json:"state_root"`
-	Branch         string             `json:"branch,omitempty"`
-	Status         string             `json:"status"`
-	StatusReason   string             `json:"status_reason,omitempty"`
-	OwnerPID       int                `json:"owner_pid,omitempty"`
-	Owner          Owner              `json:"owner"`
-	AppPID         string             `json:"app_pid,omitempty"`
-	Processes      map[string]Process `json:"processes,omitempty"`
-	RouteManifest  RouteManifest      `json:"route_manifest,omitempty"`
-	Backends       map[string]Backend `json:"backends"`
-	ReportToken    string             `json:"-"`
-	CreatedAt      time.Time          `json:"created_at"`
-	UpdatedAt      time.Time          `json:"updated_at"`
+	SessionID      string                  `json:"session_id"`
+	BaseAppID      string                  `json:"base_app_id"`
+	Environment    string                  `json:"environment"`
+	RuntimeAppID   string                  `json:"runtime_app_id"`
+	RouteNamespace RouteNamespace          `json:"route_namespace"`
+	AppRoot        string                  `json:"app_root"`
+	StateRoot      string                  `json:"state_root"`
+	Branch         string                  `json:"branch,omitempty"`
+	Status         string                  `json:"status"`
+	StatusReason   string                  `json:"status_reason,omitempty"`
+	OwnerPID       int                     `json:"owner_pid,omitempty"`
+	Owner          Owner                   `json:"owner"`
+	AppPID         string                  `json:"app_pid,omitempty"`
+	Processes      map[string]Process      `json:"processes,omitempty"`
+	RouteManifest  RouteManifest           `json:"route_manifest,omitempty"`
+	Backends       map[string]Backend      `json:"backends"`
+	FrontendCSP    *workerplan.FrontendCSP `json:"frontend_csp,omitempty"`
+	ReportToken    string                  `json:"-"`
+	CreatedAt      time.Time               `json:"created_at"`
+	UpdatedAt      time.Time               `json:"updated_at"`
 }
 
 type Process struct {
@@ -87,22 +89,24 @@ type Process struct {
 }
 
 type RegisterRequest struct {
-	BaseAppID      string             `json:"base_app_id"`
-	Environment    string             `json:"environment"`
-	AppRoot        string             `json:"app_root"`
-	SessionID      string             `json:"session_id,omitempty"`
-	Branch         string             `json:"branch,omitempty"`
-	Status         string             `json:"status,omitempty"`
-	OwnerPID       int                `json:"owner_pid,omitempty"`
-	Owner          Owner              `json:"owner"`
-	AppPID         string             `json:"app_pid,omitempty"`
-	Processes      map[string]Process `json:"processes,omitempty"`
-	Backends       map[string]Backend `json:"backends,omitempty"`
-	RouteNamespace RouteNamespace     `json:"route_namespace"`
-	RouteManifest  RouteManifest      `json:"route_manifest,omitempty"`
-	ReportToken    string             `json:"report_token,omitempty"`
-	ClaimOwner     bool               `json:"claim_owner,omitempty"`
-	ClaimAliases   bool               `json:"claim_aliases,omitempty"`
+	BaseAppID        string                  `json:"base_app_id"`
+	Environment      string                  `json:"environment"`
+	AppRoot          string                  `json:"app_root"`
+	SessionID        string                  `json:"session_id,omitempty"`
+	Branch           string                  `json:"branch,omitempty"`
+	Status           string                  `json:"status,omitempty"`
+	OwnerPID         int                     `json:"owner_pid,omitempty"`
+	Owner            Owner                   `json:"owner"`
+	AppPID           string                  `json:"app_pid,omitempty"`
+	Processes        map[string]Process      `json:"processes,omitempty"`
+	Backends         map[string]Backend      `json:"backends,omitempty"`
+	RouteNamespace   RouteNamespace          `json:"route_namespace"`
+	RouteManifest    RouteManifest           `json:"route_manifest,omitempty"`
+	FrontendCSP      *workerplan.FrontendCSP `json:"frontend_csp,omitempty"`
+	ClearFrontendCSP bool                    `json:"clear_frontend_csp,omitempty"`
+	ReportToken      string                  `json:"report_token,omitempty"`
+	ClaimOwner       bool                    `json:"claim_owner,omitempty"`
+	ClaimAliases     bool                    `json:"claim_aliases,omitempty"`
 }
 
 type RouteNamespace struct {

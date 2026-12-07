@@ -250,6 +250,7 @@ func (s *devSupervisor) updateManagedFrontendSession(ctx context.Context, name s
 		Backends:       backends,
 		RouteNamespace: session.RouteNamespace,
 		RouteManifest:  session.RouteManifest,
+		FrontendCSP:    session.FrontendCSP,
 		ReportToken:    s.reportToken,
 	})
 	if err != nil {

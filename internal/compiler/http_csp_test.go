@@ -182,7 +182,101 @@ func TestHTTPGatewayFrontendCSPValidationRejectsUnsafeAndInvalidSpecs(t *testing
     script_src = ["'none'"]
   }
 `,
-			wantSub: "cannot enable nonce = true when script_src is ['none']",
+			wantSub: "effective script directive script-src is ['none']",
+		},
+		{
+			name: "rejects script_src_elem none with nonce enabled",
+			body: `
+  frontend_csp {
+    nonce      = true
+    script_src = ["'self'"]
+    directives = {
+      "script-src-elem" = ["'none'"]
+    }
+  }
+`,
+			wantSub: "effective script directive script-src-elem is ['none']",
+		},
+		{
+			name: "rejects default_src none with nonce enabled when no script directive overrides",
+			body: `
+  frontend_csp {
+    nonce       = true
+    default_src = ["'none'"]
+  }
+`,
+			wantSub: "effective script directive default-src is ['none']",
+		},
+		{
+			name: "rejects script_src none even when style_src declares nonce placeholder",
+			body: `
+  frontend_csp {
+    nonce      = true
+    script_src = ["'none'"]
+    style_src  = ["'self'", "'nonce'"]
+  }
+`,
+			wantSub: "effective script directive script-src is ['none']",
+		},
+		{
+			name: "rejects nonce placeholder in non-element directive img_src",
+			body: `
+  frontend_csp {
+    nonce   = true
+    img_src = ["'self'", "'nonce'"]
+  }
+`,
+			wantSub: "non-element directive \"img-src\"",
+		},
+		{
+			name: "rejects nonce placeholder in script-src-attr",
+			body: `
+  frontend_csp {
+    nonce = true
+    directives = {
+      "script-src-attr" = ["'nonce'"]
+    }
+  }
+`,
+			wantSub: "non-element directive \"script-src-attr\"",
+		},
+		{
+			name: "rejects shadowed nonce placeholder in script-src when script-src-elem lacks nonce",
+			body: `
+  frontend_csp {
+    nonce      = true
+    script_src = ["'self'", "'nonce'"]
+    directives = {
+      "script-src-elem" = ["'self'"]
+    }
+  }
+`,
+			wantSub: "shadowed 'nonce' placeholder in script-src",
+		},
+		{
+			name: "rejects shadowed nonce placeholder in style-src when style-src-elem lacks nonce",
+			body: `
+  frontend_csp {
+    nonce     = true
+    style_src = ["'self'", "'nonce'"]
+    directives = {
+      "style-src-elem" = ["'self'"]
+    }
+  }
+`,
+			wantSub: "shadowed 'nonce' placeholder in style-src",
+		},
+		{
+			name: "rejects shadowed nonce placeholder in default-src when script and style override it",
+			body: `
+  frontend_csp {
+    nonce       = true
+    default_src = ["'self'", "'nonce'"]
+    script_src  = ["'self'"]
+    style_src   = ["'self'"]
+  }
+`,
+			wantSub: "shadowed 'nonce' placeholder in default-src",
 		},
 		{
 			name: "rejects dev override turning off nonce while inheriting placeholder",
@@ -258,5 +352,75 @@ http_gateway "two" {
 	}
 	if !found {
 		t.Fatalf("expected SCN2124 for multiple frontend_csp gateways, got: %+v", res.Diagnostics)
+	}
+}
+
+func TestHTTPGatewayFrontendCSPAllowsValidElementDirectivesAndNonShadowedPlaceholders(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "script-src-elem overrides script-src none",
+			body: `
+  frontend_csp {
+    nonce      = true
+    script_src = ["'none'"]
+    directives = {
+      "script-src-elem" = ["'self'"]
+    }
+  }
+`,
+		},
+		{
+			name: "style-only nonce placeholder with auto script nonce",
+			body: `
+  frontend_csp {
+    nonce      = true
+    default_src = ["'self'"]
+    script_src = ["'self'"]
+    style_src  = ["'self'", "'nonce'"]
+  }
+`,
+		},
+		{
+			name: "default-src nonce applies to styles when only script-src overrides",
+			body: `
+  frontend_csp {
+    nonce       = true
+    default_src = ["'self'", "'nonce'"]
+    script_src  = ["'self'"]
+  }
+`,
+		},
+		{
+			name: "both script-src and script-src-elem declare nonce",
+			body: `
+  frontend_csp {
+    nonce      = true
+    script_src = ["'self'", "'nonce'"]
+    directives = {
+      "script-src-elem" = ["'self'", "'nonce'"]
+    }
+  }
+`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			res := compileFrontendCSPApp(t, tc.body)
+			for _, d := range res.Diagnostics {
+				if d.Severity == "error" {
+					t.Fatalf("unexpected compile error: %+v", d)
+				}
+			}
+			resolved, err := ResolveFrontendCSP(res.Manifest.Resources)
+			if err != nil || resolved == nil {
+				t.Fatalf("ResolveFrontendCSP failed: resolved=%+v err=%v", resolved, err)
+			}
+		})
 	}
 }
