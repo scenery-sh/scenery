@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, ensure};
 use hyper::body::Incoming;
 use hyper::{Method, Request, StatusCode};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
@@ -208,6 +208,72 @@ enum Decision {
     Denied,
 }
 
+#[derive(Serialize, Deserialize)]
+struct StoredPrincipal {
+    user: String,
+    tenant: String,
+    session: String,
+    actor: String,
+    impersonation_id: String,
+    exp: i64,
+    nbf: Option<i64>,
+    auth_method: String,
+    api_key_id: String,
+    scopes: Vec<String>,
+}
+
+impl StoredPrincipal {
+    fn from_claims(claims: &auth::Claims) -> Self {
+        Self {
+            user: claims.user.clone(),
+            tenant: claims.tenant.clone(),
+            session: claims.session.clone(),
+            actor: claims.actor.clone(),
+            impersonation_id: claims.impersonation_id.clone(),
+            exp: claims.exp,
+            nbf: claims.nbf,
+            auth_method: claims.auth_method.clone(),
+            api_key_id: claims.api_key_id.clone(),
+            scopes: claims.scopes.clone(),
+        }
+    }
+
+    fn into_claims(self) -> auth::Claims {
+        // Privilege flags are never persisted; MCP dispatch re-evaluates them live from DB.
+        auth::Claims {
+            user: self.user,
+            tenant: self.tenant,
+            session: self.session,
+            actor: self.actor,
+            impersonation_id: self.impersonation_id,
+            exp: self.exp,
+            nbf: self.nbf,
+            superadmin: false,
+            operator_mode: false,
+            org_role: String::new(),
+            auth_method: self.auth_method,
+            api_key_id: self.api_key_id,
+            scopes: self.scopes,
+        }
+    }
+}
+
+async fn assistant_db(host: &Host) -> Result<Option<crate::database::Session>, Error> {
+    if !crate::plan::database_configured() {
+        return Ok(None);
+    }
+    host.engine
+        .ensure_schema()
+        .await
+        .map_err(|_| Error::Unavailable)?;
+    let session = host
+        .sessions
+        .acquire()
+        .await
+        .map_err(|_| Error::Unavailable)?;
+    Ok(Some(session))
+}
+
 #[derive(Default)]
 struct State {
     runs: HashMap<RunKey, Run>,
@@ -302,7 +368,7 @@ impl Gateway {
                 loop {
                     tokio::select! {
                         () = stop.cancelled() => return Ok(()),
-                        _ = tick.tick() => host.assistants.sweep(),
+                        _ = tick.tick() => host.assistants.sweep_for(&host).await,
                     }
                 }
             });
@@ -325,6 +391,61 @@ impl Gateway {
         Some(run.clone())
     }
 
+    /// Looks up an active assistant run across replicas when PostgreSQL is
+    /// configured, falling back to in-memory state when no database is set.
+    pub(crate) async fn run_for(&self, host: &Host, key: &RunKey) -> Option<Run> {
+        if !crate::plan::database_configured() {
+            return self.run(key);
+        }
+        let db = assistant_db(host).await.ok().flatten()?;
+        let row = db
+            .query_opt(
+                "UPDATE scenery.assistant_runs r
+                 SET last_active_at = now()
+                 WHERE r.assistant_address = $1
+                   AND r.principal_id = $2
+                   AND r.conversation_digest = $3
+                   AND r.run_id = $4
+                   AND r.started_at > now() - interval '3600 seconds'
+                   AND (
+                     r.last_active_at > now() - interval '900 seconds'
+                     OR EXISTS (
+                       SELECT 1 FROM scenery.assistant_approvals a
+                       WHERE a.assistant_address = r.assistant_address
+                         AND a.principal_id = r.principal_id
+                         AND a.conversation_digest = r.conversation_digest
+                         AND a.run_id = r.run_id
+                         AND a.decision = 'pending'
+                     )
+                   )
+                 RETURNING r.principal_json, r.traceparent",
+                &[&key.assistant, &key.principal, &key.conversation, &key.run],
+            )
+            .await
+            .ok()??;
+        let generation = host
+            .generation()
+            .filter(|current| !current.retired.is_cancelled())?;
+        let principal_json: Option<Value> = row.get(0);
+        let principal = match principal_json {
+            Some(value) => Some(
+                serde_json::from_value::<StoredPrincipal>(value)
+                    .ok()?
+                    .into_claims(),
+            ),
+            None => None,
+        };
+        let traceparent: Option<String> = row.get(1);
+        let now = Instant::now();
+        Some(Run {
+            generation,
+            principal,
+            traceparent,
+            started: now,
+            last_active: now,
+        })
+    }
+
     pub(crate) fn touch(&self, key: &RunKey) {
         if let Some(run) = self
             .state
@@ -337,10 +458,43 @@ impl Gateway {
         }
     }
 
+    pub(crate) async fn touch_for(&self, host: &Host, key: &RunKey) {
+        self.touch(key);
+        if let Ok(Some(db)) = assistant_db(host).await {
+            let _ = db
+                .execute(
+                    "UPDATE scenery.assistant_runs
+                     SET last_active_at = now()
+                     WHERE assistant_address = $1
+                       AND principal_id = $2
+                       AND conversation_digest = $3
+                       AND run_id = $4",
+                    &[&key.assistant, &key.principal, &key.conversation, &key.run],
+                )
+                .await;
+        }
+    }
+
     fn finish(&self, key: &RunKey) {
         let mut state = self.state.lock().expect("assistant state");
         state.runs.remove(key);
         state.approvals.retain(|(run, _), _| run != key);
+    }
+
+    async fn finish_for(&self, host: &Host, key: &RunKey) {
+        self.finish(key);
+        if let Ok(Some(db)) = assistant_db(host).await {
+            let _ = db
+                .execute(
+                    "DELETE FROM scenery.assistant_runs
+                     WHERE assistant_address = $1
+                       AND principal_id = $2
+                       AND conversation_digest = $3
+                       AND run_id = $4",
+                    &[&key.assistant, &key.principal, &key.conversation, &key.run],
+                )
+                .await;
+        }
     }
 
     pub(crate) fn clear_runs(&self) {
@@ -352,6 +506,37 @@ impl Gateway {
     fn sweep(&self) {
         let mut state = self.state.lock().expect("assistant state");
         Self::sweep_locked(&mut state);
+    }
+
+    async fn sweep_for(&self, host: &Host) {
+        self.sweep();
+        if let Ok(Some(db)) = assistant_db(host).await {
+            let _ = db
+                .execute(
+                    "DELETE FROM scenery.assistant_runs r
+                     WHERE r.started_at <= now() - interval '3600 seconds'
+                        OR (
+                          r.last_active_at <= now() - interval '900 seconds'
+                          AND NOT EXISTS (
+                            SELECT 1 FROM scenery.assistant_approvals a
+                            WHERE a.assistant_address = r.assistant_address
+                              AND a.principal_id = r.principal_id
+                              AND a.conversation_digest = r.conversation_digest
+                              AND a.run_id = r.run_id
+                              AND a.decision = 'pending'
+                          )
+                        )",
+                    &[],
+                )
+                .await;
+            let _ = db
+                .execute(
+                    "DELETE FROM scenery.assistant_conversations
+                     WHERE updated_at <= now() - interval '7 days'",
+                    &[],
+                )
+                .await;
+        }
     }
 
     fn sweep_locked(state: &mut State) {
@@ -380,6 +565,56 @@ impl Gateway {
         };
         approval.decision = Decision::Consumed;
         true
+    }
+
+    /// Atomically consumes an approved pending tool approval across replicas
+    /// when PostgreSQL is configured, or falls back to local state otherwise.
+    pub(crate) async fn consume_approval_for(
+        &self,
+        host: &Host,
+        key: &RunKey,
+        capability: &str,
+        input: &Value,
+    ) -> bool {
+        if !crate::plan::database_configured() {
+            return self.consume_approval(key, capability, input);
+        }
+        let Ok(Some(db)) = assistant_db(host).await else {
+            return false;
+        };
+        let row = db
+            .query_opt(
+                "UPDATE scenery.assistant_approvals
+                 SET decision = 'consumed', updated_at = now()
+                 WHERE ctid = (
+                   SELECT ctid FROM scenery.assistant_approvals
+                   WHERE assistant_address = $1
+                     AND principal_id = $2
+                     AND conversation_digest = $3
+                     AND run_id = $4
+                     AND decision = 'approved'
+                     AND capability = $5
+                     AND input_json = $6
+                   LIMIT 1
+                   FOR UPDATE SKIP LOCKED
+                 )
+                 RETURNING 1",
+                &[
+                    &key.assistant,
+                    &key.principal,
+                    &key.conversation,
+                    &key.run,
+                    &capability,
+                    input,
+                ],
+            )
+            .await;
+        if matches!(row, Ok(Some(_))) {
+            let _ = self.consume_approval(key, capability, input);
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) async fn serve(
@@ -460,7 +695,9 @@ impl Gateway {
         let owner = token::owner(principal);
         if matches!(route, Route::Create) {
             let message = read_message(request).await?;
-            let (run, digest, response) = self.start(plan, &call, None, message).await?;
+            let (run, digest, response) = self
+                .start_with_host(Some(host), plan, &call, None, message)
+                .await?;
             let conversation = self
                 .key
                 .as_ref()
@@ -471,10 +708,17 @@ impl Gateway {
                     &digest,
                     Conversation {
                         private_session_id: response.private_session_id,
-                        continuation_token: response.continuation_token,
+                        continuation_token: response.continuation_token.clone(),
                     },
                 )
                 .ok_or(Error::Internal)?;
+            self.remember_continuation_for(
+                host,
+                &plan.address,
+                &conversation,
+                response.continuation_token,
+            )
+            .await?;
             let url = format!(
                 "{mount}{}/v1/conversations/{conversation}/events",
                 plan.path
@@ -495,23 +739,22 @@ impl Gateway {
             .ok_or(Error::Unavailable)?
             .open::<Conversation>(conversation_id, &plan.address, &owner)
             .ok_or(Error::NotFound)?;
-        if let Some(state) = self
-            .state
-            .lock()
-            .expect("assistant state")
-            .conversations
-            .get(conversation_id)
-        {
-            claims
-                .data
-                .continuation_token
-                .clone_from(&state.continuation);
+        if let Some(continuation) = self.load_continuation_for(host, conversation_id).await? {
+            claims.data.continuation_token = continuation;
         }
         match route {
             Route::Turn(_) => {
                 let message = read_message(request).await?;
-                let (run, _, response) = self.start(plan, &call, Some(&claims), message).await?;
-                self.remember_continuation(conversation_id, response.continuation_token);
+                let (run, _, response) = self
+                    .start_with_host(Some(host), plan, &call, Some(&claims), message)
+                    .await?;
+                self.remember_continuation_for(
+                    host,
+                    &plan.address,
+                    conversation_id,
+                    response.continuation_token,
+                )
+                .await?;
                 Ok(public(json!({"run_id":run})))
             }
             Route::Events(_) => {
@@ -551,7 +794,7 @@ impl Gateway {
                     Some("deny") => false,
                     _ => return Err(Error::Invalid),
                 };
-                self.approve(plan, &claims, principal, approval, allow)
+                self.approve_for(host, plan, &claims, principal, approval, allow)
                     .await?;
                 Ok(public(
                     json!({"approval_id":id,"decision":if allow {"approve"} else {"deny"}}),
@@ -579,15 +822,28 @@ impl Gateway {
                 {
                     return Err(Error::Internal);
                 }
-                self.finish(&run);
+                self.finish_for(host, &run).await;
                 Ok(public(json!({"run_id":run_id,"state":"cancelled"})))
             }
             Route::Create => unreachable!(),
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn start(
         &self,
+        plan: &Plan,
+        call: &Call,
+        claims: Option<&Claims<Conversation>>,
+        message: String,
+    ) -> Result<(String, String, ControlResponse), Error> {
+        self.start_with_host(None, plan, call, claims, message)
+            .await
+    }
+
+    async fn start_with_host(
+        &self,
+        host: Option<&Arc<Host>>,
         plan: &Plan,
         call: &Call,
         claims: Option<&Claims<Conversation>>,
@@ -615,6 +871,14 @@ impl Gateway {
             control = control.session(claims);
         }
         let run_key = RunKey::new(&plan.address, principal, &digest, &run);
+        let traceparent = Some(format!("00-{}-{}-01", call.trace_id, call.span_id));
+        let stored_principal = call.principal.clone().map(|mut p| {
+            // Never cache privilege flags across the lifetime of a run;
+            // MCP tool dispatch re-evaluates them live from the DB session.
+            p.superadmin = false;
+            p.operator_mode = false;
+            p
+        });
         {
             let mut state = self.state.lock().expect("assistant state");
             if state.runs.len() >= MAX_RUNS {
@@ -639,37 +903,68 @@ impl Gateway {
                 }
             }
             let now = Instant::now();
-            let stored_principal = call.principal.clone().map(|mut p| {
-                // Never cache privilege flags across the lifetime of a run;
-                // MCP tool dispatch re-evaluates them live from the DB session.
-                p.superadmin = false;
-                p.operator_mode = false;
-                p
-            });
             state.runs.insert(
                 run_key.clone(),
                 Run {
                     generation: call.generation.clone(),
-                    principal: stored_principal,
-                    traceparent: Some(format!("00-{}-{}-01", call.trace_id, call.span_id)),
+                    principal: stored_principal.clone(),
+                    traceparent: traceparent.clone(),
                     started: now,
                     last_active: now,
                 },
             );
         }
+        let mut db_cleanup_host: Option<Arc<Host>> = None;
+        if let Some(host) = host
+            && let Some(db) = assistant_db(host).await?
+        {
+            let principal_json = stored_principal
+                .as_ref()
+                .map(|p| serde_json::to_value(StoredPrincipal::from_claims(p)))
+                .transpose()
+                .map_err(|_| Error::Internal)?;
+            db.execute(
+                "INSERT INTO scenery.assistant_runs (
+                    assistant_address, principal_id, conversation_digest, run_id,
+                    principal_json, traceparent, started_at, last_active_at
+                 ) VALUES ($1, $2, $3, $4, $5, $6, now(), now())
+                 ON CONFLICT (assistant_address, principal_id, conversation_digest, run_id)
+                 DO UPDATE SET principal_json = excluded.principal_json,
+                               traceparent = excluded.traceparent,
+                               last_active_at = now()",
+                &[
+                    &run_key.assistant,
+                    &run_key.principal,
+                    &run_key.conversation,
+                    &run_key.run,
+                    &principal_json,
+                    &traceparent,
+                ],
+            )
+            .await
+            .map_err(|_| Error::Unavailable)?;
+            db_cleanup_host = Some(Arc::clone(host));
+        }
         struct PendingRun<'a> {
             gateway: &'a Gateway,
+            host: Option<Arc<Host>>,
             key: Option<RunKey>,
         }
         impl Drop for PendingRun<'_> {
             fn drop(&mut self) {
                 if let Some(key) = self.key.take() {
                     self.gateway.finish(&key);
+                    if let Some(host) = self.host.take() {
+                        tokio::spawn(async move {
+                            host.assistants.finish_for(&host, &key).await;
+                        });
+                    }
                 }
             }
         }
         let mut pending = PendingRun {
             gateway: self,
+            host: db_cleanup_host,
             key: Some(run_key),
         };
         let response = control
@@ -693,6 +988,35 @@ impl Gateway {
         Ok((run, digest, response))
     }
 
+    async fn load_continuation_for(
+        &self,
+        host: &Host,
+        conversation_id: &str,
+    ) -> Result<Option<String>, Error> {
+        if let Some(db) = assistant_db(host).await? {
+            let digest = token::conversation(conversation_id);
+            let row = db
+                .query_opt(
+                    "SELECT continuation_token FROM scenery.assistant_conversations
+                     WHERE conversation_digest = $1",
+                    &[&digest],
+                )
+                .await
+                .map_err(|_| Error::Unavailable)?;
+            if let Some(row) = row {
+                return Ok(Some(row.get(0)));
+            }
+            return Ok(None);
+        }
+        Ok(self
+            .state
+            .lock()
+            .expect("assistant state")
+            .conversations
+            .get(conversation_id)
+            .map(|state| state.continuation.clone()))
+    }
+
     fn remember_continuation(&self, id: &str, continuation: String) {
         let mut state = self.state.lock().expect("assistant state");
         if !state.conversations.contains_key(id)
@@ -714,8 +1038,60 @@ impl Gateway {
         );
     }
 
+    async fn remember_continuation_for(
+        &self,
+        host: &Host,
+        assistant_address: &str,
+        id: &str,
+        continuation: String,
+    ) -> Result<(), Error> {
+        self.remember_continuation(id, continuation.clone());
+        if let Some(db) = assistant_db(host).await? {
+            let digest = token::conversation(id);
+            db.execute(
+                "INSERT INTO scenery.assistant_conversations (
+                    conversation_digest, assistant_address, continuation_token, updated_at
+                 ) VALUES ($1, $2, $3, now())
+                 ON CONFLICT (conversation_digest)
+                 DO UPDATE SET continuation_token = excluded.continuation_token,
+                               updated_at = now()",
+                &[&digest, &assistant_address, &continuation],
+            )
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     async fn approve(
         &self,
+        plan: &Plan,
+        claims: &Claims<Conversation>,
+        principal: &str,
+        approval: Claims<Approval>,
+        allow: bool,
+    ) -> Result<(), Error> {
+        self.approve_with_host(None, plan, claims, principal, approval, allow)
+            .await
+    }
+
+    async fn approve_for(
+        &self,
+        host: &Arc<Host>,
+        plan: &Plan,
+        claims: &Claims<Conversation>,
+        principal: &str,
+        approval: Claims<Approval>,
+        allow: bool,
+    ) -> Result<(), Error> {
+        self.approve_with_host(Some(host), plan, claims, principal, approval, allow)
+            .await
+    }
+
+    async fn approve_with_host(
+        &self,
+        host: Option<&Arc<Host>>,
         plan: &Plan,
         claims: &Claims<Conversation>,
         principal: &str,
@@ -736,7 +1112,67 @@ impl Gateway {
             &claims.conversation_digest,
         )?;
         let local_tool;
-        {
+        let db_session = match host {
+            Some(host) => assistant_db(host).await?,
+            None => None,
+        };
+        let use_db = db_session.is_some();
+        if let Some(db) = db_session {
+            let _ = db
+                .execute(
+                    "UPDATE scenery.assistant_runs
+                     SET last_active_at = now()
+                     WHERE assistant_address = $1
+                       AND principal_id = $2
+                       AND conversation_digest = $3
+                       AND run_id = $4",
+                    &[
+                        &key.0.assistant,
+                        &key.0.principal,
+                        &key.0.conversation,
+                        &key.0.run,
+                    ],
+                )
+                .await;
+            let next_decision = if allow { "approved" } else { "denied" };
+            let row = db
+                .query_opt(
+                    "UPDATE scenery.assistant_approvals
+                     SET decision = $6, updated_at = now()
+                     WHERE assistant_address = $1
+                       AND principal_id = $2
+                       AND conversation_digest = $3
+                       AND run_id = $4
+                       AND approval_id = $5
+                       AND decision = 'pending'
+                       AND (NOT $7 OR NOT local_tool OR input_json IS NOT NULL)
+                     RETURNING local_tool",
+                    &[
+                        &key.0.assistant,
+                        &key.0.principal,
+                        &key.0.conversation,
+                        &key.0.run,
+                        &key.1,
+                        &next_decision,
+                        &allow,
+                    ],
+                )
+                .await
+                .map_err(|_| Error::Unavailable)?;
+            let Some(row) = row else {
+                return Err(Error::Conflict);
+            };
+            local_tool = row.get(0);
+            if let Ok(mut state) = self.state.lock()
+                && let Some(pending) = state.approvals.get_mut(&key)
+            {
+                pending.decision = if allow {
+                    Decision::Approved
+                } else {
+                    Decision::Denied
+                };
+            }
+        } else {
             let mut state = self.state.lock().expect("assistant state");
             if let Some(active) = state.runs.get_mut(&key.0) {
                 active.last_active = Instant::now();
@@ -756,19 +1192,53 @@ impl Gateway {
                 Decision::Denied
             };
         }
-        struct ApprovalGuard<'a>(&'a Mutex<State>, Option<(RunKey, String)>);
+        struct ApprovalGuard<'a> {
+            state: &'a Mutex<State>,
+            host: Option<Arc<Host>>,
+            key: Option<(RunKey, String)>,
+        }
         impl Drop for ApprovalGuard<'_> {
             fn drop(&mut self) {
-                if let Some(key) = self.1.take()
-                    && let Ok(mut state) = self.0.lock()
-                    && let Some(pending) = state.approvals.get_mut(&key)
-                    && pending.decision == Decision::Approved
-                {
-                    pending.decision = Decision::Denied;
+                if let Some(key) = self.key.take() {
+                    if let Ok(mut state) = self.state.lock()
+                        && let Some(pending) = state.approvals.get_mut(&key)
+                        && pending.decision == Decision::Approved
+                    {
+                        pending.decision = Decision::Denied;
+                    }
+                    if let Some(host) = self.host.take() {
+                        tokio::spawn(async move {
+                            if let Ok(Some(db)) = assistant_db(&host).await {
+                                let _ = db
+                                    .execute(
+                                        "UPDATE scenery.assistant_approvals
+                                         SET decision = 'denied', updated_at = now()
+                                         WHERE assistant_address = $1
+                                           AND principal_id = $2
+                                           AND conversation_digest = $3
+                                           AND run_id = $4
+                                           AND approval_id = $5
+                                           AND decision = 'approved'",
+                                        &[
+                                            &key.0.assistant,
+                                            &key.0.principal,
+                                            &key.0.conversation,
+                                            &key.0.run,
+                                            &key.1,
+                                        ],
+                                    )
+                                    .await;
+                            }
+                        });
+                    }
                 }
             }
         }
-        let mut guard = ApprovalGuard(&self.state, allow.then(|| key.clone()));
+        let mut guard = ApprovalGuard {
+            state: &self.state,
+            host: host.filter(|_| allow && use_db).cloned(),
+            key: allow.then(|| key.clone()),
+        };
         let decision = if allow { "allow" } else { "deny" };
         let response = control
             .session(claims)
@@ -784,10 +1254,33 @@ impl Gateway {
                     && response.private_session_id == claims.data.private_session_id
                     && response.decision == decision =>
             {
-                if let Some(key) = guard.1.take()
+                if let Some(key) = guard.key.take()
                     && allow
                     && !local_tool
                 {
+                    if let Some(host) = host
+                        && let Ok(Some(db)) = assistant_db(host).await
+                    {
+                        let _ = db
+                            .execute(
+                                "UPDATE scenery.assistant_approvals
+                                 SET decision = 'consumed', updated_at = now()
+                                 WHERE assistant_address = $1
+                                   AND principal_id = $2
+                                   AND conversation_digest = $3
+                                   AND run_id = $4
+                                   AND approval_id = $5
+                                   AND decision = 'approved'",
+                                &[
+                                    &key.0.assistant,
+                                    &key.0.principal,
+                                    &key.0.conversation,
+                                    &key.0.run,
+                                    &key.1,
+                                ],
+                            )
+                            .await;
+                    }
                     let mut state = self.state.lock().expect("assistant state");
                     if let Some(pending) = state.approvals.get_mut(&key)
                         && pending.decision == Decision::Approved

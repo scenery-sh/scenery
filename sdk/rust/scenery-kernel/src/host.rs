@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::convert::Infallible;
 use std::fmt::Display;
 use std::sync::{Arc, Mutex};
@@ -477,6 +477,8 @@ pub(crate) enum Mode {
 
 pub(crate) struct Host {
     pub bundle: Bundle,
+    pub role: crate::config::Role,
+    pub active_services: BTreeSet<String>,
     pub auth: Authentication,
     pub assistants: crate::assistant::Gateway,
     pub development: bool,
@@ -530,8 +532,16 @@ impl Host {
             export,
             &bundle.reports,
         )?;
+        let active_services: BTreeSet<String> = bundle
+            .host
+            .workers
+            .iter()
+            .map(|service| service.address.clone())
+            .collect();
         Ok(Self {
             bundle,
+            role: crate::config::Role::All,
+            active_services,
             configuration,
             development,
             auth,
@@ -564,6 +574,21 @@ impl Host {
     ) -> Self {
         self.event_target = target;
         self
+    }
+
+    pub(crate) fn with_role(
+        mut self,
+        role: crate::config::Role,
+        active_services: BTreeSet<String>,
+    ) -> Self {
+        self.role = role;
+        self.active_services = active_services;
+        self
+    }
+
+    /// Returns true when the given service address is active in this replica.
+    pub(crate) fn service_active(&self, address: &str) -> bool {
+        self.active_services.contains(address)
     }
 
     /// Records a sanitized runtime fault (such as a Postgres deadlock or lease

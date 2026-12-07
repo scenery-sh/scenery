@@ -28,9 +28,9 @@ use crate::process::{DRAIN_TIMEOUT, random_hex};
 use crate::{transport, values};
 
 const SCHEMA: &str = include_str!("durable_schema.sql");
-const SCHEMA_VERSION: i32 = 6;
-const SCHEMA_NAME: &str = "staged_transactional_enqueue";
-const SCHEMA_CHECKSUM: &str = "durable-postgres-v6";
+const SCHEMA_VERSION: i32 = 7;
+const SCHEMA_NAME: &str = "multi_replica_state";
+const SCHEMA_CHECKSUM: &str = "durable-postgres-v7";
 const DEFAULT_STAGE_TTL_SECS: u32 = 60;
 const MAX_STAGE_TTL_SECS: u32 = 300;
 
@@ -41,6 +41,7 @@ pub(crate) struct Engine {
     pub(crate) tx_pool: crate::events::TxPool,
     wake: Notify,
     active_cancels: Arc<ActiveCancelMap>,
+    schema_installed: tokio::sync::OnceCell<()>,
 }
 
 impl Engine {
@@ -50,7 +51,20 @@ impl Engine {
             tx_pool: crate::events::TxPool::new(),
             wake: Notify::new(),
             active_cancels: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            schema_installed: tokio::sync::OnceCell::new(),
         }
+    }
+
+    /// Ensures the shared `scenery.*` schema tables are installed once per host
+    /// process when PostgreSQL is configured.
+    pub(crate) async fn ensure_schema(&self) -> Result<()> {
+        self.schema_installed
+            .get_or_try_init(|| async {
+                let (mut client, _driver) = connect().await?;
+                install_schema(&mut client).await
+            })
+            .await?;
+        Ok(())
     }
 
     pub(crate) fn cancel_active_attempt(&self, service: &str, job_id: &str) {
@@ -107,13 +121,18 @@ impl Engine {
         // Reconciliation needs a transaction of its own, which the shared
         // pipelined connection cannot provide.
         let (mut client, _driver) = connect().await?;
-        reconcile(&mut client, &registrations).await
+        reconcile(&mut client, &registrations).await?;
+        let _ = self.schema_installed.set(());
+        Ok(())
     }
 
     pub(crate) async fn run(host: Arc<Host>, stopping: CancellationToken) {
         let mut tasks = JoinSet::new();
         let mut retention_services = BTreeSet::new();
         for service in &host.bundle.host.workers {
+            if !host.service_active(&service.address) {
+                continue;
+            }
             for plan in service.durable.values() {
                 retention_services.insert(plan.registration.service.clone());
             }
@@ -139,6 +158,9 @@ impl Engine {
             });
         }
         for (index, service) in host.bundle.host.workers.iter().enumerate() {
+            if !host.service_active(&service.address) {
+                continue;
+            }
             for (address, plan) in &service.durable {
                 for _ in 0..plan.registration.max_concurrency.max(1) {
                     let host = host.clone();
@@ -579,7 +601,7 @@ impl Job {
     }
 }
 
-pub(crate) async fn connect() -> Result<(Client, tokio::task::JoinHandle<()>)> {
+fn build_pg_config() -> Result<tokio_postgres::Config> {
     let address = crate::plan::resolve_app_database_url()?;
     let mut url = url::Url::parse(&address).context("invalid database URL")?;
     let parameters: Vec<_> = url
@@ -608,6 +630,11 @@ pub(crate) async fn connect() -> Result<(Client, tokio::task::JoinHandle<()>)> {
     if config.get_connect_timeout().is_none() {
         config.connect_timeout(Duration::from_secs(5));
     }
+    Ok(config)
+}
+
+pub(crate) async fn connect() -> Result<(Client, tokio::task::JoinHandle<()>)> {
+    let config = build_pg_config()?;
     if config.get_ssl_mode() == tokio_postgres::config::SslMode::Disable {
         let (client, connection) = config
             .connect(NoTls)
@@ -635,6 +662,67 @@ pub(crate) async fn connect() -> Result<(Client, tokio::task::JoinHandle<()>)> {
         }
     });
     Ok((client, driver))
+}
+
+/// Connects to PostgreSQL and forwards asynchronous `NOTIFY` messages to a
+/// bounded channel until the connection closes.
+pub(crate) async fn connect_with_notifications() -> Result<(
+    Client,
+    tokio::sync::mpsc::Receiver<tokio_postgres::Notification>,
+    tokio::task::JoinHandle<()>,
+)> {
+    use futures_util::future::poll_fn;
+    use tokio_postgres::AsyncMessage;
+
+    let config = build_pg_config()?;
+    let (tx, rx) = tokio::sync::mpsc::channel(256);
+    if config.get_ssl_mode() == tokio_postgres::config::SslMode::Disable {
+        let (client, mut connection) = config
+            .connect(NoTls)
+            .await
+            .context("connect application database listener")?;
+        let driver = tokio::spawn(async move {
+            while let Some(message) = poll_fn(|cx| connection.poll_message(cx)).await {
+                match message {
+                    Ok(AsyncMessage::Notification(notification)) => {
+                        if tx.send(notification).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        eprintln!("application database listener connection closed: {error}");
+                        break;
+                    }
+                }
+            }
+        });
+        return Ok((client, rx, driver));
+    }
+    let tls = tokio_postgres_rustls::MakeRustlsConnect::with_native_certs()
+        .map(|(connector, _)| connector)
+        .unwrap_or_else(|_| tokio_postgres_rustls::MakeRustlsConnect::with_webpki_roots());
+    let (client, mut connection) = config
+        .connect(tls)
+        .await
+        .context("connect application database listener")?;
+    let driver = tokio::spawn(async move {
+        while let Some(message) = poll_fn(|cx| connection.poll_message(cx)).await {
+            match message {
+                Ok(AsyncMessage::Notification(notification)) => {
+                    if tx.send(notification).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!("application database listener connection closed: {error}");
+                    break;
+                }
+            }
+        }
+    });
+    Ok((client, rx, driver))
 }
 
 fn ms(nanoseconds: i64) -> i64 {

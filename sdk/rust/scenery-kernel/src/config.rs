@@ -2,6 +2,7 @@
 //! configuration snapshot, and the `{"$env": "NAME"}` references that let a
 //! container or service manager inject secrets through its environment.
 
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::Read;
@@ -23,6 +24,59 @@ pub(crate) const CONFIG_FILE: &str = "SCENERY_CONFIG_FILE";
 pub(crate) const LISTEN_ADDR: &str = "SCENERY_LISTEN_ADDR";
 /// `tcp` (the default) or `unix`.
 pub(crate) const LISTEN_NETWORK: &str = "SCENERY_LISTEN_NETWORK";
+/// Runtime role: `all` (default), `ingress`, or `worker`.
+pub(crate) const ROLE: &str = "SCENERY_ROLE";
+/// Optional comma-separated list of services to run in this process.
+pub(crate) const SERVICES: &str = "SCENERY_SERVICES";
+
+/// Runtime role determining which subsystems a kernel instance runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Role {
+    #[default]
+    All,
+    Ingress,
+    Worker,
+}
+
+impl Role {
+    pub(crate) fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "all" => Ok(Self::All),
+            "ingress" => Ok(Self::Ingress),
+            "worker" => Ok(Self::Worker),
+            other => bail!("unsupported --role {other:?}; expected all, ingress, or worker"),
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Ingress => "ingress",
+            Self::Worker => "worker",
+        }
+    }
+
+    /// Returns true when this role exposes public HTTP/frontend/auth/SSE ingress.
+    pub(crate) fn serves_ingress(self) -> bool {
+        matches!(self, Self::All | Self::Ingress)
+    }
+
+    /// Returns true when this role claims durable jobs and runs schedules.
+    pub(crate) fn runs_workers(self) -> bool {
+        matches!(self, Self::All | Self::Worker)
+    }
+}
+
+fn parse_services_list(raw: &str) -> Result<BTreeSet<String>> {
+    let mut services = BTreeSet::new();
+    for entry in raw.split(',') {
+        let name = entry.trim();
+        ensure!(!name.is_empty(), "empty service name in --services");
+        services.insert(name.to_owned());
+    }
+    ensure!(!services.is_empty(), "empty value for --services");
+    Ok(services)
+}
 
 const SNAPSHOT_LIMIT: u64 = 4 << 20;
 const SNAPSHOT_KIND: &str = "scenery.config.snapshot";
@@ -33,13 +87,16 @@ const DEFAULT_LISTEN: &str = "127.0.0.1:4000";
 pub(crate) type Lookup<'a> = &'a dyn Fn(&str) -> Option<OsString>;
 
 /// The arguments of a production host: `--listen <address>`,
-/// `--port <port>` (loopback only) and `--config <path>`. Each also takes
-/// the `--name=value` form and Go's single-dash spelling.
+/// `--port <port>` (loopback only), `--config <path>`, `--role <all|ingress|worker>`,
+/// and `--services <svc1,svc2>`. Each also takes the `--name=value` form and Go's
+/// single-dash spelling.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Arguments {
     pub listen: Option<String>,
     pub port: Option<u16>,
     pub config: Option<PathBuf>,
+    pub role: Option<Role>,
+    pub services: Option<BTreeSet<String>>,
 }
 
 impl Arguments {
@@ -52,7 +109,7 @@ impl Arguments {
                 .split_once('=')
                 .map_or((arg.as_str(), None), |(key, value)| (key, Some(value)));
             let name = name.strip_prefix("--").or_else(|| name.strip_prefix('-'));
-            let Some(name @ ("listen" | "port" | "config")) = name else {
+            let Some(name @ ("listen" | "port" | "config" | "role" | "services")) = name else {
                 bail!("unknown host argument {arg}");
             };
             let value = match assigned {
@@ -69,6 +126,11 @@ impl Arguments {
                     .port
                     .replace(value.parse().context("invalid --port")?)
                     .is_some(),
+                "role" => parsed.role.replace(Role::parse(&value)?).is_some(),
+                "services" => parsed
+                    .services
+                    .replace(parse_services_list(&value)?)
+                    .is_some(),
                 _ => parsed.config.replace(PathBuf::from(value)).is_some(),
             };
             ensure!(!duplicate, "--{name} is given more than once");
@@ -78,6 +140,38 @@ impl Arguments {
             "--listen and --port are mutually exclusive"
         );
         Ok(parsed)
+    }
+
+    /// Resolves the runtime role from `--role`, then `SCENERY_ROLE`, defaulting to `Role::All`.
+    pub(crate) fn resolve_role(&self, lookup: Lookup) -> Result<Role> {
+        if let Some(role) = self.role {
+            return Ok(role);
+        }
+        if let Some(raw) = lookup(ROLE) {
+            let text = raw
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("invalid {ROLE} environment variable"))?;
+            if !text.trim().is_empty() {
+                return Role::parse(&text);
+            }
+        }
+        Ok(Role::All)
+    }
+
+    /// Resolves the optional service filter from `--services`, then `SCENERY_SERVICES`.
+    pub(crate) fn resolve_services(&self, lookup: Lookup) -> Result<Option<BTreeSet<String>>> {
+        if let Some(services) = &self.services {
+            return Ok(Some(services.clone()));
+        }
+        if let Some(raw) = lookup(SERVICES) {
+            let text = raw
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("invalid {SERVICES} environment variable"))?;
+            if !text.trim().is_empty() {
+                return Ok(Some(parse_services_list(&text)?));
+            }
+        }
+        Ok(None)
     }
 
     /// The public listener address: `--listen`, then `--port` on loopback,
@@ -370,6 +464,49 @@ mod tests {
                 .listen_address(&none)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn role_and_services_parse_from_cli_and_env_with_cli_precedence() {
+        let parse = |args: &[&str]| Arguments::parse(args.iter().map(OsString::from));
+        let none = environment(&[]);
+
+        // Defaults: role=all, services=None.
+        let empty = parse(&[]).unwrap();
+        assert_eq!(empty.resolve_role(&none).unwrap(), Role::All);
+        assert_eq!(empty.resolve_services(&none).unwrap(), None);
+
+        // Env fallbacks.
+        let env = environment(&[(ROLE, "worker"), (SERVICES, "billing, emails")]);
+        assert_eq!(empty.resolve_role(&env).unwrap(), Role::Worker);
+        assert_eq!(
+            empty.resolve_services(&env).unwrap(),
+            Some(BTreeSet::from(["billing".into(), "emails".into()]))
+        );
+
+        // CLI flags override env fallbacks and accept both --flag=value and -flag value.
+        let cli = parse(&["--role=ingress", "-services", "api"]).unwrap();
+        assert_eq!(cli.resolve_role(&env).unwrap(), Role::Ingress);
+        assert_eq!(
+            cli.resolve_services(&env).unwrap(),
+            Some(BTreeSet::from(["api".into()]))
+        );
+        assert!(Role::All.serves_ingress() && Role::All.runs_workers());
+        assert!(Role::Ingress.serves_ingress() && !Role::Ingress.runs_workers());
+        assert!(!Role::Worker.serves_ingress() && Role::Worker.runs_workers());
+
+        // Invalid values and duplicates fail fast.
+        for invalid in [
+            &["--role", "scheduler"][..],
+            &["--role", "ingress", "--role", "worker"],
+            &["--services", "api,,jobs"],
+            &["--services", " "],
+            &["--services", "a", "--services", "b"],
+        ] {
+            assert!(parse(invalid).is_err(), "accepted {invalid:?}");
+        }
+        let bad_env = environment(&[(ROLE, "unknown")]);
+        assert!(empty.resolve_role(&bad_env).is_err());
     }
 
     #[test]

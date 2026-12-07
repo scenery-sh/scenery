@@ -1,10 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json, value::to_raw_value};
 
+use crate::config::Role;
 use crate::process::{BuildIdentity, Program};
 use crate::values::Types;
 
@@ -189,6 +190,17 @@ pub(crate) struct Service {
     #[serde(deserialize_with = "nullable")]
     pub schedules: Vec<Schedule>,
     pub stores: BTreeMap<String, String>,
+}
+
+impl Service {
+    /// Returns true when a `--services` selector matches this service by
+    /// address, short name, module name, or worker process name.
+    pub(crate) fn matches_selector(&self, selector: &str) -> bool {
+        self.address == selector
+            || self.name == selector
+            || self.module == selector
+            || self.process == selector
+    }
 }
 
 #[derive(Deserialize)]
@@ -746,14 +758,18 @@ pub(crate) fn compute_db_pool_budget(
 
 impl Bundle {
     pub(crate) fn db_pool_budget(&self) -> Result<(usize, usize)> {
+        let all: Vec<&Artifact> = self.programs.iter().collect();
+        self.db_pool_budget_for(&all)
+    }
+
+    pub(crate) fn db_pool_budget_for(&self, programs: &[&Artifact]) -> Result<(usize, usize)> {
         let configured = std::env::var("SCENERY_DB_MAX_CONNECTIONS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|&v| v > 0)
             .unwrap_or(self.host.database_max_connections);
         let standard_auth_pool = usize::from(self.auth.is_some());
-        let go_pools = self
-            .programs
+        let go_pools = programs
             .iter()
             .filter(|p| p.runtime == "go")
             .map(|p| {
@@ -765,6 +781,128 @@ impl Bundle {
             })
             .sum::<usize>();
         compute_db_pool_budget(configured, go_pools)
+    }
+
+    /// Resolves the set of active service addresses for this replica given its
+    /// `role` and optional `--services` filter. Fails fast if any requested
+    /// selector does not match a declared service.
+    pub(crate) fn resolve_active_services(
+        &self,
+        role: Role,
+        requested: Option<&BTreeSet<String>>,
+    ) -> Result<BTreeSet<String>> {
+        if let Some(selectors) = requested {
+            let mut active = BTreeSet::new();
+            for selector in selectors {
+                let mut matched = false;
+                for service in &self.host.workers {
+                    if service.matches_selector(selector) {
+                        active.insert(service.address.clone());
+                        matched = true;
+                    }
+                }
+                ensure!(
+                    matched,
+                    "unknown service {selector:?} in --services; declared services: {}",
+                    self.host
+                        .workers
+                        .iter()
+                        .map(|s| s.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            return Ok(active);
+        }
+        match role {
+            Role::All | Role::Ingress => Ok(self
+                .host
+                .workers
+                .iter()
+                .map(|service| service.address.clone())
+                .collect()),
+            Role::Worker => {
+                let mut seeds: BTreeSet<String> = self
+                    .host
+                    .workers
+                    .iter()
+                    .filter(|service| !service.durable.is_empty() || !service.schedules.is_empty())
+                    .map(|service| service.address.clone())
+                    .collect();
+                self.expand_sync_dependencies(&mut seeds);
+                Ok(seeds)
+            }
+        }
+    }
+
+    /// Selects the worker artifacts that must be spawned for this replica.
+    pub(crate) fn select_programs(
+        &self,
+        role: Role,
+        active_services: &BTreeSet<String>,
+        explicit_filter: bool,
+    ) -> Vec<&Artifact> {
+        let spawned_services = if role == Role::Ingress && !explicit_filter {
+            let mut needed = BTreeSet::new();
+            for service in &self.host.workers {
+                if !active_services.contains(&service.address) {
+                    continue;
+                }
+                let has_direct_http = service.bindings.iter().any(|binding| {
+                    binding.http.is_some()
+                        && binding.delivery != "enqueue"
+                        && binding.delivery != "wait"
+                });
+                let has_direct_mcp = service.bindings.iter().any(|binding| {
+                    binding.mcp && !service.durable.contains_key(&binding.execution)
+                });
+                if has_direct_http || has_direct_mcp {
+                    needed.insert(service.address.clone());
+                }
+                for binding in &service.bindings {
+                    if let Some(check) = &binding.policy.authz_check {
+                        needed.insert(check.service.clone());
+                    }
+                }
+            }
+            self.expand_sync_dependencies(&mut needed);
+            needed
+        } else {
+            active_services.clone()
+        };
+        self.programs
+            .iter()
+            .filter(|artifact| {
+                spawned_services
+                    .iter()
+                    .any(|service| artifact.covers_service(service))
+            })
+            .collect()
+    }
+
+    fn expand_sync_dependencies(&self, selected: &mut BTreeSet<String>) {
+        let mut binding_owner = BTreeMap::new();
+        for service in &self.host.workers {
+            for binding in &service.bindings {
+                binding_owner.insert(binding.address.as_str(), service.address.as_str());
+            }
+        }
+        let mut queue: Vec<String> = selected.iter().cloned().collect();
+        while let Some(address) = queue.pop() {
+            let Some(service) = self.host.workers.iter().find(|s| s.address == address) else {
+                continue;
+            };
+            for client in service.clients.values() {
+                if client.enqueue {
+                    continue;
+                }
+                if let Some(&target) = binding_owner.get(client.binding.as_str())
+                    && selected.insert(target.to_owned())
+                {
+                    queue.push(target.to_owned());
+                }
+            }
+        }
     }
 }
 
@@ -897,6 +1035,15 @@ fn decode_database_registry(raw: &str) -> Result<Option<DatabaseRegistry>> {
     Ok(Some(registry))
 }
 
+pub(crate) fn database_configured() -> bool {
+    std::env::var("DATABASE_URL")
+        .ok()
+        .is_some_and(|value| !value.trim().is_empty())
+        || std::env::var("SCENERY_DATABASE_JSON")
+            .ok()
+            .is_some_and(|value| !value.trim().is_empty())
+}
+
 pub(crate) fn resolve_app_database_url() -> Result<String> {
     resolve_app_database_url_from(|key| std::env::var(key).ok())
 }
@@ -991,6 +1138,7 @@ fn production_worker_env(key: &str, runtime: &str) -> bool {
     if matches!(
         key,
         "SCENERY_ROLE"
+            | "SCENERY_SERVICES"
             | "SCENERY_LISTEN_NETWORK"
             | "SCENERY_LISTEN_ADDR"
             | "SCENERY_PROCESS_LINK"
@@ -1107,6 +1255,7 @@ mod tests {
     fn production_worker_env_strips_host_only_and_non_go_secrets() {
         for forbidden in [
             "SCENERY_ROLE",
+            "SCENERY_SERVICES",
             "SCENERY_LISTEN_NETWORK",
             "SCENERY_LISTEN_ADDR",
             "SCENERY_PROCESS_LINK",
@@ -1278,6 +1427,222 @@ mod tests {
                 .any(|e| e.starts_with("SCENERY_CLOUD=")),
             "production must stamp SCENERY_CLOUD: {:?}",
             program.environment
+        );
+    }
+
+    #[test]
+    fn role_and_services_filter_active_services_and_spawned_programs() {
+        let bundle: Bundle = serde_json::from_value(json!({
+            "version": 1,
+            "contract_revision": "c1",
+            "types": {},
+            "reports": {"schema_revision": "sha256:r", "producer_version": "test"},
+            "programs": [
+                {
+                    "service": "app/service/api",
+                    "process": "api",
+                    "binary": "services/api",
+                    "digest": "sha256:api",
+                    "runtime": "go",
+                    "identity": {"contract_revision": "c1", "implementation_revision": "i1", "build_input_digest": "b1", "go_target": "production"}
+                },
+                {
+                    "service": "app/service/helper",
+                    "process": "helper",
+                    "binary": "services/helper",
+                    "digest": "sha256:helper",
+                    "runtime": "go",
+                    "identity": {"contract_revision": "c1", "implementation_revision": "i2", "build_input_digest": "b2", "go_target": "production"}
+                },
+                {
+                    "service": "app/service/jobs",
+                    "process": "jobs",
+                    "binary": "services/jobs",
+                    "digest": "sha256:jobs",
+                    "runtime": "python",
+                    "identity": {"contract_revision": "c1", "implementation_revision": "i3", "build_input_digest": "b3", "go_target": "python"}
+                }
+            ],
+            "host": {
+                "Name": "app",
+                "Workers": [
+                    {
+                        "Address": "app/service/api",
+                        "Module": "api",
+                        "Name": "api",
+                        "Process": "api",
+                        "Runtime": "go",
+                        "Operations": {},
+                        "Clients": {
+                            "helper": {"Binding": "helper/rpc/lookup", "Enqueue": false},
+                            "jobs": {"Binding": "jobs/async/run", "Enqueue": true}
+                        },
+                        "Bindings": [{
+                            "Address": "api/http/get",
+                            "Operation": "api/op/get",
+                            "Visibility": "public",
+                            "Delivery": "call",
+                            "Execution": "",
+                            "Policy": {
+                                "BindingAddress": "api/http/get",
+                                "AuthorizationStrategy": "public",
+                                "AuthorizationRules": [],
+                                "TotalInvocationTimeoutNanos": 0,
+                                "MaxRequestHeaderBytes": 0,
+                                "CORS": "none",
+                                "AllowedOrigins": [],
+                                "TransportStatuses": {}
+                            },
+                            "HTTP": {
+                                "Path": "/items",
+                                "Method": "GET",
+                                "Access": "public",
+                                "Request": {"Mappings": [], "ContextMappings": []},
+                                "Responses": {}
+                            }
+                        }],
+                        "Durable": {},
+                        "Schedules": [],
+                        "Stores": {}
+                    },
+                    {
+                        "Address": "app/service/helper",
+                        "Module": "helper",
+                        "Name": "helper",
+                        "Process": "helper",
+                        "Runtime": "go",
+                        "Operations": {},
+                        "Clients": {},
+                        "Bindings": [{
+                            "Address": "helper/rpc/lookup",
+                            "Operation": "helper/op/lookup",
+                            "Visibility": "internal",
+                            "Delivery": "call",
+                            "Execution": "",
+                            "Policy": {
+                                "BindingAddress": "helper/rpc/lookup",
+                                "AuthorizationStrategy": "public",
+                                "AuthorizationRules": [],
+                                "TotalInvocationTimeoutNanos": 0,
+                                "MaxRequestHeaderBytes": 0,
+                                "CORS": "none",
+                                "AllowedOrigins": [],
+                                "TransportStatuses": {}
+                            },
+                            "HTTP": null
+                        }],
+                        "Durable": {},
+                        "Schedules": [],
+                        "Stores": {}
+                    },
+                    {
+                        "Address": "app/service/jobs",
+                        "Module": "jobs",
+                        "Name": "jobs",
+                        "Process": "jobs",
+                        "Runtime": "python",
+                        "Operations": {},
+                        "Clients": {},
+                        "Bindings": [{
+                            "Address": "jobs/async/run",
+                            "Operation": "jobs/op/run",
+                            "Visibility": "public",
+                            "Delivery": "enqueue",
+                            "Execution": "jobs/exec/run",
+                            "Policy": {
+                                "BindingAddress": "jobs/async/run",
+                                "AuthorizationStrategy": "public",
+                                "AuthorizationRules": [],
+                                "TotalInvocationTimeoutNanos": 0,
+                                "MaxRequestHeaderBytes": 0,
+                                "CORS": "none",
+                                "AllowedOrigins": [],
+                                "TransportStatuses": {}
+                            },
+                            "HTTP": {
+                                "Path": "/jobs",
+                                "Method": "POST",
+                                "Access": "public",
+                                "Request": {"Mappings": [], "ContextMappings": []},
+                                "Responses": {}
+                            }
+                        }],
+                        "Durable": {
+                            "jobs/exec/run": {
+                                "Operation": "jobs/op/run",
+                                "Registration": {
+                                    "Address": "jobs/exec/run",
+                                    "EngineAddress": "jobs/engine",
+                                    "ExternalName": "jobs.run",
+                                    "Service": "jobs",
+                                    "Revision": 1,
+                                    "DefaultTimeout": 60000000000u64,
+                                    "DefaultLease": 30000000000u64,
+                                    "MaxAttempts": 3,
+                                    "RetryInitial": 1000000000,
+                                    "RetryMax": 60000000000i64,
+                                    "RetryBackoff": 2.0,
+                                    "RetryJitter": 0.1,
+                                    "SuccessRetention": 0,
+                                    "FailureRetention": 0,
+                                    "MaxConcurrency": 2,
+                                    "DeduplicationRetention": 0,
+                                    "DeduplicationConflict": "return_existing"
+                                },
+                                "Dedupe": [],
+                                "Concurrency": []
+                            }
+                        },
+                        "Schedules": [],
+                        "Stores": {}
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+
+        // Ingress without --services routes all HTTP endpoints (including enqueue)
+        // but only spawns api + its sync dependency helper, not the durable-only jobs worker.
+        let ingress_active = bundle.resolve_active_services(Role::Ingress, None).unwrap();
+        assert_eq!(ingress_active.len(), 3);
+        let ingress_procs: Vec<&str> = bundle
+            .select_programs(Role::Ingress, &ingress_active, false)
+            .into_iter()
+            .map(|p| p.process.as_str())
+            .collect();
+        assert_eq!(ingress_procs, vec!["api", "helper"]);
+
+        // Worker without --services spawns only durable/background services.
+        let worker_active = bundle.resolve_active_services(Role::Worker, None).unwrap();
+        assert_eq!(
+            worker_active,
+            BTreeSet::from(["app/service/jobs".to_owned()])
+        );
+        let worker_procs: Vec<&str> = bundle
+            .select_programs(Role::Worker, &worker_active, false)
+            .into_iter()
+            .map(|p| p.process.as_str())
+            .collect();
+        assert_eq!(worker_procs, vec!["jobs"]);
+
+        // Explicit --services selects only matching services and rejects unknown names.
+        let explicit = BTreeSet::from(["api".to_owned()]);
+        let filtered = bundle
+            .resolve_active_services(Role::Ingress, Some(&explicit))
+            .unwrap();
+        assert_eq!(filtered, BTreeSet::from(["app/service/api".to_owned()]));
+        let filtered_procs: Vec<&str> = bundle
+            .select_programs(Role::Ingress, &filtered, true)
+            .into_iter()
+            .map(|p| p.process.as_str())
+            .collect();
+        assert_eq!(filtered_procs, vec!["api"]);
+
+        let unknown = BTreeSet::from(["nonexistent".to_owned()]);
+        assert!(
+            bundle
+                .resolve_active_services(Role::Worker, Some(&unknown))
+                .is_err()
         );
     }
 }

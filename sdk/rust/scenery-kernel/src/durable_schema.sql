@@ -316,3 +316,64 @@ BEGIN
   RETURN v_jobs;
 END;
 $$;
+
+CREATE TABLE IF NOT EXISTS scenery.assistant_conversations (
+  conversation_digest TEXT PRIMARY KEY,
+  assistant_address TEXT NOT NULL DEFAULT '',
+  continuation_token TEXT NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS assistant_conversations_updated_idx
+ON scenery.assistant_conversations(updated_at);
+
+CREATE TABLE IF NOT EXISTS scenery.assistant_runs (
+  assistant_address TEXT NOT NULL,
+  principal_id TEXT NOT NULL,
+  conversation_digest TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  principal_json JSONB,
+  traceparent TEXT,
+  started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  last_active_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (assistant_address, principal_id, conversation_digest, run_id)
+);
+
+CREATE INDEX IF NOT EXISTS assistant_runs_last_active_idx
+ON scenery.assistant_runs(last_active_at);
+
+CREATE TABLE IF NOT EXISTS scenery.assistant_approvals (
+  assistant_address TEXT NOT NULL,
+  principal_id TEXT NOT NULL,
+  conversation_digest TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  approval_id TEXT NOT NULL,
+  token TEXT NOT NULL,
+  capability TEXT NOT NULL,
+  input_json JSONB,
+  local_tool BOOLEAN NOT NULL DEFAULT false,
+  decision TEXT NOT NULL CHECK (decision IN ('pending', 'approved', 'consumed', 'denied')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (assistant_address, principal_id, conversation_digest, run_id, approval_id),
+  FOREIGN KEY (assistant_address, principal_id, conversation_digest, run_id)
+    REFERENCES scenery.assistant_runs(assistant_address, principal_id, conversation_digest, run_id)
+    ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS assistant_approvals_run_decision_idx
+ON scenery.assistant_approvals(assistant_address, principal_id, conversation_digest, run_id, decision);
+
+CREATE TABLE IF NOT EXISTS scenery.rate_limit_buckets (
+  route_key TEXT NOT NULL,
+  subject_key TEXT NOT NULL,
+  tokens DOUBLE PRECISION NOT NULL,
+  last_refill TIMESTAMPTZ NOT NULL,
+  full_at TIMESTAMPTZ NOT NULL,
+  last_allowed BOOLEAN NOT NULL DEFAULT true,
+  retry_after_secs BIGINT NOT NULL DEFAULT 0,
+  PRIMARY KEY (route_key, subject_key)
+);
+
+CREATE INDEX IF NOT EXISTS rate_limit_buckets_full_at_idx
+ON scenery.rate_limit_buckets(full_at);

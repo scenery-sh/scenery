@@ -67,7 +67,7 @@ func TestOCIDockerfileForGoOnlyApplication(t *testing.T) {
 			t.Errorf("Dockerfile lacks %q:\n%s", want, dockerfile)
 		}
 	}
-	for _, absent := range []string{"COPY rust/", "rustup", "sed -i"} {
+	for _, absent := range []string{"COPY rust/", "rustup", "sed -i", "--role", "--services", "CMD ["} {
 		if strings.Contains(dockerfile, absent) {
 			t.Errorf("Go-only Dockerfile contains %q", absent)
 		}

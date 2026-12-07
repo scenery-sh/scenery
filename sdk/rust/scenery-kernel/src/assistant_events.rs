@@ -149,6 +149,7 @@ pub(super) async fn stream(
         ready: VecDeque::new(),
         done: false,
         sse,
+        last_db_touch: None,
     };
     let stream =
         futures_util::stream::unfold((reader, events), |(mut reader, mut events)| async move {
@@ -189,7 +190,11 @@ pub(super) async fn stream(
                         let event = crate::values::parse(&data)
                             .ok()
                             .and_then(|value| serde_json::from_value(value).ok());
-                        if event.is_none_or(|event| events.accept(event).is_err()) {
+                        let accepted = match event {
+                            Some(event) => events.accept(event).await.is_ok(),
+                            None => false,
+                        };
+                        if !accepted {
                             return Some((
                                 Err(io::Error::other("invalid assistant event")),
                                 (reader, events),
@@ -263,10 +268,11 @@ struct EventStream {
     ready: VecDeque<Value>,
     done: bool,
     sse: bool,
+    last_db_touch: Option<Instant>,
 }
 
 impl EventStream {
-    fn accept(&mut self, event: PrivateEvent) -> Result<(), Error> {
+    async fn accept(&mut self, event: PrivateEvent) -> Result<(), Error> {
         if event.kind != "scenery.assistant.control.event"
             || event.schema_revision
                 != "sha256:0a6e5fc603f3bb2ea15292b5910af273887003be5a7ae604745501b831a65df8"
@@ -292,7 +298,15 @@ impl EventStream {
             event.typ.as_str(),
             "run.completed" | "run.cancelled" | "run.failed"
         ) {
-            self.host.assistants.touch(&run);
+            let should_db_touch = self
+                .last_db_touch
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(10));
+            if should_db_touch {
+                self.host.assistants.touch_for(&self.host, &run).await;
+                self.last_db_touch = Some(Instant::now());
+            } else {
+                self.host.assistants.touch(&run);
+            }
         }
         let capability = &event.capability_name;
         let (typ, data) = match event.typ.as_str() {
@@ -313,7 +327,7 @@ impl EventStream {
                     .as_str()
                     .unwrap_or(&event.approval_id);
                 let input = proposal.get("input").cloned().unwrap_or(event.data);
-                let approval = self.public_approval(&run, cap, id, None)?;
+                let approval = self.public_approval(&run, cap, id, None).await?;
                 (
                     "capability.proposed",
                     json!({"capability":redact(cap),"approval_id":approval,"input":redact_json(input)}),
@@ -323,8 +337,9 @@ impl EventStream {
                 let id = event.approval_wait["approval_id"]
                     .as_str()
                     .unwrap_or(&event.approval_id);
-                let approval =
-                    self.public_approval(&run, capability, id, event.data.get("input").cloned())?;
+                let approval = self
+                    .public_approval(&run, capability, id, event.data.get("input").cloned())
+                    .await?;
                 (
                     "approval.required",
                     json!({"capability":redact(capability),"approval_id":approval}),
@@ -348,7 +363,7 @@ impl EventStream {
                 }
             }
             "run.completed" | "run.cancelled" => {
-                self.host.assistants.finish(&run);
+                self.host.assistants.finish_for(&self.host, &run).await;
                 let state = if event.typ == "run.completed" {
                     "completed"
                 } else {
@@ -357,7 +372,7 @@ impl EventStream {
                 (event.typ.as_str(), json!({"state":state}))
             }
             "run.failed" => {
-                self.host.assistants.finish(&run);
+                self.host.assistants.finish_for(&self.host, &run).await;
                 (
                     "run.failed",
                     json!({"code":"assistant_failed","message":"assistant run failed"}),
@@ -395,7 +410,7 @@ impl EventStream {
         }
     }
 
-    fn public_approval(
+    async fn public_approval(
         &self,
         run: &RunKey,
         capability: &str,
@@ -409,6 +424,108 @@ impl EventStream {
             .capabilities
             .iter()
             .any(|cap| cap.name == local && cap.approval == crate::mcp::Approval::Always);
+        if let Some(db) = assistant_db(&self.host).await? {
+            let stored_input = if approved_tool { input.clone() } else { None };
+            if let Some(row) = db
+                .query_opt(
+                    "SELECT token, capability, input_json FROM scenery.assistant_approvals
+                     WHERE assistant_address = $1
+                       AND principal_id = $2
+                       AND conversation_digest = $3
+                       AND run_id = $4
+                       AND approval_id = $5",
+                    &[
+                        &run.assistant,
+                        &run.principal,
+                        &run.conversation,
+                        &run.run,
+                        &private_id,
+                    ],
+                )
+                .await
+                .map_err(|_| Error::Unavailable)?
+            {
+                let token: String = row.get(0);
+                let existing_cap: String = row.get(1);
+                let existing_input: Option<Value> = row.get(2);
+                if approved_tool
+                    && existing_cap == local
+                    && existing_input.is_none()
+                    && stored_input.is_some()
+                {
+                    let _ = db
+                        .execute(
+                            "UPDATE scenery.assistant_approvals
+                             SET input_json = $6, updated_at = now()
+                             WHERE assistant_address = $1
+                               AND principal_id = $2
+                               AND conversation_digest = $3
+                               AND run_id = $4
+                               AND approval_id = $5
+                               AND input_json IS NULL",
+                            &[
+                                &run.assistant,
+                                &run.principal,
+                                &run.conversation,
+                                &run.run,
+                                &private_id,
+                                &stored_input,
+                            ],
+                        )
+                        .await;
+                }
+                return Ok(token);
+            }
+            let sealed = self
+                .host
+                .assistants
+                .key
+                .as_ref()
+                .ok_or(Error::Unavailable)?
+                .seal(
+                    &run.assistant,
+                    &self.claims.owner_digest,
+                    &token::conversation(&self.conversation_id),
+                    Approval {
+                        run_id: run.run.clone(),
+                        approval_id: private_id.into(),
+                        decision_context: format!("capability:{}", redact(capability)),
+                    },
+                )
+                .ok_or(Error::Internal)?;
+            let row = db
+                .query_opt(
+                    "INSERT INTO scenery.assistant_approvals (
+                        assistant_address, principal_id, conversation_digest, run_id,
+                        approval_id, token, capability, input_json, local_tool, decision
+                     )
+                     SELECT r.assistant_address, r.principal_id, r.conversation_digest, r.run_id,
+                            $5, $6, $7, $8, $9, 'pending'
+                     FROM scenery.assistant_runs r
+                     WHERE r.assistant_address = $1
+                       AND r.principal_id = $2
+                       AND r.conversation_digest = $3
+                       AND r.run_id = $4
+                     ON CONFLICT (assistant_address, principal_id, conversation_digest, run_id, approval_id)
+                     DO UPDATE SET input_json = COALESCE(scenery.assistant_approvals.input_json, excluded.input_json),
+                                   updated_at = now()
+                     RETURNING token",
+                    &[
+                        &run.assistant,
+                        &run.principal,
+                        &run.conversation,
+                        &run.run,
+                        &private_id,
+                        &sealed,
+                        &local,
+                        &stored_input,
+                        &approved_tool,
+                    ],
+                )
+                .await
+                .map_err(|_| Error::Unavailable)?;
+            return Ok(row.map_or(sealed, |row| row.get(0)));
+        }
         let index = (run.clone(), private_id.into());
         let mut state = self.host.assistants.state.lock().expect("assistant state");
         if let Some(pending) = state.approvals.get_mut(&index) {
@@ -944,5 +1061,39 @@ mod tests {
         );
         stalled_server.abort();
         Ok(())
+    }
+
+    #[test]
+    fn stored_principal_round_trip_preserves_identity_and_strips_privilege_flags() {
+        let claims = auth::Claims {
+            user: "u-1".into(),
+            tenant: "t-1".into(),
+            session: "s-1".into(),
+            actor: "a-1".into(),
+            impersonation_id: "imp-1".into(),
+            exp: 1_800_000_000,
+            nbf: Some(1_700_000_000),
+            superadmin: true,
+            operator_mode: true,
+            org_role: "owner".into(),
+            auth_method: "api_key".into(),
+            api_key_id: "ak-1".into(),
+            scopes: vec!["read".into(), "write".into()],
+        };
+        let json = serde_json::to_value(StoredPrincipal::from_claims(&claims)).unwrap();
+        let restored: auth::Claims = serde_json::from_value::<StoredPrincipal>(json)
+            .unwrap()
+            .into_claims();
+        assert_eq!(restored.user, "u-1");
+        assert_eq!(restored.tenant, "t-1");
+        assert_eq!(restored.session, "s-1");
+        assert_eq!(restored.actor, "a-1");
+        assert_eq!(restored.impersonation_id, "imp-1");
+        assert_eq!(restored.auth_method, "api_key");
+        assert_eq!(restored.api_key_id, "ak-1");
+        assert_eq!(restored.scopes, vec!["read", "write"]);
+        assert!(!restored.superadmin);
+        assert!(!restored.operator_mode);
+        assert!(restored.org_role.is_empty());
     }
 }

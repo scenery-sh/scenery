@@ -122,6 +122,8 @@ fn bootstrap() -> Result<()> {
             listen: listen
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("invalid listen address"))?,
+            role: config::Role::All,
+            services: None,
             dev: Some((config, resources)),
             token: Some(token),
             directory,
@@ -131,6 +133,8 @@ fn bootstrap() -> Result<()> {
     } else {
         let arguments = config::Arguments::parse(args)?;
         let lookup = |name: &str| std::env::var_os(name);
+        let role = arguments.resolve_role(&lookup)?;
+        let services = arguments.resolve_services(&lookup)?;
         let snapshot = config::load_snapshot(arguments.config.as_deref(), &lookup)?;
         storage::validate(&lookup)?;
         let root = std::env::current_exe()?
@@ -158,6 +162,8 @@ fn bootstrap() -> Result<()> {
             bundle,
             snapshot,
             listen: arguments.listen_address(&lookup)?,
+            role,
+            services,
             dev: None,
             token: None,
             directory: directory.path().into(),
@@ -179,6 +185,8 @@ struct Input {
     bundle: Bundle,
     snapshot: Value,
     listen: String,
+    role: config::Role,
+    services: Option<std::collections::BTreeSet<String>>,
     dev: Option<(dev::Development, DevResources)>,
     token: Option<String>,
     directory: PathBuf,
@@ -224,17 +232,35 @@ async fn run(mut input: Input) -> Result<()> {
     });
 
     let directory = &input.directory;
-    let expected = input
+    let explicit_services = input.services.is_some();
+    let active_services = input
         .bundle
-        .programs
-        .iter()
-        .map(|program| {
-            (
-                program.process.clone(),
-                (program.service.clone(), program.runtime.clone()),
-            )
-        })
-        .collect();
+        .resolve_active_services(input.role, input.services.as_ref())?;
+    let expected = if development {
+        input
+            .bundle
+            .programs
+            .iter()
+            .map(|program| {
+                (
+                    program.process.clone(),
+                    (program.service.clone(), program.runtime.clone()),
+                )
+            })
+            .collect()
+    } else {
+        input
+            .bundle
+            .select_programs(input.role, &active_services, explicit_services)
+            .into_iter()
+            .map(|program| {
+                (
+                    program.process.clone(),
+                    (program.service.clone(), program.runtime.clone()),
+                )
+            })
+            .collect()
+    };
     let events = input.dev.as_ref().and_then(|(config, _)| {
         config
             .telemetry_path
@@ -298,13 +324,14 @@ async fn run(mut input: Input) -> Result<()> {
     let plan = if let Some(watcher) = &watcher {
         watcher.initial(revision.clone())
     } else {
-        let db_budget = input.bundle.db_pool_budget()?;
+        let selected = input
+            .bundle
+            .select_programs(input.role, &active_services, explicit_services);
+        let db_budget = input.bundle.db_pool_budget_for(&selected)?;
         LaunchPlan {
             contract_revision: revision.clone(),
-            programs: input
-                .bundle
-                .programs
-                .iter()
+            programs: selected
+                .into_iter()
                 .map(|program| {
                     program.program_with_db_budget(&input.root, &input.snapshot, Some(db_budget))
                 })
@@ -327,14 +354,17 @@ async fn run(mut input: Input) -> Result<()> {
             (stop.clone(), assistants),
             publication.clone(),
         )?
-        .with_event_target(host_events),
+        .with_event_target(host_events)
+        .with_role(input.role, active_services),
     );
     host.engine.prepare(&host).await?;
     let control_listener = UnixListener::bind(directory.join("control.sock"))?;
     let capability_listener = UnixListener::bind(directory.join("capabilities.sock"))?;
     let mut servers = JoinSet::new();
     let private_stop = CancellationToken::new();
-    assistant::Gateway::listeners(&host, &private_stop, &mut servers).await?;
+    if host.role.serves_ingress() {
+        assistant::Gateway::listeners(&host, &private_stop, &mut servers).await?;
+    }
     servers.spawn(serve_private(
         control_listener,
         host.clone(),
@@ -393,9 +423,17 @@ async fn run(mut input: Input) -> Result<()> {
                 eprintln!("could not record startup telemetry: {error:#}");
             }
         }
-        eprintln!("application ready on {address}");
-        let engine = tokio::spawn(Engine::run(host.clone(), stop.clone()));
-        let scheduler = tokio::spawn(schedule::run(host.clone(), stop.clone()));
+        eprintln!("application ready on {address} (role={})", host.role.as_str());
+        let relay_stop = CancellationToken::new();
+        let mut live_relay = tokio::spawn(live_hub::run_relay(host.clone(), relay_stop.clone()));
+        let engine = host
+            .role
+            .runs_workers()
+            .then(|| tokio::spawn(Engine::run(host.clone(), stop.clone())));
+        let scheduler = host
+            .role
+            .runs_workers()
+            .then(|| tokio::spawn(schedule::run(host.clone(), stop.clone())));
         let result = tokio::select! {
             result = serve_public(listener, host.clone(), stop.clone()) => result,
             result = &mut supervisor => result?.and_then(|()| {
@@ -409,18 +447,31 @@ async fn run(mut input: Input) -> Result<()> {
         stop.cancel();
         // Running durable executions get the drain window, then release
         // their leases; the workers they call stay up until that is done.
-        let mut engine = engine;
-        if tokio::time::timeout(2 * DRAIN_TIMEOUT, &mut engine).await.is_err() {
+        if let Some(mut engine) = engine
+            && tokio::time::timeout(2 * DRAIN_TIMEOUT, &mut engine)
+                .await
+                .is_err()
+        {
             engine.abort();
             let _ = engine.await;
         }
-        let mut scheduler = scheduler;
-        if tokio::time::timeout(DRAIN_TIMEOUT, &mut scheduler)
-            .await
-            .is_err()
+        if let Some(mut scheduler) = scheduler
+            && tokio::time::timeout(DRAIN_TIMEOUT, &mut scheduler)
+                .await
+                .is_err()
         {
             scheduler.abort();
             let _ = scheduler.await;
+        }
+        // Flush any terminal job progress or event notifications published
+        // during graceful drain before tearing down the relay task.
+        relay_stop.cancel();
+        if tokio::time::timeout(std::time::Duration::from_secs(3), &mut live_relay)
+            .await
+            .is_err()
+        {
+            live_relay.abort();
+            let _ = live_relay.await;
         }
         result
     }.await;
@@ -710,8 +761,14 @@ impl Drop for PublicListener {
 }
 
 fn validate_public_listener_rate_limits(listener: &PublicListener, host: &Host) -> Result<()> {
-    if !host.development && matches!(listener, PublicListener::Unix { .. }) {
+    if !host.development
+        && host.role.serves_ingress()
+        && matches!(listener, PublicListener::Unix { .. })
+    {
         for service in &host.bundle.host.workers {
+            if !host.service_active(&service.address) {
+                continue;
+            }
             for binding in &service.bindings {
                 if binding.http.is_some()
                     && binding

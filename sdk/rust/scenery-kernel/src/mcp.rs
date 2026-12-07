@@ -503,7 +503,11 @@ async fn invoke(
         &assertion.conversation_digest,
         &assertion.run_id,
     );
-    let run = host.assistants.run(&run_key).ok_or_else(Fault::forbidden)?;
+    let run = host
+        .assistants
+        .run_for(host, &run_key)
+        .await
+        .ok_or_else(Fault::forbidden)?;
     let (service, binding) = host
         .binding(&cap.origin.address)
         .ok_or_else(|| Fault::internal("missing tool binding"))?;
@@ -534,7 +538,8 @@ async fn invoke(
     if let Some(rate_limit) = binding.policy.rate_limit.as_ref() {
         match host
             .rate_limiter
-            .check_mcp(&binding.policy, rate_limit, call.principal.as_ref())
+            .check_mcp_shared(host, &binding.policy, rate_limit, call.principal.as_ref())
+            .await
         {
             crate::rate_limit::LimitOutcome::Allowed => {}
             crate::rate_limit::LimitOutcome::Limited(retry_after) => {
@@ -553,7 +558,8 @@ async fn invoke(
     if cap.approval == Approval::Always
         && !host
             .assistants
-            .consume_approval(&run_key, &cap.name, &input)
+            .consume_approval_for(host, &run_key, &cap.name, &input)
+            .await
     {
         return Err(Fault::forbidden());
     }

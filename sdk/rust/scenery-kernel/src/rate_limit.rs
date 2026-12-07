@@ -10,6 +10,9 @@ use crate::auth::Claims;
 use crate::plan::{Policy, RateLimit};
 
 const MAX_BUCKETS_PER_ROUTE: usize = 4_096;
+const DB_RATE_LIMIT_TIMEOUT: Duration = Duration::from_secs(2);
+const DB_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
+const DB_CLEANUP_BATCH_LIMIT: i64 = 1_000;
 
 struct Bucket {
     tokens: f64,
@@ -72,13 +75,16 @@ pub(crate) enum LimitOutcome {
     ClientIpUnavailable,
 }
 
-/// Per-route bounded in-process token-bucket rate limiter.
+/// Per-route bounded token-bucket rate limiter.
 /// Each binding address owns an isolated bucket table and min-heap expiry index
 /// so high-cardinality traffic on one route can never lock or starve any other
 /// route, and only fully refilled buckets (`now >= full_at`) are ever evicted.
+/// When PostgreSQL is configured, `check_shared` and `check_mcp_shared` use an
+/// atomic PostgreSQL token-bucket upsert so limits are enforced across replicas.
 pub(crate) struct RateLimiter {
     routes: Mutex<HashMap<String, Arc<Mutex<RouteTable>>>>,
     max_buckets_per_route: usize,
+    last_db_cleanup: Mutex<Option<Instant>>,
 }
 
 impl Default for RateLimiter {
@@ -92,6 +98,127 @@ impl RateLimiter {
         Self {
             routes: Mutex::new(HashMap::new()),
             max_buckets_per_route: max_buckets_per_route.max(1),
+            last_db_cleanup: Mutex::new(None),
+        }
+    }
+
+    /// Consumes one token for an HTTP request, sharing state across replicas in
+    /// PostgreSQL when configured and falling back to in-memory buckets otherwise.
+    pub(crate) async fn check_shared(
+        &self,
+        host: &crate::host::Host,
+        policy: &Policy,
+        config: &RateLimit,
+        principal: Option<&Claims>,
+        peer_ip: Option<IpAddr>,
+        headers: &HeaderMap,
+    ) -> LimitOutcome {
+        let client_ip = if config.key == "global" {
+            None
+        } else {
+            resolve_client_ip(peer_ip, headers, policy, host.development)
+        };
+        let table_key = config.table_key(&policy.binding_address);
+        self.check_shared_inner(host, &table_key, config, principal, client_ip)
+            .await
+    }
+
+    /// Consumes one token for an MCP tool invocation, sharing state across
+    /// replicas (and shared HTTP/MCP named buckets) in PostgreSQL when configured.
+    pub(crate) async fn check_mcp_shared(
+        &self,
+        host: &crate::host::Host,
+        policy: &Policy,
+        config: &RateLimit,
+        principal: Option<&Claims>,
+    ) -> LimitOutcome {
+        let table_key = config.table_key(&policy.binding_address);
+        self.check_shared_inner(host, &table_key, config, principal, None)
+            .await
+    }
+
+    async fn check_shared_inner(
+        &self,
+        host: &crate::host::Host,
+        route_key: &str,
+        config: &RateLimit,
+        principal: Option<&Claims>,
+        client_ip: Option<IpAddr>,
+    ) -> LimitOutcome {
+        if config.effective_limit() == 0 {
+            return LimitOutcome::Allowed;
+        }
+        let Some(subject) = subject_key(&config.key, principal, client_ip) else {
+            return LimitOutcome::ClientIpUnavailable;
+        };
+        if !crate::plan::database_configured() {
+            return self.check_at(route_key, config, principal, client_ip, Instant::now());
+        }
+        match self
+            .check_postgres(host, route_key, &subject, config)
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                eprintln!("shared rate limit fallback to local memory: {error:#}");
+                self.check_at(route_key, config, principal, client_ip, Instant::now())
+            }
+        }
+    }
+
+    async fn check_postgres(
+        &self,
+        host: &crate::host::Host,
+        route_key: &str,
+        subject: &str,
+        config: &RateLimit,
+    ) -> anyhow::Result<LimitOutcome> {
+        tokio::time::timeout(DB_RATE_LIMIT_TIMEOUT, host.engine.ensure_schema())
+            .await
+            .map_err(|_| anyhow::anyhow!("rate limit schema ensure timed out"))??;
+        let client = tokio::time::timeout(DB_RATE_LIMIT_TIMEOUT, host.engine.connection())
+            .await
+            .map_err(|_| anyhow::anyhow!("rate limit db connect timed out"))??;
+        let outcome = match tokio::time::timeout(
+            DB_RATE_LIMIT_TIMEOUT,
+            check_postgres_client(&client, route_key, subject, config),
+        )
+        .await
+        {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(error)) => {
+                host.engine.reset_connection(&client);
+                return Err(error);
+            }
+            Err(_) => {
+                host.engine.reset_connection(&client);
+                anyhow::bail!("rate limit db query timed out");
+            }
+        };
+        if self.should_trigger_cleanup() {
+            let cleanup_client = client.clone();
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(
+                    DB_RATE_LIMIT_TIMEOUT,
+                    cleanup_expired_buckets(&cleanup_client, DB_CLEANUP_BATCH_LIMIT),
+                )
+                .await;
+            });
+        }
+        Ok(outcome)
+    }
+
+    fn should_trigger_cleanup(&self) -> bool {
+        let mut last = self
+            .last_db_cleanup
+            .lock()
+            .expect("rate limiter cleanup mutex");
+        let now = Instant::now();
+        if last.is_none_or(|prev| now.duration_since(prev) >= DB_CLEANUP_INTERVAL) {
+            *last = Some(now);
+            true
+        } else {
+            false
         }
     }
 
@@ -190,6 +317,97 @@ impl RateLimiter {
         table.compact_expiry_heap();
         outcome
     }
+}
+
+/// Atomically checks and consumes one token in PostgreSQL using a single-statement
+/// token-bucket upsert serialized per `(route_key, subject_key)`.
+pub(crate) async fn check_postgres_client(
+    client: &tokio_postgres::Client,
+    route_key: &str,
+    subject: &str,
+    config: &RateLimit,
+) -> anyhow::Result<LimitOutcome> {
+    let limit = config.effective_limit();
+    if limit == 0 {
+        return Ok(LimitOutcome::Allowed);
+    }
+    let rate_per_sec = f64::from(limit) / f64::from(config.effective_window_seconds());
+    let capacity = f64::from(config.burst.max(1));
+    let row = client
+        .query_one(
+            "INSERT INTO scenery.rate_limit_buckets (
+                route_key, subject_key, tokens, last_refill, full_at, last_allowed, retry_after_secs
+             ) VALUES (
+                $1,
+                $2,
+                GREATEST(0.0::double precision, $3 - 1.0::double precision),
+                now(),
+                now() + ((LEAST($3, 1.0::double precision) / $4) * interval '1 second'),
+                true,
+                0
+             )
+             ON CONFLICT (route_key, subject_key) DO UPDATE SET
+                tokens = CASE
+                    WHEN LEAST($3, scenery.rate_limit_buckets.tokens + GREATEST(0.0::double precision, EXTRACT(EPOCH FROM (now() - scenery.rate_limit_buckets.last_refill))) * $4) >= 1.0::double precision
+                    THEN LEAST($3, scenery.rate_limit_buckets.tokens + GREATEST(0.0::double precision, EXTRACT(EPOCH FROM (now() - scenery.rate_limit_buckets.last_refill))) * $4) - 1.0::double precision
+                    ELSE LEAST($3, scenery.rate_limit_buckets.tokens + GREATEST(0.0::double precision, EXTRACT(EPOCH FROM (now() - scenery.rate_limit_buckets.last_refill))) * $4)
+                END,
+                last_allowed = (
+                    LEAST($3, scenery.rate_limit_buckets.tokens + GREATEST(0.0::double precision, EXTRACT(EPOCH FROM (now() - scenery.rate_limit_buckets.last_refill))) * $4) >= 1.0::double precision
+                ),
+                retry_after_secs = CASE
+                    WHEN LEAST($3, scenery.rate_limit_buckets.tokens + GREATEST(0.0::double precision, EXTRACT(EPOCH FROM (now() - scenery.rate_limit_buckets.last_refill))) * $4) >= 1.0::double precision
+                    THEN 0::bigint
+                    ELSE GREATEST(
+                        1::bigint,
+                        CEIL(
+                            (1.0::double precision - LEAST($3, scenery.rate_limit_buckets.tokens + GREATEST(0.0::double precision, EXTRACT(EPOCH FROM (now() - scenery.rate_limit_buckets.last_refill))) * $4))
+                            / $4
+                        )::bigint
+                    )
+                END,
+                last_refill = now(),
+                full_at = now() + (
+                    GREATEST(
+                        0.0::double precision,
+                        $3 - CASE
+                            WHEN LEAST($3, scenery.rate_limit_buckets.tokens + GREATEST(0.0::double precision, EXTRACT(EPOCH FROM (now() - scenery.rate_limit_buckets.last_refill))) * $4) >= 1.0::double precision
+                            THEN LEAST($3, scenery.rate_limit_buckets.tokens + GREATEST(0.0::double precision, EXTRACT(EPOCH FROM (now() - scenery.rate_limit_buckets.last_refill))) * $4) - 1.0::double precision
+                            ELSE LEAST($3, scenery.rate_limit_buckets.tokens + GREATEST(0.0::double precision, EXTRACT(EPOCH FROM (now() - scenery.rate_limit_buckets.last_refill))) * $4)
+                        END
+                    ) / $4
+                ) * interval '1 second'
+             RETURNING last_allowed, retry_after_secs",
+            &[&route_key, &subject, &capacity, &rate_per_sec],
+        )
+        .await?;
+    let allowed: bool = row.get(0);
+    let retry_after: i64 = row.get(1);
+    if allowed {
+        Ok(LimitOutcome::Allowed)
+    } else {
+        Ok(LimitOutcome::Limited(u64::try_from(retry_after.max(1)).unwrap_or(1)))
+    }
+}
+
+/// Deletes a bounded batch of fully refilled (`full_at <= now()`) rate-limit
+/// buckets so the shared table stays compact without long table locks.
+pub(crate) async fn cleanup_expired_buckets(
+    client: &tokio_postgres::Client,
+    batch_limit: i64,
+) -> anyhow::Result<u64> {
+    let deleted = client
+        .execute(
+            "DELETE FROM scenery.rate_limit_buckets
+             WHERE ctid IN (
+                SELECT ctid FROM scenery.rate_limit_buckets
+                WHERE full_at <= now()
+                LIMIT $1
+             )",
+            &[&batch_limit.max(1)],
+        )
+        .await?;
+    Ok(deleted)
 }
 
 fn subject_key(
@@ -592,5 +810,44 @@ mod tests {
             limiter.check(&http_policy, &global_rule, Some(&claims), None, &headers, false),
             LimitOutcome::Limited(wait) if wait >= 59
         ));
+    }
+
+    #[test]
+    fn db_cleanup_trigger_is_throttled() {
+        let limiter = RateLimiter::new(16);
+        assert!(limiter.should_trigger_cleanup());
+        assert!(!limiter.should_trigger_cleanup());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a local PostgreSQL database in DATABASE_URL"]
+    async fn postgres_shared_rate_limit_enforces_burst_and_cleans_expired_buckets()
+    -> anyhow::Result<()> {
+        let (mut client, _driver) = crate::durable::connect().await?;
+        crate::durable::install_schema(&mut client).await?;
+        let route = format!("test-route-{}", crate::process::random_hex::<8>()?);
+        let rule = cfg(60, 2, "user");
+        assert_eq!(
+            check_postgres_client(&client, &route, "u:replica-test", &rule).await?,
+            LimitOutcome::Allowed
+        );
+        assert_eq!(
+            check_postgres_client(&client, &route, "u:replica-test", &rule).await?,
+            LimitOutcome::Allowed
+        );
+        assert!(matches!(
+            check_postgres_client(&client, &route, "u:replica-test", &rule).await?,
+            LimitOutcome::Limited(wait) if wait >= 1
+        ));
+        client
+            .execute(
+                "UPDATE scenery.rate_limit_buckets SET full_at = now() - interval '10 seconds'
+                 WHERE route_key = $1",
+                &[&route],
+            )
+            .await?;
+        let deleted = cleanup_expired_buckets(&client, 100).await?;
+        assert!(deleted >= 1);
+        Ok(())
     }
 }

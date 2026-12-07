@@ -9,8 +9,8 @@ use hyper::StatusCode;
 use hyper::body::Frame;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::broadcast;
-use tokio::time::{Interval, MissedTickBehavior, interval};
+use tokio::sync::{broadcast, mpsc};
+use tokio::time::{Interval, MissedTickBehavior, interval, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::Claims;
@@ -19,8 +19,12 @@ use crate::host::{Call, Fault, Host, Reply, empty, header};
 const MAX_SNAPSHOTS: usize = 4096;
 const BROADCAST_CAPACITY: usize = 256;
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const RELAY_CHANNEL: &str = "scenery_live_events";
+const RELAY_QUEUE_CAPACITY: usize = 512;
+const MAX_NOTIFY_PAYLOAD_BYTES: usize = 7800;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub(crate) enum LiveRevocation {
     Session(String),
     Member { user_id: String, tenant_id: String },
@@ -43,17 +47,17 @@ impl LiveRevocation {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct JobProgressEvent {
     pub execution_id: String,
     pub service: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tenant_id: String,
     pub state: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub stage: String,
     pub progress: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<Value>,
 }
 
@@ -63,11 +67,25 @@ impl JobProgressEvent {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct TenantEvent {
     pub event_id: String,
     pub event: String,
     pub tenant_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct RelayEnvelope {
+    origin: String,
+    payload: RelayPayload,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+enum RelayPayload {
+    Job(JobProgressEvent),
+    TenantEvent(TenantEvent),
+    Revocation(LiveRevocation),
 }
 
 #[derive(Clone)]
@@ -76,10 +94,12 @@ pub(crate) struct LiveHub {
 }
 
 struct LiveHubInner {
+    instance_id: String,
     jobs_tx: broadcast::Sender<JobProgressEvent>,
     events_tx: broadcast::Sender<TenantEvent>,
     revocations_tx: broadcast::Sender<LiveRevocation>,
     job_snapshots: Mutex<JobSnapshotStore>,
+    relay_tx: Mutex<Option<mpsc::Sender<RelayPayload>>>,
 }
 
 struct JobSnapshotStore {
@@ -118,40 +138,116 @@ impl LiveHub {
         let (jobs_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         let (events_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         let (revocations_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let instance_id =
+            crate::process::random_hex::<8>().unwrap_or_else(|_| std::process::id().to_string());
         Self {
             inner: Arc::new(LiveHubInner {
+                instance_id,
                 jobs_tx,
                 events_tx,
                 revocations_tx,
                 job_snapshots: Mutex::new(JobSnapshotStore::new()),
+                relay_tx: Mutex::new(None),
             }),
         }
     }
 
+    fn enqueue_relay(&self, payload: RelayPayload) {
+        if let Some(tx) = self
+            .inner
+            .relay_tx
+            .lock()
+            .expect("live hub relay lock")
+            .as_ref()
+        {
+            let _ = tx.try_send(payload);
+        }
+    }
+
+    fn encode_relay_payload(&self, payload: RelayPayload) -> Option<String> {
+        let mut envelope = RelayEnvelope {
+            origin: self.inner.instance_id.clone(),
+            payload,
+        };
+        if let Ok(encoded) = serde_json::to_string(&envelope)
+            && encoded.len() <= MAX_NOTIFY_PAYLOAD_BYTES
+        {
+            return Some(encoded);
+        }
+        // Job progress metadata can be arbitrarily large; drop optional meta so
+        // progress and terminal state still fit inside PostgreSQL's 8 KiB NOTIFY cap.
+        if let RelayPayload::Job(ref mut event) = envelope.payload
+            && event.meta.take().is_some()
+            && let Ok(encoded) = serde_json::to_string(&envelope)
+            && encoded.len() <= MAX_NOTIFY_PAYLOAD_BYTES
+        {
+            return Some(encoded);
+        }
+        None
+    }
+
+    /// Applies a `NOTIFY` payload received from PostgreSQL. Messages emitted by
+    /// this same replica (`origin == instance_id`) are ignored so local
+    /// subscribers never observe duplicate events.
+    pub(crate) fn apply_remote_message(&self, raw_payload: &str) -> bool {
+        let Ok(envelope) = serde_json::from_str::<RelayEnvelope>(raw_payload) else {
+            return false;
+        };
+        if envelope.origin == self.inner.instance_id {
+            return false;
+        }
+        match envelope.payload {
+            RelayPayload::Job(event) => self.publish_job_local(event),
+            RelayPayload::TenantEvent(event) => self.publish_tenant_event_local(event),
+            RelayPayload::Revocation(revocation) => self.publish_revocation_local(revocation),
+        }
+        true
+    }
+
+    fn publish_revocation_local(&self, revocation: LiveRevocation) {
+        let _ = self.inner.revocations_tx.send(revocation);
+    }
+
+    fn publish_job_local(&self, event: JobProgressEvent) {
+        self.inner
+            .job_snapshots
+            .lock()
+            .expect("live hub snapshot lock")
+            .insert(event.clone());
+        let _ = self.inner.jobs_tx.send(event);
+    }
+
+    fn publish_tenant_event_local(&self, event: TenantEvent) {
+        if event.tenant_id.is_empty() {
+            return;
+        }
+        let _ = self.inner.events_tx.send(event);
+    }
+
     pub(crate) fn revoke_session(&self, session_id: &str) {
         if !session_id.is_empty() {
-            let _ = self
-                .inner
-                .revocations_tx
-                .send(LiveRevocation::Session(session_id.to_owned()));
+            let revocation = LiveRevocation::Session(session_id.to_owned());
+            self.publish_revocation_local(revocation.clone());
+            self.enqueue_relay(RelayPayload::Revocation(revocation));
         }
     }
 
     pub(crate) fn revoke_member(&self, user_id: &str, tenant_id: &str) {
         if !user_id.is_empty() && !tenant_id.is_empty() {
-            let _ = self.inner.revocations_tx.send(LiveRevocation::Member {
+            let revocation = LiveRevocation::Member {
                 user_id: user_id.to_owned(),
                 tenant_id: tenant_id.to_owned(),
-            });
+            };
+            self.publish_revocation_local(revocation.clone());
+            self.enqueue_relay(RelayPayload::Revocation(revocation));
         }
     }
 
     pub(crate) fn revoke_api_key(&self, api_key_id: &str) {
         if !api_key_id.is_empty() {
-            let _ = self
-                .inner
-                .revocations_tx
-                .send(LiveRevocation::ApiKey(api_key_id.to_owned()));
+            let revocation = LiveRevocation::ApiKey(api_key_id.to_owned());
+            self.publish_revocation_local(revocation.clone());
+            self.enqueue_relay(RelayPayload::Revocation(revocation));
         }
     }
 
@@ -160,12 +256,8 @@ impl LiveHub {
     }
 
     pub(crate) fn publish_job(&self, event: JobProgressEvent) {
-        self.inner
-            .job_snapshots
-            .lock()
-            .expect("live hub snapshot lock")
-            .insert(event.clone());
-        let _ = self.inner.jobs_tx.send(event);
+        self.publish_job_local(event.clone());
+        self.enqueue_relay(RelayPayload::Job(event));
     }
 
     pub(crate) fn latest_job(&self, execution_id: &str) -> Option<JobProgressEvent> {
@@ -184,11 +276,176 @@ impl LiveHub {
         if event.tenant_id.is_empty() {
             return;
         }
-        let _ = self.inner.events_tx.send(event);
+        self.publish_tenant_event_local(event.clone());
+        self.enqueue_relay(RelayPayload::TenantEvent(event));
     }
 
     pub(crate) fn subscribe_events(&self) -> broadcast::Receiver<TenantEvent> {
         self.inner.events_tx.subscribe()
+    }
+}
+
+/// Runs the PostgreSQL `LISTEN/NOTIFY` relay for `LiveHub` when PostgreSQL is
+/// configured. All roles publish local job progress, tenant events, and
+/// revocations via `NOTIFY`; roles serving ingress also maintain a reconnecting
+/// `LISTEN` loop that feeds remote replica messages into local SSE streams.
+pub(crate) async fn run_relay(host: Arc<Host>, stop: CancellationToken) {
+    if !crate::plan::database_configured() {
+        return;
+    }
+    let (tx, rx) = mpsc::channel(RELAY_QUEUE_CAPACITY);
+    {
+        *host
+            .live_hub
+            .inner
+            .relay_tx
+            .lock()
+            .expect("live hub relay lock") = Some(tx);
+    }
+    let publish_fut = run_relay_publisher(host.clone(), rx, stop.clone());
+    let listen_fut = async {
+        if host.role.serves_ingress() {
+            run_relay_listener(host.clone(), stop.clone()).await;
+        }
+    };
+    tokio::join!(publish_fut, listen_fut);
+    *host
+        .live_hub
+        .inner
+        .relay_tx
+        .lock()
+        .expect("live hub relay lock") = None;
+}
+
+async fn run_relay_publisher(
+    host: Arc<Host>,
+    mut rx: mpsc::Receiver<RelayPayload>,
+    stop: CancellationToken,
+) {
+    loop {
+        let next = tokio::select! {
+            biased;
+            msg = rx.recv() => msg,
+            () = stop.cancelled() => {
+                // Flush any queued messages published right before shutdown
+                // (for example, terminal job states during drain).
+                let flush_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                while tokio::time::Instant::now() < flush_deadline {
+                    let Ok(payload) = rx.try_recv() else {
+                        break;
+                    };
+                    notify_payload(&host, payload).await;
+                }
+                break;
+            }
+        };
+        let Some(payload) = next else {
+            break;
+        };
+        notify_payload(&host, payload).await;
+    }
+}
+
+async fn notify_payload(host: &Host, payload: RelayPayload) {
+    let Some(encoded) = host.live_hub.encode_relay_payload(payload) else {
+        return;
+    };
+    const NOTIFY_TIMEOUT: Duration = Duration::from_secs(3);
+    let client = match timeout(NOTIFY_TIMEOUT, host.engine.connection()).await {
+        Ok(Ok(client)) => client,
+        Ok(Err(error)) => {
+            eprintln!("live hub notify connect failed: {error:#}");
+            return;
+        }
+        Err(_) => {
+            eprintln!("live hub notify connect timed out");
+            return;
+        }
+    };
+    match timeout(
+        NOTIFY_TIMEOUT,
+        client.execute("SELECT pg_notify($1, $2)", &[&RELAY_CHANNEL, &encoded]),
+    )
+    .await
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => {
+            eprintln!("live hub notify failed: {error}");
+            host.engine.reset_connection(&client);
+        }
+        Err(_) => {
+            eprintln!("live hub notify timed out");
+            host.engine.reset_connection(&client);
+        }
+    }
+}
+
+async fn run_relay_listener(host: Arc<Host>, stop: CancellationToken) {
+    const INITIAL_BACKOFF: Duration = Duration::from_millis(250);
+    const MAX_BACKOFF: Duration = Duration::from_secs(5);
+    let mut backoff = INITIAL_BACKOFF;
+    loop {
+        if stop.is_cancelled() {
+            break;
+        }
+        let connected = tokio::select! {
+            () = stop.cancelled() => break,
+            result = crate::durable::connect_with_notifications() => result,
+        };
+        let (client, mut notifications, driver) = match connected {
+            Ok(parts) => parts,
+            Err(error) => {
+                eprintln!("live hub listener connect failed: {error:#}");
+                tokio::select! {
+                    () = stop.cancelled() => break,
+                    () = sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+                continue;
+            }
+        };
+        let listen_sql = format!("LISTEN {RELAY_CHANNEL}");
+        let listen_result = tokio::select! {
+            () = stop.cancelled() => {
+                driver.abort();
+                break;
+            }
+            result = client.batch_execute(&listen_sql) => result,
+        };
+        if let Err(error) = listen_result {
+            eprintln!("live hub LISTEN failed: {error}");
+            driver.abort();
+            tokio::select! {
+                () = stop.cancelled() => break,
+                () = sleep(backoff) => {}
+            }
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+            continue;
+        }
+        backoff = INITIAL_BACKOFF;
+        loop {
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => {
+                    driver.abort();
+                    return;
+                }
+                msg = notifications.recv() => match msg {
+                    Some(notification) => {
+                        if notification.channel() == RELAY_CHANNEL {
+                            host.live_hub.apply_remote_message(notification.payload());
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+        driver.abort();
+        tokio::select! {
+            () = stop.cancelled() => break,
+            () = sleep(backoff) => {}
+        }
+        backoff = (backoff * 2).min(MAX_BACKOFF);
     }
 }
 
@@ -718,5 +975,83 @@ mod tests {
             tenant_id: "tenant-a".into(),
         });
         assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn relay_envelope_deduplicates_origin_relays_remote_events_and_caps_payload_size() {
+        let replica_a = LiveHub::new();
+        let replica_b = LiveHub::new();
+        let mut b_jobs = replica_b.subscribe_jobs();
+        let mut b_events = replica_b.subscribe_events();
+        let mut b_rev = replica_b.subscribe_revocations();
+
+        let job = JobProgressEvent {
+            execution_id: "job-remote-1".into(),
+            service: "billing".into(),
+            tenant_id: "tenant-1".into(),
+            state: "running".into(),
+            stage: String::new(),
+            progress: 0.5,
+            meta: Some(json!({"step": 2})),
+        };
+        let encoded_job = replica_a
+            .encode_relay_payload(RelayPayload::Job(job.clone()))
+            .expect("job fits in NOTIFY");
+
+        // Self-echo on replica A is ignored so local subscribers are never duplicated.
+        assert!(!replica_a.apply_remote_message(&encoded_job));
+        assert!(replica_a.latest_job("job-remote-1").is_none());
+
+        // Remote replica B updates its snapshot and broadcasts to local subscribers.
+        assert!(replica_b.apply_remote_message(&encoded_job));
+        assert_eq!(replica_b.latest_job("job-remote-1"), Some(job.clone()));
+        assert_eq!(b_jobs.recv().await.unwrap(), job);
+
+        // Tenant events and revocations relay cleanly across replicas.
+        let tenant_event = TenantEvent {
+            event_id: "evt-9".into(),
+            event: "invoice.paid".into(),
+            tenant_id: "tenant-1".into(),
+        };
+        let encoded_event = replica_a
+            .encode_relay_payload(RelayPayload::TenantEvent(tenant_event.clone()))
+            .unwrap();
+        assert!(replica_b.apply_remote_message(&encoded_event));
+        assert_eq!(b_events.recv().await.unwrap(), tenant_event);
+
+        for rev in [
+            LiveRevocation::ApiKey("key-42".into()),
+            LiveRevocation::Session("sess-7".into()),
+            LiveRevocation::Member {
+                user_id: "user-1".into(),
+                tenant_id: "tenant-1".into(),
+            },
+        ] {
+            let encoded_rev = replica_a
+                .encode_relay_payload(RelayPayload::Revocation(rev.clone()))
+                .unwrap();
+            assert!(replica_b.apply_remote_message(&encoded_rev));
+            assert_eq!(b_rev.recv().await.unwrap(), rev);
+        }
+
+        // Oversized job meta is stripped so progress/terminal updates still fit Postgres NOTIFY.
+        let huge_job = JobProgressEvent {
+            execution_id: "job-huge".into(),
+            service: "ml".into(),
+            tenant_id: "tenant-1".into(),
+            state: "succeeded".into(),
+            stage: "done".into(),
+            progress: 1.0,
+            meta: Some(json!({"blob": "x".repeat(16_384)})),
+        };
+        let encoded_huge = replica_a
+            .encode_relay_payload(RelayPayload::Job(huge_job))
+            .expect("stripped meta fits in NOTIFY");
+        assert!(encoded_huge.len() <= MAX_NOTIFY_PAYLOAD_BYTES);
+        assert!(replica_b.apply_remote_message(&encoded_huge));
+        let received = b_jobs.recv().await.unwrap();
+        assert_eq!(received.execution_id, "job-huge");
+        assert_eq!(received.state, "succeeded");
+        assert!(received.meta.is_none());
     }
 }

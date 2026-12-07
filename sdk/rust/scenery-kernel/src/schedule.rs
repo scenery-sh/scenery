@@ -28,6 +28,7 @@ pub(crate) async fn run(host: Arc<Host>, stop: CancellationToken) {
         .workers
         .iter()
         .enumerate()
+        .filter(|(_, service)| host.service_active(&service.address))
         .flat_map(|(owner, service)| {
             service
                 .schedules
@@ -102,12 +103,10 @@ pub(crate) async fn run(host: Arc<Host>, stop: CancellationToken) {
 
 /// The coordinator of a host with an application database.
 fn coordinated() -> Option<Slots> {
-    std::env::var_os("DATABASE_URL")
-        .filter(|address| !address.is_empty())
-        .map(|_| {
-            let owner = random_hex::<16>().unwrap_or_else(|_| std::process::id().to_string());
-            Slots::new(owner, LEASE)
-        })
+    crate::plan::database_configured().then(|| {
+        let owner = random_hex::<16>().unwrap_or_else(|_| std::process::id().to_string());
+        Slots::new(owner, LEASE)
+    })
 }
 
 fn key(host: &Host, owner: usize, index: usize) -> Key {
