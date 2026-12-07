@@ -65,4 +65,17 @@ func TestCrossModuleSharedTypesAndAuthorizationCheckValidation(t *testing.T) {
 	if diags := validateSecurityResources(withSub); !hasDiagnostic(diags, "SCN4108") {
 		t.Fatalf("expected SCN4108 for subscription with authorization.check, got %+v", diags)
 	}
+
+	// Assistant surfaces also cannot use authorization.check.
+	withAssistant := append([]Resource(nil), resources...)
+	withAssistant = append(withAssistant, Resource{
+		Address: "app/assistant/support",
+		Module:  "app",
+		Name:    "support",
+		Kind:    "scenery.assistant",
+		Spec:    map[string]any{"surface": map[string]any{"authorization": map[string]any{"$ref": "orders/authorization/project_member"}}},
+	})
+	if diags := validateSecurityResources(withAssistant); !hasDiagnostic(diags, "SCN4108") {
+		t.Fatalf("expected SCN4108 for assistant with authorization.check, got %+v", diags)
+	}
 }

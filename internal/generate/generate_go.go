@@ -645,10 +645,21 @@ func collectABITypeReferences(value any, module string, resources map[string]Res
 		address := reference
 		if !strings.Contains(reference, "/") {
 			parts := strings.Split(reference, ".")
-			if len(parts) != 2 || parts[0] != "record" && parts[0] != "enum" && parts[0] != "union" {
+			switch {
+			case len(parts) == 4 && parts[0] == "module" && (parts[2] == "record" || parts[2] == "enum" || parts[2] == "union"):
+				address = resourceAddress(parts[1], parts[2], parts[3])
+			case len(parts) == 2 && (parts[0] == "record" || parts[0] == "enum" || parts[0] == "union"):
+				local := resourceAddress(module, parts[0], parts[1])
+				if _, ok := resources[local]; ok {
+					address = local
+				} else if _, ok := resources[resourceAddress("app", parts[0], parts[1])]; ok {
+					address = resourceAddress("app", parts[0], parts[1])
+				} else {
+					address = local
+				}
+			default:
 				continue
 			}
-			address = resourceAddress(module, parts[0], parts[1])
 		}
 		if resource, ok := resources[address]; ok && isNamedContractType(resource) {
 			result[address] = true

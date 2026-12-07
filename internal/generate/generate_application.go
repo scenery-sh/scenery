@@ -1,6 +1,7 @@
 package generate
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"go/format"
@@ -89,9 +90,10 @@ func BuildRuntimeIntegrationPlan(result *Result) (RuntimeIntegrationPlan, error)
 				coveredSet[addr] = true
 			}
 		}
+		groupSum := sha256.Sum256([]byte(group))
 		plan.Services = append(plan.Services, generateapi.ServiceProcessPlan{
 			Address:           "group/" + group,
-			Name:              "group_" + strings.ReplaceAll(group, "-", "_"),
+			Name:              fmt.Sprintf("group_%s_%x", strings.ReplaceAll(group, "-", "_"), groupSum[:4]),
 			ContractRevision:  result.Manifest.ContractRevision,
 			AdapterImport:     members[0].ImportPath,
 			RequiredAddresses: sortedBoolKeys(coveredSet),

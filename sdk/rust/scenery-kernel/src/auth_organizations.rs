@@ -29,20 +29,28 @@ pub(crate) async fn serve(
         }
         Route::Accept => accept(browser, &tx, claims, text(input, "token")).await?,
         Route::Role(tenant, user) => {
-            let reply = change_member(&tx, claims, tenant, user, Some(text(input, "role"))).await?;
+            let (reply, canonical_tenant, canonical_user) =
+                change_member(&tx, claims, tenant, user, Some(text(input, "role"))).await?;
             tx.commit().await.map_err(Fault::internal)?;
-            browser.host.authz_cache.invalidate_member(user, tenant);
+            browser
+                .host
+                .authz_cache
+                .invalidate_member(&canonical_user, &canonical_tenant);
             return Ok(reply);
         }
         Route::Disable(tenant) => {
             let target_user = text(input, "user_id");
-            let reply = change_member(&tx, claims, tenant, target_user, None).await?;
+            let (reply, canonical_tenant, canonical_user) =
+                change_member(&tx, claims, tenant, target_user, None).await?;
             tx.commit().await.map_err(Fault::internal)?;
-            browser.host.live_hub.revoke_member(target_user, tenant);
+            browser
+                .host
+                .live_hub
+                .revoke_member(&canonical_user, &canonical_tenant);
             browser
                 .host
                 .authz_cache
-                .invalidate_member(target_user, tenant);
+                .invalidate_member(&canonical_user, &canonical_tenant);
             return Ok(reply);
         }
         Route::Impersonate => start_impersonation(browser, &tx, claims, input).await?,
@@ -245,7 +253,7 @@ async fn change_member(
     tenant: &str,
     user: &str,
     role: Option<&str>,
-) -> AuthResult<Reply> {
+) -> AuthResult<(Reply, String, String)> {
     let tenant = uuid(tenant, "tenant_id is invalid")?;
     let user = uuid(user, "user_id is invalid")?;
     let role = role.map(checked_role).transpose()?;
@@ -259,20 +267,34 @@ async fn change_member(
             return Err(precondition("workspace must retain at least one owner"));
         }
     }
-    if let Some(role) = role {
-        tx.execute(
+    let updated = if let Some(role) = role {
+        tx.query_opt(
             "UPDATE scenery.scenery_auth_organization_memberships SET role=$3,updated_at=now()
-            WHERE tenant_id=$1::text::uuid AND user_id=$2::text::uuid AND disabled_at IS NULL",
+            WHERE tenant_id=$1::text::uuid AND user_id=$2::text::uuid AND disabled_at IS NULL
+            RETURNING tenant_id::text, user_id::text",
             &[&tenant, &user, &role],
         )
         .await
-        .map_err(Fault::internal)?;
+        .map_err(Fault::internal)?
     } else {
-        tx.execute("UPDATE scenery.scenery_auth_organization_memberships SET disabled_at=now(),updated_at=now()
-            WHERE tenant_id=$1::text::uuid AND user_id=$2::text::uuid AND disabled_at IS NULL",
-            &[&tenant,&user]).await.map_err(Fault::internal)?;
-    }
-    members(tx, tenant).await
+        tx.query_opt(
+            "UPDATE scenery.scenery_auth_organization_memberships SET disabled_at=now(),updated_at=now()
+            WHERE tenant_id=$1::text::uuid AND user_id=$2::text::uuid AND disabled_at IS NULL
+            RETURNING tenant_id::text, user_id::text",
+            &[&tenant, &user],
+        )
+        .await
+        .map_err(Fault::internal)?
+    };
+    let (canonical_tenant, canonical_user) = match updated {
+        Some(row) => (row.get::<_, String>(0), row.get::<_, String>(1)),
+        None => (
+            tenant.trim().to_ascii_lowercase(),
+            user.trim().to_ascii_lowercase(),
+        ),
+    };
+    let reply = members(tx, tenant).await?;
+    Ok((reply, canonical_tenant, canonical_user))
 }
 
 fn checked_role(role: &str) -> AuthResult<&str> {

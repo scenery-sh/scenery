@@ -433,7 +433,9 @@ impl Gateway {
                 Error::Unauthorized.reply()
             };
         }
-        if Host::authorize(&call, &plan.policy, &Value::Null).is_err() {
+        if plan.policy.authz_check.is_some()
+            || Host::authorize(&call, &plan.policy, &Value::Null).is_err()
+        {
             return Error::Forbidden.reply();
         }
         host.assistants

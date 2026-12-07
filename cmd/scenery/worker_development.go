@@ -171,10 +171,7 @@ func (dev *workerDevelopment) inputScopeRoots() []string {
 			if binding.Schema == "scenery" {
 				continue
 			}
-			dir := filepath.ToSlash(filepath.Join(binding.Name, "db", "migrations"))
-			if info, err := os.Stat(filepath.Join(dev.watch.root, filepath.FromSlash(dir))); err == nil && info.IsDir() {
-				raw = append(raw, dir)
-			}
+			raw = append(raw, filepath.ToSlash(filepath.Join(binding.Name, "db", "migrations")))
 		}
 	}
 	for _, item := range dev.js {

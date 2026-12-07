@@ -101,7 +101,21 @@ func collectWorkerAssets(appRoot string, cfg app.Config) ([]workerAsset, error) 
 	return out, nil
 }
 
-func copyWorkerAssets(assets []workerAsset, bundleRoot string) error {
+func copyWorkerAssets(assets []workerAsset, bundleRoot string, forbiddenOutputs ...string) error {
+	checkPaths := make([]string, 0, 1+len(forbiddenOutputs))
+	for _, p := range append([]string{bundleRoot}, forbiddenOutputs...) {
+		if strings.TrimSpace(p) == "" {
+			continue
+		}
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return err
+		}
+		if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+			abs = resolved
+		}
+		checkPaths = append(checkPaths, filepath.Clean(abs))
+	}
 	for _, asset := range assets {
 		dest := filepath.Join(bundleRoot, filepath.FromSlash(asset.Target))
 		info, err := os.Lstat(asset.Source)
@@ -111,7 +125,21 @@ func copyWorkerAssets(assets []workerAsset, bundleRoot string) error {
 		if info.Mode()&os.ModeSymlink != 0 {
 			return preconditionErrorf("asset %q cannot be a symlink", asset.Name)
 		}
+		absSrc, err := filepath.Abs(asset.Source)
+		if err != nil {
+			return err
+		}
+		if resolved, err := filepath.EvalSymlinks(absSrc); err == nil {
+			absSrc = resolved
+		}
+		absSrc = filepath.Clean(absSrc)
 		if info.IsDir() {
+			for _, outPath := range checkPaths {
+				rel, relErr := filepath.Rel(absSrc, outPath)
+				if relErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+					return preconditionErrorf("asset %q source %q contains bundle output path %q; choose --output outside the asset source", asset.Name, asset.Source, outPath)
+				}
+			}
 			if err := os.MkdirAll(dest, 0o755); err != nil {
 				return err
 			}
@@ -590,7 +618,7 @@ func writeWorkerBundle(ctx context.Context, bundle workerBundle, destination str
 		frontend.Root = filepath.ToSlash(relative)
 		bundle.Frontend = &frontend
 	}
-	if err := copyWorkerAssets(bundle.Assets, staging); err != nil {
+	if err := copyWorkerAssets(bundle.Assets, staging, destination); err != nil {
 		return err
 	}
 	for i, program := range bundle.Programs {

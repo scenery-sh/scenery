@@ -176,6 +176,7 @@ SCN2002|http_route_identity|Two HTTP bindings own the same route
 SCN2003|operation_idempotency|An operation idempotency declaration has an invalid mode or key shape
 SCN2004|operation_owner|An operation does not declare its service owner
 SCN2005|operation_problems|An operation problems list contains an unknown or duplicate standard problem name
+SCN2012|service_worker_group|A service worker_group declaration is invalid or unsupported for its runtime
 SCN2101|http_method|An HTTP method is not canonical uppercase
 SCN2102|http_path|An HTTP path is not absolute normalized and wildcard-free
 SCN2103|http_raw_codec|The raw HTTP codec is outside the claimed profile
@@ -307,6 +308,7 @@ SCN4104|internet_authorization|An internet binding has invalid authorization
 SCN4105|workload_identity|A workload identity contract is invalid
 SCN4106|authentication_provider|An authentication provider reference or kind is invalid
 SCN4107|security_reference|A security policy reference cannot be resolved
+SCN4108|authorization_check|An authorization check hook declaration or usage is invalid
 SCN4201|middleware_contract|A middleware declaration has invalid protocols phases or effects
 SCN4202|pipeline_contract|A pipeline has invalid steps or middleware ordering
 SCN6101|go_contract_generation|A Go contract cannot be generated from the canonical graph

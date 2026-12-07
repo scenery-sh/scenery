@@ -712,15 +712,17 @@ impl Bundle {
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|&v| v > 0)
             .unwrap_or(self.host.database_max_connections);
+        let standard_auth_pool = usize::from(self.auth.is_some());
         let go_pools = self
             .programs
             .iter()
             .filter(|p| p.runtime == "go")
             .map(|p| {
-                // Inside one Go process, db.Get shares one pool per unique schema/URL.
+                // Inside one Go process, db.Get shares one pool per unique schema/URL,
+                // and standard auth (auth/standard.go) opens its own dedicated pool.
                 let unique: std::collections::BTreeSet<&str> =
                     p.databases.values().map(String::as_str).collect();
-                unique.len()
+                unique.len() + standard_auth_pool
             })
             .sum::<usize>();
         compute_db_pool_budget(configured, go_pools)

@@ -527,6 +527,9 @@ async fn invoke(
         .iter()
         .find(|plan| plan.address == assertion.assistant_address)
         .ok_or_else(Fault::forbidden)?;
+    if assistant_plan.policy.authz_check.is_some() {
+        return Err(Fault::forbidden());
+    }
     Host::authorize(&call, &assistant_plan.policy, &Value::Null)?;
     call.deadline = Deadline::now() + timeout;
     if cap.approval == Approval::Always

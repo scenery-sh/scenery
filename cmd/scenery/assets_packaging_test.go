@@ -61,4 +61,9 @@ func TestNativeAssetsValidationWorktreeCloneAndBundleCopy(t *testing.T) {
 	if err != nil || string(bundled) != "weather-data" {
 		t.Fatalf("bundled asset mismatch: %q err=%v", string(bundled), err)
 	}
+
+	// 4. Reject asset sources containing the bundle output directory to avoid recursion.
+	if err := copyWorkerAssets(assets, filepath.Join(source, "assets", "weather", ".staging")); err == nil {
+		t.Fatal("expected error when bundle output is nested inside an asset source directory")
+	}
 }

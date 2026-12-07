@@ -305,6 +305,11 @@ impl Event {
                     tenant_id,
                 });
             }
+        } else {
+            // Workload / scheduled events carry no user tenant principal;
+            // invalidate matching authz cache entries across all tenants.
+            host.authz_cache
+                .invalidate_event_all_tenants(&self.external_name);
         }
         Ok(EventReceipt {
             event_id: id,

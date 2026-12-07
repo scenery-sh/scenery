@@ -57,13 +57,12 @@ func (dev *workerDevelopment) project(bundle workerBundle) (workerRebuildPlan, e
 		Commands:       []workerBuildCommand{}, Programs: []workerLaunchProgram{},
 	}
 	if dev.compiled != nil && len(dev.compiled.SQLRequirements) > 0 {
-		hasMigs := len(dev.cfg.Database.Migrations) > 0
-		if !hasMigs && dev.cfg.Database.MigrationsAutoDiscover {
-			if plans, migErr := discoverDBMigrationPlans(dev.watch.root, dev.cfg, dev.compiled.SQLRequirements); migErr == nil && len(plans) > 0 {
-				hasMigs = true
+		if len(dev.cfg.Database.Migrations) > 0 || dev.cfg.Database.MigrationsAutoDiscover {
+			if dev.cfg.Database.MigrationsAutoDiscover {
+				if _, migErr := discoverDBMigrationPlans(dev.watch.root, dev.cfg, dev.compiled.SQLRequirements); migErr != nil {
+					return plan, migErr
+				}
 			}
-		}
-		if hasMigs {
 			plan.HasMigrations = true
 			plan.SQLRequirements = dev.compiled.SQLRequirements
 		}

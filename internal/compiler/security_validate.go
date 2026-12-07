@@ -37,6 +37,14 @@ func validateSecurityResources(resources []Resource) []Diagnostic {
 					diagnostics = append(diagnostics, securityDiagnostic("SCN4108", "authorization check hook is supported only on direct call bindings, not "+strings.TrimPrefix(resource.Kind, "scenery.")+"s", resource, "/spec/invoke/authorization"))
 				}
 			}
+		case "scenery.assistant":
+			surface, _ := resource.Spec["surface"].(map[string]any)
+			authAddr := resolveResourceRef(resource, refString(surface["authorization"]), "authorization")
+			if auth, ok := byAddress[authAddr]; ok && auth.Kind == "scenery.authorization" {
+				if _, hasCheck := auth.Spec["check"].(map[string]any); hasCheck {
+					diagnostics = append(diagnostics, securityDiagnostic("SCN4108", "authorization check hook is supported only on direct call bindings, not assistant surfaces", resource, "/spec/surface/authorization"))
+				}
+			}
 		}
 	}
 	return diagnostics

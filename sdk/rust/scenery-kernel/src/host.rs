@@ -1008,11 +1008,21 @@ impl Host {
             .as_str()
             .filter(|s| !s.is_empty())
             .ok_or_else(Fault::forbidden)?;
+        let mut scopes = principal.scopes.clone();
+        scopes.sort();
+        scopes.dedup();
         let cache_key = crate::authz_cache::AuthzCacheKey {
             binding_address: binding_address.to_owned(),
             operation: check.operation.clone(),
             tenant_id: principal.tenant.clone(),
             principal_id: principal.user.clone(),
+            auth_method: principal.auth_method.clone(),
+            actor_uid: principal.actor.clone(),
+            impersonation_id: principal.impersonation_id.clone(),
+            superadmin: principal.superadmin,
+            operator_mode: principal.operator_mode,
+            api_key_id: principal.api_key_id.clone(),
+            scopes,
             resource_id: resource_id.to_owned(),
             action: check.action.clone(),
         };
@@ -1032,7 +1042,11 @@ impl Host {
             Duration::from_secs(30)
         };
         for attempt in 0..2 {
-            let started_gen = self.authz_cache.current_generation();
+            let started_gen = self.authz_cache.generation_for(
+                &principal.tenant,
+                &principal.user,
+                &check.invalidate_on,
+            );
             let check_call = call.descend(binding_address, None)?;
             let check_input = json!({
                 "principal_id": principal.user,
@@ -1063,13 +1077,11 @@ impl Host {
             if !allowed {
                 return Err(Fault::forbidden());
             }
-            if fresh {
+            if fresh || attempt == 1 {
+                // If a relevant invalidation raced on attempt 0, re-evaluate once
+                // against fresh state. On attempt 1, return the fresh decision
+                // uncached rather than spuriously rejecting an allowed request.
                 return Ok(());
-            }
-            // A revocation/event raced with this check; re-evaluate once against
-            // fresh state rather than allowing based on pre-revocation data.
-            if attempt == 1 {
-                return Err(Fault::forbidden());
             }
         }
         Err(Fault::forbidden())
