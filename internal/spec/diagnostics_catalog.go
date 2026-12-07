@@ -177,6 +177,7 @@ SCN2003|operation_idempotency|An operation idempotency declaration has an invali
 SCN2004|operation_owner|An operation does not declare its service owner
 SCN2005|operation_problems|An operation problems list contains an unknown or duplicate standard problem name
 SCN2012|service_worker_group|A service worker_group declaration is invalid or unsupported for its runtime
+SCN2013|service_egress|A service egress policy declaration is invalid
 SCN2101|http_method|An HTTP method is not canonical uppercase
 SCN2102|http_path|An HTTP path is not absolute normalized and wildcard-free
 SCN2103|http_raw_codec|The raw HTTP codec is outside the claimed profile

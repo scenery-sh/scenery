@@ -88,3 +88,7 @@ func (sdkHost) SealSecret(ctx context.Context, purpose, aad, tenantID string, pl
 func (sdkHost) OpenSecret(ctx context.Context, purpose, aad, tenantID string, ciphertext []byte) ([]byte, error) {
 	return OpenSecret(ctx, purpose, aad, tenantID, ciphertext)
 }
+
+func (sdkHost) EgressFetch(ctx context.Context, req appsdk.EgressRequest) (appsdk.EgressResponse, error) {
+	return EgressFetch(ctx, req)
+}

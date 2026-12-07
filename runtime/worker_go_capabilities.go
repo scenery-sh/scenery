@@ -10,6 +10,7 @@ import (
 	"net/http"
 
 	"scenery.sh/errs"
+	"scenery.sh/internal/appsdk"
 	"scenery.sh/internal/contract"
 	"scenery.sh/internal/runtimeapi"
 	"scenery.sh/internal/workerabi"
@@ -242,6 +243,83 @@ func OpenSecret(ctx context.Context, purpose, aad, tenantID string, ciphertext [
 		return nil, workerUnavailable(workerabi.Unknown, fmt.Errorf("invalid crypto open plaintext"))
 	}
 	return plaintext, nil
+}
+
+// EgressFetch asks the Host to execute an SSRF-safe outbound HTTP request under
+// the calling service's declared egress policy.
+func EgressFetch(ctx context.Context, req appsdk.EgressRequest) (appsdk.EgressResponse, error) {
+	var encodedBody string
+	if len(req.Body) > 0 {
+		encodedBody = base64.StdEncoding.EncodeToString(req.Body)
+	}
+	var headers map[string][]string
+	if len(req.Headers) > 0 {
+		headers = make(map[string][]string, len(req.Headers))
+		for k, vals := range req.Headers {
+			if len(vals) > 0 {
+				headers[k] = append([]string(nil), vals...)
+			}
+		}
+	}
+	var timeoutMS *int64
+	if req.Timeout > 0 {
+		ms := max(req.Timeout.Milliseconds(), 1)
+		timeoutMS = &ms
+	}
+	var maxRespBytes *int64
+	if req.MaxResponseBytes > 0 {
+		v := req.MaxResponseBytes
+		maxRespBytes = &v
+	}
+	data, err := callWorkerCapability(ctx, http.MethodPost, "egress/fetch", struct {
+		Method           string              `json:"method,omitempty"`
+		URL              string              `json:"url"`
+		Headers          map[string][]string `json:"headers,omitempty"`
+		Body             string              `json:"body,omitempty"`
+		TimeoutMS        *int64              `json:"timeout_ms,omitempty"`
+		MaxRedirects     *int                `json:"max_redirects,omitempty"`
+		MaxResponseBytes *int64              `json:"max_response_bytes,omitempty"`
+	}{
+		Method:           req.Method,
+		URL:              req.URL,
+		Headers:          headers,
+		Body:             encodedBody,
+		TimeoutMS:        timeoutMS,
+		MaxRedirects:     req.MaxRedirects,
+		MaxResponseBytes: maxRespBytes,
+	})
+	if err != nil {
+		return appsdk.EgressResponse{}, err
+	}
+	var resp struct {
+		Status   int                 `json:"status"`
+		Headers  map[string][]string `json:"headers"`
+		Body     string              `json:"body"`
+		FinalURL string              `json:"final_url"`
+	}
+	if err := json.Unmarshal(data, &resp); err != nil || resp.Status <= 0 {
+		return appsdk.EgressResponse{}, workerUnavailable(workerabi.Unknown, fmt.Errorf("invalid egress fetch response"))
+	}
+	var body []byte
+	if resp.Body != "" {
+		decoded, err := base64.StdEncoding.DecodeString(resp.Body)
+		if err != nil {
+			return appsdk.EgressResponse{}, workerUnavailable(workerabi.Unknown, fmt.Errorf("invalid egress response body"))
+		}
+		body = decoded
+	}
+	outHeaders := make(http.Header, len(resp.Headers))
+	for k, vals := range resp.Headers {
+		for _, v := range vals {
+			outHeaders.Add(k, v)
+		}
+	}
+	return appsdk.EgressResponse{
+		StatusCode: resp.Status,
+		Headers:    outHeaders,
+		Body:       body,
+		FinalURL:   resp.FinalURL,
+	}, nil
 }
 
 func currentWorkerInvocation(ctx context.Context, invocation any) bool {

@@ -88,6 +88,11 @@ impl Fault {
         }
     }
 
+    pub(crate) fn with_details(mut self, details: Value) -> Self {
+        self.details = details;
+        self
+    }
+
     pub(crate) fn rate_limited(retry_after: u64) -> Self {
         let mut fault = Self::new(429, "admission.rate_limited", "rate limit exceeded");
         fault.retry_after = Some(retry_after.max(1));
@@ -485,6 +490,7 @@ pub(crate) struct Host {
     pub engine: Engine,
     pub live_hub: crate::live_hub::LiveHub,
     pub authz_cache: crate::authz_cache::AuthzCache,
+    pub egress: crate::egress::EgressEngine,
     pub origins: gateway::Origins,
     pub sessions: crate::database::Pool,
     pub rate_limiter: crate::rate_limit::RateLimiter,
@@ -541,6 +547,7 @@ impl Host {
             engine: Engine::new(),
             live_hub: crate::live_hub::LiveHub::new(),
             authz_cache: crate::authz_cache::AuthzCache::new(),
+            egress: crate::egress::EgressEngine::from_env()?,
             sessions: crate::database::Pool::new(),
             rate_limiter: crate::rate_limit::RateLimiter::default(),
             body_budget: crate::http_codec::BodyBudget::from_env(),
@@ -1627,6 +1634,9 @@ impl Host {
             }
             (Method::POST, "/host/v1/crypto/open") => {
                 crate::crypto::serve_open(self, scope, service, request.into_body()).await
+            }
+            (Method::POST, "/host/v1/egress/fetch") => {
+                crate::egress::serve_fetch(self, scope, service, request.into_body()).await
             }
             (Method::POST, "/host/v1/binding/invoke" | "/host/v1/durable/enqueue") => {
                 let enqueue = path.ends_with("/enqueue");

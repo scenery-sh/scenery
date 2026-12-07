@@ -507,6 +507,46 @@ impl Sink {
         );
     }
 
+    /// Records a structured `EGRESS` span for an outbound HTTP request
+    /// executed through the Host's SSRF-safe egress proxy. Only safe metadata
+    /// (target host, HTTP method, response status, duration, and error code)
+    /// is recorded—never headers, query strings, or request/response bodies.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn egress_span(
+        &self,
+        call: &Call,
+        service: &Service,
+        invoked_operation: &str,
+        host: &str,
+        method: &str,
+        status_code: Option<u16>,
+        duration: Duration,
+        code: &str,
+    ) {
+        if !self.tracing.allows(&service.name, invoked_operation, &call.path) {
+            return;
+        }
+        let mut egress = json!({
+            "host": host,
+            "method": method,
+        });
+        if let Some(status) = status_code {
+            egress["status"] = json!(status);
+        }
+        let mut attrs = Map::new();
+        attrs.insert("egress".into(), egress);
+        self.span_record(
+            "EGRESS",
+            call,
+            service,
+            "egress.fetch",
+            duration,
+            code,
+            attrs,
+            None,
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn span_record(
         &self,
@@ -687,6 +727,7 @@ fn normalize_worker_span_kind(raw: &str) -> Option<&'static str> {
         "WORK" => Some("WORK"),
         "DB" => Some("DB"),
         "HTTP" => Some("HTTP"),
+        "EGRESS" => Some("EGRESS"),
         "STORAGE" => Some("STORAGE"),
         "PUBLISH" => Some("PUBLISH"),
         "EVENT" => Some("EVENT"),
@@ -1016,6 +1057,7 @@ mod tests {
             durable: Default::default(),
             schedules: vec![],
             stores: Default::default(),
+            egress: None,
         };
         sink.http_span(
             &call,
@@ -1059,6 +1101,7 @@ mod tests {
             durable: Default::default(),
             schedules: vec![],
             stores: Default::default(),
+            egress: None,
         };
         let accepted = sink.worker(
             &guard.scope,

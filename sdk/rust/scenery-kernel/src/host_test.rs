@@ -116,6 +116,7 @@ async fn production_worker_metadata_respects_declared_log_filters_and_api_cron()
         durable: Default::default(),
         schedules: vec![],
         stores: Default::default(),
+        egress: None,
     };
     let enabled = worker_invocation_metadata(&sink, &call, &service, "app/binding/create", "sync");
     assert_eq!(enabled["logs_enabled"], true);

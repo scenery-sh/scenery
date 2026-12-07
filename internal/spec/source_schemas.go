@@ -124,6 +124,8 @@ var (
 	serviceHTTPDefaultsSourceSchema = sourceSchema("scenery.service.http-defaults", 0,
 		[]string{"gateway", "authentication", "authorization", "pipeline", "codec_profile", "exposure", "timeout", "auto_bind"}, nil,
 		map[string]authoredChildSchema{"rate_limit": singleton(httpRateLimitSourceSchema)})
+	serviceEgressSourceSchema = sourceSchema("scenery.service.egress", 0,
+		[]string{"allowed_hosts", "allow_http", "max_response_bytes", "max_redirects", "timeout"}, nil, nil)
 
 	recordFieldSourceSchema = sourceSchema("scenery.record.field", 1,
 		[]string{"type", "wire_name", "default", "minimum", "maximum", "min_length", "max_length", "pattern", "format", "min_items", "max_items", "unique_items", "sensitive", "immutable", "deprecated", "replacement", "description", "examples"}, []string{"type"}, nil)
@@ -281,7 +283,7 @@ var authoredResourceChildren = map[string]map[string]authoredChildSchema{
 	"authorization":     {"rule": ordered(authorizationRuleSourceSchema), "check": singleton(authorizationCheckSourceSchema)},
 	"pipeline":          {"step": ordered(pipelineStepSourceSchema)},
 	"typescript_client": {"retry": singleton(typescriptRetrySourceSchema), "react": singleton(typescriptReactSourceSchema)},
-	"service":           {"implementation": singleton(serviceImplementationSourceSchema), "dependency": repeated(serviceDependencySourceSchema), "config": singleton(serviceConfigSourceSchema), "client": repeated(serviceClientSourceSchema), "publisher": repeated(servicePublisherSourceSchema), "lifecycle": singleton(serviceLifecycleSourceSchema), "http_defaults": singleton(serviceHTTPDefaultsSourceSchema)},
+	"service":           {"implementation": singleton(serviceImplementationSourceSchema), "dependency": repeated(serviceDependencySourceSchema), "config": singleton(serviceConfigSourceSchema), "client": repeated(serviceClientSourceSchema), "publisher": repeated(servicePublisherSourceSchema), "lifecycle": singleton(serviceLifecycleSourceSchema), "http_defaults": singleton(serviceHTTPDefaultsSourceSchema), "egress": singleton(serviceEgressSourceSchema)},
 	"record":            {"field": repeated(recordFieldSourceSchema)},
 	"enum":              {"value": repeated(enumValueSourceSchema)},
 	"union":             {"variant": repeated(unionVariantSourceSchema)},

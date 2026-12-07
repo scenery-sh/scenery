@@ -191,6 +191,23 @@ pub(crate) struct Service {
     #[serde(deserialize_with = "nullable")]
     pub schedules: Vec<Schedule>,
     pub stores: BTreeMap<String, String>,
+    #[serde(default)]
+    pub egress: Option<EgressPolicy>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct EgressPolicy {
+    #[serde(default, deserialize_with = "nullable")]
+    pub allowed_hosts: Vec<String>,
+    #[serde(rename = "AllowHTTP", default)]
+    pub allow_http: bool,
+    #[serde(default)]
+    pub max_response_bytes: u64,
+    #[serde(default)]
+    pub max_redirects: Option<u8>,
+    #[serde(default)]
+    pub timeout_nanos: u64,
 }
 
 #[derive(Deserialize)]
@@ -639,6 +656,11 @@ impl Bundle {
         crate::durable_lifecycle::verify_durable(&self.host.workers)?;
         if let Some(csp) = self.frontend.as_ref().and_then(|front| front.csp.as_ref()) {
             csp.verify()?;
+        }
+        for service in &self.host.workers {
+            if let Some(policy) = &service.egress {
+                crate::egress::verify_policy(&service.address, policy)?;
+            }
         }
 
         let mut names = std::collections::BTreeSet::new();

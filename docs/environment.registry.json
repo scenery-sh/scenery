@@ -2109,6 +2109,26 @@
       "replacement": "",
       "sunset": "",
       "docs": []
+    },
+    {
+      "name": "SCENERY_EGRESS_BLOCKED_CIDRS",
+      "match": "exact",
+      "scope": "runtime",
+      "direction": "operator_override",
+      "category": "egress",
+      "stability": "stable",
+      "secret": false,
+      "allowed_in": [
+        "code",
+        "docs",
+        "tests"
+      ],
+      "owner": "scenery kernel / egress",
+      "rationale": "Optional comma-separated deployment-level IPv4/IPv6 CIDR denylist appended to the SSRF-safe egress filter.",
+      "preferred_surface": "service.egress in .scn",
+      "replacement": "",
+      "sunset": "",
+      "docs": []
     }
   ]
 }

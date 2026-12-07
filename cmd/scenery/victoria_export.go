@@ -473,7 +473,7 @@ func protoRawVarint(value uint64) []byte {
 
 func traceOTLPKind(kind string) uint64 {
 	switch kind {
-	case "HTTP", "DB", "STORAGE":
+	case "HTTP", "DB", "STORAGE", "EGRESS":
 		return 3
 	case "PUBLISH":
 		return 4
