@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"scenery.sh/internal/appsdk"
+	workerruntime "scenery.sh/runtime"
 	"scenery.sh/runtime/shared"
 )
 
@@ -38,4 +39,16 @@ func TraceHTTPTransport(base http.RoundTripper) http.RoundTripper {
 		return host.TraceHTTPTransport(base)
 	}
 	return base
+}
+
+// CancelJob cancels a queued or running durable job belonging to the current
+// service. Returns true if the job transitioned to canceled.
+func CancelJob(ctx context.Context, executionID string) (bool, error) {
+	return workerruntime.CancelDurableJob(ctx, executionID)
+}
+
+// ReportProgress publishes a live progress update (stage, 0..1 fraction, and
+// optional JSON metadata) for the currently executing durable job.
+func ReportProgress(ctx context.Context, stage string, progress float64, meta any) error {
+	return workerruntime.ReportDurableProgress(ctx, stage, progress, meta)
 }

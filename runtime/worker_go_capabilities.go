@@ -77,6 +77,44 @@ func EmitWorkerEvent(ctx context.Context, invocation any, publisher string, payl
 	return workerCapabilityOutput(data)
 }
 
+// CancelDurableJob requests cancellation of a queued or running durable job
+// owned by the calling service. It returns true if the job transitioned to
+// canceled, or false if it was already terminal or absent.
+func CancelDurableJob(ctx context.Context, executionID string) (bool, error) {
+	data, err := callWorkerCapability(ctx, http.MethodPost, "durable/cancel", struct {
+		ExecutionID string `json:"execution_id"`
+	}{ExecutionID: executionID})
+	if err != nil {
+		return false, err
+	}
+	var resp struct {
+		Canceled bool `json:"canceled"`
+	}
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return false, workerUnavailable(workerabi.Unknown, fmt.Errorf("invalid durable cancel response"))
+	}
+	return resp.Canceled, nil
+}
+
+// ReportDurableProgress publishes a live progress update for the currently
+// executing durable job. Host records it and broadcasts it to live SSE watchers.
+func ReportDurableProgress(ctx context.Context, stage string, progress float64, meta any) error {
+	var rawMeta json.RawMessage
+	if meta != nil {
+		encoded, err := json.Marshal(meta)
+		if err != nil {
+			return fmt.Errorf("marshal progress metadata: %w", err)
+		}
+		rawMeta = encoded
+	}
+	_, err := callWorkerCapability(ctx, http.MethodPost, "durable/progress", struct {
+		Stage    string          `json:"stage"`
+		Progress float64         `json:"progress"`
+		Meta     json.RawMessage `json:"meta,omitempty"`
+	}{Stage: stage, Progress: progress, Meta: rawMeta})
+	return err
+}
+
 func currentWorkerInvocation(ctx context.Context, invocation any) bool {
 	current, currentOK := runtimeapi.InvocationFromContext(ctx)
 	token, ok := invocation.(runtimeapi.Invocation)

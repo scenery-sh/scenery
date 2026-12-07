@@ -34,7 +34,7 @@ func (p workerPlanProjection) durable(service workerplan.WorkerServicePlan, exec
 			RetryMax: time.Duration(workerDuration(retry["maximum"])), RetryBackoff: factor, RetryJitter: jitter,
 			RetryOnTimeout:   retryOnTimeout,
 			SuccessRetention: time.Duration(workerDuration(retention["success"])), FailureRetention: time.Duration(workerDuration(retention["failure"])),
-			MaxConcurrency: int(workerInt(concurrency["limit"])), DeduplicationRetention: time.Duration(workerDuration(dedupe["retention"])),
+			MaxConcurrency: int(workerInt(concurrency["limit"])), PerKeyConcurrency: int(workerInt(concurrency["per_key_limit"])), DeduplicationRetention: time.Duration(workerDuration(dedupe["retention"])),
 			DeduplicationConflict: cp.StringValue(dedupe["conflict"]),
 		},
 	}

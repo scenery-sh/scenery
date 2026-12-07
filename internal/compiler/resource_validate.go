@@ -211,6 +211,12 @@ func validateDurableExecutions(resources []Resource, byAddress map[string]Resour
 			if !strings.HasPrefix(key, "input.") || strings.ContainsAny(strings.TrimPrefix(key, "input."), " []()") || !limitOK || limit <= 0 {
 				diagnostics = append(diagnostics, resourceDiagnostic("SCN2209", "durable concurrency requires an input field key and positive limit", execution))
 			}
+			if rawPerKey, hasPerKey := concurrency["per_key_limit"]; hasPerKey && rawPerKey != nil {
+				perKey, perKeyOK := integerValue(rawPerKey)
+				if !perKeyOK || perKey <= 0 || (limitOK && limit > 0 && perKey > limit) {
+					diagnostics = append(diagnostics, resourceDiagnostic("SCN2209", "durable concurrency per_key_limit must be a positive integer <= limit", execution))
+				}
+			}
 		}
 		if onFailure, ok := execution.Spec["on_failure"].(map[string]any); ok {
 			diagnostics = append(diagnostics, validateDurableOnFailure(execution, operation, onFailure, byAddress)...)

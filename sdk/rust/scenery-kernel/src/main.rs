@@ -31,6 +31,7 @@ mod http_codec;
 mod http_sse;
 mod http_timeout;
 mod json;
+mod live_hub;
 mod local_storage;
 mod mcp;
 

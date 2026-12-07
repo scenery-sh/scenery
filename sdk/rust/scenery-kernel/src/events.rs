@@ -285,6 +285,19 @@ impl Event {
         .await?;
         tx.commit().await?;
         conn.release();
+        if let Some(tenant_id) = call
+            .principal
+            .as_ref()
+            .map(|p| p.tenant.clone())
+            .filter(|t| !t.is_empty())
+        {
+            host.live_hub.publish_tenant_event(crate::live_hub::TenantEvent {
+                event_id: id.clone(),
+                event: self.external_name.clone(),
+                tenant_id,
+                payload: payload.clone(),
+            });
+        }
         Ok(EventReceipt {
             event_id: id,
             event: self.external_name.clone(),

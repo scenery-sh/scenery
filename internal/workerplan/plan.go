@@ -278,6 +278,7 @@ type ContractDurableRegistration struct {
 	SuccessRetention       time.Duration
 	FailureRetention       time.Duration
 	MaxConcurrency         int
+	PerKeyConcurrency      int `json:",omitempty"`
 	DeduplicationRetention time.Duration
 	DeduplicationConflict  string
 }

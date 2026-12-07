@@ -27,14 +27,17 @@ use crate::process::{DRAIN_TIMEOUT, random_hex};
 use crate::{transport, values};
 
 const SCHEMA: &str = include_str!("durable_schema.sql");
-const SCHEMA_VERSION: i32 = 4;
-const SCHEMA_NAME: &str = "domain_events";
-const SCHEMA_CHECKSUM: &str = "durable-postgres-v4";
+const SCHEMA_VERSION: i32 = 5;
+const SCHEMA_NAME: &str = "per_key_concurrency";
+const SCHEMA_CHECKSUM: &str = "durable-postgres-v5";
+
+type ActiveCancelMap = std::sync::Mutex<std::collections::HashMap<(String, String), Call>>;
 
 pub(crate) struct Engine {
     client: std::sync::Mutex<Option<Arc<Client>>>,
     pub(crate) tx_pool: crate::events::TxPool,
     wake: Notify,
+    active_cancels: Arc<ActiveCancelMap>,
 }
 
 impl Engine {
@@ -43,6 +46,19 @@ impl Engine {
             client: std::sync::Mutex::new(None),
             tx_pool: crate::events::TxPool::new(),
             wake: Notify::new(),
+            active_cancels: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        }
+    }
+
+    pub(crate) fn cancel_active_attempt(&self, service: &str, job_id: &str) {
+        if let Some(call) = self
+            .active_cancels
+            .lock()
+            .expect("active cancels lock")
+            .get(&(service.to_owned(), job_id.to_owned()))
+            .cloned()
+        {
+            call.cancel_with(CancelCause::Cancel);
         }
     }
 
@@ -817,13 +833,14 @@ async fn register(client: &impl GenericClient, reg: &Registration) -> Result<()>
     client.execute(
         "INSERT INTO scenery.durable_tasks (
             service,name,version,handler_ref,default_timeout_ms,default_lease_ms,max_attempts,
-            max_concurrency,deduplication_retention_ms,deduplication_conflict,retry_initial_ms,
+            max_concurrency,per_key_concurrency,deduplication_retention_ms,deduplication_conflict,retry_initial_ms,
             retry_max_ms,retry_backoff,retry_jitter,success_retention_ms,failure_retention_ms
-         ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+         ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
          ON CONFLICT (service,name) DO UPDATE SET
             version=excluded.version, handler_ref=excluded.handler_ref,
             default_timeout_ms=excluded.default_timeout_ms, default_lease_ms=excluded.default_lease_ms,
             max_attempts=excluded.max_attempts, max_concurrency=excluded.max_concurrency,
+            per_key_concurrency=excluded.per_key_concurrency,
             deduplication_retention_ms=excluded.deduplication_retention_ms,
             deduplication_conflict=excluded.deduplication_conflict, retry_initial_ms=excluded.retry_initial_ms,
             retry_max_ms=excluded.retry_max_ms, retry_backoff=excluded.retry_backoff, retry_jitter=excluded.retry_jitter,
@@ -832,7 +849,7 @@ async fn register(client: &impl GenericClient, reg: &Registration) -> Result<()>
         &[&reg.service, &reg.external_name, &(reg.revision as i32), &reg.address,
             &effective_timeout_ms(reg),
             &effective_lease_ms(reg),
-            &reg.max_attempts, &reg.max_concurrency, &ms(reg.deduplication_retention),
+            &reg.max_attempts, &reg.max_concurrency, &reg.per_key_concurrency, &ms(reg.deduplication_retention),
             &reg.deduplication_conflict, &(ms(reg.retry_initial) as i32), &(ms(reg.retry_max) as i32),
             &reg.retry_backoff, &reg.retry_jitter, &ms(reg.success_retention), &ms(reg.failure_retention)],
     ).await?;
@@ -927,12 +944,28 @@ async fn execute_next(
                 JOIN scenery.durable_tasks t ON t.service=j.service AND t.name=j.task_name AND t.version=j.task_version
                 WHERE j.service=$1 AND j.task_name=$2 AND j.task_version=$5 AND t.enabled AND j.state='queued'
                 AND j.run_after <= now() AND j.attempt < j.max_attempts
-                AND (t.max_concurrency <= 0 OR (
+                AND (
+                    (t.per_key_concurrency <= 0 AND (t.max_concurrency <= 0 OR (
+                        SELECT count(*) FROM scenery.durable_jobs r
+                        WHERE r.service=j.service AND r.task_name=j.task_name AND r.state='running'
+                          AND COALESCE(r.concurrency_key,'')=COALESCE(j.concurrency_key,'')
+                    ) < t.max_concurrency))
+                    OR (t.per_key_concurrency > 0 AND (
+                        t.max_concurrency <= 0 OR (
+                            SELECT count(*) FROM scenery.durable_jobs r
+                            WHERE r.service=j.service AND r.task_name=j.task_name AND r.state='running'
+                        ) < t.max_concurrency
+                    ) AND (
+                        SELECT count(*) FROM scenery.durable_jobs r
+                        WHERE r.service=j.service AND r.task_name=j.task_name AND r.state='running'
+                          AND COALESCE(r.concurrency_key,'')=COALESCE(j.concurrency_key,'')
+                    ) < t.per_key_concurrency)
+                )
+                ORDER BY j.priority DESC, (
                     SELECT count(*) FROM scenery.durable_jobs r
                     WHERE r.service=j.service AND r.task_name=j.task_name AND r.state='running'
                       AND COALESCE(r.concurrency_key,'')=COALESCE(j.concurrency_key,'')
-                ) < t.max_concurrency)
-                ORDER BY j.priority DESC,j.created_at,j.id LIMIT 1 FOR UPDATE OF t,j SKIP LOCKED
+                ) ASC, j.created_at, j.id LIMIT 1 FOR UPDATE OF t,j SKIP LOCKED
              ), leased AS (
                 UPDATE scenery.durable_jobs j SET state='running',attempt=j.attempt+1,lease_id=$3,lease_owner=$4,
                     lease_until=now() + (c.default_lease_ms * interval '1 millisecond'),
@@ -1055,6 +1088,38 @@ async fn execute_next(
     let job_id = job.id.as_str();
     let lease_ref = lease_id.as_str();
     let call_for_cancel = call.clone();
+    struct ActiveCancelGuard {
+        map: Arc<ActiveCancelMap>,
+        key: (String, String),
+    }
+    impl Drop for ActiveCancelGuard {
+        fn drop(&mut self) {
+            self.map
+                .lock()
+                .expect("active cancels lock")
+                .remove(&self.key);
+        }
+    }
+    let cancel_key = (reg.service.clone(), job.id.clone());
+    host.engine
+        .active_cancels
+        .lock()
+        .expect("active cancels lock")
+        .insert(cancel_key.clone(), call.clone());
+    let _active_cancel_guard = ActiveCancelGuard {
+        map: host.engine.active_cancels.clone(),
+        key: cancel_key,
+    };
+    let job_tenant = job.memo["tenant_id"].as_str().unwrap_or_default().to_owned();
+    host.live_hub.publish_job(crate::live_hub::JobProgressEvent {
+        execution_id: job.id.clone(),
+        service: reg.service.clone(),
+        tenant_id: job_tenant.clone(),
+        state: "running".into(),
+        stage: String::new(),
+        progress: 0.0,
+        meta: None,
+    });
     let run_outcome = run_with_lease_heartbeats(
         execute,
         drained,
@@ -1255,7 +1320,162 @@ async fn execute_next(
         &completion,
     )
     .await?;
+    let terminal_state = match &completion {
+        AttemptCompletion::Succeeded(_) => Some("succeeded"),
+        AttemptCompletion::Failed { retryable, .. }
+            if !*retryable || job.attempt >= reg.max_attempts =>
+        {
+            Some("failed")
+        }
+        AttemptCompletion::Failed { .. } => None,
+    };
+    if let Some(state) = terminal_state {
+        host.live_hub.publish_job(crate::live_hub::JobProgressEvent {
+            execution_id: job.id.clone(),
+            service: reg.service.clone(),
+            tenant_id: job_tenant,
+            state: state.into(),
+            stage: String::new(),
+            progress: if state == "succeeded" { 1.0 } else { 0.0 },
+            meta: None,
+        });
+    }
     Ok(true)
+}
+
+#[derive(Deserialize)]
+struct CancelJobRequest {
+    execution_id: String,
+}
+
+/// Handles `POST /host/v1/durable/cancel` from a worker to explicitly cancel a
+/// queued or running durable job belonging to its service.
+pub(crate) async fn serve_cancel(
+    host: &Host,
+    scope: &crate::host::Scope,
+    service: &Service,
+    body: Incoming,
+) -> Result<Reply, Fault> {
+    let raw = transport::read(body, 16 << 10)
+        .await
+        .map_err(|_| Fault::invalid())?;
+    let req: CancelJobRequest = serde_json::from_slice(&raw).map_err(|_| Fault::invalid())?;
+    let execution_id = req.execution_id.trim();
+    if execution_id.is_empty() || execution_id.len() > 128 {
+        return Err(Fault::invalid());
+    }
+    let client = host.engine.connection().await.map_err(Fault::internal)?;
+    let row = client
+        .query_opt(
+            "WITH canceled AS (
+                UPDATE scenery.durable_jobs
+                SET state='canceled', completed_at=now(), updated_at=now(),
+                    lease_id=NULL, lease_owner=NULL, lease_until=NULL
+                WHERE service=$1 AND id=$2 AND state IN ('queued','running')
+                RETURNING id, attempt, memo_json
+            ), ev AS (
+                INSERT INTO scenery.durable_job_events(service, job_id, attempt, event_type, payload_blob)
+                SELECT $1, id, attempt, 'job.canceled', '{\"reason\":\"cancel\"}'::bytea FROM canceled
+            )
+            SELECT id, memo_json FROM canceled",
+            &[&service.name, &execution_id],
+        )
+        .await
+        .map_err(Fault::internal)?;
+    let canceled = if let Some(row) = row {
+        let memo: Value = row.get(1);
+        let tenant = memo["tenant_id"]
+            .as_str()
+            .or_else(|| scope.call.principal.as_ref().map(|p| p.tenant.as_str()))
+            .unwrap_or_default()
+            .to_owned();
+        host.engine.cancel_active_attempt(&service.name, execution_id);
+        host.live_hub.publish_job(crate::live_hub::JobProgressEvent {
+            execution_id: execution_id.to_owned(),
+            service: service.name.clone(),
+            tenant_id: tenant,
+            state: "canceled".into(),
+            stage: String::new(),
+            progress: 0.0,
+            meta: None,
+        });
+        true
+    } else {
+        false
+    };
+    Ok(json_reply(StatusCode::OK, &json!({"canceled": canceled})))
+}
+
+#[derive(Deserialize)]
+struct ProgressReportRequest {
+    #[serde(default)]
+    stage: String,
+    #[serde(default)]
+    progress: f64,
+    #[serde(default)]
+    meta: Option<Value>,
+}
+
+/// Handles `POST /host/v1/durable/progress` from a running durable worker,
+/// persisting a `job.progress` event and broadcasting it to live SSE watchers.
+pub(crate) async fn serve_progress(
+    host: &Host,
+    scope: &crate::host::Scope,
+    service: &Service,
+    body: Incoming,
+) -> Result<Reply, Fault> {
+    let Some(execution_id) = scope
+        .call
+        .execution_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+    else {
+        return Err(Fault::new(
+            400,
+            "failed_precondition",
+            "progress reporting requires an active durable execution",
+        ));
+    };
+    let raw = transport::read(body, 64 << 10)
+        .await
+        .map_err(|_| Fault::invalid())?;
+    let req: ProgressReportRequest = serde_json::from_slice(&raw).map_err(|_| Fault::invalid())?;
+    if !req.progress.is_finite() || !(0.0..=1.0).contains(&req.progress) {
+        return Err(Fault::invalid());
+    }
+    let tenant_id = scope
+        .call
+        .principal
+        .as_ref()
+        .map(|p| p.tenant.clone())
+        .unwrap_or_default();
+    let payload = json!({
+        "stage": req.stage,
+        "progress": req.progress,
+        "meta": req.meta,
+    });
+    if let Ok(client) = host.engine.connection().await {
+        let blob = values::encode(&payload).into_bytes();
+        let _ = client
+            .execute(
+                "INSERT INTO scenery.durable_job_events(service, job_id, event_type, payload_blob)
+                 SELECT $1, id, 'job.progress', $3
+                 FROM scenery.durable_jobs
+                 WHERE service=$1 AND id=$2 AND state='running'",
+                &[&service.name, &execution_id, &blob],
+            )
+            .await;
+    }
+    host.live_hub.publish_job(crate::live_hub::JobProgressEvent {
+        execution_id: execution_id.to_owned(),
+        service: service.name.clone(),
+        tenant_id,
+        state: "running".into(),
+        stage: req.stage,
+        progress: req.progress,
+        meta: req.meta,
+    });
+    Ok(json_reply(StatusCode::OK, &json!({"ok": true})))
 }
 
 #[derive(Debug)]

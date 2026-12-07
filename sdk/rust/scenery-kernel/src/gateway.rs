@@ -165,6 +165,37 @@ pub(crate) async fn ingress(
     if path == "/users/dev-bootstrap" {
         return attest(empty(StatusCode::NOT_FOUND), &generation, None);
     }
+    let live_path = mounted_path.unwrap_or(path.as_str());
+    if method == Method::GET
+        && (live_path == "/_live/events" || live_path.starts_with("/_live/jobs/"))
+    {
+        let query_str = request.uri().query().map(str::to_owned);
+        let headers = request.headers().clone();
+        let mut live_call = match Call::new(
+            generation.clone(),
+            &headers,
+            method.as_str(),
+            &path,
+            Duration::from_secs(3600),
+        ) {
+            Ok(call) => call,
+            Err(error) => return Fault::internal(error).reply(host, None),
+        };
+        if let Err(fault) = host.authenticate(&mut live_call, &headers, private).await {
+            return attest(fault.reply(host, None), &generation, None);
+        }
+        let reply = if let Some(execution_id) = live_path.strip_prefix("/_live/jobs/") {
+            crate::live_hub::serve_job_sse(host, &live_call, execution_id).await
+        } else {
+            crate::live_hub::serve_events_sse(host, &live_call, query_str.as_deref())
+        };
+        let mut response = match reply {
+            Ok(resp) => resp,
+            Err(fault) => fault.reply(host, None),
+        };
+        apply_security_headers(response.headers_mut(), &host.bundle.host.security_headers);
+        return attest(response, &generation, None);
+    }
     let cors_origin = request.headers().get("origin").cloned();
     let request_authority = request
         .uri()

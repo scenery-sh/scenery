@@ -250,6 +250,7 @@ fn effective_timeout_and_lease_normalize_zero_and_clamp_lease_to_timeout() {
         success_retention: 0,
         failure_retention: 0,
         max_concurrency: 1,
+        per_key_concurrency: 0,
         deduplication_retention: 0,
         deduplication_conflict: "return_existing".into(),
     };

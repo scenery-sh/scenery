@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS scenery.durable_tasks (
   default_lease_ms INTEGER NOT NULL DEFAULT 60000,
   max_attempts INTEGER NOT NULL DEFAULT 1,
   max_concurrency INTEGER NOT NULL DEFAULT 0,
+  per_key_concurrency INTEGER NOT NULL DEFAULT 0,
   deduplication_retention_ms BIGINT NOT NULL DEFAULT 604800000,
   deduplication_conflict TEXT NOT NULL DEFAULT 'return_existing',
   retry_initial_ms INTEGER NOT NULL DEFAULT 1000,
@@ -120,6 +121,7 @@ ALTER TABLE scenery.durable_tasks
   ADD COLUMN IF NOT EXISTS success_retention_ms BIGINT NOT NULL DEFAULT 604800000,
   ADD COLUMN IF NOT EXISTS failure_retention_ms BIGINT NOT NULL DEFAULT 2592000000,
   ADD COLUMN IF NOT EXISTS max_concurrency INTEGER NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS per_key_concurrency INTEGER NOT NULL DEFAULT 0,
   ADD COLUMN IF NOT EXISTS deduplication_retention_ms BIGINT NOT NULL DEFAULT 604800000,
   ADD COLUMN IF NOT EXISTS deduplication_conflict TEXT NOT NULL DEFAULT 'return_existing';
 

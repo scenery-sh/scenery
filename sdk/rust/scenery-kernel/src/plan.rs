@@ -234,6 +234,8 @@ pub(crate) struct Registration {
     pub success_retention: i64,
     pub failure_retention: i64,
     pub max_concurrency: i32,
+    #[serde(default)]
+    pub per_key_concurrency: i32,
     pub deduplication_retention: i64,
     pub deduplication_conflict: String,
 }
