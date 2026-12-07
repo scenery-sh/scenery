@@ -30,24 +30,48 @@ func (bundle *workerBundle) projectConfig(result *compiler.Result, env *app.Reso
 	}
 	if cfg.Auth.Enabled {
 		keyPrefix := strings.TrimSpace(cfg.Auth.APIKeys.KeyPrefix)
-		if keyPrefix == "" {
+		if keyPrefix == "" && len(cfg.Auth.APIKeys.Profiles) == 0 {
 			keyPrefix = "ak_"
 		}
+		var profiles map[string]workerplan.APIKeyProfile
+		if len(cfg.Auth.APIKeys.Profiles) > 0 {
+			profiles = make(map[string]workerplan.APIKeyProfile, len(cfg.Auth.APIKeys.Profiles))
+			for name, prof := range cfg.Auth.APIKeys.Profiles {
+				profPrefix := strings.TrimSpace(prof.KeyPrefix)
+				if profPrefix == "" && name == "default" {
+					profPrefix = keyPrefix
+				}
+				profiles[name] = workerplan.APIKeyProfile{
+					KeyPrefix:          profPrefix,
+					AllowedScopes:      prof.AllowedScopes,
+					MaxActivePerTenant: prof.MaxActivePerTenant,
+					RevokeRoles:        prof.RevokeRoles,
+					RateLimit:          projectAPIKeyRateLimit(name, prof.RateLimit),
+				}
+			}
+		}
 		bundle.Auth = &workerplan.StandardAuth{
-			Enabled:       true,
-			GoogleOAuth:   workerplan.GoogleOAuth{Enabled: cfg.Auth.GoogleOAuth.Enabled},
-			EmailPassword: workerplan.EmailPassword{Enabled: cfg.Auth.EmailPassword.Enabled},
+			Enabled:           true,
+			ErrorRedirectPath: strings.TrimSpace(cfg.Auth.ErrorRedirectPath),
+			GoogleOAuth:       workerplan.GoogleOAuth{Enabled: cfg.Auth.GoogleOAuth.Enabled},
+			OIDC:              workerplan.OIDC{Enabled: cfg.Auth.OIDC.Enabled},
+			EmailPassword:     workerplan.EmailPassword{Enabled: cfg.Auth.EmailPassword.Enabled},
 			APIKeys: workerplan.APIKeys{
 				Enabled:            cfg.Auth.APIKeys.Enabled,
 				KeyPrefix:          keyPrefix,
 				AllowedScopes:      cfg.Auth.APIKeys.AllowedScopes,
 				MaxActivePerTenant: cfg.Auth.APIKeys.MaxActivePerTenant,
 				RevokeRoles:        cfg.Auth.APIKeys.RevokeRoles,
+				RateLimit:          projectAPIKeyRateLimit("default", cfg.Auth.APIKeys.RateLimit),
+				Profiles:           profiles,
 			},
 			Delivery: workerplan.AuthDelivery{
 				Mode:             strings.TrimSpace(cfg.Auth.Delivery.Mode),
 				WebhookURL:       strings.TrimSpace(cfg.Auth.Delivery.WebhookURL),
 				WebhookSecretEnv: strings.TrimSpace(cfg.Auth.Delivery.WebhookSecretEnv),
+				From:             strings.TrimSpace(cfg.Auth.Delivery.From),
+				ResendAPIKeyEnv:  strings.TrimSpace(cfg.Auth.Delivery.ResendAPIKeyEnv),
+				ResendAPIURL:     strings.TrimSpace(cfg.Auth.Delivery.ResendAPIURL),
 			},
 			Connections: cfg.Auth.Connections,
 			DevBootstrap: workerplan.DevBootstrap{
@@ -146,4 +170,42 @@ func projectWorkerConfig(base *workerruntime.ConfigSnapshot, consumer string, ke
 		}
 	}
 	return &projected
+}
+
+func projectAPIKeyRateLimit(profile string, rl *app.AuthAPIKeyRateLimitConfig) *workerplan.ContractRateLimit {
+	if rl == nil {
+		return nil
+	}
+	var limit, windowSeconds uint32
+	switch {
+	case rl.Limit > 0:
+		limit = rl.Limit
+		windowSeconds = rl.WindowSeconds
+		if windowSeconds == 0 {
+			windowSeconds = 60
+		}
+	case rl.PerMinute > 0:
+		limit = rl.PerMinute
+		windowSeconds = 60
+	case rl.PerHour > 0:
+		limit = rl.PerHour
+		windowSeconds = 3600
+	default:
+		return nil
+	}
+	burst := rl.Burst
+	if burst == 0 {
+		burst = min(limit, uint32(1_000_000))
+	}
+	out := &workerplan.ContractRateLimit{
+		Bucket:        "api_key_profile:" + profile,
+		Limit:         limit,
+		WindowSeconds: windowSeconds,
+		Burst:         burst,
+		Key:           "api_key",
+	}
+	if windowSeconds == 60 {
+		out.PerMinute = limit
+	}
+	return out
 }

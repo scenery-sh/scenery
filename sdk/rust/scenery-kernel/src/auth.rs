@@ -35,12 +35,16 @@ pub(crate) struct Claims {
     pub operator_mode: bool,
     #[serde(skip)]
     pub org_role: String,
+    #[serde(skip)]
+    pub sso_tenant_id: String,
     // Authoritative authentication method and API-key attributes populated by
     // the host authenticator, never serialized into or trusted from JWT claims.
     #[serde(skip)]
     pub auth_method: String,
     #[serde(skip)]
     pub api_key_id: String,
+    #[serde(skip)]
+    pub api_key_profile: String,
     #[serde(skip)]
     pub scopes: Vec<String>,
 }
@@ -50,6 +54,7 @@ pub(crate) struct SessionState {
     pub superadmin: bool,
     pub operator_mode: bool,
     pub org_role: String,
+    pub sso_tenant_id: String,
 }
 
 pub(crate) struct Authentication {
@@ -237,8 +242,10 @@ impl Authentication {
             superadmin: false,
             operator_mode: false,
             org_role: String::new(),
+            sso_tenant_id: String::new(),
             auth_method: "media_cookie".into(),
             api_key_id: String::new(),
+            api_key_profile: String::new(),
             scopes: Vec::new(),
         })
     }
@@ -295,7 +302,10 @@ impl Claims {
             "ActorUserID": self.actor, "ImpersonationID": self.impersonation_id,
             "Superadmin": self.superadmin, "OperatorMode": self.operator_mode,
             "OrgRole": self.org_role,
-            "AuthMethod": self.auth_method, "APIKeyID": self.api_key_id, "Scopes": self.scopes,
+            "AuthMethod": self.auth_method,
+            "APIKeyID": self.api_key_id,
+            "APIKeyProfile": self.api_key_profile,
+            "Scopes": self.scopes,
         })
     }
 
@@ -327,6 +337,7 @@ impl Claims {
                    AND s.source_session_id IS NULL
                    AND s.revoked_at IS NULL
                    AND s.expires_at > now()
+                   AND (s.sso_tenant_id IS NULL OR s.active_tenant_id = s.sso_tenant_id)
                    AND u.disabled_at IS NULL
                    AND m.disabled_at IS NULL
                    AND t.deleted_at IS NULL",
@@ -360,10 +371,12 @@ impl Claims {
             .query_opt(
                 "SELECT
                     CASE
+                        WHEN s.sso_tenant_id IS NOT NULL THEN false
                         WHEN s.actor_user_id IS NULL THEN (u.is_superadmin AND u.email_verified_at IS NOT NULL)
                         ELSE (COALESCE(a.is_superadmin, false) AND a.email_verified_at IS NOT NULL)
                     END AS superadmin,
                     CASE
+                        WHEN s.sso_tenant_id IS NOT NULL THEN false
                         WHEN s.actor_user_id IS NULL THEN
                             (u.is_superadmin AND u.email_verified_at IS NOT NULL
                              AND s.operator_mode_until IS NOT NULL AND s.operator_mode_until > now()
@@ -382,7 +395,8 @@ impl Claims {
                              AND root.actor_user_id IS NULL AND root.operator_mode_until IS NULL
                              AND root.revoked_at IS NULL AND root.expires_at > now())
                     END AS operator_mode,
-                    COALESCE(CASE WHEN t.id IS NOT NULL THEN m.role ELSE '' END, '') AS org_role
+                    COALESCE(CASE WHEN t.id IS NOT NULL THEN m.role ELSE '' END, '') AS org_role,
+                    COALESCE(s.sso_tenant_id::text, '') AS sso_tenant_id
                 FROM scenery.scenery_auth_refresh_sessions AS s
                 JOIN scenery.scenery_auth_users AS u ON s.user_id = u.id
                 LEFT JOIN scenery.scenery_auth_users AS a ON s.actor_user_id = a.id
@@ -399,6 +413,7 @@ impl Claims {
                   AND COALESCE(s.actor_user_id::text, '') = $4
                   AND COALESCE(s.impersonation_id::text, '') = $5
                   AND s.revoked_at IS NULL AND s.expires_at > now() AND u.disabled_at IS NULL
+                  AND (s.sso_tenant_id IS NULL OR s.active_tenant_id = s.sso_tenant_id)
                   AND (
                     NOT $6::boolean
                     OR (m.user_id IS NOT NULL AND t.id IS NOT NULL)
@@ -458,6 +473,7 @@ impl Claims {
             superadmin: row.get(0),
             operator_mode: row.get(1),
             org_role: row.get(2),
+            sso_tenant_id: row.get(3),
         }))
     }
 }
@@ -526,7 +542,7 @@ struct MediaAccessToken {
 }
 
 /// Extracts an API key credential from `X-API-Key` or from `Authorization`
-/// (`Bearer <key>` / `ApiKey <key>`) when the value starts with the configured
+/// (`Bearer <key>` / `ApiKey <key>`) when the value starts with any configured
 /// key prefix and is not a dotted JWT.
 pub(crate) fn extract_api_key<'a>(headers: &'a HeaderMap, configured_prefix: &str) -> Option<&'a str> {
     let prefix = if configured_prefix.trim().is_empty() {
@@ -534,6 +550,14 @@ pub(crate) fn extract_api_key<'a>(headers: &'a HeaderMap, configured_prefix: &st
     } else {
         configured_prefix.trim()
     };
+    extract_api_key_with_prefixes(headers, &[prefix])
+}
+
+/// Extracts an API key credential matching any configured profile prefix.
+pub(crate) fn extract_api_key_with_prefixes<'a>(
+    headers: &'a HeaderMap,
+    prefixes: &[&str],
+) -> Option<&'a str> {
     if let Some(raw) = headers
         .get("x-api-key")
         .and_then(|value| value.to_str().ok())
@@ -549,7 +573,15 @@ pub(crate) fn extract_api_key<'a>(headers: &'a HeaderMap, configured_prefix: &st
         .strip_prefix("Bearer ")
         .or_else(|| auth.strip_prefix("ApiKey "))
         .map(str::trim)?;
-    if token.starts_with(prefix) && !token.contains('.') && valid_api_key_syntax(token) {
+    let matches_prefix = if prefixes.is_empty() {
+        token.starts_with("ak_")
+    } else {
+        prefixes.iter().any(|prefix| {
+            let p = prefix.trim();
+            !p.is_empty() && token.starts_with(p)
+        })
+    };
+    if matches_prefix && !token.contains('.') && valid_api_key_syntax(token) {
         Some(token)
     } else {
         None
@@ -627,7 +659,9 @@ mod tests {
         let plan = Auth {
             bootstrap_sql: String::new(),
             enabled: true,
+            error_redirect_path: String::new(),
             google_o_auth: crate::plan::GoogleOAuth { enabled: false },
+            oidc: crate::plan::Oidc { enabled: false },
             email_password: crate::plan::EmailPassword { enabled: false },
             api_keys: crate::plan::ApiKeys::default(),
             delivery: crate::plan::AuthDelivery::default(),

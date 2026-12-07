@@ -344,23 +344,32 @@ const (
 // StandardAuth configures the host's standard authentication. BootstrapSQL,
 // when present, is the schema the host applies before it serves.
 type StandardAuth struct {
-	Enabled       bool
-	GoogleOAuth   GoogleOAuth
-	EmailPassword EmailPassword
-	APIKeys       APIKeys
-	Delivery      AuthDelivery `json:",omitempty"`
-	Connections   []connectionapi.ProviderConfig
-	DevBootstrap  DevBootstrap
-	BootstrapSQL  string `json:"bootstrap_sql,omitempty"`
+	Enabled           bool
+	ErrorRedirectPath string `json:",omitempty"`
+	GoogleOAuth       GoogleOAuth
+	OIDC              OIDC `json:",omitempty"`
+	EmailPassword     EmailPassword
+	APIKeys           APIKeys
+	Delivery          AuthDelivery `json:",omitempty"`
+	Connections       []connectionapi.ProviderConfig
+	DevBootstrap      DevBootstrap
+	BootstrapSQL      string `json:"bootstrap_sql,omitempty"`
 }
 
 type AuthDelivery struct {
 	Mode             string `json:",omitempty"`
 	WebhookURL       string `json:",omitempty"`
 	WebhookSecretEnv string `json:",omitempty"`
+	From             string `json:",omitempty"`
+	ResendAPIKeyEnv  string `json:",omitempty"`
+	ResendAPIURL     string `json:",omitempty"`
 }
 
 type GoogleOAuth struct {
+	Enabled bool
+}
+
+type OIDC struct {
 	Enabled bool
 }
 
@@ -368,12 +377,22 @@ type EmailPassword struct {
 	Enabled bool
 }
 
-type APIKeys struct {
-	Enabled            bool
+type APIKeyProfile struct {
 	KeyPrefix          string              `json:",omitempty"`
 	AllowedScopes      map[string][]string `json:",omitempty"`
 	MaxActivePerTenant int                 `json:",omitempty"`
 	RevokeRoles        []string            `json:",omitempty"`
+	RateLimit          *ContractRateLimit  `json:",omitempty"`
+}
+
+type APIKeys struct {
+	Enabled            bool
+	KeyPrefix          string                   `json:",omitempty"`
+	AllowedScopes      map[string][]string      `json:",omitempty"`
+	MaxActivePerTenant int                      `json:",omitempty"`
+	RevokeRoles        []string                 `json:",omitempty"`
+	RateLimit          *ContractRateLimit       `json:",omitempty"`
+	Profiles           map[string]APIKeyProfile `json:",omitempty"`
 }
 
 type DevBootstrap struct {

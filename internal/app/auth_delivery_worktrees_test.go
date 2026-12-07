@@ -37,6 +37,27 @@ func TestAuthDeliveryAndWorktreePresetValidation(t *testing.T) {
 		t.Fatalf("unexpected parsed config: %+v", cfg)
 	}
 
+	resendJSON := []byte(`{
+		"name": "demo-resend",
+		"envs": { "local": { "default": true, "port": 4920 } },
+		"auth": {
+			"enabled": true,
+			"delivery": {
+				"mode": "resend",
+				"from": "Auth <no-reply@example.com>",
+				"resend_api_key_env": "MY_RESEND_KEY",
+				"resend_api_url": "https://api.resend.com/emails"
+			}
+		}
+	}`)
+	resendCfg, err := ParseConfig("/tmp/demo-resend", resendJSON)
+	if err != nil {
+		t.Fatalf("valid resend config failed: %v", err)
+	}
+	if resendCfg.Auth.Delivery.Mode != "resend" || resendCfg.Auth.Delivery.From != "Auth <no-reply@example.com>" {
+		t.Fatalf("unexpected resend config: %+v", resendCfg.Auth.Delivery)
+	}
+
 	invalidCases := []struct {
 		name string
 		raw  string
@@ -44,6 +65,14 @@ func TestAuthDeliveryAndWorktreePresetValidation(t *testing.T) {
 		{
 			name: "webhook without url",
 			raw:  `{"name":"demo","auth":{"enabled":true,"delivery":{"mode":"webhook"}}}`,
+		},
+		{
+			name: "resend without from",
+			raw:  `{"name":"demo","auth":{"enabled":true,"delivery":{"mode":"resend"}}}`,
+		},
+		{
+			name: "resend with bad api url",
+			raw:  `{"name":"demo","auth":{"enabled":true,"delivery":{"mode":"resend","from":"a@b.com","resend_api_url":"ftp://bad"}}}`,
 		},
 		{
 			name: "unknown delivery mode",

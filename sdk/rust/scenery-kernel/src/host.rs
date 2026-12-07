@@ -343,6 +343,7 @@ impl Call {
             principal["org_role"] = json!("");
             principal["auth_method"] = json!("");
             principal["api_key_id"] = json!("");
+            principal["api_key_profile"] = json!("");
             principal["scopes"] = json!([]);
             return principal;
         }
@@ -360,6 +361,7 @@ impl Call {
                 "org_role": "",
                 "auth_method": "",
                 "api_key_id": "",
+                "api_key_profile": "",
                 "scopes": [],
             });
         };
@@ -376,6 +378,7 @@ impl Call {
         principal["org_role"] = json!(claims.org_role);
         principal["auth_method"] = json!(claims.auth_method);
         principal["api_key_id"] = json!(claims.api_key_id);
+        principal["api_key_profile"] = json!(claims.api_key_profile);
         principal["scopes"] = json!(claims.scopes);
         principal
     }
@@ -496,6 +499,8 @@ pub(crate) struct Host {
     pub rate_limiter: crate::rate_limit::RateLimiter,
     pub body_budget: crate::http_codec::BodyBudget,
     pub api_key_auth_permits: Arc<tokio::sync::Semaphore>,
+    pub auth_delivery_notify: Arc<tokio::sync::Notify>,
+    pub dev_auth_deliveries: Arc<Mutex<Vec<crate::auth_delivery::CapturedDelivery>>>,
     generation: watch::Receiver<Option<Arc<Generation>>>,
     capability_scopes: Scopes,
     control_token: String,
@@ -552,6 +557,8 @@ impl Host {
             rate_limiter: crate::rate_limit::RateLimiter::default(),
             body_budget: crate::http_codec::BodyBudget::from_env(),
             api_key_auth_permits: Arc::new(tokio::sync::Semaphore::new(4)),
+            auth_delivery_notify: Arc::new(tokio::sync::Notify::new()),
+            dev_auth_deliveries: Arc::new(Mutex::new(Vec::new())),
             origins: gateway::Origins::new(
                 &std::env::var("SCENERY_CORS_ALLOW_ORIGINS").unwrap_or_default(),
                 development,
@@ -639,6 +646,22 @@ impl Host {
         })
     }
 
+    pub(crate) fn auth_error_redirect_path(&self) -> &str {
+        self.bundle
+            .auth
+            .as_ref()
+            .map(|auth| auth.error_redirect_path.trim())
+            .filter(|path| {
+                !path.is_empty()
+                    && path.len() <= 256
+                    && path.starts_with('/')
+                    && !path.starts_with("//")
+                    && !path.contains(['\\', '\r', '\n', '\0', '?', '#'])
+                    && !path.to_ascii_lowercase().contains("scenery")
+            })
+            .unwrap_or("/sign-in")
+    }
+
     pub(crate) fn api_keys_enabled(&self) -> bool {
         self.bundle
             .auth
@@ -646,32 +669,24 @@ impl Host {
             .is_some_and(|auth| auth.enabled && auth.api_keys.enabled)
     }
 
-    pub(crate) fn api_key_prefix(&self) -> &str {
+    pub(crate) fn api_key_prefixes(&self) -> Vec<&str> {
         self.bundle
             .auth
             .as_ref()
-            .map(|auth| auth.api_keys.key_prefix.trim())
-            .filter(|prefix| !prefix.is_empty())
-            .unwrap_or("ak_")
+            .filter(|auth| auth.enabled && auth.api_keys.enabled)
+            .map(|auth| auth.api_keys.all_key_prefixes())
+            .unwrap_or_else(|| vec!["ak_"])
     }
 
-    pub(crate) fn api_key_allowed_scopes(
+    pub(crate) fn api_key_profile(
         &self,
-    ) -> Option<&std::collections::BTreeMap<String, Vec<String>>> {
+        name: &str,
+    ) -> Option<crate::plan::ResolvedApiKeyProfile<'_>> {
         self.bundle
             .auth
             .as_ref()
             .filter(|auth| auth.enabled && auth.api_keys.enabled)
-            .map(|auth| &auth.api_keys.allowed_scopes)
-    }
-
-    pub(crate) fn api_key_max_active_per_tenant(&self) -> i32 {
-        self.bundle
-            .auth
-            .as_ref()
-            .filter(|auth| auth.enabled && auth.api_keys.enabled)
-            .map(|auth| auth.api_keys.max_active_per_tenant)
-            .unwrap_or(0)
+            .and_then(|auth| auth.api_keys.resolve_profile(name))
     }
 
     pub(crate) fn api_key_revoke_roles(&self) -> &[String] {
@@ -681,6 +696,36 @@ impl Host {
             .filter(|auth| auth.enabled && auth.api_keys.enabled)
             .map(|auth| auth.api_keys.revoke_roles.as_slice())
             .unwrap_or(&[])
+    }
+
+    /// Returns `(trusts_forwarded, trusted_proxy_prefixes)` for built-in auth
+    /// routes based on the bundle's HTTP gateway policies. Fails closed when
+    /// no HTTP gateway trusts forwarded headers or when any gateway rejects them.
+    pub(crate) fn auth_proxy_trust(&self) -> (bool, Vec<String>) {
+        let mut policies = self
+            .bundle
+            .host
+            .workers
+            .iter()
+            .flat_map(|service| service.bindings.iter())
+            .filter(|binding| binding.http.is_some())
+            .map(|binding| &binding.policy)
+            .peekable();
+        if policies.peek().is_none() {
+            return (false, Vec::new());
+        }
+        let mut prefixes = Vec::new();
+        for policy in policies {
+            if !crate::rate_limit::gateway_trusts_forwarded_headers(policy) {
+                return (false, Vec::new());
+            }
+            for prefix in &policy.trusted_proxy_prefixes {
+                if !prefixes.contains(prefix) {
+                    prefixes.push(prefix.clone());
+                }
+            }
+        }
+        (!prefixes.is_empty(), prefixes)
     }
 
     pub(crate) async fn authenticate_http_policy(
@@ -702,20 +747,24 @@ impl Host {
                 if !self.api_keys_enabled() {
                     return Err(invalid());
                 }
-                let raw_key = crate::auth::extract_api_key(headers, self.api_key_prefix())
+                let prefixes = self.api_key_prefixes();
+                let raw_key = crate::auth::extract_api_key_with_prefixes(headers, &prefixes)
                     .ok_or_else(invalid)?;
                 let claims = crate::auth_api_keys::authenticate_api_key(self, raw_key).await?;
                 call.principal = Some(claims);
                 Ok(())
             }
             "session_or_api_key" => {
-                if self.api_keys_enabled()
-                    && let Some(raw_key) =
-                        crate::auth::extract_api_key(headers, self.api_key_prefix())
-                {
-                    let claims = crate::auth_api_keys::authenticate_api_key(self, raw_key).await?;
-                    call.principal = Some(claims);
-                    return Ok(());
+                if self.api_keys_enabled() {
+                    let prefixes = self.api_key_prefixes();
+                    if let Some(raw_key) =
+                        crate::auth::extract_api_key_with_prefixes(headers, &prefixes)
+                    {
+                        let claims =
+                            crate::auth_api_keys::authenticate_api_key(self, raw_key).await?;
+                        call.principal = Some(claims);
+                        return Ok(());
+                    }
                 }
                 self.authenticate(call, headers, private).await
             }
@@ -883,6 +932,7 @@ impl Host {
         claims.superadmin = state.superadmin;
         claims.operator_mode = state.operator_mode;
         claims.org_role = state.org_role;
+        claims.sso_tenant_id = state.sso_tenant_id;
         Ok(())
     }
 
@@ -940,6 +990,7 @@ impl Host {
             claims.superadmin = state.superadmin;
             claims.operator_mode = state.operator_mode;
             claims.org_role = state.org_role;
+            claims.sso_tenant_id = state.sso_tenant_id;
         }
         claims.auth_method = "session".into();
         call.principal = Some(claims);
@@ -1081,6 +1132,7 @@ impl Host {
             superadmin: principal.superadmin,
             operator_mode: principal.operator_mode,
             api_key_id: principal.api_key_id.clone(),
+            api_key_profile: principal.api_key_profile.clone(),
             scopes,
             resource_id: resource_id.to_owned(),
             action: check.action.clone(),

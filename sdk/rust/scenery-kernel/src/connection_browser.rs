@@ -6,9 +6,10 @@ use tokio_postgres::{Client, GenericClient, Row};
 use url::Url;
 
 use super::{
-    Credentials, Grant, Provider, cipher_key, configured, decrypt, encrypt, limited,
-    lock_owner_provider, missing_scope, normalize_scopes, parse_scopes, post_form, provider,
-    provider_http, token_request, trusted_url, unavailable, valid_audience, verify_id_token,
+    Credentials, Grant, Provider, cipher_key, configured, decrypt, encrypt, ensure_non_sso_session,
+    limited, lock_owner_provider, missing_scope, normalize_scopes, parse_scopes, post_form,
+    provider, provider_http, token_request, trusted_url, unavailable, valid_audience,
+    verify_id_token,
 };
 use crate::auth::Claims;
 use crate::browser_auth::{
@@ -62,6 +63,9 @@ pub(crate) async fn serve(
     query: Option<&str>,
 ) -> AuthResult<Reply> {
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        if !matches!(route, Route::Callback(_)) {
+            ensure_non_sso_session(user)?;
+        }
         let id = match route {
             Route::Start(id) | Route::Callback(id) | Route::Status(id) | Route::Disconnect(id) => {
                 id
@@ -87,6 +91,7 @@ pub(crate) async fn serve(
                      JOIN scenery.scenery_auth_organization_memberships AS m
                           ON m.user_id=s.user_id AND m.tenant_id=t.id
                      WHERE s.id=$1::text::uuid AND u.id=$2::text::uuid AND t.id=$3::text::uuid
+                       AND s.sso_tenant_id IS NULL
                        AND s.revoked_at IS NULL AND s.expires_at>now() AND u.disabled_at IS NULL
                        AND t.deleted_at IS NULL AND m.disabled_at IS NULL)",
                         &[&user.session, &user.user, &user.tenant],
@@ -364,6 +369,7 @@ async fn callback(
                JOIN scenery.scenery_auth_organization_memberships AS m
                     ON m.user_id=s.user_id AND m.tenant_id=t.id
                WHERE s.id=state.session_id AND s.user_id=state.user_id
+                 AND s.sso_tenant_id IS NULL
                  AND s.revoked_at IS NULL AND s.expires_at>now() AND u.disabled_at IS NULL
                  AND t.deleted_at IS NULL AND m.disabled_at IS NULL)
          RETURNING pkce_verifier,nonce_hash,requested_scopes,redirect_path",

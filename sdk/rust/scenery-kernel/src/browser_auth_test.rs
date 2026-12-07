@@ -681,7 +681,7 @@ fn refresh_cookie_scoping_separates_local_authority_from_production() -> Result<
     let mut canonical_only = hyper::HeaderMap::new();
     canonical_only.insert("host", "127.0.0.1:4624".parse()?);
     canonical_only.insert("cookie", "app_refresh=canonical-token".parse()?);
-    let dev_browser = crate::browser_auth::Browser::new(&dev_host, &canonical_only, &uri, "");
+    let dev_browser = crate::browser_auth::Browser::new(&dev_host, &canonical_only, &uri, None, "");
     assert_eq!(
         dev_browser.refresh_token(),
         "",
@@ -694,7 +694,7 @@ fn refresh_cookie_scoping_separates_local_authority_from_production() -> Result<
         "cookie",
         "app_refresh=ignored; app_refresh_127_0_0_1_4624=local-token".parse()?,
     );
-    let dev_browser = crate::browser_auth::Browser::new(&dev_host, &scoped_headers, &uri, "");
+    let dev_browser = crate::browser_auth::Browser::new(&dev_host, &scoped_headers, &uri, None, "");
     assert_eq!(dev_browser.refresh_token(), "local-token");
 
     let mut reply = empty(StatusCode::OK);
@@ -706,14 +706,337 @@ fn refresh_cookie_scoping_separates_local_authority_from_production() -> Result<
 
     let mut prod_host = Arc::try_unwrap(dev_host).ok().expect("unshared host");
     prod_host.development = false;
-    let prod_browser = crate::browser_auth::Browser::new(&prod_host, &canonical_only, &uri, "");
+    let peer: std::net::IpAddr = "198.51.100.77".parse()?;
+    let mut spoofed_ip_headers = canonical_only.clone();
+    spoofed_ip_headers.insert("x-forwarded-for", "203.0.113.99".parse()?);
+    spoofed_ip_headers.insert("x-real-ip", "203.0.113.100".parse()?);
+    let prod_browser =
+        crate::browser_auth::Browser::new(&prod_host, &spoofed_ip_headers, &uri, Some(peer), "");
     assert_eq!(prod_browser.refresh_token(), "canonical-token");
+    // Spoofed X-Forwarded-For / X-Real-IP must NOT override peer IP when no trusted proxy is configured.
+    assert_eq!(
+        prod_browser.ip_hash(),
+        crate::browser_auth::token_hash("198.51.100.77")
+    );
     let mut prod_reply = empty(StatusCode::OK);
     prod_browser.set_cookie(&mut prod_reply, "", 0);
     let cleared = prod_reply.headers()["set-cookie"].to_str()?;
     assert!(cleared.starts_with("app_refresh=;"));
     assert!(cleared.contains("Max-Age=0"));
     assert!(!cleared.to_ascii_lowercase().contains("scenery"));
+    Ok(())
+}
+
+/// Verifies configurable `error_redirect_path` for Google OAuth & OIDC callbacks,
+/// OIDC route gating + same-origin admin enforcement, and password reset gating
+/// + cross-site form refusal.
+#[tokio::test]
+async fn custom_error_redirect_path_oidc_and_password_reset_routes() -> Result<()> {
+    let app = TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", app.local_addr()?);
+    let (host, generation) = auth_host_with_options(&base, "http://127.0.0.1:9", true, true, true)?;
+    let mut host = Arc::try_unwrap(host).ok().expect("unshared host");
+    {
+        let auth = host.bundle.auth.as_mut().expect("auth plan");
+        auth.error_redirect_path = "/custom-login".into();
+        auth.oidc.enabled = true;
+    }
+    let host = Arc::new(host);
+    let app_server = serve(app, move |request| {
+        let (host, generation) = (host.clone(), generation.clone());
+        async move { gateway::ingress(&host, generation, request, false).await }
+    });
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+
+    // Google callback without binding cookie redirects to custom error_redirect_path.
+    let google_cb = http
+        .get(format!("{base}/auth/google/callback?state=s1&code=c1"))
+        .send()
+        .await?;
+    assert_eq!(google_cb.status(), StatusCode::FOUND);
+    assert!(
+        google_cb.headers()["location"]
+            .to_str()?
+            .ends_with("/custom-login?error=oauth_state")
+    );
+
+    // OIDC callback without binding cookie redirects to custom error_redirect_path.
+    let oidc_cb = http
+        .get(format!("{base}/auth/oidc/callback?state=s1&code=c1"))
+        .send()
+        .await?;
+    assert_eq!(oidc_cb.status(), StatusCode::FOUND);
+    assert!(
+        oidc_cb.headers()["location"]
+            .to_str()?
+            .ends_with("/custom-login?error=oidc_state")
+    );
+
+    // OIDC callback with provider error query redirects to custom error_redirect_path
+    // and ignores spoofed X-Forwarded-Host headers (no open redirect hijack).
+    let oidc_err = http
+        .get(format!("{base}/auth/oidc/callback?error=access_denied"))
+        .header("x-forwarded-host", "evil.example")
+        .header("x-forwarded-proto", "https")
+        .send()
+        .await?;
+    assert_eq!(oidc_err.status(), StatusCode::FOUND);
+    let oidc_loc = oidc_err.headers()["location"].to_str()?;
+    assert!(!oidc_loc.contains("evil.example"), "spoofed X-Forwarded-Host hijacked redirect: {oidc_loc}");
+    assert!(oidc_loc.ends_with("/custom-login?error=oidc_oauth"));
+
+    let google_spoofed = http
+        .get(format!("{base}/auth/google/callback?error=access_denied"))
+        .header("x-forwarded-host", "evil.example")
+        .header("x-forwarded-proto", "https")
+        .send()
+        .await?;
+    assert_eq!(google_spoofed.status(), StatusCode::FOUND);
+    let google_loc = google_spoofed.headers()["location"].to_str()?;
+    assert!(!google_loc.contains("evil.example"), "spoofed X-Forwarded-Host hijacked Google redirect: {google_loc}");
+    assert!(google_loc.ends_with("/custom-login?error=google_oauth"));
+
+    // Password reset endpoints refuse non-JSON cross-site forms.
+    for path in ["password-reset/request", "password-reset/confirm"] {
+        let resp = http
+            .post(format!("{base}/auth/{path}"))
+            .header("content-type", "text/plain")
+            .body(r#"{"email":"a@b.com"}"#)
+            .send()
+            .await?;
+        assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE, "{path}");
+    }
+
+    // Tenant-admin OIDC provider management requires same-origin & bearer auth.
+    let cross_origin_oidc_admin = http
+        .post(format!(
+            "{base}/auth/organizations/00000000-0000-0000-0000-000000000001/oidc-providers"
+        ))
+        .header("origin", "https://evil.example")
+        .header("content-type", "application/json")
+        .body(r#"{"issuer":"https://idp.example","client_id":"cid"}"#)
+        .send()
+        .await?;
+    assert_eq!(cross_origin_oidc_admin.status(), StatusCode::FORBIDDEN);
+
+    let unauth_oidc_admin = http
+        .get(format!(
+            "{base}/auth/organizations/00000000-0000-0000-0000-000000000001/oidc-providers"
+        ))
+        .send()
+        .await?;
+    assert_eq!(unauth_oidc_admin.status(), StatusCode::UNAUTHORIZED);
+
+    // Explicit OIDC account link start requires same-origin & bearer auth.
+    let cross_origin_oidc_link = http
+        .post(format!("{base}/auth/oidc/link/start"))
+        .header("origin", "https://evil.example")
+        .header("content-type", "application/json")
+        .body(r#"{"provider_id":"00000000-0000-0000-0000-000000000001"}"#)
+        .send()
+        .await?;
+    assert_eq!(cross_origin_oidc_link.status(), StatusCode::FORBIDDEN);
+
+    let unauth_oidc_link = http
+        .post(format!("{base}/auth/oidc/link/start"))
+        .header("origin", &base)
+        .header("content-type", "application/json")
+        .body(r#"{"provider_id":"00000000-0000-0000-0000-000000000001"}"#)
+        .send()
+        .await?;
+    assert_eq!(unauth_oidc_link.status(), StatusCode::UNAUTHORIZED);
+
+    app_server.abort();
+    Ok(())
+}
+
+/// Verifies handler-level enforcement for:
+/// - P1 #1: SSO-pinned sessions get 403 on cross-tenant `:tenant` routes (even as owner).
+/// - P1 #2: SSO-pinned sessions get 403 on global user OAuth connection management and token issuance.
+/// - P1 #3: OIDC link start rejects impersonation/operator sessions, and session cookie binding
+///   rejects mismatching sessions/users.
+/// - P1 #6: Production Unix sockets without trusted proxy produce an empty `ip_hash` that is
+///   never collapsed into a shared global password-reset rate-limit bucket.
+#[tokio::test]
+async fn sso_tenant_scope_global_connections_oidc_link_and_unix_ip_bucket() -> Result<()> {
+    let base = "http://127.0.0.1:4625";
+    let (host, generation) = auth_host(base, "http://127.0.0.1:9")?;
+    let mut host = Arc::try_unwrap(host).ok().expect("unshared host");
+    host.bundle.auth.as_mut().unwrap().oidc.enabled = true;
+    let host = Arc::new(host);
+
+    let tenant_a = "11111111-1111-1111-1111-111111111111";
+    let tenant_b = "22222222-2222-2222-2222-222222222222";
+    let user_id = "33333333-3333-3333-3333-333333333333";
+    let session_a = "44444444-4444-4444-4444-444444444444";
+    let session_b = "55555555-5555-5555-5555-555555555555";
+
+    let sso_claims = crate::auth::Claims {
+        user: user_id.into(),
+        tenant: tenant_a.into(),
+        session: session_a.into(),
+        org_role: "owner".into(),
+        sso_tenant_id: tenant_a.into(),
+        auth_method: "session".into(),
+        ..crate::auth::Claims::default()
+    };
+
+    let headers = hyper::HeaderMap::new();
+    let uri: hyper::Uri = "/auth/organizations".parse()?;
+    let browser = crate::browser_auth::Browser::new(&host, &headers, &uri, None, "");
+
+    // P1 #1: Route matching + handler-level invite guard reject cross-tenant SSO session with 403.
+    let paths = [
+        (Method::GET, format!("/auth/organizations/{tenant_b}/members")),
+        (Method::POST, format!("/auth/organizations/{tenant_b}/invites")),
+        (
+            Method::PATCH,
+            format!("/auth/organizations/{tenant_b}/members/{user_id}"),
+        ),
+        (
+            Method::POST,
+            format!("/auth/organizations/{tenant_b}/members/disable"),
+        ),
+        (
+            Method::GET,
+            format!("/auth/organizations/{tenant_b}/oidc-providers"),
+        ),
+        (
+            Method::POST,
+            format!("/auth/organizations/{tenant_b}/oidc-providers"),
+        ),
+        (
+            Method::PATCH,
+            format!("/auth/organizations/{tenant_b}/oidc-providers/{session_b}"),
+        ),
+        (
+            Method::DELETE,
+            format!("/auth/organizations/{tenant_b}/oidc-providers/{session_b}"),
+        ),
+    ];
+    for (method, path) in &paths {
+        let matched = crate::browser_auth::route(&host, method, path)
+            .expect("tenant route must match");
+        let target = matched
+            .target_tenant()
+            .expect("tenant route must expose target_tenant");
+        let err = crate::browser_auth::enforce_sso_tenant_scope(&sso_claims, target)
+            .expect_err("SSO session pinned to tenant A must be denied on tenant B");
+        assert_eq!(err.status, 403, "{method} {path}");
+        assert_eq!(err.code, "permission_denied", "{method} {path}");
+    }
+    let invite_err = crate::auth_organizations::serve_invite(
+        &browser,
+        &sso_claims,
+        tenant_b,
+        &json!({"email": "new@example.test", "role": "member"}),
+    )
+    .await
+    .expect_err("serve_invite must reject cross-tenant SSO session before DB/delivery");
+    assert_eq!(invite_err.status, 403);
+    assert_eq!(invite_err.code, "permission_denied");
+
+    // P1 #2: Global user OAuth connection management (start/status/disconnect) and token
+    // issuance reject tenant-pinned SSO sessions with 403 permission_denied.
+    for route in [
+        crate::connections::browser::Route::Start("files"),
+        crate::connections::browser::Route::Status("files"),
+        crate::connections::browser::Route::Disconnect("files"),
+    ] {
+        let err = crate::connections::browser::serve(
+            &browser,
+            route,
+            &sso_claims,
+            json!({"scopes": ["files.read"]}),
+            None,
+        )
+        .await
+        .expect_err("SSO-pinned session must be rejected on global OAuth connection routes");
+        assert_eq!(err.status, 403);
+        assert_eq!(err.code, "permission_denied");
+    }
+    let mut call = crate::host::Call::new(
+        generation,
+        &headers,
+        "GET",
+        "/test",
+        std::time::Duration::from_secs(5),
+    )?;
+    call.principal = Some(sso_claims.clone());
+    let scope = crate::host::Scope {
+        call,
+        service: "svc".into(),
+        operation: "op".into(),
+        endpoint: "ep".into(),
+        token: String::new(),
+        cancel: CancellationToken::new(),
+    };
+    let token_err = crate::connections::token(
+        &host,
+        &scope,
+        scenery_wire::ConnectionTokenRequest {
+            provider: "files".into(),
+            scopes: vec!["files.read".into()],
+        },
+    )
+    .await
+    .expect_err("SSO-pinned session must be rejected when minting global connection token");
+    assert_eq!(token_err.status, 403);
+    assert_eq!(token_err.code, "permission_denied");
+
+    // P1 #3: Session cookie verification binds link completion strictly to the initiating session.
+    let good_raw = format!("{session_a}.secret-a");
+    let wrong_session_raw = format!("{session_b}.secret-b");
+    let good_hash = crate::browser_auth::token_hash(&good_raw);
+    let mut matching_headers = hyper::HeaderMap::new();
+    matching_headers.insert("host", "127.0.0.1:4625".parse()?);
+    matching_headers.insert(
+        "cookie",
+        format!("app_refresh_127_0_0_1_4625={good_raw}").parse()?,
+    );
+    let matching_browser =
+        crate::browser_auth::Browser::new(&host, &matching_headers, &uri, None, "");
+    assert!(
+        crate::auth_sessions::verify_refresh_cookie_for_session(
+            &matching_browser,
+            session_a,
+            &good_hash,
+            ""
+        )
+        .is_ok()
+    );
+    let mut hijacker_headers = hyper::HeaderMap::new();
+    hijacker_headers.insert("host", "127.0.0.1:4625".parse()?);
+    hijacker_headers.insert(
+        "cookie",
+        format!("app_refresh_127_0_0_1_4625={wrong_session_raw}").parse()?,
+    );
+    let hijacker_browser =
+        crate::browser_auth::Browser::new(&host, &hijacker_headers, &uri, None, "");
+    assert!(
+        crate::auth_sessions::verify_refresh_cookie_for_session(
+            &hijacker_browser,
+            session_a,
+            &good_hash,
+            ""
+        )
+        .is_err(),
+        "mismatching session cookie must not complete another session's OIDC link state"
+    );
+
+    // P1 #6: Production Unix listener with no trusted proxy yields empty ip_hash, which
+    // produces NO shared global IP rate-limit bucket for password reset confirmation.
+    let mut prod_host = Arc::try_unwrap(host).ok().expect("unshared host");
+    prod_host.development = false;
+    let unix_browser = crate::browser_auth::Browser::new(&prod_host, &headers, &uri, None, "");
+    assert_eq!(unix_browser.ip_hash(), "");
+    assert_eq!(
+        crate::auth_sessions::password_reset_confirm_ip_bucket(&unix_browser.ip_hash()),
+        None
+    );
     Ok(())
 }
 

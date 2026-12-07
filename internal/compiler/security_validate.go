@@ -75,7 +75,7 @@ func validateBindingAuthorizationTypes(resources map[string]Resource, binding Re
 			"id": "principal", "uid": "principal", "authenticated": true, "tenant_id": "tenant",
 			"session_id": "session", "actor_uid": "", "impersonating": false,
 			"superadmin": false, "operator_mode": false, "org_role": "member",
-			"auth_method": "session", "api_key_id": "", "scopes": []any{"scope"},
+			"auth_method": "session", "api_key_id": "", "api_key_profile": "", "scopes": []any{"scope"},
 		},
 		"context": map[string]any{
 			"invocation_id": "00000000-0000-0000-0000-000000000000", "tenant_id": "tenant", "trace_id": "trace",

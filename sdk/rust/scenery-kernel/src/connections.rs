@@ -1,3 +1,5 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -109,18 +111,33 @@ impl Provider {
     }
 }
 
+/// Global user-scoped OAuth connections are shared across organizations;
+/// tenant-pinned SSO sessions must not inspect, connect, disconnect, or mint
+/// tokens for them.
+pub(crate) fn ensure_non_sso_session(claims: &crate::auth::Claims) -> Result<(), Fault> {
+    if !claims.sso_tenant_id.trim().is_empty() {
+        return Err(Fault::new(
+            403,
+            "permission_denied",
+            "SSO session cannot access global user OAuth connections",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn token(
     host: &Host,
     scope: &Scope,
     request: ConnectionTokenRequest<String>,
 ) -> Result<String, Fault> {
-    let user = scope
+    let claims = scope
         .call
         .principal
         .as_ref()
-        .map(|claims| claims.user.as_str())
-        .filter(|id| valid_uuid(id))
+        .filter(|claims| valid_uuid(&claims.user))
         .ok_or_else(Fault::forbidden)?;
+    ensure_non_sso_session(claims)?;
+    let user = claims.user.as_str();
     let provider = provider(host, &request.provider)?;
     let required = normalize_scopes(request.scopes)
         .ok_or_else(|| Fault::new(400, "invalid_argument", "invalid connection request"))?;
@@ -140,14 +157,37 @@ pub(crate) async fn token(
     // releases the lock; otherwise the session returns to the pool unlocked.
     let mut database = host.sessions.acquire().await.map_err(|_| unavailable())?;
     lock_owner_provider(&mut database, user, provider).await?;
-    let result = issue(
-        &mut database,
-        provider,
-        user,
-        &key,
-        &host.configuration,
-        &required,
-    )
+    let result = async {
+        if !claims.session.is_empty() && valid_uuid(&claims.session) {
+            let sso_pinned: bool = database
+                .query_one(
+                    "SELECT EXISTS (
+                        SELECT 1 FROM scenery.scenery_auth_refresh_sessions
+                        WHERE id = $1::text::uuid AND sso_tenant_id IS NOT NULL
+                     )",
+                    &[&claims.session],
+                )
+                .await
+                .map_err(|_| unavailable())?
+                .get(0);
+            if sso_pinned {
+                return Err(Fault::new(
+                    403,
+                    "permission_denied",
+                    "SSO session cannot access global user OAuth connections",
+                ));
+            }
+        }
+        issue(
+            &mut database,
+            provider,
+            user,
+            &key,
+            &host.configuration,
+            &required,
+        )
+        .await
+    }
     .await;
     let _ = database.release_session_state().await;
     result
@@ -565,40 +605,83 @@ pub(crate) async fn verify_id_token(
     jwks_url: &str,
     token: &str,
 ) -> Result<Value> {
+    verify_id_token_with_policy(client, jwks_url, token, true).await
+}
+
+pub(crate) async fn verify_id_token_with_policy(
+    client: &HttpClient,
+    jwks_url: &str,
+    token: &str,
+    allow_dev_loopback: bool,
+) -> Result<Value> {
     let (message, sig) = token.rsplit_once('.').context("invalid identity token")?;
     let (header, claims) = message.split_once('.').context("invalid identity token")?;
     let header = values::parse(&URL_SAFE_NO_PAD.decode(header)?)?;
-    ensure!(header["alg"] == "RS256", "invalid identity token algorithm");
-    let kid = header["kid"]
+    let alg = header["alg"]
         .as_str()
-        .filter(|value| !value.is_empty())
-        .context("missing identity key id")?;
+        .context("invalid identity token algorithm")?;
+    ensure!(
+        matches!(alg, "RS256" | "ES256"),
+        "invalid identity token algorithm"
+    );
+    let kid = header["kid"].as_str().filter(|value| !value.is_empty());
     let mut response = client
-        .get(trusted_url(jwks_url)?)
+        .get(trusted_url_with_policy(jwks_url, allow_dev_loopback)?)
         .send()
         .await?
         .error_for_status()?;
     let keys = values::parse(&limited(&mut response, 64 << 10).await?)?;
-    let key = keys["keys"]
-        .as_array()
-        .and_then(|keys| {
-            keys.iter().find(|key| {
-                key["kid"] == kid
-                    && key["kty"] == "RSA"
-                    && key["alg"].as_str().is_none_or(|alg| alg == "RS256")
-                    && key["use"].as_str().is_none_or(|use_| use_ == "sig")
-            })
-        })
-        .context("identity key unavailable")?;
-    let n = URL_SAFE_NO_PAD.decode(key["n"].as_str().context("invalid identity key")?)?;
-    let e = URL_SAFE_NO_PAD.decode(key["e"].as_str().context("invalid identity key")?)?;
-    RsaPublicKeyComponents { n: &n, e: &e }
-        .verify(
-            &signature::RSA_PKCS1_2048_8192_SHA256,
-            message.as_bytes(),
-            &URL_SAFE_NO_PAD.decode(sig)?,
-        )
-        .map_err(|_| anyhow::anyhow!("invalid identity signature"))?;
+    let jwks = keys["keys"].as_array().context("identity keys unavailable")?;
+    let matching = |key: &&Value| {
+        let kty_ok = match alg {
+            "RS256" => key["kty"] == "RSA",
+            "ES256" => key["kty"] == "EC" && key["crv"] == "P-256",
+            _ => false,
+        };
+        kty_ok
+            && key["alg"].as_str().is_none_or(|kalg| kalg == alg)
+            && key["use"].as_str().is_none_or(|use_| use_ == "sig")
+    };
+    let key = if let Some(kid) = kid {
+        jwks.iter()
+            .find(|key| key["kid"] == kid && matching(key))
+            .context("identity key unavailable")?
+    } else {
+        let mut candidates = jwks.iter().filter(matching);
+        let first = candidates.next().context("identity key unavailable")?;
+        ensure!(
+            candidates.next().is_none(),
+            "ambiguous identity key without kid"
+        );
+        first
+    };
+    let sig_bytes = URL_SAFE_NO_PAD.decode(sig)?;
+    match alg {
+        "RS256" => {
+            let n = URL_SAFE_NO_PAD.decode(key["n"].as_str().context("invalid identity key")?)?;
+            let e = URL_SAFE_NO_PAD.decode(key["e"].as_str().context("invalid identity key")?)?;
+            RsaPublicKeyComponents { n: &n, e: &e }
+                .verify(
+                    &signature::RSA_PKCS1_2048_8192_SHA256,
+                    message.as_bytes(),
+                    &sig_bytes,
+                )
+                .map_err(|_| anyhow::anyhow!("invalid identity signature"))?;
+        }
+        "ES256" => {
+            let x = URL_SAFE_NO_PAD.decode(key["x"].as_str().context("invalid identity key")?)?;
+            let y = URL_SAFE_NO_PAD.decode(key["y"].as_str().context("invalid identity key")?)?;
+            ensure!(x.len() == 32 && y.len() == 32, "invalid EC identity key");
+            let mut uncompressed = Vec::with_capacity(65);
+            uncompressed.push(0x04);
+            uncompressed.extend_from_slice(&x);
+            uncompressed.extend_from_slice(&y);
+            signature::UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_FIXED, uncompressed)
+                .verify(message.as_bytes(), &sig_bytes)
+                .map_err(|_| anyhow::anyhow!("invalid identity signature"))?;
+        }
+        _ => unreachable!(),
+    }
     let claims = values::parse(&URL_SAFE_NO_PAD.decode(claims)?)?;
     let now = OffsetDateTime::now_utc().unix_timestamp();
     ensure!(
@@ -618,19 +701,188 @@ pub(crate) fn valid_audience(claims: &Value, audience: &str) -> bool {
         })
 }
 
-fn trusted_url(raw: &str) -> Result<url::Url> {
+pub(crate) fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    let unspecified = o[0] == 0; // 0.0.0.0/8
+    let rfc1918_10 = o[0] == 10; // 10.0.0.0/8
+    let cgnat = o[0] == 100 && (o[1] & 0xc0) == 64; // 100.64.0.0/10
+    let loopback = o[0] == 127; // 127.0.0.0/8
+    let azure_wireserver = o == [168, 63, 129, 16]; // 168.63.129.16/32
+    let link_local = o[0] == 169 && o[1] == 254; // 169.254.0.0/16 (incl. cloud metadata)
+    let rfc1918_172 = o[0] == 172 && (o[1] & 0xf0) == 16; // 172.16.0.0/12
+    let ietf_proto = o[0] == 192 && o[1] == 0 && o[2] == 0; // 192.0.0.0/24
+    let test_net_1 = o[0] == 192 && o[1] == 0 && o[2] == 2; // 192.0.2.0/24
+    let relay_6to4 = o[0] == 192 && o[1] == 88 && o[2] == 99; // 192.88.99.0/24
+    let rfc1918_192 = o[0] == 192 && o[1] == 168; // 192.168.0.0/16
+    let benchmarking = o[0] == 198 && (o[1] & 0xfe) == 18; // 198.18.0.0/15
+    let test_net_2 = o[0] == 198 && o[1] == 51 && o[2] == 100; // 198.51.100.0/24
+    let test_net_3 = o[0] == 203 && o[1] == 0 && o[2] == 113; // 203.0.113.0/24
+    let multicast_or_reserved = o[0] >= 224; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved/broadcast
+    !(unspecified
+        || rfc1918_10
+        || cgnat
+        || loopback
+        || azure_wireserver
+        || link_local
+        || rfc1918_172
+        || ietf_proto
+        || test_net_1
+        || relay_6to4
+        || rfc1918_192
+        || benchmarking
+        || test_net_2
+        || test_net_3
+        || multicast_or_reserved)
+}
+
+pub(crate) fn is_public_ipv6(ip: Ipv6Addr) -> bool {
+    // Unwrap IPv4-mapped IPv6 addresses (::ffff:0:0/96) and validate via IPv4 rules.
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_public_ipv4(v4);
+    }
+    let s = ip.segments();
+    // Reject NAT64 (64:ff9b::/96, 64:ff9b:1::/48), ULA (fc00::/7), link-local (fe80::/10),
+    // loopback (::1), unspecified (::), multicast (ff00::/8), and any non-Global-Unicast prefix.
+    if (s[0] & 0xe000) != 0x2000 {
+        return false;
+    }
+    // 2001::/23 (IETF protocol assignments, Teredo, benchmarking, ORCHID)
+    if s[0] == 0x2001 && (s[1] & 0xfe00) == 0x0000 {
+        return false;
+    }
+    // 2001:db8::/32 (documentation)
+    if s[0] == 0x2001 && s[1] == 0x0db8 {
+        return false;
+    }
+    // 2002::/16 (6to4)
+    if s[0] == 0x2002 {
+        return false;
+    }
+    // 3fff::/20 (RFC 9637 documentation)
+    if s[0] == 0x3fff && (s[1] & 0xf000) == 0x0000 {
+        return false;
+    }
+    true
+}
+
+pub(crate) fn is_allowed_outbound_ip(ip: IpAddr, allow_dev_loopback: bool) -> bool {
+    if allow_dev_loopback {
+        let is_loopback = match ip {
+            IpAddr::V4(v4) => v4.is_loopback(),
+            IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        };
+        if is_loopback {
+            return true;
+        }
+    }
+    match ip {
+        IpAddr::V4(v4) => is_public_ipv4(v4),
+        IpAddr::V6(v6) => is_public_ipv6(v6),
+    }
+}
+
+/// DNS resolver that rejects any hostname resolving to non-public / internal /
+/// metadata IP ranges (preventing SSRF and DNS-rebinding attacks).
+pub(crate) struct SsrfSafeResolver {
+    allow_dev_loopback: bool,
+}
+
+impl SsrfSafeResolver {
+    pub(crate) fn new(allow_dev_loopback: bool) -> Self {
+        Self { allow_dev_loopback }
+    }
+}
+
+impl reqwest::dns::Resolve for SsrfSafeResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let allow_dev_loopback = self.allow_dev_loopback;
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { Box::new(err) })?
+                .collect();
+            if addrs.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    "DNS lookup returned no addresses",
+                )
+                .into());
+            }
+            for addr in &addrs {
+                if !is_allowed_outbound_ip(addr.ip(), allow_dev_loopback) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("outbound address {} is blocked by SSRF policy", addr.ip()),
+                    )
+                    .into());
+                }
+            }
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+/// Builds an outbound HTTP client hardened against SSRF: custom DNS resolver
+/// validating resolved IPs against public CIDRs, no redirects, no ambient proxy,
+/// and bounded timeout.
+pub(crate) fn ssrf_safe_http_client(
+    allow_dev_loopback: bool,
+    timeout: Duration,
+) -> Result<HttpClient> {
+    Ok(HttpClient::builder()
+        .no_proxy()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(SsrfSafeResolver::new(allow_dev_loopback)))
+        .build()?)
+}
+
+pub(crate) fn trusted_url_with_policy(raw: &str, allow_dev_loopback: bool) -> Result<url::Url> {
     let url = url::Url::parse(raw)?;
     ensure!(
-        url.host().is_some()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.fragment().is_none()
-            && (url.scheme() == "https"
-                || (url.scheme() == "http"
-                    && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")))),
+        url.username().is_empty() && url.password().is_none() && url.fragment().is_none(),
         "invalid provider URL"
     );
+    let host = url.host().context("invalid provider URL")?;
+    let is_loopback_host = match &host {
+        url::Host::Ipv4(v4) => v4.is_loopback(),
+        url::Host::Ipv6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        url::Host::Domain(domain) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            lower == "localhost" || lower.ends_with(".localhost")
+        }
+    };
+    match url.scheme() {
+        "https" => {}
+        "http" if allow_dev_loopback && is_loopback_host => {}
+        _ => anyhow::bail!("provider URL must use https"),
+    }
+    match &host {
+        url::Host::Ipv4(v4) => ensure!(
+            is_allowed_outbound_ip(IpAddr::V4(*v4), allow_dev_loopback),
+            "provider URL targets a non-public IP address"
+        ),
+        url::Host::Ipv6(v6) => ensure!(
+            is_allowed_outbound_ip(IpAddr::V6(*v6), allow_dev_loopback),
+            "provider URL targets a non-public IP address"
+        ),
+        url::Host::Domain(_) => {
+            if !allow_dev_loopback && is_loopback_host {
+                anyhow::bail!("provider URL must not target localhost in production");
+            }
+        }
+    }
     Ok(url)
+}
+
+pub(crate) fn trusted_url(raw: &str) -> Result<url::Url> {
+    trusted_url_with_policy(raw, true)
 }
 
 pub(crate) fn valid_uuid(value: &str) -> bool {
@@ -738,5 +990,124 @@ mod tests {
         );
         encrypted[17] ^= 1;
         assert!(decrypt(&cipher, encrypted).is_err());
+    }
+
+    #[test]
+    fn ssrf_ip_classifier_blocks_all_non_public_ipv4_and_ipv6_ranges() {
+        let blocked = [
+            "0.0.0.0",
+            "0.1.2.3",
+            "10.0.0.1",
+            "100.64.0.1",
+            "100.127.255.254",
+            "127.0.0.1",
+            "127.255.255.254",
+            "168.63.129.16",
+            "169.254.169.254",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.0.0.1",
+            "192.0.2.1",
+            "192.88.99.1",
+            "192.168.1.1",
+            "198.18.0.1",
+            "198.19.255.254",
+            "198.51.100.1",
+            "203.0.113.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:10.0.0.1",
+            "::ffff:168.63.129.16",
+            "64:ff9b::1.1.1.1",
+            "64:ff9b:1::1",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "ff02::1",
+            "2001::1",
+            "2001:1ff::1",
+            "2001:db8::1",
+            "2002:c000:201::1",
+            "3fff::1",
+            "3fff:fff::1",
+        ];
+        for raw in blocked {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(
+                !is_allowed_outbound_ip(ip, false),
+                "production SSRF classifier must block {raw}"
+            );
+        }
+        let allowed = [
+            "1.1.1.1",
+            "8.8.8.8",
+            "93.184.216.34",
+            "100.63.255.255",
+            "100.128.0.1",
+            "172.32.0.1",
+            "2606:4700:4700::1111",
+            "2001:4860:4860::8888",
+            "::ffff:1.1.1.1",
+        ];
+        for raw in allowed {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(
+                is_allowed_outbound_ip(ip, false),
+                "public IP {raw} should be allowed"
+            );
+        }
+        // Development loopback mode allows loopback ONLY, still blocking private/metadata IPs.
+        assert!(is_allowed_outbound_ip("127.0.0.1".parse().unwrap(), true));
+        assert!(is_allowed_outbound_ip("::1".parse().unwrap(), true));
+        assert!(!is_allowed_outbound_ip("169.254.169.254".parse().unwrap(), true));
+        assert!(!is_allowed_outbound_ip("10.0.0.1".parse().unwrap(), true));
+    }
+
+    #[test]
+    fn trusted_url_policy_enforces_https_and_public_hosts_in_production() {
+        assert!(trusted_url_with_policy("https://idp.example.com", false).is_ok());
+        assert!(trusted_url_with_policy("http://127.0.0.1:8080", false).is_err());
+        assert!(trusted_url_with_policy("http://localhost:8080", false).is_err());
+        assert!(trusted_url_with_policy("https://127.0.0.1", false).is_err());
+        assert!(trusted_url_with_policy("https://localhost", false).is_err());
+        assert!(trusted_url_with_policy("https://169.254.169.254/latest/meta-data", false).is_err());
+        assert!(trusted_url_with_policy("https://10.0.0.5/oidc", false).is_err());
+        assert!(trusted_url_with_policy("https://[::ffff:169.254.169.254]/", false).is_err());
+        assert!(trusted_url_with_policy("https://[fc00::1]/", false).is_err());
+        assert!(trusted_url_with_policy("http://idp.example.com", false).is_err());
+
+        // Dev mode allows loopback HTTP, still blocks private/metadata IPs and non-loopback HTTP.
+        assert!(trusted_url_with_policy("http://127.0.0.1:8080", true).is_ok());
+        assert!(trusted_url_with_policy("http://localhost:8080", true).is_ok());
+        assert!(trusted_url_with_policy("http://[::1]:8080", true).is_ok());
+        assert!(trusted_url_with_policy("http://169.254.169.254", true).is_err());
+        assert!(trusted_url_with_policy("https://169.254.169.254", true).is_err());
+        assert!(trusted_url_with_policy("http://idp.example.com", true).is_err());
+    }
+
+    #[test]
+    fn tenant_pinned_sso_session_is_rejected_for_global_oauth_connections() {
+        let non_sso = crate::auth::Claims {
+            user: "11111111-1111-1111-1111-111111111111".into(),
+            tenant: "22222222-2222-2222-2222-222222222222".into(),
+            session: "33333333-3333-3333-3333-333333333333".into(),
+            sso_tenant_id: String::new(),
+            ..crate::auth::Claims::default()
+        };
+        assert!(ensure_non_sso_session(&non_sso).is_ok());
+
+        let sso_pinned = crate::auth::Claims {
+            sso_tenant_id: "22222222-2222-2222-2222-222222222222".into(),
+            ..non_sso
+        };
+        let err = ensure_non_sso_session(&sso_pinned)
+            .expect_err("SSO-pinned session must not access global OAuth connections");
+        assert_eq!(err.status, 403);
+        assert_eq!(err.code, "permission_denied");
     }
 }

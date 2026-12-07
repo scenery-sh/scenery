@@ -46,7 +46,7 @@ pub(crate) async fn signup(browser: &Browser<'_>, input: &Value) -> AuthResult<R
     .await
     .map_err(Fault::internal)??;
     let redirect = safe_redirect(text(input, "redirect_path"));
-    let (user_id, token) = {
+    let (enqueued, token) = {
         let mut db = browser.connect().await?;
         let tx = db.transaction().await.map_err(Fault::internal)?;
         tx.execute(
@@ -62,7 +62,6 @@ pub(crate) async fn signup(browser: &Browser<'_>, input: &Value) -> AuthResult<R
                              AND t.purpose = 'email_verification'
                              AND t.consumed_at IS NULL
                              AND t.expires_at > now()
-                             AND (t.metadata_json->>'delivered') = 'true'
                        )
                    )
                )
@@ -98,62 +97,324 @@ pub(crate) async fn signup(browser: &Browser<'_>, input: &Value) -> AuthResult<R
             86400,
         )
         .await?;
+        let enqueued = crate::auth_delivery::enqueue_in_tx(
+            browser.host,
+            &tx,
+            &crate::auth_delivery::DeliveryEvent {
+                kind: "auth.email_verification",
+                email: address,
+                token: &token,
+                tenant_id: None,
+                role: None,
+                redirect_path: Some(redirect),
+                expires_in_secs: 86400,
+            },
+        )
+        .await?;
         audit(&tx, browser, "signup_email", &claims, &json!({})).await?;
         tx.commit().await.map_err(Fault::internal)?;
-        (user, token)
+        (enqueued, token)
     };
-    // Release the pooled DB connection before performing external webhook HTTP
-    // delivery so a slow webhook cannot exhaust the shared auth/durable pool.
-    let outcome = match crate::auth_delivery::deliver(
-        browser.host,
-        crate::auth_delivery::DeliveryEvent {
-            kind: "auth.email_verification",
-            email: address,
-            token: &token,
-            tenant_id: None,
-            role: None,
-            redirect_path: Some(redirect),
-            expires_in_secs: 86400,
-        },
-    )
-    .await
-    {
-        Ok(outcome) => {
-            if let Ok(db) = browser.connect().await {
-                let _ = db
-                    .execute(
-                        "UPDATE scenery.scenery_auth_one_time_tokens
-                         SET metadata_json = COALESCE(metadata_json, '{}'::jsonb) || '{\"delivered\":true}'::jsonb
-                         WHERE purpose = 'email_verification' AND token_hash = $1 AND consumed_at IS NULL",
-                        &[&token_hash(&token)],
-                    )
-                    .await;
-            }
-            outcome
-        }
-        Err(fault) => {
-            if let Ok(db) = browser.connect().await {
-                let _ = db
-                    .execute(
-                        "DELETE FROM scenery.scenery_auth_users
-                         WHERE id = $1::text::uuid
-                           AND email_verified_at IS NULL
-                           AND NOT EXISTS (
-                               SELECT 1 FROM scenery.scenery_auth_organization_memberships m
-                               WHERE m.user_id = id
-                           )",
-                        &[&user_id],
-                    )
-                    .await;
-            }
-            return Err(fault);
-        }
-    };
+    // Release the pooled DB connection before performing external HTTP delivery
+    // so a slow webhook/email provider cannot exhaust the shared auth pool.
+    let outcome = crate::auth_delivery::finish_delivery(browser.host, enqueued).await;
     let mut reply = json!({"requires_email_verification":true, "email":address});
     if outcome == crate::auth_delivery::DeliveryOutcome::DevInline {
         reply["dev_verification_token"] = json!(token);
     }
     Ok(ok(&reply))
+}
+
+/// Initiates a password reset flow for an email address.
+/// Always returns a generic 200 response outside development (anti-enumeration)
+/// while enforcing rate limiting and durable outbox delivery for active accounts.
+pub(crate) async fn request_password_reset(
+    browser: &Browser<'_>,
+    input: &Value,
+) -> AuthResult<Reply> {
+    let address = text(input, "email");
+    let normalized = email(address)?;
+    let redirect = safe_redirect(text(input, "redirect_path"));
+    crate::auth_delivery::ensure_configured(browser.host, "auth.password_reset")?;
+    let enqueued_token = {
+        let mut db = browser.connect().await?;
+        rate_limit(browser, &db, "password_reset_request", &normalized).await?;
+        let tx = db.transaction().await.map_err(Fault::internal)?;
+        let existing = tx
+            .query_opt(
+                "SELECT u.id::text, u.primary_email, u.disabled_at IS NOT NULL AS disabled
+                 FROM scenery.scenery_auth_users AS u
+                 WHERE u.normalized_primary_email = $1
+                 FOR UPDATE",
+                &[&normalized],
+            )
+            .await
+            .map_err(Fault::internal)?;
+        let issued = if let Some(row) = existing
+            && !row.get::<_, bool>("disabled")
+        {
+            let user_id: String = row.get(0);
+            let primary_email: String = row.get(1);
+            // Invalidate any prior outstanding password reset tokens for this user.
+            tx.execute(
+                "UPDATE scenery.scenery_auth_one_time_tokens
+                 SET consumed_at = now()
+                 WHERE purpose = 'password_reset'
+                   AND user_id = $1::text::uuid
+                   AND consumed_at IS NULL",
+                &[&user_id],
+            )
+            .await
+            .map_err(Fault::internal)?;
+            let claims = Claims {
+                user: user_id,
+                ..Claims::default()
+            };
+            let token = issue_once(
+                &tx,
+                "password_reset",
+                &claims,
+                &primary_email,
+                &normalized,
+                json!({"redirect_path": redirect}),
+                3600,
+            )
+            .await?;
+            let enqueued = crate::auth_delivery::enqueue_async_in_tx(
+                browser.host,
+                &tx,
+                &crate::auth_delivery::DeliveryEvent {
+                    kind: "auth.password_reset",
+                    email: &primary_email,
+                    token: &token,
+                    tenant_id: None,
+                    role: None,
+                    redirect_path: Some(redirect),
+                    expires_in_secs: 3600,
+                },
+            )
+            .await?;
+            audit(&tx, browser, "password_reset_requested", &claims, &json!({})).await?;
+            Some((enqueued, token))
+        } else {
+            None
+        };
+        tx.commit().await.map_err(Fault::internal)?;
+        issued
+    };
+    let mut reply = json!({"ok": true});
+    if let Some((enqueued, token)) = enqueued_token {
+        // Never await external email delivery in the request handler so
+        // response timing cannot distinguish existing vs unknown accounts.
+        let outcome = crate::auth_delivery::finish_delivery(browser.host, enqueued).await;
+        if outcome == crate::auth_delivery::DeliveryOutcome::DevInline {
+            reply["dev_reset_token"] = json!(token);
+        }
+    }
+    Ok(ok(&reply))
+}
+
+/// Completes a password reset using a single-use token, updates the user's
+/// Argon2id password hash, revokes all active refresh sessions, and records
+/// an auth audit event.
+pub(crate) async fn confirm_password_reset(
+    browser: &Browser<'_>,
+    input: &Value,
+) -> AuthResult<Reply> {
+    let token = text(input, "token");
+    if token.is_empty() {
+        return Err(invalid("token is required"));
+    }
+    let password = input["password"].as_str().unwrap_or_default();
+    if !(10..=1024).contains(&password.len()) {
+        return Err(invalid("password must contain between 10 and 1024 bytes"));
+    }
+    let token_digest = token_hash(token);
+    let ip_hash = browser.ip_hash();
+    // Cheap indexed pre-check before acquiring Argon2id slots so invalid/expired
+    // tokens cannot exhaust PASSWORD_SLOTS.
+    {
+        let db = browser.connect().await?;
+        if let Some((purpose, subject, key_ip)) = password_reset_confirm_ip_bucket(&ip_hash) {
+            record_rate_limit_attempt(&db, &purpose, &subject, &key_ip).await?;
+        }
+        let exists = db
+            .query_opt(
+                "SELECT COALESCE(user_id::text, '')
+                 FROM scenery.scenery_auth_one_time_tokens
+                 WHERE purpose = 'password_reset'
+                   AND token_hash = $1
+                   AND consumed_at IS NULL
+                   AND expires_at > now()",
+                &[&token_digest],
+            )
+            .await
+            .map_err(Fault::internal)?;
+        let Some(user_id) = exists
+            .as_ref()
+            .map(|row| row.get::<_, String>(0))
+            .filter(|uid| !uid.is_empty())
+        else {
+            return Err(invalid("token is invalid or expired"));
+        };
+        if let Some((purpose, subject, key_ip)) = password_reset_confirm_account_bucket(&user_id) {
+            record_rate_limit_attempt(&db, &purpose, &subject, &key_ip).await?;
+        }
+    }
+    let password = password.to_owned();
+    let permit = PASSWORD_SLOTS.acquire().await.map_err(Fault::internal)?;
+    let hash = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        hash_password(&password)
+    })
+    .await
+    .map_err(Fault::internal)??;
+
+    let revoked_sessions = {
+        let mut db = browser.connect().await?;
+        let tx = db.transaction().await.map_err(Fault::internal)?;
+        // Unify lock ordering with request_password_reset & login/OAuth:
+        // read user_id/email without FOR UPDATE first, acquire advisory email
+        // lock, lock scenery_auth_users FOR UPDATE, and ONLY THEN atomically
+        // consume the one-time token.
+        let token_lookup = tx
+            .query_opt(
+                "SELECT COALESCE(user_id::text, ''), normalized_email
+                 FROM scenery.scenery_auth_one_time_tokens
+                 WHERE purpose = 'password_reset'
+                   AND token_hash = $1
+                   AND consumed_at IS NULL
+                   AND expires_at > now()",
+                &[&token_digest],
+            )
+            .await
+            .map_err(Fault::internal)?
+            .ok_or_else(|| invalid("token is invalid or expired"))?;
+        let user_id: String = token_lookup.get(0);
+        let token_email: String = token_lookup.get(1);
+        if user_id.is_empty() {
+            return Err(invalid("token is invalid or expired"));
+        }
+        if !token_email.is_empty() {
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 733))",
+                &[&token_email],
+            )
+            .await
+            .map_err(Fault::internal)?;
+        }
+        let account = tx
+            .query_opt(
+                "SELECT primary_email, normalized_primary_email, disabled_at IS NOT NULL AS disabled
+                 FROM scenery.scenery_auth_users
+                 WHERE id = $1::text::uuid
+                 FOR UPDATE",
+                &[&user_id],
+            )
+            .await
+            .map_err(Fault::internal)?
+            .ok_or_else(|| invalid("token is invalid or expired"))?;
+        if account.get::<_, bool>("disabled") {
+            return Err(denied("user is disabled"));
+        }
+        let primary_email: String = account.get(0);
+        let normalized_email: String = account.get(1);
+        if normalized_email != token_email {
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 733))",
+                &[&normalized_email],
+            )
+            .await
+            .map_err(Fault::internal)?;
+        }
+        // Authoritative atomic single-use token consumption after locking user.
+        let consumed = tx
+            .query_opt(
+                "UPDATE scenery.scenery_auth_one_time_tokens
+                 SET consumed_at = now()
+                 WHERE purpose = 'password_reset'
+                   AND token_hash = $1
+                   AND user_id = $2::text::uuid
+                   AND consumed_at IS NULL
+                   AND expires_at > now()
+                 RETURNING id::text",
+                &[&token_digest, &user_id],
+            )
+            .await
+            .map_err(Fault::internal)?;
+        if consumed.is_none() {
+            return Err(invalid("token is invalid or expired"));
+        }
+        let updated = tx
+            .execute(
+                "UPDATE scenery.scenery_auth_auth_identities
+                 SET password_hash = $2, updated_at = now()
+                 WHERE user_id = $1::text::uuid AND provider = 'email'",
+                &[&user_id, &hash],
+            )
+            .await
+            .map_err(Fault::internal)?;
+        if updated == 0 {
+            tx.execute(
+                "INSERT INTO scenery.scenery_auth_auth_identities
+                    (id, user_id, provider, provider_subject, email, normalized_email, password_hash)
+                 VALUES (gen_random_uuid(), $1::text::uuid, 'email', $2, $3, $2, $4)",
+                &[&user_id, &normalized_email, &primary_email, &hash],
+            )
+            .await
+            .map_err(Fault::internal)?;
+        }
+        tx.execute(
+            "UPDATE scenery.scenery_auth_users
+             SET email_verified_at = COALESCE(email_verified_at, now()), updated_at = now()
+             WHERE id = $1::text::uuid",
+            &[&user_id],
+        )
+        .await
+        .map_err(Fault::internal)?;
+        tx.execute(
+            "UPDATE scenery.scenery_auth_one_time_tokens
+             SET consumed_at = now()
+             WHERE purpose = 'password_reset'
+               AND user_id = $1::text::uuid
+               AND consumed_at IS NULL",
+            &[&user_id],
+        )
+        .await
+        .map_err(Fault::internal)?;
+        let revoked_rows = tx
+            .query(
+                "UPDATE scenery.scenery_auth_refresh_sessions
+                 SET revoked_at = now(), revoked_reason = 'password_reset', updated_at = now()
+                 WHERE user_id = $1::text::uuid AND revoked_at IS NULL
+                 RETURNING id::text",
+                &[&user_id],
+            )
+            .await
+            .map_err(Fault::internal)?;
+        let revoked_ids: Vec<String> = revoked_rows.iter().map(|row| row.get(0)).collect();
+        let claims = Claims {
+            user: user_id,
+            ..Claims::default()
+        };
+        audit(
+            &tx,
+            browser,
+            "password_reset_completed",
+            &claims,
+            &json!({"revoked_sessions": revoked_ids.len()}),
+        )
+        .await?;
+        tx.commit().await.map_err(Fault::internal)?;
+        revoked_ids
+    };
+    for session_id in &revoked_sessions {
+        browser.host.live_hub.revoke_session(session_id);
+    }
+    let mut reply = ok(&json!({"ok": true}));
+    browser.set_cookie(&mut reply, "", 0);
+    browser.set_media_cookie(&mut reply, "", 0);
+    Ok(reply)
 }
 
 pub(crate) async fn verify_email(
@@ -328,7 +589,8 @@ pub(crate) async fn refresh(browser: &Browser<'_>, db: &mut Client) -> AuthResul
         CASE WHEN previous_token_expires_at>now() THEN previous_token_hash ELSE '' END,
         GREATEST(0, FLOOR(EXTRACT(EPOCH FROM expires_at-now())))::bigint,
         COALESCE(source_session_id::text,''),
-        (operator_mode_until IS NOT NULL)
+        (operator_mode_until IS NOT NULL),
+        COALESCE(sso_tenant_id::text,'')
         FROM scenery.scenery_auth_refresh_sessions WHERE id=$1::text::uuid FOR UPDATE",
             &[&id],
         )
@@ -341,6 +603,7 @@ pub(crate) async fn refresh(browser: &Browser<'_>, db: &mut Client) -> AuthResul
     let actor: String = session.get(2);
     let source_session_id: String = session.get(9);
     let has_operator_window: bool = session.get(10);
+    let sso_tenant_id: String = session.get(11);
     // Standard cookie refresh (/auth/refresh) is strictly limited to
     // unprivileged browser sessions. Elevated operator and impersonation
     // sessions are tab-isolated and refresh exclusively through
@@ -362,9 +625,15 @@ pub(crate) async fn refresh(browser: &Browser<'_>, db: &mut Client) -> AuthResul
         user: session.get(0),
         tenant: session.get(1),
         session: id.into(),
+        sso_tenant_id: sso_tenant_id.clone(),
         ..Claims::default()
     };
-    claims.tenant = active_tenant(&tx, &claims.user, &claims.tenant).await?;
+    if !sso_tenant_id.is_empty() {
+        // Tenant-OIDC sessions stay strictly pinned to their IdP tenant.
+        claims.tenant = sso_tenant_id;
+    } else {
+        claims.tenant = active_tenant(&tx, &claims.user, &claims.tenant).await?;
+    }
     let next = format!("{id}.{}", random::<32>()?);
     tx.execute("UPDATE scenery.scenery_auth_refresh_sessions SET previous_token_hash=token_hash,
         previous_token_expires_at=now()+interval '30 seconds', token_hash=$2, active_tenant_id=$3::text::uuid,
@@ -486,6 +755,7 @@ pub(crate) async fn verify_root_cookie_session(
              FROM scenery.scenery_auth_refresh_sessions
              WHERE id=$1::text::uuid AND user_id=$2::text::uuid
                AND actor_user_id IS NULL AND operator_mode_until IS NULL
+               AND sso_tenant_id IS NULL
                AND revoked_at IS NULL AND expires_at>now()",
             &[&root_session_id, &expected_user],
         )
@@ -953,6 +1223,33 @@ pub(crate) async fn create_session(
     .await
 }
 
+/// Creates a tenant-locked SSO session whose `sso_tenant_id` prevents switching
+/// into any other organization or elevating into global operator mode.
+pub(crate) async fn create_sso_session(
+    browser: &Browser<'_>,
+    db: &impl GenericClient,
+    claims: &mut Claims,
+    sso_tenant_id: &str,
+    ttl: u64,
+) -> AuthResult<Reply> {
+    claims.sso_tenant_id = sso_tenant_id.into();
+    let (data, raw) = create_session_record_with_sso(
+        browser,
+        db,
+        claims,
+        "",
+        OperatorExpiry::None,
+        "",
+        "",
+        sso_tenant_id,
+        ttl,
+    )
+    .await?;
+    let mut reply = ok(&data);
+    browser.set_cookie(&mut reply, &raw, ttl);
+    Ok(reply)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn create_session_with_operator(
     browser: &Browser<'_>,
@@ -991,6 +1288,32 @@ pub(crate) async fn create_session_record(
     source_session_id: &str,
     ttl: u64,
 ) -> AuthResult<(Value, String)> {
+    create_session_record_with_sso(
+        browser,
+        db,
+        claims,
+        impersonation_reason,
+        operator_expiry,
+        operator_reason,
+        source_session_id,
+        "",
+        ttl,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn create_session_record_with_sso(
+    browser: &Browser<'_>,
+    db: &impl GenericClient,
+    claims: &mut Claims,
+    impersonation_reason: &str,
+    operator_expiry: OperatorExpiry,
+    operator_reason: &str,
+    source_session_id: &str,
+    sso_tenant_id: &str,
+    ttl: u64,
+) -> AuthResult<(Value, String)> {
     claims.session = db
         .query_one("SELECT gen_random_uuid()::text", &[])
         .await
@@ -1006,7 +1329,7 @@ pub(crate) async fn create_session_record(
         "INSERT INTO scenery.scenery_auth_refresh_sessions (
             id,user_id,active_tenant_id,token_hash,expires_at,user_agent,ip_hash,
             actor_user_id,impersonation_id,impersonation_reason,
-            operator_mode_until,operator_mode_reason,source_session_id
+            operator_mode_until,operator_mode_reason,source_session_id,sso_tenant_id
         ) VALUES (
             $1::text::uuid,$2::text::uuid,$3::text::uuid,$4,now()+make_interval(secs => $5::int),
             $6,$7,NULLIF($8,'')::uuid,NULLIF($9,'')::uuid,$10,
@@ -1015,7 +1338,7 @@ pub(crate) async fn create_session_record(
                 WHEN $12::double precision IS NOT NULL THEN to_timestamp($12::double precision)
                 ELSE NULL
             END,
-            $13,NULLIF($14,'')::uuid
+            $13,NULLIF($14,'')::uuid,NULLIF($15,'')::uuid
         )",
         &[
             &claims.session,
@@ -1032,6 +1355,7 @@ pub(crate) async fn create_session_record(
             &op_epoch,
             &operator_reason,
             &source_session_id,
+            &sso_tenant_id,
         ],
     )
     .await
@@ -1071,22 +1395,37 @@ pub(crate) async fn bootstrap(
         return Err(denied("user is disabled"));
     }
     let orgs = memberships(db, &claims.user).await?;
+    if !claims.sso_tenant_id.is_empty()
+        && !claims.sso_tenant_id.eq_ignore_ascii_case(&claims.tenant)
+    {
+        return Err(denied("SSO session is restricted to its identity provider organization"));
+    }
     if !orgs
         .iter()
         .any(|org| org.get::<_, &str>(0) == claims.tenant)
     {
         return Err(denied("workspace access is disabled"));
     }
-    let organizations: Vec<_> = orgs.iter().map(|org| json!({
-        "tenant_id":org.get::<_,&str>(0), "tenant_name":org.get::<_,&str>(1).trim(), "role":org.get::<_,&str>(2)
-    })).collect();
+    let organizations: Vec<_> = orgs
+        .iter()
+        .filter(|org| {
+            claims.sso_tenant_id.is_empty()
+                || org.get::<_, &str>(0).eq_ignore_ascii_case(&claims.sso_tenant_id)
+        })
+        .map(|org| {
+            json!({
+                "tenant_id":org.get::<_,&str>(0), "tenant_name":org.get::<_,&str>(1).trim(), "role":org.get::<_,&str>(2)
+            })
+        })
+        .collect();
     let impersonation = if claims.actor.is_empty() {
         json!({})
     } else {
         json!({"active":true, "actor_user_id":claims.actor, "impersonation_id":claims.impersonation_id, "reason":reason})
     };
-    let user_is_superadmin =
-        user.get::<_, bool>("is_superadmin") && user.get::<_, bool>("verified");
+    let user_is_superadmin = claims.sso_tenant_id.is_empty()
+        && user.get::<_, bool>("is_superadmin")
+        && user.get::<_, bool>("verified");
     let eligible = if claims.actor.is_empty() {
         user_is_superadmin
     } else {
@@ -1249,18 +1588,63 @@ fn duplicate_email(error: tokio_postgres::Error) -> Fault {
     }
 }
 
-async fn rate_limit(
-    browser: &Browser<'_>,
+const AUTH_ATTEMPT_LIMIT: i32 = 20;
+
+/// Computes the IP-scoped rate-limit bucket for password reset confirmation.
+/// Returns `None` when no verified client IP is available so missing client IPs
+/// never collapse into a single shared empty bucket across all users.
+pub(crate) fn password_reset_confirm_ip_bucket(
+    ip_hash: &str,
+) -> Option<(&'static str, &'static str, String)> {
+    let trimmed = ip_hash.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(("password_reset_confirm", "", trimmed.to_owned()))
+    }
+}
+
+/// Computes the per-account rate-limit bucket applied after an indexed token
+/// lookup resolves a valid unexpired password reset token to `user_id`,
+/// bounding Argon2id attempts per account even when client IP is unavailable.
+pub(crate) fn password_reset_confirm_account_bucket(
+    user_id: &str,
+) -> Option<(String, String, &'static str)> {
+    let trimmed = user_id.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some((
+            format!("password_reset_confirm_account:{trimmed}"),
+            trimmed.to_owned(),
+            "",
+        ))
+    }
+}
+
+async fn record_rate_limit_attempt(
     db: &Client,
     purpose: &str,
-    email: &str,
+    subject: &str,
+    ip_hash: &str,
 ) -> AuthResult<()> {
-    let count: i32 = db.query_one("INSERT INTO scenery.scenery_auth_auth_attempts AS attempts (id,purpose,normalized_email,ip_hash,attempt_count)
-        VALUES(gen_random_uuid(),$1,$2,$3,1) ON CONFLICT(purpose,normalized_email,ip_hash)
-        DO UPDATE SET attempt_count=CASE WHEN attempts.window_started_at<now()-interval '15 minutes' THEN 1 ELSE attempts.attempt_count+1 END,
-        window_started_at=CASE WHEN attempts.window_started_at<now()-interval '15 minutes' THEN now() ELSE attempts.window_started_at END,
-        last_attempt_at=now() RETURNING attempt_count", &[&purpose,&email,&browser.ip_hash()]).await.map_err(Fault::internal)?.get(0);
-    if count > 20 {
+    // Never collapse an empty subject + empty ip_hash into a global lockout bucket.
+    if subject.is_empty() && ip_hash.is_empty() {
+        return Ok(());
+    }
+    let count: i32 = db
+        .query_one(
+            "INSERT INTO scenery.scenery_auth_auth_attempts AS attempts (id,purpose,normalized_email,ip_hash,attempt_count)
+             VALUES(gen_random_uuid(),$1,$2,$3,1) ON CONFLICT(purpose,normalized_email,ip_hash)
+             DO UPDATE SET attempt_count=CASE WHEN attempts.window_started_at<now()-interval '15 minutes' THEN 1 ELSE attempts.attempt_count+1 END,
+             window_started_at=CASE WHEN attempts.window_started_at<now()-interval '15 minutes' THEN now() ELSE attempts.window_started_at END,
+             last_attempt_at=now() RETURNING attempt_count",
+            &[&purpose, &subject, &ip_hash],
+        )
+        .await
+        .map_err(Fault::internal)?
+        .get(0);
+    if count > AUTH_ATTEMPT_LIMIT {
         return Err(Fault::new(
             429,
             "resource_exhausted",
@@ -1268,6 +1652,15 @@ async fn rate_limit(
         ));
     }
     Ok(())
+}
+
+async fn rate_limit(
+    browser: &Browser<'_>,
+    db: &Client,
+    purpose: &str,
+    email: &str,
+) -> AuthResult<()> {
+    record_rate_limit_attempt(db, purpose, email, &browser.ip_hash()).await
 }
 
 fn hash_password(password: &str) -> AuthResult<String> {
@@ -1345,5 +1738,82 @@ mod tests {
         assert!(
             verify_refresh_secret_for_session("", session_id, &current_hash, &prev_hash).is_err()
         );
+    }
+
+    #[test]
+    fn password_reset_confirm_rate_limit_avoids_empty_ip_bucket_and_bounds_per_account() {
+        use std::collections::HashMap;
+
+        fn charge(
+            counts: &mut HashMap<(String, String, String), i32>,
+            bucket: Option<(String, String, String)>,
+        ) -> Result<(), u16> {
+            let Some(key) = bucket else {
+                return Ok(());
+            };
+            let entry = counts.entry(key).or_insert(0);
+            *entry += 1;
+            if *entry > AUTH_ATTEMPT_LIMIT {
+                Err(429)
+            } else {
+                Ok(())
+            }
+        }
+
+        let mut counts: HashMap<(String, String, String), i32> = HashMap::new();
+
+        // 1. Missing client IP (e.g. production Unix socket without trusted proxy XFF):
+        //    ip_hash is empty -> NO shared global ("", "") IP bucket is created.
+        assert_eq!(password_reset_confirm_ip_bucket(""), None);
+        assert_eq!(password_reset_confirm_ip_bucket("   "), None);
+
+        // Simulate 100 invalid-token attempts arriving with missing client IP.
+        for _ in 0..100 {
+            let ip_bucket = password_reset_confirm_ip_bucket("")
+                .map(|(p, s, ip)| (p.to_owned(), s.to_owned(), ip));
+            assert!(charge(&mut counts, ip_bucket).is_ok());
+        }
+        assert!(
+            counts.is_empty(),
+            "invalid tokens with missing client IP must not populate any shared global bucket"
+        );
+
+        // 2. Valid user A attempting to confirm their valid token with missing client IP
+        //    is NOT locked out by the 100 invalid-token attempts, and IS bounded per-account.
+        let user_a = "11111111-1111-1111-1111-111111111111";
+        let user_b = "22222222-2222-2222-2222-222222222222";
+        for _ in 0..AUTH_ATTEMPT_LIMIT {
+            let acct = password_reset_confirm_account_bucket(user_a)
+                .map(|(p, s, ip)| (p, s, ip.to_owned()));
+            assert_eq!(
+                acct.as_ref().map(|(p, _, _)| p.as_str()),
+                Some("password_reset_confirm_account:11111111-1111-1111-1111-111111111111")
+            );
+            assert!(charge(&mut counts, acct).is_ok());
+        }
+        // 21st attempt against user A's valid token is rate-limited (429).
+        let acct_a_over = password_reset_confirm_account_bucket(user_a)
+            .map(|(p, s, ip)| (p, s, ip.to_owned()));
+        assert_eq!(charge(&mut counts, acct_a_over), Err(429));
+
+        // Unrelated valid user B is completely unaffected by user A's per-account limit.
+        let acct_b = password_reset_confirm_account_bucket(user_b)
+            .map(|(p, s, ip)| (p, s, ip.to_owned()));
+        assert!(charge(&mut counts, acct_b).is_ok());
+
+        // 3. Verified non-empty client IP IS charged to its own isolated IP bucket.
+        let ip_a = token_hash("198.51.100.10");
+        let ip_b = token_hash("198.51.100.20");
+        for _ in 0..AUTH_ATTEMPT_LIMIT {
+            let bucket = password_reset_confirm_ip_bucket(&ip_a)
+                .map(|(p, s, ip)| (p.to_owned(), s.to_owned(), ip));
+            assert!(charge(&mut counts, bucket).is_ok());
+        }
+        let ip_a_over = password_reset_confirm_ip_bucket(&ip_a)
+            .map(|(p, s, ip)| (p.to_owned(), s.to_owned(), ip));
+        assert_eq!(charge(&mut counts, ip_a_over), Err(429));
+        let ip_b_ok = password_reset_confirm_ip_bucket(&ip_b)
+            .map(|(p, s, ip)| (p.to_owned(), s.to_owned(), ip));
+        assert!(charge(&mut counts, ip_b_ok).is_ok());
     }
 }

@@ -45,8 +45,10 @@ pub(crate) async fn serve(
         browser.mount,
         api.as_ref(),
         app.as_ref(),
+        browser.trusts_forwarded_headers(),
     );
-    let fallback = || redirect(&format!("{app_url}/sign-in?error=google_internal"));
+    let error_path = browser.host.auth_error_redirect_path();
+    let fallback = || redirect(&format!("{app_url}{error_path}?error=google_internal"));
 
     if matches!(route, Route::GoogleStart) {
         if client.is_empty() || secret.is_empty() || api_url.is_empty() {
@@ -86,7 +88,7 @@ pub(crate) async fn serve(
         set_binding_cookie(&mut reply, &callback_url, &binding);
         return Ok(reply);
     }
-    let error = |code: &str| redirect(&format!("{app_url}/sign-in?error={code}"));
+    let error = |code: &str| redirect(&format!("{app_url}{error_path}?error={code}"));
     if !get("error").is_empty() {
         return error("google_oauth");
     }
@@ -132,7 +134,7 @@ pub(crate) async fn serve(
                 code,
             ))
         } else {
-            redirect(&format!("{app_url}/sign-in?error={code}"))
+            redirect(&format!("{app_url}{error_path}?error={code}"))
         }
     };
     let clear_error = |code: &str| {
@@ -240,6 +242,7 @@ pub(crate) async fn start_operator_step_up(
         browser.mount,
         api.as_ref(),
         app.as_ref(),
+        browser.trusts_forwarded_headers(),
     );
     if client.is_empty() || secret.is_empty() || api_url.is_empty() {
         return Err(Fault::new(
@@ -631,6 +634,41 @@ async fn finish(
     Ok(reply)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolved_urls_for(
+    development: bool,
+    headers: &hyper::HeaderMap,
+    authority: &str,
+    mount: &str,
+    api: Option<&Url>,
+    app: Option<&Url>,
+    callback_path: &str,
+    trust_forwarded: bool,
+) -> (String, String, String) {
+    let origin = external_origin_with_api(development, headers, authority, api, trust_forwarded);
+    let api_url = if trust_forwarded && !origin.is_empty() {
+        format!("{origin}{}", prefix_with_api(mount, headers, api, true))
+    } else if let Some(api_cfg) = api {
+        api_cfg.as_str().trim_end_matches('/').to_owned()
+    } else if !origin.is_empty() {
+        format!("{origin}{}", prefix_with_api(mount, headers, api, false))
+    } else {
+        String::new()
+    };
+    let app_url = if trust_forwarded && has_forwarded_origin(headers) && !origin.is_empty() {
+        origin
+    } else {
+        app.map(|url| url.as_str().trim_end_matches('/').to_owned())
+            .unwrap_or_default()
+    };
+    let callback = if api_url.is_empty() {
+        String::new()
+    } else {
+        format!("{api_url}{callback_path}")
+    };
+    (api_url, app_url, callback)
+}
+
 fn resolved_urls(
     development: bool,
     headers: &hyper::HeaderMap,
@@ -638,26 +676,18 @@ fn resolved_urls(
     mount: &str,
     api: Option<&Url>,
     app: Option<&Url>,
+    trust_forwarded: bool,
 ) -> (String, String, String) {
-    let origin = external_origin_with_api(development, headers, authority, api);
-    let api_url = if !origin.is_empty() {
-        format!("{origin}{}", prefix_with_api(mount, headers, api))
-    } else {
-        api.map(|url| url.as_str().trim_end_matches('/').to_owned())
-            .unwrap_or_default()
-    };
-    let app_url = if has_forwarded_origin(headers) && !origin.is_empty() {
-        origin
-    } else {
-        app.map(|url| url.as_str().trim_end_matches('/').to_owned())
-            .unwrap_or(origin)
-    };
-    let callback = if api_url.is_empty() {
-        String::new()
-    } else {
-        format!("{api_url}/auth/google/callback")
-    };
-    (api_url, app_url, callback)
+    resolved_urls_for(
+        development,
+        headers,
+        authority,
+        mount,
+        api,
+        app,
+        "/auth/google/callback",
+        trust_forwarded,
+    )
 }
 
 fn binding_cookie_name(callback: &Url) -> String {
@@ -689,7 +719,7 @@ fn set_binding_cookie(reply: &mut Reply, callback: &Url, value: &str) {
     }
 }
 
-fn redirect(location: &str) -> AuthResult<Reply> {
+pub(crate) fn redirect(location: &str) -> AuthResult<Reply> {
     if location.to_ascii_lowercase().contains("scenery")
         || location.contains(['\r', '\n', '\0', '\\'])
     {
@@ -787,11 +817,11 @@ mod tests {
     }
 
     #[test]
-    fn forwarded_proxy_origin_overrides_configured_urls() -> Result<()> {
+    fn forwarded_proxy_origin_requires_trusted_proxy_and_blocks_spoofed_forwarded_host() -> Result<()> {
         let mut headers = hyper::HeaderMap::new();
         headers.insert("x-forwarded-proto", "https".parse()?);
         headers.insert("x-forwarded-prefix", "/api".parse()?);
-        let api = Url::parse("http://localhost:4747/api")?;
+        let api = Url::parse("https://api.example.test/api")?;
         let app = Url::parse("https://blog.example.test")?;
         let (_api_url, app_url, callback) = resolved_urls(
             true,
@@ -800,6 +830,7 @@ mod tests {
             "",
             Some(&api),
             Some(&app),
+            true,
         );
         assert_eq!(
             callback,
@@ -807,15 +838,19 @@ mod tests {
         );
         assert_eq!(app_url, "https://local.clean.tech");
 
-        // Unproxied direct requests preserve configured PublicAppURL for split-origin setups.
-        let direct = hyper::HeaderMap::new();
+        // Unproxied direct requests anchor to configured URLs and ignore spoofed X-Forwarded-Host.
+        let mut spoofed = hyper::HeaderMap::new();
+        spoofed.insert("x-forwarded-host", "evil.example".parse()?);
+        spoofed.insert("x-forwarded-proto", "https".parse()?);
+        spoofed.insert("x-forwarded-prefix", "/evil".parse()?);
         let (_api_url, direct_app, direct_callback) = resolved_urls(
             false,
-            &direct,
+            &spoofed,
             "api.example.test",
             "",
             Some(&api),
             Some(&app),
+            false,
         );
         assert_eq!(direct_app, "https://blog.example.test");
         assert_eq!(
@@ -823,7 +858,20 @@ mod tests {
             "https://api.example.test/api/auth/google/callback"
         );
 
-        // Proxy prefix overrides the internal /api mount when present.
+        // When no public app URL is configured and proxy headers are untrusted,
+        // app_url stays empty so redirects emit safe app-relative paths (never evil.example).
+        let (_api_url, relative_app, _) = resolved_urls(
+            false,
+            &spoofed,
+            "api.example.test",
+            "",
+            Some(&api),
+            None,
+            false,
+        );
+        assert_eq!(relative_app, "");
+
+        // Verified trusted proxy prefix overrides the internal /api mount when present.
         let mut mounted = hyper::HeaderMap::new();
         mounted.insert("x-forwarded-host", "edge.example.test".parse()?);
         mounted.insert("x-forwarded-proto", "https".parse()?);
@@ -835,6 +883,7 @@ mod tests {
             "/api",
             Some(&api),
             Some(&app),
+            true,
         );
         assert_eq!(mounted_app, "https://edge.example.test");
         assert_eq!(
@@ -842,7 +891,7 @@ mod tests {
             "https://edge.example.test/edge/api/auth/google/callback"
         );
         assert_eq!(
-            prefix_with_api("/api", &hyper::HeaderMap::new(), Some(&api)),
+            prefix_with_api("/api", &hyper::HeaderMap::new(), Some(&api), false),
             "/api"
         );
         Ok(())

@@ -480,12 +480,32 @@ fn api_key_principal_scopes_and_rate_limit_fault_work_as_declared() {
         tenant: "t1".into(),
         auth_method: "api_key".into(),
         api_key_id: "key-1".into(),
+        api_key_profile: "service".into(),
         scopes: vec!["maps:read".into()],
         ..Claims::default()
     });
     assert!(Host::authorize(&call, &scoped_policy, &json!({})).is_ok());
     assert_eq!(call.principal_value()["auth_method"], "api_key");
     assert_eq!(call.principal_value()["api_key_id"], "key-1");
+    assert_eq!(call.principal_value()["api_key_profile"], "service");
+
+    let profile_policy: Policy = serde_json::from_value(json!({
+        "BindingAddress": "api",
+        "AuthorizationStrategy": "deny_unless_allowed",
+        "AuthorizationRules": [{
+            "Effect": "allow",
+            "Expression": "principal.api_key_profile == \"service\""
+        }],
+        "TotalInvocationTimeoutNanos": 0,
+        "MaxRequestHeaderBytes": 0,
+        "CORS": "none",
+        "AllowedOrigins": [],
+        "TransportStatuses": {},
+    }))
+    .unwrap();
+    assert!(Host::authorize(&call, &profile_policy, &json!({})).is_ok());
+    call.principal.as_mut().unwrap().api_key_profile = "public".into();
+    assert!(Host::authorize(&call, &profile_policy, &json!({})).is_err());
 
     // Key without required scope is forbidden.
     call.principal.as_mut().unwrap().scopes = vec!["projects:read".into()];

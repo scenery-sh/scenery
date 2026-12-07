@@ -359,25 +359,6 @@ type ValidationCommandConfig struct {
 	Args    []string `json:"args,omitempty"`
 }
 
-type AuthConfig struct {
-	Enabled               bool                           `json:"enabled"`
-	AutoBootstrapDatabase bool                           `json:"auto_bootstrap_database"`
-	GoogleOAuth           AuthGoogleConfig               `json:"google_oauth"`
-	EmailPassword         AuthEmailPasswordConfig        `json:"email_password"`
-	APIKeys               AuthAPIKeysConfig              `json:"api_keys"`
-	Delivery              AuthDeliveryConfig             `json:"delivery,omitempty"`
-	Connections           []connectionapi.ProviderConfig `json:"connections,omitempty"`
-	DevBootstrap          AuthDevBootstrap               `json:"dev_bootstrap"`
-}
-
-// AuthDeliveryConfig configures how standard auth delivers invite and email
-// verification tokens outside development.
-type AuthDeliveryConfig struct {
-	Mode             string `json:"mode,omitempty"`
-	WebhookURL       string `json:"webhook_url,omitempty"`
-	WebhookSecretEnv string `json:"webhook_secret_env,omitempty"`
-}
-
 type WorktreesConfig struct {
 	Presets map[string]WorktreePresetConfig `json:"presets,omitempty"`
 }
@@ -393,31 +374,10 @@ type WorktreePresetConfig struct {
 	Mode         string `json:"mode,omitempty"`
 }
 
-type AuthGoogleConfig struct {
-	Enabled bool `json:"enabled"`
-}
-
-type AuthEmailPasswordConfig struct {
-	Enabled bool `json:"enabled"`
-}
-
-type AuthAPIKeysConfig struct {
-	Enabled            bool                `json:"enabled"`
-	KeyPrefix          string              `json:"key_prefix,omitempty"`
-	AllowedScopes      map[string][]string `json:"allowed_scopes,omitempty"`
-	MaxActivePerTenant int                 `json:"max_active_per_tenant,omitempty"`
-	RevokeRoles        []string            `json:"revoke_roles,omitempty"`
-}
-
 // CryptoConfig declares host-managed envelope encryption inputs
 // (crypto.seal_key and crypto.seal_key_previous) for scenery.sh/crypto.
 type CryptoConfig struct {
 	Enabled bool `json:"enabled,omitempty"`
-}
-
-type AuthDevBootstrap struct {
-	DefaultUserEmail string `json:"default_user_email"`
-	DefaultTenantID  string `json:"default_tenant_id"`
 }
 
 type ObservabilityConfig struct {
@@ -507,6 +467,9 @@ func (c Config) Validate() error {
 	if err := connectionapi.ValidateProviders(c.Auth.Connections); err != nil {
 		return err
 	}
+	if err := validateAuthBasicsConfig(c.Auth); err != nil {
+		return err
+	}
 	if err := validateAuthAPIKeysConfig(c.Auth); err != nil {
 		return err
 	}
@@ -538,84 +501,6 @@ func (c Config) Validate() error {
 		return err
 	}
 	return c.validateStorage()
-}
-
-func validateAuthAPIKeysConfig(auth AuthConfig) error {
-	cfg := auth.APIKeys
-	if cfg.Enabled && !auth.Enabled {
-		return errors.New("auth.api_keys.enabled requires auth.enabled = true")
-	}
-	if prefix := strings.TrimSpace(cfg.KeyPrefix); prefix != "" {
-		if len(prefix) < 2 || len(prefix) > 16 || strings.Contains(strings.ToLower(prefix), "scenery") {
-			return fmt.Errorf("auth.api_keys.key_prefix must be 2-16 lowercase alphanumeric/underscore characters without framework branding")
-		}
-		for _, r := range prefix {
-			if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '_' {
-				return fmt.Errorf("auth.api_keys.key_prefix must contain only lowercase ASCII letters, digits, or underscores")
-			}
-		}
-	}
-	for scope, roles := range cfg.AllowedScopes {
-		trimmed := strings.TrimSpace(scope)
-		if trimmed == "" || trimmed != scope || len(trimmed) > 64 {
-			return fmt.Errorf("auth.api_keys.allowed_scopes contains invalid scope %q", scope)
-		}
-		for _, r := range trimmed {
-			if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != ':' && r != '.' && r != '_' && r != '-' {
-				return fmt.Errorf("auth.api_keys.allowed_scopes scope %q contains invalid characters", scope)
-			}
-		}
-		if len(roles) == 0 {
-			return fmt.Errorf("auth.api_keys.allowed_scopes.%s must list at least one permitted organization role", scope)
-		}
-		for _, role := range roles {
-			if role != "member" && role != "owner" {
-				return fmt.Errorf("auth.api_keys.allowed_scopes.%s role %q must be \"member\" or \"owner\"", scope, role)
-			}
-		}
-	}
-	if cfg.MaxActivePerTenant < 0 || cfg.MaxActivePerTenant > 10000 {
-		return fmt.Errorf("auth.api_keys.max_active_per_tenant must be between 0 and 10000")
-	}
-	seenRevoke := map[string]bool{}
-	for _, role := range cfg.RevokeRoles {
-		if role != "owner" && role != "member" && role != "creator" {
-			return fmt.Errorf("auth.api_keys.revoke_roles entry %q must be \"owner\", \"member\", or \"creator\"", role)
-		}
-		if seenRevoke[role] {
-			return fmt.Errorf("auth.api_keys.revoke_roles contains duplicate role %q", role)
-		}
-		seenRevoke[role] = true
-	}
-	return nil
-}
-
-func validateAuthDeliveryConfig(auth AuthConfig) error {
-	cfg := auth.Delivery
-	mode := strings.TrimSpace(cfg.Mode)
-	if mode == "" && strings.TrimSpace(cfg.WebhookURL) == "" && strings.TrimSpace(cfg.WebhookSecretEnv) == "" {
-		return nil
-	}
-	if !auth.Enabled {
-		return errors.New("auth.delivery requires auth.enabled = true")
-	}
-	switch mode {
-	case "copyable_link":
-		if strings.TrimSpace(cfg.WebhookURL) != "" {
-			return errors.New("auth.delivery.webhook_url is only valid when auth.delivery.mode = \"webhook\"")
-		}
-	case "webhook":
-		rawURL := strings.TrimSpace(cfg.WebhookURL)
-		if rawURL == "" {
-			return errors.New("auth.delivery.webhook_url is required when auth.delivery.mode = \"webhook\"")
-		}
-		if !strings.HasPrefix(rawURL, "https://") && !strings.HasPrefix(rawURL, "http://") {
-			return fmt.Errorf("auth.delivery.webhook_url %q must use https:// or http://", rawURL)
-		}
-	default:
-		return fmt.Errorf("auth.delivery.mode %q must be \"webhook\" or \"copyable_link\"", cfg.Mode)
-	}
-	return nil
 }
 
 func validateWorktreesConfig(cfg WorktreesConfig) error {

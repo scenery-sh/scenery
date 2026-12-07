@@ -23,6 +23,7 @@ type AuthData struct {
 	OrgRole         string   `json:",omitempty"`
 	AuthMethod      string   `json:",omitempty"`
 	APIKeyID        string   `json:",omitempty"`
+	APIKeyProfile   string   `json:",omitempty"`
 	Scopes          []string `json:",omitempty"`
 }
 

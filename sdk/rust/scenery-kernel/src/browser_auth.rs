@@ -13,7 +13,9 @@ use crate::auth::{Claims, DevBootstrap, MEDIA_ACCESS_COOKIE, cookie};
 use crate::connections::browser as connection_browser;
 use crate::database::Session;
 use crate::host::{Fault, Host, Reply, append_header, header, json_reply};
-use crate::{auth_api_keys, auth_google, auth_organizations, auth_sessions, transport, values};
+use crate::{
+    auth_api_keys, auth_google, auth_oidc, auth_organizations, auth_sessions, transport, values,
+};
 
 pub(crate) type AuthResult<T> = Result<T, Fault>;
 
@@ -22,6 +24,8 @@ pub(crate) enum Route<'a> {
     Signup,
     VerifyEmail,
     Login,
+    RequestPasswordReset,
+    ConfirmPasswordReset,
     Refresh,
     Logout,
     Me,
@@ -43,10 +47,18 @@ pub(crate) enum Route<'a> {
     MediaAccess,
     GoogleStart,
     GoogleCallback,
+    OidcDiscover,
+    OidcStart,
+    OidcLinkStart,
+    OidcCallback,
+    OidcProvidersList(&'a str),
+    OidcProvidersCreate(&'a str),
+    OidcProvidersUpdate(&'a str, &'a str),
+    OidcProvidersDelete(&'a str, &'a str),
     Connection(connection_browser::Route<'a>),
 }
 
-impl Route<'_> {
+impl<'a> Route<'a> {
     fn authenticated(self) -> bool {
         matches!(
             self,
@@ -66,6 +78,11 @@ impl Route<'_> {
                 | Self::ApiKeysCreate
                 | Self::ApiKeysRevoke(_)
                 | Self::MediaAccess
+                | Self::OidcLinkStart
+                | Self::OidcProvidersList(_)
+                | Self::OidcProvidersCreate(_)
+                | Self::OidcProvidersUpdate(_, _)
+                | Self::OidcProvidersDelete(_, _)
                 | Self::Connection(
                     connection_browser::Route::Start(_)
                         | connection_browser::Route::Status(_)
@@ -86,6 +103,11 @@ impl Route<'_> {
                 | Self::ApiKeysCreate
                 | Self::ApiKeysRevoke(_)
                 | Self::MediaAccess
+                | Self::OidcLinkStart
+                | Self::OidcProvidersList(_)
+                | Self::OidcProvidersCreate(_)
+                | Self::OidcProvidersUpdate(_, _)
+                | Self::OidcProvidersDelete(_, _)
         )
     }
 
@@ -103,7 +125,26 @@ impl Route<'_> {
                 | Self::ApiKeysCreate
                 | Self::ApiKeysRevoke(_)
                 | Self::MediaAccess
+                | Self::OidcLinkStart
+                | Self::OidcProvidersList(_)
+                | Self::OidcProvidersCreate(_)
+                | Self::OidcProvidersUpdate(_, _)
+                | Self::OidcProvidersDelete(_, _)
         )
+    }
+
+    pub(crate) fn target_tenant(self) -> Option<&'a str> {
+        match self {
+            Self::Members(tenant)
+            | Self::Invite(tenant)
+            | Self::Role(tenant, _)
+            | Self::Disable(tenant)
+            | Self::OidcProvidersList(tenant)
+            | Self::OidcProvidersCreate(tenant)
+            | Self::OidcProvidersUpdate(tenant, _)
+            | Self::OidcProvidersDelete(tenant, _) => Some(tenant),
+            _ => None,
+        }
     }
 }
 
@@ -121,6 +162,16 @@ pub(crate) fn route<'a>(host: &Host, method: &Method, path: &'a str) -> Option<R
         }
         (&Method::POST, ["auth", "login", "email"]) if config.email_password.enabled => {
             Some(Route::Login)
+        }
+        (&Method::POST, ["auth", "password-reset", "request"])
+            if config.email_password.enabled =>
+        {
+            Some(Route::RequestPasswordReset)
+        }
+        (&Method::POST, ["auth", "password-reset", "confirm"])
+            if config.email_password.enabled =>
+        {
+            Some(Route::ConfirmPasswordReset)
         }
         (&Method::POST, ["auth", "refresh"]) => Some(Route::Refresh),
         (&Method::POST, ["auth", "logout"]) => Some(Route::Logout),
@@ -159,6 +210,36 @@ pub(crate) fn route<'a>(host: &Host, method: &Method, path: &'a str) -> Option<R
         (&Method::GET, ["auth", "google", "callback"]) if config.google_o_auth.enabled => {
             Some(Route::GoogleCallback)
         }
+        (&Method::GET, ["auth", "oidc", "discover"]) if config.oidc.enabled => {
+            Some(Route::OidcDiscover)
+        }
+        (&Method::GET, ["auth", "oidc", "start"]) if config.oidc.enabled => Some(Route::OidcStart),
+        (&Method::POST, ["auth", "oidc", "link", "start"]) if config.oidc.enabled => {
+            Some(Route::OidcLinkStart)
+        }
+        (&Method::GET, ["auth", "oidc", "callback"]) if config.oidc.enabled => {
+            Some(Route::OidcCallback)
+        }
+        (&Method::GET, ["auth", "organizations", tenant, "oidc-providers"])
+            if config.oidc.enabled =>
+        {
+            Some(Route::OidcProvidersList(tenant))
+        }
+        (&Method::POST, ["auth", "organizations", tenant, "oidc-providers"])
+            if config.oidc.enabled =>
+        {
+            Some(Route::OidcProvidersCreate(tenant))
+        }
+        (&Method::PATCH, ["auth", "organizations", tenant, "oidc-providers", id])
+            if config.oidc.enabled =>
+        {
+            Some(Route::OidcProvidersUpdate(tenant, id))
+        }
+        (&Method::DELETE, ["auth", "organizations", tenant, "oidc-providers", id])
+            if config.oidc.enabled =>
+        {
+            Some(Route::OidcProvidersDelete(tenant, id))
+        }
         _ => connection_browser::Route::select(method, &path, &config.connections)
             .map(Route::Connection),
     }
@@ -187,6 +268,11 @@ async fn dispatch(
         route,
         Route::GoogleStart
             | Route::GoogleCallback
+            | Route::OidcDiscover
+            | Route::OidcStart
+            | Route::OidcCallback
+            | Route::OidcProvidersList(_)
+            | Route::OidcProvidersDelete(_, _)
             | Route::Refresh
             | Route::Logout
             | Route::Me
@@ -203,9 +289,16 @@ async fn dispatch(
     if !has_body {
         crate::http_timeout::request_body_finished(&parts.extensions);
     }
-    let browser = Browser::new(host, &parts.headers, &parts.uri, mount);
+    let peer_ip = parts.extensions.get::<std::net::IpAddr>().copied();
+    let browser = Browser::new(host, &parts.headers, &parts.uri, peer_ip, mount);
     if matches!(route, Route::GoogleStart | Route::GoogleCallback) {
         return auth_google::serve(&browser, route, parts.uri.query()).await;
+    }
+    match route {
+        Route::OidcDiscover => return auth_oidc::discover(&browser, parts.uri.query()).await,
+        Route::OidcStart => return auth_oidc::serve_start(&browser, parts.uri.query()).await,
+        Route::OidcCallback => return auth_oidc::serve_callback(&browser, parts.uri.query()).await,
+        _ => {}
     }
     if route.same_origin_only() {
         browser.require_same_origin()?;
@@ -218,6 +311,9 @@ async fn dispatch(
     };
     if user.operator_mode || !user.actor.is_empty() {
         browser.require_same_origin()?;
+    }
+    if let Some(target_tenant) = route.target_tenant() {
+        enforce_sso_tenant_scope(&user, target_tenant)?;
     }
     let input = if !has_body {
         Value::Null
@@ -241,8 +337,17 @@ async fn dispatch(
         // before slow work so they cannot exhaust the shared pool.
         Route::Signup => return auth_sessions::signup(&browser, &input).await,
         Route::Login => return auth_sessions::login(&browser, &input).await,
+        Route::RequestPasswordReset => {
+            return auth_sessions::request_password_reset(&browser, &input).await;
+        }
+        Route::ConfirmPasswordReset => {
+            return auth_sessions::confirm_password_reset(&browser, &input).await;
+        }
         Route::Invite(tenant) => {
             return auth_organizations::serve_invite(&browser, &user, tenant, &input).await;
+        }
+        Route::OidcLinkStart => {
+            return auth_oidc::serve_link_start(&browser, &user, &input).await;
         }
         _ => {}
     }
@@ -268,6 +373,18 @@ async fn dispatch(
         Route::ApiKeysList => auth_api_keys::list(&browser, &db, &user).await,
         Route::ApiKeysCreate => auth_api_keys::create(&browser, &mut db, &user, &input).await,
         Route::ApiKeysRevoke(id) => auth_api_keys::revoke(&browser, &mut db, &user, id).await,
+        Route::OidcProvidersList(tenant) => {
+            auth_oidc::list_providers(&db, &user, tenant).await
+        }
+        Route::OidcProvidersCreate(tenant) => {
+            auth_oidc::create_provider(&browser, &mut db, &user, tenant, &input).await
+        }
+        Route::OidcProvidersUpdate(tenant, id) => {
+            auth_oidc::update_provider(&browser, &mut db, &user, tenant, id, &input).await
+        }
+        Route::OidcProvidersDelete(tenant, id) => {
+            auth_oidc::delete_provider(&browser, &mut db, &user, tenant, id).await
+        }
         _ => auth_organizations::serve(&browser, &mut db, &user, route, &input).await,
     }
 }
@@ -294,7 +411,8 @@ pub(crate) async fn dev_bootstrap(host: &Host, request: Request<Incoming>, priva
         {
             DevBootstrap::Token(token) => Ok(ok(&serde_json::json!({"token": token}))),
             DevBootstrap::Email { email, tenant } => {
-                let browser = Browser::new(host, &parts.headers, &parts.uri, "");
+                let peer_ip = parts.extensions.get::<std::net::IpAddr>().copied();
+                let browser = Browser::new(host, &parts.headers, &parts.uri, peer_ip, "");
                 let mut db = browser.connect().await?;
                 auth_sessions::dev_email_session(&browser, &mut db, email, &tenant).await
             }
@@ -308,6 +426,7 @@ pub(crate) struct Browser<'a> {
     pub host: &'a Host,
     pub(crate) headers: &'a HeaderMap,
     pub(crate) authority: String,
+    pub(crate) peer_ip: Option<std::net::IpAddr>,
     pub(crate) mount: &'a str,
 }
 
@@ -316,6 +435,7 @@ impl<'a> Browser<'a> {
         host: &'a Host,
         headers: &'a HeaderMap,
         uri: &hyper::Uri,
+        peer_ip: Option<std::net::IpAddr>,
         mount: &'a str,
     ) -> Self {
         let authority = uri.authority().map_or_else(
@@ -326,8 +446,22 @@ impl<'a> Browser<'a> {
             host,
             headers,
             authority: authority.into(),
+            peer_ip,
             mount,
         }
+    }
+
+    pub(crate) fn trusts_forwarded_headers(&self) -> bool {
+        let (trusts_forwarded, prefixes) = self.host.auth_proxy_trust();
+        if trusts_forwarded {
+            return self
+                .peer_ip
+                .is_none_or(|peer| crate::rate_limit::is_trusted_proxy(peer, &prefixes));
+        }
+        // Managed local development router connects over Unix socket and injects X-Scenery-Client-IP.
+        self.host.development
+            && self.peer_ip.is_none()
+            && self.headers.contains_key("x-scenery-client-ip")
     }
 
     /// Checks a session out of the shared pool. A saturated pool answers
@@ -380,6 +514,7 @@ impl<'a> Browser<'a> {
         claims.superadmin = state.superadmin;
         claims.operator_mode = state.operator_mode;
         claims.org_role = state.org_role;
+        claims.sso_tenant_id = state.sso_tenant_id;
         claims.auth_method = "session".into();
         Ok(claims)
     }
@@ -390,7 +525,12 @@ impl<'a> Browser<'a> {
 
     pub(crate) fn tls(&self) -> bool {
         let configured = config_url("SCENERY_API_BASE_URL").ok().flatten();
-        tls_with_api(self.host.development, self.headers, configured.as_ref())
+        tls_with_api(
+            self.host.development,
+            self.headers,
+            configured.as_ref(),
+            self.trusts_forwarded_headers(),
+        )
     }
 
     pub(crate) fn request_hostname_matches(&self, url: &url::Url) -> bool {
@@ -413,12 +553,18 @@ impl<'a> Browser<'a> {
             self.headers,
             &self.authority,
             configured.as_ref(),
+            self.trusts_forwarded_headers(),
         )
     }
 
     pub(crate) fn prefix(&self) -> String {
         let configured = config_url("SCENERY_API_BASE_URL").ok().flatten();
-        prefix_with_api(self.mount, self.headers, configured.as_ref())
+        prefix_with_api(
+            self.mount,
+            self.headers,
+            configured.as_ref(),
+            self.trusts_forwarded_headers(),
+        )
     }
 
     fn cookie_name(&self) -> String {
@@ -530,16 +676,17 @@ impl<'a> Browser<'a> {
     }
 
     pub(crate) fn ip_hash(&self) -> String {
-        let ip = header_value(self.headers, "x-forwarded-for");
-        let ip = if ip.is_empty() {
-            header_value(self.headers, "x-real-ip")
-        } else {
-            ip
-        };
-        if ip.is_empty() {
-            String::new()
-        } else {
-            token_hash(ip)
+        let (trusts_forwarded, prefixes) = self.host.auth_proxy_trust();
+        let resolved = crate::rate_limit::resolve_client_ip_with_proxies(
+            self.peer_ip,
+            self.headers,
+            trusts_forwarded,
+            &prefixes,
+            self.host.development,
+        );
+        match resolved {
+            Some(ip) => token_hash(&ip.to_string()),
+            None => String::new(),
         }
     }
 }
@@ -617,6 +764,18 @@ pub(crate) fn unauthorized(message: &'static str) -> Fault {
 pub(crate) fn denied(message: &'static str) -> Fault {
     Fault::new(403, "permission_denied", message)
 }
+
+/// Rejects access with `403 permission_denied` whenever a tenant-pinned SSO
+/// session targets a different organization than its `sso_tenant_id`.
+pub(crate) fn enforce_sso_tenant_scope(claims: &Claims, target_tenant_id: &str) -> AuthResult<()> {
+    let pinned = claims.sso_tenant_id.trim();
+    if !pinned.is_empty() && !pinned.eq_ignore_ascii_case(target_tenant_id.trim()) {
+        return Err(denied(
+            "SSO session is restricted to its authenticated organization",
+        ));
+    }
+    Ok(())
+}
 pub(crate) fn precondition(message: &'static str) -> Fault {
     Fault::new(400, "failed_precondition", message)
 }
@@ -671,9 +830,11 @@ pub(crate) fn tls_with_api(
     development: bool,
     headers: &HeaderMap,
     configured: Option<&url::Url>,
+    trust_forwarded: bool,
 ) -> bool {
     !development
-        || header_value(headers, "x-forwarded-proto").eq_ignore_ascii_case("https")
+        || (trust_forwarded
+            && header_value(headers, "x-forwarded-proto").eq_ignore_ascii_case("https"))
         || header_value(headers, "origin")
             .to_ascii_lowercase()
             .starts_with("https://")
@@ -691,17 +852,27 @@ pub(crate) fn external_origin_with_api(
     headers: &HeaderMap,
     authority: &str,
     configured: Option<&url::Url>,
+    trust_forwarded: bool,
 ) -> String {
-    let forwarded = header_value(headers, "x-forwarded-host");
-    let authority = if forwarded.is_empty() {
-        authority.trim()
+    let authority = if trust_forwarded {
+        let forwarded = header_value(headers, "x-forwarded-host");
+        if forwarded.is_empty() {
+            authority.trim()
+        } else {
+            forwarded
+        }
     } else {
-        forwarded
+        authority.trim()
     };
-    let proto = header_value(headers, "x-forwarded-proto");
+    let proto = if trust_forwarded {
+        header_value(headers, "x-forwarded-proto")
+    } else {
+        ""
+    };
     let scheme = if proto.eq_ignore_ascii_case("http") {
         "http"
-    } else if proto.eq_ignore_ascii_case("https") || tls_with_api(development, headers, configured)
+    } else if proto.eq_ignore_ascii_case("https")
+        || tls_with_api(development, headers, configured, trust_forwarded)
     {
         "https"
     } else {
@@ -728,10 +899,13 @@ pub(crate) fn prefix_with_api(
     mount: &str,
     headers: &HeaderMap,
     configured: Option<&url::Url>,
+    trust_forwarded: bool,
 ) -> String {
-    let forwarded = header_value(headers, "x-forwarded-prefix");
-    if !forwarded.is_empty() {
-        return normalize_prefix(forwarded).unwrap_or_default();
+    if trust_forwarded {
+        let forwarded = header_value(headers, "x-forwarded-prefix");
+        if !forwarded.is_empty() {
+            return normalize_prefix(forwarded).unwrap_or_default();
+        }
     }
     if !mount.is_empty() {
         return normalize_prefix(mount).unwrap_or_default();
