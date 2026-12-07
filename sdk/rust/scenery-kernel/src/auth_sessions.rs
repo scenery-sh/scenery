@@ -52,7 +52,7 @@ pub(crate) async fn signup(browser: &Browser<'_>, input: &Value) -> AuthResult<R
         tx.execute(
             "DELETE FROM scenery.scenery_auth_users AS u
              WHERE u.email_verified_at IS NULL
-               AND u.created_at < now() - interval '24 hours'
+               AND (u.created_at < now() - interval '24 hours' OR u.normalized_primary_email = $1)
                AND NOT EXISTS (
                    SELECT 1 FROM scenery.scenery_auth_auth_identities AS i
                    WHERE i.user_id = u.id AND i.provider <> 'email'
@@ -61,7 +61,7 @@ pub(crate) async fn signup(browser: &Browser<'_>, input: &Value) -> AuthResult<R
                    SELECT 1 FROM scenery.scenery_auth_organization_memberships AS m
                    WHERE m.user_id = u.id
                )",
-            &[],
+            &[&normalized],
         )
         .await
         .map_err(Fault::internal)?;

@@ -1000,7 +1000,7 @@ impl Host {
         service: &Service,
         binding: &Binding,
         input: Value,
-        binary: Option<(String, Bytes)>,
+        binary: Option<(String, Vec<Bytes>, usize)>,
     ) -> Result<Outcome, Fault> {
         let operation = service
             .operations
@@ -1067,7 +1067,7 @@ impl Host {
         binding: Option<&str>,
         mode: &str,
         input: &Value,
-        binary: Option<(String, Bytes)>,
+        binary: Option<(String, Vec<Bytes>, usize)>,
     ) -> Result<Outcome, Fault> {
         if call.cancel.is_cancelled() || Instant::now() >= call.deadline {
             return Err(Fault::deadline());

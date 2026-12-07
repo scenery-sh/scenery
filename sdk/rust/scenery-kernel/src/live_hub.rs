@@ -68,7 +68,6 @@ pub(crate) struct TenantEvent {
     pub event_id: String,
     pub event: String,
     pub tenant_id: String,
-    pub payload: Value,
 }
 
 #[derive(Clone)]
@@ -453,6 +452,40 @@ fn job_sse_stream(
                     if !verify_live_principal(st.host.as_ref(), &st.principal).await {
                         return None;
                     }
+                    // Poll authoritative DB state so external cancellations
+                    // (e.g., via CLI or another Host instance) emit a terminal
+                    // SSE event and close the stream promptly.
+                    if let Some(ref host) = st.host
+                        && let Ok(client) = host.engine.connection().await
+                        && let Ok(Some(row)) = client
+                            .query_opt(
+                                "SELECT service, state, memo_json FROM scenery.durable_jobs WHERE id = $1 LIMIT 1",
+                                &[&st.execution_id],
+                            )
+                            .await
+                    {
+                        let service: String = row.get(0);
+                        let state: String = row.get(1);
+                        let memo: Value = row.get(2);
+                        let owner_tenant = memo["tenant_id"].as_str().unwrap_or_default();
+                        if owner_tenant.is_empty() || owner_tenant != st.principal.tenant {
+                            return None;
+                        }
+                        if matches!(state.as_str(), "succeeded" | "failed" | "canceled") {
+                            st.done = true;
+                            let terminal = JobProgressEvent {
+                                execution_id: st.execution_id.clone(),
+                                service,
+                                tenant_id: owner_tenant.to_owned(),
+                                state,
+                                stage: String::new(),
+                                progress: 0.0,
+                                meta: None,
+                            };
+                            let frame = format_sse_frame("progress", &json!(terminal));
+                            return Some((Ok(Frame::data(frame)), st));
+                        }
+                    }
                     return Some((Ok(Frame::data(Bytes::from_static(b": keepalive\n\n"))), st));
                 }
             }
@@ -529,7 +562,6 @@ fn event_sse_stream(
                             &json!({
                                 "event_id": event.event_id,
                                 "event": event.event,
-                                "payload": event.payload,
                             }),
                         );
                         return Some((Ok(Frame::data(frame)), st));
@@ -660,25 +692,23 @@ mod tests {
             event_id: "e1".into(),
             event: "project.updated".into(),
             tenant_id: "tenant-b".into(),
-            payload: json!({"id": "other"}),
         });
         hub.publish_tenant_event(TenantEvent {
             event_id: "e2".into(),
             event: "design.deleted".into(),
             tenant_id: "tenant-a".into(),
-            payload: json!({"id": "ignored"}),
         });
         hub.publish_tenant_event(TenantEvent {
             event_id: "e3".into(),
             event: "project.updated".into(),
             tenant_id: "tenant-a".into(),
-            payload: json!({"id": "mine"}),
         });
 
         let frame = stream.next().await.unwrap().unwrap().into_data().unwrap();
         let text = std::str::from_utf8(&frame).unwrap();
         assert!(text.contains("event: project.updated"));
-        assert!(text.contains("\"id\":\"mine\""));
+        assert!(text.contains("\"event_id\":\"e3\""));
+        assert!(!text.contains("\"payload\""));
 
         // Disabling member terminates the open SSE stream immediately.
         hub.revoke_member("u1", "tenant-a");
@@ -686,7 +716,6 @@ mod tests {
             event_id: "e4".into(),
             event: "project.updated".into(),
             tenant_id: "tenant-a".into(),
-            payload: json!({"id": "after-revoke"}),
         });
         assert!(stream.next().await.is_none());
     }

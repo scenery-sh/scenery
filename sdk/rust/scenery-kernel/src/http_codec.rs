@@ -132,7 +132,7 @@ fn overloaded() -> Fault {
 
 pub(crate) struct DecodedRequest {
     pub input: Value,
-    pub binary_stream: Option<(String, Bytes)>,
+    pub binary_stream: Option<(String, Vec<Bytes>, usize)>,
     pub _budget: Option<BodyPermit>,
 }
 
@@ -188,8 +188,8 @@ pub(crate) async fn decode_request_with_budget(
         let (payload, streamed_raw, permit) =
             decode_body_with_budget(request, body, budget, allow_streamed_bytes).await?;
         body_permit = permit;
-        if let Some(raw) = streamed_raw {
-            binary_stream = Some((body.target.clone(), raw));
+        if let Some((chunks, len)) = streamed_raw {
+            binary_stream = Some((body.target.clone(), chunks, len));
         }
         if matches!(body.codec.as_str(), "json" | "problem_json") {
             let encoded_payload = values::encode(&payload);
@@ -510,33 +510,66 @@ async fn decode_body(
     Ok(decode_body_with_budget(request, plan, &budget, true).await?.0)
 }
 
+struct ChunkedBody {
+    chunks: Vec<Bytes>,
+    len: usize,
+}
+
+impl ChunkedBody {
+    /// Flattens chunks into a single `Bytes` buffer, accounting for the
+    /// temporary second allocation in `permit` before allocating when >1 chunk.
+    fn into_contiguous(mut self, permit: &mut BodyPermit) -> Result<Bytes, Fault> {
+        if self.chunks.is_empty() {
+            return Ok(Bytes::new());
+        }
+        if self.chunks.len() == 1 {
+            return Ok(self.chunks.pop().expect("single chunk"));
+        }
+        let doubled = self.len.checked_mul(2).ok_or_else(overloaded)?;
+        permit.try_grow_to(doubled)?;
+        let mut flat = Vec::with_capacity(self.len);
+        for chunk in self.chunks {
+            flat.extend_from_slice(&chunk);
+        }
+        permit.shrink_to(self.len);
+        Ok(Bytes::from(flat))
+    }
+}
+
 async fn read_request_budgeted(
     request: Request<Incoming>,
     read_limit: usize,
     permit: &mut BodyPermit,
-) -> Result<Bytes, Fault> {
-    let mut body = request.into_body();
-    let mut buf = Vec::new();
+) -> Result<ChunkedBody, Fault> {
+    let (parts, mut body) = request.into_parts();
+    let mut chunks = Vec::new();
+    let mut total_len = 0usize;
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|_| Fault::invalid())?;
         if let Ok(chunk) = frame.into_data() {
             if chunk.is_empty() {
                 continue;
             }
-            let next_len = buf
-                .len()
+            let next_len = total_len
                 .checked_add(chunk.len())
                 .ok_or_else(payload_too_large)?;
             if next_len > read_limit {
                 return Err(payload_too_large());
             }
-            // Acquire budget BEFORE extending the buffer so chunked uploads
-            // cannot exhaust host memory ahead of returning 503.
+            // Acquire exact chunk bytes BEFORE retaining `chunk`, avoiding
+            // Vec doubling over-allocations.
             permit.try_grow_to(next_len)?;
-            buf.extend_from_slice(&chunk);
+            total_len = next_len;
+            chunks.push(chunk);
         }
     }
-    Ok(Bytes::from(buf))
+    // Lift the upload read deadline once the body is fully received so handler
+    // execution is bounded by the total invocation timeout, not read_timeout.
+    crate::http_timeout::request_body_finished(&parts.extensions);
+    Ok(ChunkedBody {
+        chunks,
+        len: total_len,
+    })
 }
 
 async fn decode_body_with_budget(
@@ -544,7 +577,7 @@ async fn decode_body_with_budget(
     plan: &crate::plan::BodyPlan,
     budget: &BodyBudget,
     allow_streamed_bytes: bool,
-) -> Result<(Value, Option<Bytes>, Option<BodyPermit>), Fault> {
+) -> Result<(Value, Option<(Vec<Bytes>, usize)>, Option<BodyPermit>), Fault> {
     let mime = media_type(request.headers())?;
     let default = match plan.codec.as_str() {
         "json" => "application/json",
@@ -628,43 +661,52 @@ async fn decode_body_with_budget(
     let mut permit = budget.try_acquire(initial_reserve)?;
     let mut payload = read_request_budgeted(request, read_limit, &mut permit).await?;
     if encoding == "gzip" {
-        let compressed_len = payload.len();
-        let mut reader = payload.as_ref();
+        let compressed_bytes = payload.into_contiguous(&mut permit)?;
+        let compressed_len = compressed_bytes.len();
+        let mut reader = compressed_bytes.as_ref();
         let mut decoder = GzDecoder::new(&mut reader);
-        let mut output = Vec::new();
+        let mut out_chunks = Vec::new();
+        let mut out_len = 0usize;
         let mut chunk = [0u8; 64 << 10];
         loop {
             let n = decoder.read(&mut chunk).map_err(|_| Fault::invalid())?;
             if n == 0 {
                 break;
             }
-            let next_out = output
-                .len()
+            let next_out = out_len
                 .checked_add(n)
                 .ok_or_else(payload_too_large)?;
             if next_out > decompressed {
                 return Err(payload_too_large());
             }
-            // Account for both compressed input and growing decompressed output
-            // before appending to `output`.
+            // Account for both compressed input and exact chunked decompressed
+            // output before allocating each chunk.
             let combined = compressed_len
                 .checked_add(next_out)
                 .ok_or_else(overloaded)?;
             permit.try_grow_to(combined)?;
-            output.extend_from_slice(&chunk[..n]);
+            out_chunks.push(Bytes::copy_from_slice(&chunk[..n]));
+            out_len = next_out;
         }
         if !reader.is_empty() {
             return Err(Fault::invalid());
         }
-        drop(payload);
-        permit.shrink_to(output.len());
-        payload = output.into();
+        drop(compressed_bytes);
+        permit.shrink_to(out_len);
+        payload = ChunkedBody {
+            chunks: out_chunks,
+            len: out_len,
+        };
     } else if encoding != "identity" {
         return Err(Fault::invalid());
     }
-    if payload.len() > decompressed {
+    if payload.len > decompressed {
         return Err(payload_too_large());
     }
+    if plan.codec == "bytes" && is_streamable_bytes && payload.len > MAX_ENVELOPE_RAW_BYTES {
+        return Ok((json!(""), Some((payload.chunks, payload.len)), Some(permit)));
+    }
+    let payload = payload.into_contiguous(&mut permit)?;
     match plan.codec.as_str() {
         "json" | "problem_json" => Ok((
             values::parse(&payload).map_err(|_| Fault::invalid())?,
@@ -678,13 +720,7 @@ async fn decode_body_with_budget(
             None,
             Some(permit),
         )),
-        "bytes" => {
-            if is_streamable_bytes && payload.len() > MAX_ENVELOPE_RAW_BYTES {
-                Ok((json!(""), Some(payload), Some(permit)))
-            } else {
-                Ok((json!(STANDARD.encode(payload)), None, Some(permit)))
-            }
-        }
+        "bytes" => Ok((json!(STANDARD.encode(payload)), None, Some(permit))),
         "form" => {
             let text = std::str::from_utf8(&payload).map_err(|_| Fault::invalid())?;
             let mut form = values::query_pairs(Some(text));

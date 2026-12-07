@@ -356,12 +356,45 @@ const (
 	maxStreamedRequestBytes    int64 = 2 << 30
 )
 
-func bindingSupportsStreamedBytesRequest(byAddress map[string]Resource, binding Resource) bool {
+func authorizationInspectsStreamedField(byAddress map[string]Resource, binding Resource, body map[string]any) bool {
+	authRef := refString(binding.Spec["authorization"])
+	if authRef == "" || strings.HasPrefix(authRef, "std.authorization.") {
+		return false
+	}
+	authAddress := resolveResourceRef(binding, authRef, "authorization")
+	auth, ok := byAddress[authAddress]
+	if !ok || auth.Kind != "scenery.authorization" {
+		return false
+	}
+	target := strings.TrimSpace(stringValue(body["target"]))
+	for _, rule := range orderedChildren(auth.Spec, "rule") {
+		for _, field := range []string{"allow", "deny"} {
+			expr, _ := rule[field].(map[string]any)
+			src := stringValue(expr["$expression"])
+			if src == "" {
+				continue
+			}
+			if target == "" {
+				if strings.Contains(src, "input") {
+					return true
+				}
+			} else if strings.Contains(src, "input."+target) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func bindingSupportsStreamedBytesRequest(byAddress map[string]Resource, binding Resource, body map[string]any) bool {
 	if stringValue(binding.Spec["execution"]) != "" || refString(binding.Spec["execution"]) != "" {
 		return false
 	}
 	delivery := stringValue(binding.Spec["delivery"])
 	if delivery != "" && delivery != "call" && delivery != "sync" && delivery != "direct" && delivery != "stream" && delivery != "stream_out" {
+		return false
+	}
+	if authorizationInspectsStreamedField(byAddress, binding, body) {
 		return false
 	}
 	opRef := resolveResourceRef(binding, refString(binding.Spec["operation"]), "operation")
@@ -381,7 +414,7 @@ func bindingSupportsStreamedBytesRequest(byAddress map[string]Resource, binding 
 func validateHTTPRequestBodyEnvelopeLimit(byAddress map[string]Resource, binding Resource, httpSpec, body map[string]any) []Diagnostic {
 	requestLimits, _ := httpSpec["request_limit"].(map[string]any)
 	codec := stringValue(body["codec"])
-	if codec == "bytes" && bindingSupportsStreamedBytesRequest(byAddress, binding) {
+	if codec == "bytes" && bindingSupportsStreamedBytesRequest(byAddress, binding, body) {
 		compressed := effectiveBodyLimit(body, requestLimits, "max_compressed_bytes", "body_bytes", 8<<20)
 		decompressed := effectiveBodyLimit(body, requestLimits, "max_decompressed_bytes", "decompressed_body_bytes", 16<<20)
 		if decompressed > maxStreamedRequestBytes || compressed > maxStreamedRequestBytes {

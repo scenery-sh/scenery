@@ -63,7 +63,7 @@ impl Worker {
     pub(crate) async fn invoke_with_binary(
         &self,
         invitation: Invocation,
-        binary: Option<(String, Bytes)>,
+        binary: Option<(String, Vec<Bytes>, usize)>,
         guard: ScopeGuard,
     ) -> Result<Outcome, Fault> {
         let data = serde_json::to_vec(&invitation).map_err(Fault::internal)?;
@@ -74,25 +74,21 @@ impl Worker {
                 "request exceeds the worker invocation limit",
             ));
         }
-        let reply = if let Some((field, raw_bytes)) = binary {
+        let reply = if let Some((field, raw_chunks, raw_len)) = binary {
             let meta_len = u32::try_from(data.len()).map_err(Fault::internal)?;
-            let mut framed = Vec::with_capacity(4 + data.len() + raw_bytes.len());
-            framed.extend_from_slice(&meta_len.to_be_bytes());
-            framed.extend_from_slice(&data);
-            framed.extend_from_slice(&raw_bytes);
-            let size_str = raw_bytes.len().to_string();
+            let mut prefix = Vec::with_capacity(4 + data.len());
+            prefix.extend_from_slice(&meta_len.to_be_bytes());
+            prefix.extend_from_slice(&data);
+            let mut chunks = Vec::with_capacity(1 + raw_chunks.len());
+            chunks.push(Bytes::from(prefix));
+            chunks.extend(raw_chunks);
+            let size_str = raw_len.to_string();
             let extra = [
                 (STREAM_SIZE_HEADER, size_str.as_str()),
                 (STREAM_FIELD_HEADER, field.as_str()),
             ];
             self.client
-                .exchange_with_headers(
-                    Method::POST,
-                    INVOKE_PATH,
-                    STREAM_MEDIA_TYPE,
-                    &extra,
-                    framed.into(),
-                )
+                .exchange_chunks(Method::POST, INVOKE_PATH, STREAM_MEDIA_TYPE, &extra, chunks)
                 .await
                 .map_err(|(delivery, _)| Fault::unavailable(delivery))?
         } else {

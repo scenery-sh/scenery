@@ -574,10 +574,30 @@ async fn serve_route(
         apply_rate_limit(host, policy, limit, call.principal.as_ref(), peer_ip, headers)?;
     }
     let reply_headers = headers.clone();
+    let body_target = selected
+        .route
+        .request
+        .body
+        .as_ref()
+        .map(|b| b.target.trim())
+        .unwrap_or_default();
+    let authz_inspects_body = selected
+        .binding
+        .policy
+        .authorization_rules
+        .iter()
+        .any(|rule| {
+            if body_target.is_empty() {
+                rule.expression.contains("input")
+            } else {
+                rule.expression.contains(&format!("input.{body_target}"))
+            }
+        });
     let allow_streamed_bytes = (selected.service.runtime.is_empty()
         || selected.service.runtime == "go")
         && selected.binding.execution.is_empty()
-        && selected.binding.delivery != "durable";
+        && selected.binding.delivery != "durable"
+        && !authz_inspects_body;
     let decoded = decode_request_with_budget(
         request,
         &selected.path,

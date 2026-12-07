@@ -252,6 +252,9 @@ func authoredAttributeType(revision, name string) (map[string]any, string) {
 		if name == "payload" {
 			return typeExpression()
 		}
+		if name == "client_visible" {
+			return primitive("bool")
+		}
 		return primitive("string")
 	case "scenery.source.subscription", "scenery.service.publisher":
 		return resourceRef("event")

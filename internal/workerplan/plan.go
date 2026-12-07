@@ -43,6 +43,7 @@ type WorkerEventPlan struct {
 	Address       string
 	ExternalName  string
 	PayloadType   string
+	ClientVisible bool `json:",omitempty"`
 	Dedupe        []WorkerKeyField
 	Subscriptions []WorkerEventSubscriptionPlan
 }

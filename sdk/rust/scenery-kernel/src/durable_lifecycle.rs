@@ -294,12 +294,12 @@ pub(crate) async fn record_attempt_completion(
     lease_deadline: Instant,
     delay_ms: i64,
     completion: &AttemptCompletion,
-) -> Result<()> {
+) -> Result<bool> {
     let reg = &plan.registration;
     let job_id = job.id.as_str();
     match completion {
         AttemptCompletion::Succeeded(output) => {
-            retry_lease_write(
+            let confirmed = retry_lease_write(
                 lease_deadline,
                 Duration::from_millis(250),
                 Duration::from_secs(2),
@@ -358,7 +358,7 @@ pub(crate) async fn record_attempt_completion(
                 },
             )
             .await?;
-            Ok(())
+            Ok(confirmed)
         }
         AttemptCompletion::Failed {
             error_blob,
@@ -376,7 +376,7 @@ pub(crate) async fn record_attempt_completion(
             let require_lease_unexpired = !*timed_out;
             let woke = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let woke_ref = woke.clone();
-            retry_lease_write(
+            let confirmed = retry_lease_write(
                 write_deadline,
                 Duration::from_millis(250),
                 Duration::from_secs(2),
@@ -514,7 +514,7 @@ pub(crate) async fn record_attempt_completion(
             if woke.load(std::sync::atomic::Ordering::SeqCst) {
                 host.engine.wake_consumers();
             }
-            Ok(())
+            Ok(confirmed)
         }
     }
 }

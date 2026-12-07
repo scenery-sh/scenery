@@ -1,11 +1,13 @@
+use std::convert::Infallible;
 use std::io::Write;
 use std::path::PathBuf;
 
 use anyhow::Result;
 use bytes::Bytes;
 use flate2::{Compression, write::GzEncoder};
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::Incoming;
+use http_body_util::combinators::UnsyncBoxBody;
+use http_body_util::{BodyExt, Full, Limited, StreamBody};
+use hyper::body::{Frame, Incoming};
 use hyper::client::conn::http2::{Builder as Http2ClientBuilder, SendRequest};
 use hyper::header::{AUTHORIZATION, CONTENT_TYPE};
 use hyper::{Method, Request, Response, StatusCode};
@@ -15,6 +17,7 @@ use tokio::net::UnixStream;
 use tokio::sync::Mutex;
 
 pub(crate) type Body = Full<Bytes>;
+type WorkerRequestBody = UnsyncBoxBody<Bytes, Infallible>;
 
 /// Keep the shared worker HTTP/2 connection window at the RFC 9113 maximum so
 /// backpressured streamed responses are bounded only by their per-stream
@@ -25,7 +28,7 @@ const WORKER_STREAM_WINDOW_SIZE: u32 = 2 << 20;
 pub(crate) struct Client {
     socket: PathBuf,
     authorization: String,
-    sender: Mutex<Option<SendRequest<Body>>>,
+    sender: Mutex<Option<SendRequest<WorkerRequestBody>>>,
 }
 
 impl Client {
@@ -54,17 +57,49 @@ impl Client {
         path: &str,
         data: Vec<u8>,
     ) -> std::result::Result<Response<Incoming>, (Delivery, anyhow::Error)> {
-        self.exchange_with_headers(method, path, "application/json", &[], data.into())
-            .await
+        self.exchange_body(
+            method,
+            path,
+            "application/json",
+            &[],
+            Full::new(Bytes::from(data)).boxed_unsync(),
+        )
+        .await
     }
 
-    pub(crate) async fn exchange_with_headers(
+    /// Streams multiple pre-buffered `Bytes` chunks over Worker ABI without
+    /// concatenating them into a second heap allocation.
+    pub(crate) async fn exchange_chunks(
         &self,
         method: Method,
         path: &str,
         content_type: &str,
         extra_headers: &[(&str, &str)],
-        data: Bytes,
+        chunks: Vec<Bytes>,
+    ) -> std::result::Result<Response<Incoming>, (Delivery, anyhow::Error)> {
+        let stream = futures_util::stream::iter(
+            chunks
+                .into_iter()
+                .filter(|c| !c.is_empty())
+                .map(|chunk| Ok::<_, Infallible>(Frame::data(chunk))),
+        );
+        self.exchange_body(
+            method,
+            path,
+            content_type,
+            extra_headers,
+            StreamBody::new(stream).boxed_unsync(),
+        )
+        .await
+    }
+
+    async fn exchange_body(
+        &self,
+        method: Method,
+        path: &str,
+        content_type: &str,
+        extra_headers: &[(&str, &str)],
+        body: WorkerRequestBody,
     ) -> std::result::Result<Response<Incoming>, (Delivery, anyhow::Error)> {
         let mut builder = Request::builder()
             .method(method)
@@ -75,7 +110,7 @@ impl Client {
             builder = builder.header(*name, *value);
         }
         let request = builder
-            .body(Full::new(data))
+            .body(body)
             .map_err(|error| (Delivery::NotSent, error.into()))?;
         let mut pool = self.sender.lock().await;
         if pool.as_ref().is_none_or(SendRequest::is_closed) {

@@ -1330,7 +1330,7 @@ async fn execute_next(
         }
     };
     let delay = retry_delay(reg, job.attempt);
-    record_attempt_completion(
+    let recorded = record_attempt_completion(
         host,
         service,
         plan,
@@ -1341,14 +1341,18 @@ async fn execute_next(
         &completion,
     )
     .await?;
-    let terminal_state = match &completion {
-        AttemptCompletion::Succeeded(_) => Some("succeeded"),
-        AttemptCompletion::Failed { retryable, .. }
-            if !*retryable || job.attempt >= reg.max_attempts =>
-        {
-            Some("failed")
+    let terminal_state = if recorded {
+        match &completion {
+            AttemptCompletion::Succeeded(_) => Some("succeeded"),
+            AttemptCompletion::Failed { retryable, .. }
+                if !*retryable || job.attempt >= reg.max_attempts =>
+            {
+                Some("failed")
+            }
+            AttemptCompletion::Failed { .. } => None,
         }
-        AttemptCompletion::Failed { .. } => None,
+    } else {
+        None
     };
     if let Some(state) = terminal_state {
         host.live_hub.publish_job(crate::live_hub::JobProgressEvent {

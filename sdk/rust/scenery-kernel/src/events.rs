@@ -92,6 +92,8 @@ pub(crate) struct Event {
     address: String,
     external_name: String,
     payload_type: String,
+    #[serde(default)]
+    client_visible: bool,
     #[serde(deserialize_with = "nullable")]
     dedupe: Vec<Key>,
     #[serde(deserialize_with = "nullable")]
@@ -285,17 +287,17 @@ impl Event {
         .await?;
         tx.commit().await?;
         conn.release();
-        if let Some(tenant_id) = call
-            .principal
-            .as_ref()
-            .map(|p| p.tenant.clone())
-            .filter(|t| !t.is_empty())
+        if self.client_visible
+            && let Some(tenant_id) = call
+                .principal
+                .as_ref()
+                .map(|p| p.tenant.clone())
+                .filter(|t| !t.is_empty())
         {
             host.live_hub.publish_tenant_event(crate::live_hub::TenantEvent {
                 event_id: id.clone(),
                 event: self.external_name.clone(),
                 tenant_id,
-                payload: payload.clone(),
             });
         }
         Ok(EventReceipt {
