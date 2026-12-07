@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	authdb "scenery.sh/auth/db/gen"
 	"scenery.sh/errs"
+	authdb "scenery.sh/internal/authdb"
 )
 
 type currentUserTestDriver struct {

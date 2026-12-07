@@ -3,8 +3,8 @@ package auth
 import (
 	"context"
 
-	authdb "scenery.sh/auth/db/gen"
 	"scenery.sh/errs"
+	authdb "scenery.sh/internal/authdb"
 )
 
 // CurrentUser returns the live standard-auth profile for the authenticated

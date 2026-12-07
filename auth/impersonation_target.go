@@ -5,8 +5,8 @@ import (
 	"database/sql"
 	"strings"
 
-	authdb "scenery.sh/auth/db/gen"
 	"scenery.sh/errs"
+	authdb "scenery.sh/internal/authdb"
 )
 
 // PrepareImpersonationTargetParams identifies an application-owned person who

@@ -8,8 +8,8 @@ import (
 	"sync"
 	"time"
 
-	authdb "scenery.sh/auth/db/gen"
 	"scenery.sh/internal/appsdk"
+	authdb "scenery.sh/internal/authdb"
 	"scenery.sh/internal/envpolicy"
 	"scenery.sh/internal/postgresdb"
 )

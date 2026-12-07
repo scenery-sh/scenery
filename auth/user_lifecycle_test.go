@@ -7,8 +7,8 @@ import (
 	"reflect"
 	"testing"
 
-	authdb "scenery.sh/auth/db/gen"
 	"scenery.sh/errs"
+	authdb "scenery.sh/internal/authdb"
 )
 
 func TestUserLifecycleValidatesInputBeforeConfiguration(t *testing.T) {

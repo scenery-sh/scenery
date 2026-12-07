@@ -6,8 +6,8 @@ import (
 	"reflect"
 	"testing"
 
-	authdb "scenery.sh/auth/db/gen"
 	"scenery.sh/errs"
+	authdb "scenery.sh/internal/authdb"
 )
 
 func TestPrepareImpersonationTargetResolvesUnverifiedTarget(t *testing.T) {

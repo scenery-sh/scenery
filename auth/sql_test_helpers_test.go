@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	authdb "scenery.sh/auth/db/gen"
+	authdb "scenery.sh/internal/authdb"
 )
 
 // Script only the SQL boundary needed by a decision test. Real PostgreSQL

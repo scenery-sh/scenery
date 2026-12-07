@@ -6,8 +6,8 @@ import (
 	"database/sql/driver"
 	"testing"
 
-	authdb "scenery.sh/auth/db/gen"
 	"scenery.sh/errs"
+	authdb "scenery.sh/internal/authdb"
 )
 
 const membershipTargetID = "44444444-4444-4444-4444-444444444444"

@@ -3,7 +3,7 @@ package auth
 import (
 	"testing"
 
-	authdb "scenery.sh/auth/db/gen"
+	authdb "scenery.sh/internal/authdb"
 )
 
 func resetStandardAuthStateForTest(t *testing.T) {

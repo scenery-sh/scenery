@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	authdb "scenery.sh/auth/db/gen"
 	"scenery.sh/errs"
+	authdb "scenery.sh/internal/authdb"
 )
 
 // Service owns standard auth, sessions, organizations, invites, and impersonation.

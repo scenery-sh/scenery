@@ -110,13 +110,47 @@ func runGofmtList(ctx context.Context, gofmtPath, repoRoot string, files []strin
 }
 
 // runHarnessGoLintStep runs golangci-lint (which includes govet via .golangci.yml)
-// in default/race/release lanes, falling back to standalone `go vet ./...` with
-// a warning when golangci-lint is unavailable in PATH.
+// in default/race/release lanes. In CI, a missing golangci-lint binary fails the
+// step rather than silently falling back; locally it falls back to standalone
+// `go vet ./...` with a warning.
 func runHarnessGoLintStep(ctx context.Context, repoRoot string, artifactCtx harnessArtifactContext) harnessStep {
-	if _, err := exec.LookPath("golangci-lint"); err == nil {
-		return runHarnessExecStep(ctx, repoRoot, "golangci-lint", []string{"golangci-lint", "run", "./..."}, artifactCtx)
+	return runHarnessGoLintStepWith(ctx, repoRoot, artifactCtx, exec.LookPath, isHarnessCI(repoRoot), runHarnessExecStep)
+}
+
+func isHarnessCI(repoRoot string) bool {
+	if strings.TrimSpace(envpolicy.Get("CI")) != "" || strings.TrimSpace(envpolicy.Get("GITHUB_ACTIONS")) != "" {
+		return true
 	}
-	step := runHarnessExecStep(ctx, repoRoot, "go vet", []string{"go", "vet", "./..."}, artifactCtx)
+	return pathExists(filepath.Join(repoRoot, ".scenery", "harness", "ci-context.json"))
+}
+
+func runHarnessGoLintStepWith(
+	ctx context.Context,
+	repoRoot string,
+	artifactCtx harnessArtifactContext,
+	lookPath func(string) (string, error),
+	inCI bool,
+	execStep func(context.Context, string, string, []string, ...harnessArtifactContext) harnessStep,
+) harnessStep {
+	if _, err := lookPath("golangci-lint"); err == nil {
+		return execStep(ctx, repoRoot, "golangci-lint", []string{"golangci-lint", "run", "./..."}, artifactCtx)
+	}
+	if inCI {
+		msg := "golangci-lint is required in CI but was not found in PATH"
+		return harnessStep{
+			Name:    "golangci-lint",
+			Command: []string{"golangci-lint", "run", "./..."},
+			OK:      false,
+			Error:   msg,
+			Diagnostics: []checkDiagnostic{{
+				Stage:           "golangci-lint",
+				Severity:        "error",
+				Message:         msg,
+				SuggestedAction: installSuggestion("golangci-lint"),
+			}},
+		}
+	}
+	step := execStep(ctx, repoRoot, "go vet", []string{"go", "vet", "./..."}, artifactCtx)
 	step.Diagnostics = append(step.Diagnostics, checkDiagnostic{
 		Stage:           step.Name,
 		Severity:        "warning",

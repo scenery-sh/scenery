@@ -4,8 +4,8 @@ import (
 	"context"
 	"strings"
 
-	authdb "scenery.sh/auth/db/gen"
 	"scenery.sh/errs"
+	authdb "scenery.sh/internal/authdb"
 )
 
 // Organization roles of standard-auth memberships. Standard auth enforces

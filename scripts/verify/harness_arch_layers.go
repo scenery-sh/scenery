@@ -14,7 +14,7 @@ var packageLayerRules = []packageLayerRule{
 		// links the runtime's implementation closure (assistant, MCP, durable
 		// store) or compiler/CLI layers into application packages and their tests.
 		Name:         "application SDK packages stay free of the runtime, compiler, and CLI",
-		PathPrefixes: []string{"auth/", "db/", "errs/", "object/", "storage/", "datasource/", "internal/appsdk/", "runtime/shared/"},
+		PathPrefixes: []string{"auth/", "db/", "errs/", "object/", "storage/", "datasource/", "internal/appsdk/", "internal/authdb/", "runtime/shared/"},
 		ForbiddenImports: []string{
 			"scenery.sh/runtime",
 			"scenery.sh/internal/uigen",

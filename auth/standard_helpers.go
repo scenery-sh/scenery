@@ -12,7 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	scenery "scenery.sh"
-	authdb "scenery.sh/auth/db/gen"
+	authdb "scenery.sh/internal/authdb"
 )
 
 func parseUUID(value string) (authdb.UUID, error) {

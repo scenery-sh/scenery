@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"os/exec"
 	"strings"
 	"testing"
 
@@ -187,5 +189,36 @@ func TestAgentContextSummaryCoversGolangCILint(t *testing.T) {
 	}
 	if got := fallbackStatus[repoinfo.ValidationFullCommand]; got.Status != "covered" {
 		t.Fatalf("fallback full validation check = %+v, want covered", got)
+	}
+}
+
+func TestRunHarnessGoLintStepRequiresGolangCILintInCI(t *testing.T) {
+	missingLookPath := func(string) (string, error) { return "", exec.ErrNotFound }
+	var invoked []string
+	stubExec := func(_ context.Context, _, name string, cmd []string, _ ...harnessArtifactContext) harnessStep {
+		invoked = append(invoked, name+":"+strings.Join(cmd, " "))
+		return harnessStep{Name: name, Command: cmd, OK: true}
+	}
+
+	ciStep := runHarnessGoLintStepWith(t.Context(), t.TempDir(), harnessArtifactContext{}, missingLookPath, true, stubExec)
+	if ciStep.OK || ciStep.Name != "golangci-lint" {
+		t.Fatalf("CI step without golangci-lint = %+v, want failed golangci-lint step", ciStep)
+	}
+	if len(invoked) != 0 {
+		t.Fatalf("CI step unexpectedly invoked fallback command: %v", invoked)
+	}
+	if len(ciStep.Diagnostics) != 1 || ciStep.Diagnostics[0].Severity != "error" {
+		t.Fatalf("CI diagnostics = %+v, want single error diagnostic", ciStep.Diagnostics)
+	}
+
+	localStep := runHarnessGoLintStepWith(t.Context(), t.TempDir(), harnessArtifactContext{}, missingLookPath, false, stubExec)
+	if !localStep.OK || localStep.Name != "go vet" {
+		t.Fatalf("local step without golangci-lint = %+v, want go vet fallback", localStep)
+	}
+	if len(invoked) != 1 || invoked[0] != "go vet:go vet ./..." {
+		t.Fatalf("local fallback invocations = %v, want go vet ./...", invoked)
+	}
+	if len(localStep.Diagnostics) != 1 || localStep.Diagnostics[0].Severity != "warning" {
+		t.Fatalf("local fallback diagnostics = %+v, want single warning diagnostic", localStep.Diagnostics)
 	}
 }
