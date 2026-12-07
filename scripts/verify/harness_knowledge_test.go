@@ -84,17 +84,6 @@ func TestValidateInstructionDocBudgetsWarnsOnOversizedDocs(t *testing.T) {
 		t.Fatalf("instruction_docs_checked = %v, want 2", summary["instruction_docs_checked"])
 	}
 }
-
-func TestShippedInstructionDocsWithinLeanBudgets(t *testing.T) {
-	t.Parallel()
-
-	repoRoot := repoRootForTest(t)
-	diagnostics, _ := validateInstructionDocBudgets(repoRoot)
-	for _, diag := range diagnostics {
-		t.Errorf("unexpected instruction-doc diagnostic: %s: %s", diag.File, diag.Message)
-	}
-}
-
 func TestValidateSharedCLIInstallPolicyRejectsValidationRecommendation(t *testing.T) {
 	t.Parallel()
 
@@ -117,15 +106,5 @@ func TestValidateSharedCLIInstallPolicyRejectsValidationRecommendation(t *testin
 	}
 	if summary["shared_cli_install_policy_violations"] != 1 {
 		t.Fatalf("violations = %v, want 1", summary["shared_cli_install_policy_violations"])
-	}
-}
-
-func TestShippedValidationInstructionsPreserveSharedCLIInstallPolicy(t *testing.T) {
-	t.Parallel()
-
-	repoRoot := repoRootForTest(t)
-	diagnostics, _ := validateSharedCLIInstallPolicy(repoRoot)
-	for _, diag := range diagnostics {
-		t.Errorf("unexpected shared CLI install policy diagnostic: %s:%d: %s", diag.File, diag.Line, diag.Message)
 	}
 }

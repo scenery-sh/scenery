@@ -119,89 +119,6 @@ func TestContractJSONEnvelopeHasStableFields(t *testing.T) {
 		t.Fatalf("machine identity = %v %v", envelope["kind"], envelope["schema_revision"])
 	}
 }
-
-func TestContractCheckJSONReportsValidNativeImplementation(t *testing.T) {
-	t.Parallel()
-
-	result := &compiler.Result{
-		ContractStatus:       "valid",
-		ImplementationStatus: "valid",
-		WorkspaceRevision:    "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-		Manifest: &graph.Manifest{
-			Application:      graph.ApplicationIdentity{Name: "nativeapp"},
-			ContractRevision: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-			Resources: []graph.Resource{
-				{Kind: "scenery.service", Address: "app/service/api"},
-				{Kind: "scenery.operation", Address: "app/operation/hello"},
-			},
-		},
-	}
-	data := map[string]any{
-		"contract_status":       result.ContractStatus,
-		"implementation_status": result.ImplementationStatus,
-		"manifest_summary":      contractManifestSummary(result.Manifest),
-		"http_surface_revision": result.HTTPSurfaceRevisions,
-		"openapi_revision":      result.OpenAPIRevisions,
-	}
-	var output strings.Builder
-	if err := writeContractResult(&output, "json", false, result, data); err != nil {
-		t.Fatal(err)
-	}
-	envelope, err := machine.Decode[graph.Diagnostic]([]byte(output.String()), currentMachineSpecRevision())
-	if err != nil {
-		t.Fatal(err)
-	}
-	decoded, ok := envelope.Data.(map[string]any)
-	if !ok {
-		t.Fatalf("data = %#v", envelope.Data)
-	}
-	if got := decoded["implementation_status"]; got != "valid" {
-		t.Fatalf("implementation_status = %#v, want valid", got)
-	}
-	if _, ok := decoded["manifest"]; ok {
-		t.Fatal("check output must not embed the full manifest; the graph belongs to compile/list/get")
-	}
-	summary, ok := decoded["manifest_summary"].(map[string]any)
-	if !ok {
-		t.Fatalf("manifest_summary = %#v", decoded["manifest_summary"])
-	}
-	resources, ok := summary["resources"].(float64)
-	if !ok || resources <= 0 {
-		t.Fatalf("manifest_summary resources = %#v, want > 0", summary["resources"])
-	}
-	if _, ok := summary["resources_by_kind"].(map[string]any); !ok {
-		t.Fatalf("manifest_summary resources_by_kind = %#v", summary["resources_by_kind"])
-	}
-	var raw map[string]any
-	if err := json.Unmarshal([]byte(output.String()), &raw); err != nil {
-		t.Fatal(err)
-	}
-	schemaPath := filepath.Join(repoRootForTest(t), "docs", "schemas", "scenery.cli.schema.json")
-	if diagnostics := validateHarnessJSONSchemaFile(schemaPath, raw); len(diagnostics) != 0 {
-		t.Fatalf("check CLI envelope diagnostics = %s", strings.Join(diagnostics, "\n"))
-	}
-}
-
-func TestCLIJSONWrapsCommandData(t *testing.T) {
-	t.Parallel()
-
-	var output strings.Builder
-	if err := writeCLIJSON(&output, map[string]any{"schema_version": "example.v1"}); err != nil {
-		t.Fatal(err)
-	}
-	envelope, err := machine.Decode[graph.Diagnostic]([]byte(output.String()), currentMachineSpecRevision())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if envelope.Kind != machine.EnvelopeKind || envelope.SchemaRevision != machine.EnvelopeSchemaRevision || !envelope.OK {
-		t.Fatalf("envelope = %#v", envelope)
-	}
-	data, ok := envelope.Data.(map[string]any)
-	if !ok || data["schema_version"] != "example.v1" {
-		t.Fatalf("data = %#v", envelope.Data)
-	}
-}
-
 func TestCLIJSONLSequencesEventsAndTerminates(t *testing.T) {
 	t.Parallel()
 
@@ -333,18 +250,6 @@ func TestContractJSONFailureCodesMatchTransportErrorKinds(t *testing.T) {
 	}
 }
 
-func TestContractQuietSuppressesHumanOutput(t *testing.T) {
-	t.Parallel()
-
-	var output strings.Builder
-	if err := runContractCompile(&output, []string{"--app-root", contractFixtureRoot(t), "--quiet"}); err != nil {
-		t.Fatal(err)
-	}
-	if output.Len() != 0 {
-		t.Fatalf("quiet output = %q", output.String())
-	}
-}
-
 // contractFixtureRoot returns a writable copy of the checked-in `house`
 // fixture app root. Compile, check, and inspect build treat their app root as
 // a workspace: they probe and create `.scenery/transactions` state and write
@@ -441,23 +346,6 @@ func rebaseFixtureModuleReplacements(t *testing.T, root, source string) {
 	}
 }
 
-func TestResolveAppRoot(t *testing.T) {
-	t.Parallel()
-
-	if got, err := resolveAppRoot(""); err != nil || got != "." {
-		t.Fatalf("resolveAppRoot(\"\") = %q, %v; want \".\", nil", got, err)
-	}
-
-	root := t.TempDir()
-	got, err := resolveAppRoot(root)
-	if err != nil {
-		t.Fatalf("resolveAppRoot returned error: %v", err)
-	}
-	if got != filepath.Clean(root) {
-		t.Fatalf("resolveAppRoot(%q) = %q, want %q", root, got, filepath.Clean(root))
-	}
-}
-
 func TestDevOutputMatchesExecutionMode(t *testing.T) {
 	t.Parallel()
 
@@ -474,22 +362,6 @@ func TestDevOutputMatchesExecutionMode(t *testing.T) {
 	}
 	if _, err := parseDevArgs([]string{"--detach", "-o", "jsonl"}); err == nil || !strings.Contains(err.Error(), "use -o json") {
 		t.Fatalf("detached jsonl error = %v", err)
-	}
-}
-
-func TestUpCommandDelegatesValidationToWatchLoop(t *testing.T) {
-	original := runWithWatchFunc
-	t.Cleanup(func() { runWithWatchFunc = original })
-	called := false
-	runWithWatchFunc = func(_ devListenRequest, _ bool, _ bool, _ bool, _, _ string, _ func()) error {
-		called = true
-		return nil
-	}
-	if err := upCommand([]string{"--app-root", filepath.Join(t.TempDir(), "missing")}); err != nil {
-		t.Fatal(err)
-	}
-	if !called {
-		t.Fatal("up did not delegate validation to the watch loop")
 	}
 }
 

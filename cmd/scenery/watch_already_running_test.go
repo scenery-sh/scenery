@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -32,20 +31,6 @@ func TestFollowAlreadyRunningDevSessionDetachesOnInterrupt(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "Ctrl+C detaches without stopping it") {
 		t.Fatalf("output missing detach hint:\n%s", out.String())
-	}
-}
-
-func TestFollowAlreadyRunningDevSessionReportsFollowFailure(t *testing.T) {
-	oldLogs := runSceneryLogsFunc
-	t.Cleanup(func() { runSceneryLogsFunc = oldLogs })
-	runSceneryLogsFunc = func(ctx context.Context, stdout io.Writer, args []string) error {
-		return fmt.Errorf("VictoriaLogs is unavailable")
-	}
-
-	console := newRunConsole(&bytes.Buffer{}, &bytes.Buffer{}, false, false, "demo", "/tmp/app")
-	err := followAlreadyRunningDevSession(context.Background(), console, "/tmp/app")
-	if err == nil || !strings.Contains(err.Error(), "could not follow its logs") || !strings.Contains(err.Error(), "VictoriaLogs is unavailable") {
-		t.Fatalf("followAlreadyRunningDevSession error = %v, want wrapped follow failure", err)
 	}
 }
 

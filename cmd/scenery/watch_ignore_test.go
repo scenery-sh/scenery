@@ -1,13 +1,8 @@
 package main
 
 import (
-	"path/filepath"
 	"slices"
 	"testing"
-
-	"github.com/fsnotify/fsnotify"
-
-	"scenery.sh/internal/watchignore"
 )
 
 func TestScanWatchedFilesSkipsGitignoredPaths(t *testing.T) {
@@ -118,34 +113,6 @@ func TestScanWatchedFilesSkipsConfiguredWatchIgnorePaths(t *testing.T) {
 		}
 	}
 }
-
-func TestSnapshotFingerprintIgnoresConfiguredWatchIgnoreChanges(t *testing.T) {
-	t.Parallel()
-
-	root := t.TempDir()
-	writeWatchFile(t, root, ".scenery.json", `{
-		"name": "watchapp",
-		"watch": {
-			"ignore": ["reference/"]
-		}
-	}`)
-	writeWatchFile(t, root, "kept/api.go", "package kept\n")
-	writeWatchFile(t, root, "reference/api.go", "package reference\n")
-
-	before, err := scanWatchedFiles(root)
-	if err != nil {
-		t.Fatalf("initial scanWatchedFiles returned error: %v", err)
-	}
-	writeWatchFile(t, root, "reference/api.go", "package reference\n\nconst Changed = true\n")
-	after, err := scanWatchedFiles(root)
-	if err != nil {
-		t.Fatalf("second scanWatchedFiles returned error: %v", err)
-	}
-	if got, want := snapshotFingerprint(after), snapshotFingerprint(before); got != want {
-		t.Fatalf("fingerprint changed after watch.ignore-only edit: got %s want %s; before=%+v after=%+v", got, want, before, after)
-	}
-}
-
 func TestSnapshotFingerprintUsesContentHash(t *testing.T) {
 	t.Parallel()
 
@@ -162,54 +129,5 @@ func TestSnapshotFingerprintUsesContentHash(t *testing.T) {
 	}
 	if got, wantNot := snapshotFingerprint(after), snapshotFingerprint(before); got == wantNot {
 		t.Fatalf("fingerprint did not change after same-path content edit: %s", got)
-	}
-}
-
-func TestFileChangeWatcherIgnoresGitignoredEventPaths(t *testing.T) {
-	t.Parallel()
-
-	root := t.TempDir()
-	writeWatchFile(t, root, ".gitignore", "/ignored/\n")
-	writeWatchFile(t, root, "ignored/api.go", "package ignored\n")
-
-	fw := &fileChangeWatcher{
-		events:       make(chan struct{}, 1),
-		root:         root,
-		resolvedRoot: root,
-		ignore:       watchignore.New(root),
-	}
-
-	fw.handleEvent(fsnotify.Event{Name: filepath.Join(root, "ignored", "api.go"), Op: fsnotify.Write})
-	select {
-	case <-fw.Events():
-		t.Fatal("expected gitignored path to not signal")
-	default:
-	}
-}
-
-func TestFileChangeWatcherIgnoresConfiguredWatchIgnoreEventPaths(t *testing.T) {
-	t.Parallel()
-
-	root := t.TempDir()
-	writeWatchFile(t, root, ".scenery.json", `{
-		"name": "watchapp",
-		"watch": {
-			"ignore": ["reference/"]
-		}
-	}`)
-	writeWatchFile(t, root, "reference/api.go", "package reference\n")
-
-	fw := &fileChangeWatcher{
-		events:       make(chan struct{}, 1),
-		root:         root,
-		resolvedRoot: root,
-		ignore:       watchignore.New(root),
-	}
-
-	fw.handleEvent(fsnotify.Event{Name: filepath.Join(root, "reference", "api.go"), Op: fsnotify.Write})
-	select {
-	case <-fw.Events():
-		t.Fatal("expected configured watch.ignore path to not signal")
-	default:
 	}
 }

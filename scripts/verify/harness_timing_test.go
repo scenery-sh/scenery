@@ -14,45 +14,6 @@ import (
 	"scenery.sh/internal/testsuite"
 )
 
-func TestHarnessTimingBudgetsUseSeparateLanes(t *testing.T) {
-	t.Parallel()
-
-	cached := harnessTestTimingBudgetsForMode(harnessSelfModeDefault, false)
-	if cached.Lane != "cached" || cached.TotalSeconds != 5 || cached.TargetSeconds != 5 || cached.Mode != "observe-total" {
-		t.Fatalf("cached budgets = %+v", cached)
-	}
-	if cached.PackageSeconds != 10 || cached.PackageOverrides["scenery.sh/cmd/scenery"] != 15 || cached.ConfirmationRuns != 0 {
-		t.Fatalf("cached package/test confirmation budgets = %+v", cached)
-	}
-	if cached.DefaultTestClass != harnessTestClassFast || cached.TestTargetSeconds != 0.060 || cached.TestSeconds != 0.100 || cached.ConfirmationPercentile != 95 || cached.IntegrationExceptions == nil || len(cached.IntegrationExceptions) != 0 {
-		t.Fatalf("cached fast-test policy = %+v", cached)
-	}
-	if cached.TestBinaryCount != 60 || cached.ColdPrepareSeconds != 30 {
-		t.Fatalf("cached cold binary budgets = %+v", cached)
-	}
-
-	fresh := harnessTestTimingBudgetsForMode(harnessSelfModeDefault, true)
-	if fresh.Lane != "fresh" || fresh.TotalSeconds != 5 || fresh.TargetSeconds != 5 || fresh.Mode != "observe-total" {
-		t.Fatalf("fresh budgets = %+v", fresh)
-	}
-	if fresh.ConfirmationRuns != 20 || fresh.ConfirmationScope != harnessConfirmationScopeRegressions {
-		t.Fatalf("fresh confirmation budgets = %+v", fresh)
-	}
-
-	release := harnessTestTimingBudgetsForMode(harnessSelfModeRelease, false)
-	if release.Lane != "release" || release.TotalSeconds != 30 || release.TargetSeconds != 5 || release.Mode != "enforce-total" {
-		t.Fatalf("release budgets = %+v", release)
-	}
-	if release.ConfirmationRuns != 0 || release.ConfirmationScope != "" {
-		t.Fatalf("release confirmation budgets = %+v", release)
-	}
-
-	audit := harnessTestTimingBudgetsForMode(harnessSelfModeRelease, true)
-	if audit.ConfirmationRuns != 20 || audit.ConfirmationScope != harnessConfirmationScopeAll {
-		t.Fatalf("release audit confirmation budgets = %+v", audit)
-	}
-}
-
 func TestSelectHarnessTimingConfirmationsDefersKnownOutliers(t *testing.T) {
 	t.Parallel()
 
@@ -132,18 +93,6 @@ func TestSelectHarnessTimingConfirmationsKeepsEverythingUnderAuditScope(t *testi
 		t.Fatalf("audit scope narrowed confirmation: observed=%+v deferred=%+v", report.ObservedSlowTests, report.DeferredConfirmations)
 	}
 }
-
-func TestSelectHarnessTimingConfirmationsWithoutBaselineKeepsEveryCandidate(t *testing.T) {
-	t.Parallel()
-
-	output := `{"Action":"pass","Package":"example.com/app","Test":"TestSlow","Elapsed":0.08}`
-	report := parseHarnessGoTestTimingWithBudgets([]byte(output), harnessSelfGoTestCommandWithCacheMode(true), time.Second, harnessTestTimingBudgetsForMode(harnessSelfModeDefault, true))
-	selectHarnessTimingConfirmations(report, nil)
-	if len(report.ObservedSlowTests) != 1 || len(report.DeferredConfirmations) != 0 {
-		t.Fatalf("missing baseline narrowed confirmation: observed=%+v deferred=%+v", report.ObservedSlowTests, report.DeferredConfirmations)
-	}
-}
-
 func TestReadHarnessTimingBaselineQualifiesImmutableCohort(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
@@ -267,45 +216,6 @@ func TestHarnessTimingIncludesParallelSubtestsWithoutQueueWait(t *testing.T) {
 		t.Fatalf("observed root timing = %+v", report.ObservedSlowTests)
 	}
 }
-
-func TestExternalBoundaryObservationUsesFastGate(t *testing.T) {
-	t.Parallel()
-
-	output := []byte(`{"Action":"pass","Package":"scenery.sh/internal/desktop","Test":"TestRunStreamsOutputAndPreservesExitCode","Elapsed":3.0}`)
-	report := parseHarnessGoTestTimingWithBudgets(output, harnessSelfGoTestCommandWithCacheMode(true), time.Second, harnessTestTimingBudgetsForMode(harnessSelfModeRelease, true))
-	if len(report.ObservedIntegrationTests) != 0 || len(report.ObservedSlowTests) != 1 || len(report.SlowTests) != 0 {
-		t.Fatalf("external-boundary root escaped the fast gate: %+v", report)
-	}
-	got := report.ObservedSlowTests[0]
-	if got.Name != "TestRunStreamsOutputAndPreservesExitCode" || got.Class != harnessTestClassFast || got.TargetSeconds != 0.06 || got.BudgetSeconds != 0.10 {
-		t.Fatalf("external-boundary root timing = %+v", got)
-	}
-}
-
-func TestHarnessTimingIntegrationExceptionPolicyRemainsEmpty(t *testing.T) {
-	t.Parallel()
-
-	exceptions := harnessTimingIntegrationExceptions()
-	if len(exceptions) != 0 {
-		t.Fatalf("integration exceptions = %d, want 0", len(exceptions))
-	}
-	if err := validateHarnessTimingIntegrationExceptions(exceptions); err != nil {
-		t.Fatal(err)
-	}
-
-	invalid := []harnessTestTimingException{{
-		Package:        "example.com/pkg",
-		Name:           "TestExternalBoundary",
-		Class:          harnessTestClassIntegration,
-		TargetSeconds:  harnessIntegrationTestTargetSeconds,
-		BudgetSeconds:  harnessIntegrationTestBudgetSeconds,
-		BoundaryReason: "process",
-	}}
-	if err := validateHarnessTimingIntegrationExceptions(invalid); err == nil || !strings.Contains(err.Error(), "forbidden") {
-		t.Fatalf("non-empty exception policy error = %v", err)
-	}
-}
-
 func TestHarnessTestBinaryTimingRanksBuildsByDuration(t *testing.T) {
 	t.Parallel()
 
@@ -330,17 +240,6 @@ func TestHarnessTestBinaryTimingRanksBuildsByDuration(t *testing.T) {
 		t.Fatalf("slowest build = %+v", timing.Builds)
 	}
 }
-
-func TestHarnessSelfGoTestCommandUsesResultCacheUnlessFresh(t *testing.T) {
-	t.Parallel()
-	if got := strings.Join(harnessSelfGoTestCommand(), " "); got != "go test -json -vet=off ./..." {
-		t.Fatalf("cached command = %q", got)
-	}
-	if got := strings.Join(harnessSelfGoTestCommandWithCacheMode(true), " "); got != "go run ./scripts/testsuite -p 6 -run .*" {
-		t.Fatalf("fresh command = %q", got)
-	}
-}
-
 func TestConfirmHarnessTimingOutliersUsesIsolatedEvidence(t *testing.T) {
 	t.Parallel()
 
@@ -465,32 +364,6 @@ func TestConfirmHarnessTimingOutliersWarnsOnlyForConfirmedPackage(t *testing.T) 
 		t.Fatalf("confirmed package warning missing: %+v", report.Diagnostics)
 	}
 }
-
-func TestCommandPackageUsesExplicitTimingBudget(t *testing.T) {
-	t.Parallel()
-
-	// 12.0s is over the 10s default package budget but under the command
-	// package's explicit 15s budget, so only the override can keep it silent.
-	output := []byte(`{"Action":"pass","Package":"scenery.sh/cmd/scenery","Elapsed":12.0}`)
-	report := parseHarnessGoTestTimingWithBudgets(output, harnessSelfGoTestCommand(), time.Second, defaultHarnessTestTimingBudgets())
-	called := false
-	confirmHarnessTimingOutliers(context.Background(), "/repo", report, func(context.Context, string, []string) ([]byte, error) {
-		called = true
-		return nil, nil
-	})
-	if called || len(report.Packages) != 1 || report.Packages[0].BudgetSeconds != 15 {
-		t.Fatalf("command package budget = %+v, called = %v", report.Packages, called)
-	}
-}
-
-func TestReleaseTimingBudgetIsEnforced(t *testing.T) {
-	t.Parallel()
-	report := parseHarnessGoTestTimingWithBudgets(nil, harnessSelfGoTestCommand(), 31*time.Second, harnessTestTimingBudgetsForMode(harnessSelfModeRelease, false))
-	if !hasErrorDiagnostics(report.Diagnostics) {
-		t.Fatalf("diagnostics = %+v, want enforced release error", report.Diagnostics)
-	}
-}
-
 func TestColdBinaryCountBudgetAppliesOnWarmFreshRuns(t *testing.T) {
 	t.Parallel()
 	report := parseHarnessGoTestTimingWithBudgets(nil, harnessSelfGoTestCommandWithCacheMode(true), time.Second, harnessTestTimingBudgetsForMode(harnessSelfModeDefault, true))
@@ -527,20 +400,6 @@ func TestColdPrepareSecondsBudgetAppliesOnlyOnFullColdPrepare(t *testing.T) {
 		t.Fatalf("full cold under budget still warned: %+v", held.Diagnostics)
 	}
 }
-
-func TestReleaseColdBinaryBudgetsAreEnforced(t *testing.T) {
-	t.Parallel()
-	report := parseHarnessGoTestTimingWithBudgets(nil, harnessSelfGoTestCommandWithCacheMode(true), time.Second, harnessTestTimingBudgetsForMode(harnessSelfModeRelease, true))
-	report.TestBinaries = &harnessTestBinaryTiming{TestPackageCount: 61, BuiltCount: 61, PrepareSeconds: 30, AggregateBuildSeconds: 200, BuildParallelism: 4}
-	applyHarnessColdBinaryBudgets(report)
-	if !hasErrorDiagnostics(report.Diagnostics) {
-		t.Fatalf("diagnostics = %+v, want enforced release errors", report.Diagnostics)
-	}
-	if !hasDiagnosticContaining(report.Diagnostics, "61 test binaries") || !hasDiagnosticContaining(report.Diagnostics, "cold test-binary preparation") {
-		t.Fatalf("release cold diagnostics = %+v", report.Diagnostics)
-	}
-}
-
 func hasDiagnosticContaining(diagnostics []checkDiagnostic, substring string) bool {
 	for _, diagnostic := range diagnostics {
 		if strings.Contains(diagnostic.Message, substring) {

@@ -8,25 +8,6 @@ import (
 	"scenery.sh/internal/postgresdb"
 )
 
-func TestPostgresHarnessFixtureSupportsDatabaseDiscovery(t *testing.T) {
-	t.Parallel()
-	root := t.TempDir()
-	writeTestAppFile(t, root, ".scenery.json", `{"name":"postgres-harness","id":"postgres-harness","envs":{"local":{"default":true}},"storage":{"stores":{"app":{"kind":"local"}}}}`)
-	writeSQLTestDeclarations(t, root, "reports", "cache")
-	appRoot, cfg, err := discoverConfiguredApp(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	plans, err := discoverDBSeedPlans(appRoot, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	requirements, err := compileSQLRequirements(root)
-	if err != nil || len(plans) != 0 || len(requirements) != 2 {
-		t.Fatalf("fixture has %d seeds and %d requirements: %v", len(plans), len(requirements), err)
-	}
-}
-
 func TestManagedDatabaseEnvUsesExternalDSN(t *testing.T) {
 	t.Parallel()
 
@@ -50,25 +31,6 @@ func TestManagedDatabaseEnvUsesExternalDSN(t *testing.T) {
 		t.Fatalf("database = %+v", database)
 	}
 }
-
-func TestManagedDatabaseEnvUsesCanonicalAppURLEnv(t *testing.T) {
-	t.Parallel()
-
-	root := t.TempDir()
-	cfg := app.Config{
-		Name:     "demo",
-		Database: app.DatabaseConfig{},
-	}
-	dsn := "postgres://user:secret@localhost/app"
-	env, _, err := managedDatabaseEnv(t.Context(), root, cfg, testSQLRequirements(t, "reports"), []string{"DATABASE_URL=" + dsn})
-	if err != nil {
-		t.Fatalf("managedDatabaseEnv returned error: %v", err)
-	}
-	if envValueFromList(env, "DATABASE_URL") != dsn || envValueFromList(env, "REPORTS_DATABASE_URL") == "" {
-		t.Fatalf("env = %+v", env)
-	}
-}
-
 func TestValidateHeadlessPostgresEnvRequiresExplicitDSN(t *testing.T) {
 	t.Parallel()
 

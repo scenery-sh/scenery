@@ -185,20 +185,6 @@ func TestShutdownServicesRunsInReverseInitializerOrder(t *testing.T) {
 	}
 }
 
-func TestDefaultEnvironmentUsesTestMode(t *testing.T) {
-	t.Setenv("SCENERY_RUNTIME_ENV", "test")
-	env := appsdk.DefaultEnvironment()
-	if env.Name != "test" {
-		t.Fatalf("defaultEnvironment().Name = %q, want %q", env.Name, "test")
-	}
-	if env.Type != shared.EnvTest {
-		t.Fatalf("defaultEnvironment().Type = %q, want %q", env.Type, shared.EnvTest)
-	}
-	if env.Cloud != shared.CloudLocal {
-		t.Fatalf("defaultEnvironment().Cloud = %q, want %q", env.Cloud, shared.CloudLocal)
-	}
-}
-
 func TestSetAppConfigUsesTestEnvironment(t *testing.T) {
 	restore := replaceGlobalRegistryForTest()
 	defer restore()

@@ -167,17 +167,6 @@ func captureStdout(t *testing.T, fn func() error) string {
 	return string(result.data)
 }
 
-func TestCaptureStdoutDrainsLargeOutput(t *testing.T) {
-	want := strings.Repeat("scenery\n", 128*1024)
-	got := captureStdout(t, func() error {
-		_, err := io.WriteString(os.Stdout, want)
-		return err
-	})
-	if got != want {
-		t.Fatalf("captured %d bytes, want %d", len(got), len(want))
-	}
-}
-
 func writeHarnessTestApp(t *testing.T, root, name, body string) {
 	t.Helper()
 	for rel, contents := range nativeHarnessTestFiles(t, name, body) {

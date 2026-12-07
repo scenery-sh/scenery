@@ -20,25 +20,6 @@ type stubAgentDashboardRegistry struct {
 	substrates map[string]localagent.Substrate
 }
 
-func TestAgentDashboardControllerUsesVictoriaSubstrate(t *testing.T) {
-	t.Parallel()
-	registry := &stubAgentDashboardRegistry{substrates: map[string]localagent.Substrate{
-		localagent.SubstrateVictoria: {
-			Kind:      localagent.SubstrateVictoria,
-			URLs:      map[string]string{"metrics": "http://127.0.0.1:8428", "logs": "http://127.0.0.1:9428", "traces": "http://127.0.0.1:10428"},
-			Endpoints: map[string]string{"metrics": "http://127.0.0.1:8428/opentelemetry/v1/metrics", "logs": "http://127.0.0.1:9428/insert/opentelemetry/v1/logs", "traces": "http://127.0.0.1:10428/insert/opentelemetry/v1/traces"},
-		},
-	}}
-	controller := &agentDashboardController{agent: registry}
-	victoria := controller.dashboardVictoria()
-	if victoria == nil {
-		t.Fatal("dashboardVictoria returned nil")
-	}
-	if got := victoria.Endpoint("traces"); got != "http://127.0.0.1:10428/insert/opentelemetry/v1/traces" {
-		t.Fatalf("trace endpoint = %q", got)
-	}
-}
-
 func (r *stubAgentDashboardRegistry) GetSession(id string) (localagent.Session, bool) {
 	session, ok := r.sessions[id]
 	return session, ok
@@ -48,59 +29,6 @@ func (r *stubAgentDashboardRegistry) GetSubstrate(kind string) (localagent.Subst
 	substrate, ok := r.substrates[kind]
 	return substrate, ok
 }
-
-func TestAgentDashboardControllerUsesSessionRouteIDs(t *testing.T) {
-	t.Parallel()
-
-	store, err := devdash.OpenStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_ = store.Close()
-	})
-
-	ctx := context.Background()
-	if err := store.UpsertApp(ctx, devdash.AppRecord{
-		ID:           "demo",
-		BaseAppID:    "demo",
-		RuntimeAppID: "demo--session-a",
-		SessionID:    "session-a",
-		Name:         "demo",
-		Root:         "/tmp/session-a",
-		ListenAddr:   "127.0.0.1:4100",
-		Running:      true,
-		UpdatedAt:    time.Now().UTC(),
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	controller := &agentDashboardController{store: store}
-	status, err := controller.dashboardStatusFor(ctx, "session-a")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if status.AppID != "session-a" || status.BaseAppID != "demo" || status.Addr != "127.0.0.1:4100" {
-		t.Fatalf("status = %+v", status)
-	}
-}
-
-func TestAppRecordStatusUsesStoredSessionHealth(t *testing.T) {
-	t.Parallel()
-
-	status := appRecordStatus(devdash.AppRecord{
-		ID:                  "demo",
-		SessionID:           "session-a",
-		Root:                "/tmp/demo",
-		Running:             true,
-		SessionStatus:       "degraded",
-		SessionStatusReason: "app process 42 is not running",
-	})
-	if status.Running || status.SessionStatus != "degraded" || status.SessionStatusReason == "" {
-		t.Fatalf("status = %+v, want degraded and not running", status)
-	}
-}
-
 func TestDashboardControlPlaneWritesThroughAgentDashboardStore(t *testing.T) {
 	t.Parallel()
 

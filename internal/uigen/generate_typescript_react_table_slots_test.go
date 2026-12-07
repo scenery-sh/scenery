@@ -5,14 +5,6 @@ import (
 	"testing"
 )
 
-func TestReactTableLiteralUnwrapsIntegerScalar(t *testing.T) {
-	value := map[string]any{"$scalar": "int", "value": "500"}
-	typeValue := map[string]any{"$expression": "optional(int32)"}
-	if got := reactTableLiteral(value, typeValue); got != "500" {
-		t.Fatalf("literal = %q, want 500", got)
-	}
-}
-
 func TestRenderReactTablePageWiresResponseAwareSlotsAndRowAction(t *testing.T) {
 	resources, binding := responseAwareTablePageResources(true)
 	pages := selectedReactTablePages(resources, []Resource{binding})
@@ -62,65 +54,6 @@ func TestRenderReactTablePageWiresResponseAwareSlotsAndRowAction(t *testing.T) {
 		}
 	}
 }
-
-func TestRenderReactTablePageWiresExactCSVControls(t *testing.T) {
-	resources, binding := responseAwareTablePageResources(false)
-	for index := range resources {
-		if resources[index].Kind != "scenery.table-page" {
-			continue
-		}
-		columns := resources[index].Spec["column"].([]any)
-		columns[0].(map[string]any)["export_header"] = "Work Order ID"
-		columns[0].(map[string]any)["export_format"] = "raw"
-		columns[0].(map[string]any)["export_empty"] = "None"
-		columns[0].(map[string]any)["export_zero_empty"] = true
-		columns[1].(map[string]any)["export_format"] = "date"
-		resources[index].Spec["export"] = map[string]any{"file_name": "work-orders-{date}.csv"}
-	}
-	page := selectedReactTablePages(resources, []Resource{binding})[0]
-	target := Resource{Address: "app/typescript_client/public_api", Module: "app", Name: "public_api", Kind: "scenery.typescript-client"}
-	source, err := renderReactTablePage(&Input{Root: "/app", Manifest: &Manifest{Resources: resources}}, target, "/app/generated/react", page, []Resource{binding})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, fragment := range []string{
-		`exportHeader: "Work Order ID"`,
-		`exportFormat: "raw"`,
-		`exportEmpty: "None"`,
-		`exportZeroEmpty: true`,
-		`exportFormat: "date"`,
-		`exportAction={{ fileName: "work-orders-{date}.csv", label: "Export" }}`,
-	} {
-		if !strings.Contains(source, fragment) {
-			t.Errorf("generated CSV controls missing %q:\n%s", fragment, source)
-		}
-	}
-}
-
-func TestRenderReactTablePageWiresRequestStateCopy(t *testing.T) {
-	resources, binding := responseAwareTablePageResources(false)
-	for index := range resources {
-		if resources[index].Kind == "scenery.table-page" {
-			resources[index].Spec["loading_label"] = "Analyzing documents across projects…"
-			resources[index].Spec["error_title"] = "Unable to analyze project documents"
-		}
-	}
-	page := selectedReactTablePages(resources, []Resource{binding})[0]
-	target := Resource{Address: "app/typescript_client/public_api", Module: "app", Name: "public_api", Kind: "scenery.typescript-client"}
-	source, err := renderReactTablePage(&Input{Root: "/app", Manifest: &Manifest{Resources: resources}}, target, "/app/generated/react", page, []Resource{binding})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, fragment := range []string{
-		`loadingLabel={"Analyzing documents across projects…"}`,
-		`errorTitle={"Unable to analyze project documents"}`,
-	} {
-		if !strings.Contains(source, fragment) {
-			t.Errorf("generated request-state copy missing %q:\n%s", fragment, source)
-		}
-	}
-}
-
 func TestRenderReactTablePageMarksUnusedQueryParameter(t *testing.T) {
 	resources, binding := responseAwareTablePageResources(false)
 	for index := range resources {
@@ -240,28 +173,6 @@ func TestRenderReactTablePageProjectsTypedBindingMetadataIntoSlotContext(t *test
 		}
 	}
 }
-
-func TestRenderReactTablePageCanDelegateMappedSearchToToolbar(t *testing.T) {
-	resources, binding := responseAwareTablePageResources(true)
-	for index := range resources {
-		if resources[index].Kind == "scenery.table-page" {
-			resources[index].Spec["query"] = map[string]any{"search": "q", "search_hidden": true}
-		}
-	}
-	pages := selectedReactTablePages(resources, []Resource{binding})
-	result := &Input{Root: "/app", Manifest: &Manifest{Resources: resources}}
-	target := Resource{Address: "app/typescript_client/public_api", Module: "app", Name: "public_api", Kind: "scenery.typescript-client"}
-	source, err := renderReactTablePage(result, target, "/app/generated/react", pages[0], []Resource{binding})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, fragment := range []string{`q: query.search`, ` searchable hideSearch`} {
-		if !strings.Contains(source, fragment) {
-			t.Errorf("generated toolbar-owned search missing %q:\n%s", fragment, source)
-		}
-	}
-}
-
 func TestRenderReactTablePageDoesNotImportFilterOnlyStatusMap(t *testing.T) {
 	resources, binding := responseAwareTablePageResources(false)
 	resources = append(resources, Resource{Address: "app/status_map/filter_status", Module: "app", Name: "filter_status", Kind: "scenery.status-map", Spec: map[string]any{

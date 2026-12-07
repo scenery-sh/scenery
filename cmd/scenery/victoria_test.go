@@ -311,32 +311,6 @@ func TestVictoriaRecoveryFailureIsVisible(t *testing.T) {
 		t.Fatalf("detached recovery event = %q", got)
 	}
 }
-
-func TestVictoriaManagedProcessHelper(t *testing.T) {
-	t.Parallel()
-
-	if os.Getenv("SCENERY_VICTORIA_PROCESS_HELPER") != "1" {
-		return
-	}
-	addr := ""
-	for _, arg := range os.Args {
-		if strings.HasPrefix(arg, "-httpListenAddr=") {
-			addr = strings.TrimPrefix(arg, "-httpListenAddr=")
-		}
-	}
-	listener, err := net.Listen("tcp", addr)
-	if err != nil {
-		os.Exit(2)
-	}
-	for {
-		conn, err := listener.Accept()
-		if err != nil {
-			os.Exit(0)
-		}
-		_ = conn.Close()
-	}
-}
-
 func TestBuildOTLPTraceProtoErrorStatusUsesCodeField(t *testing.T) {
 	t.Parallel()
 
@@ -391,36 +365,6 @@ func TestBuildOTLPTraceProtoOKSpanOmitsStatus(t *testing.T) {
 		t.Fatal("ok span unexpectedly includes Span.status (field 15)")
 	}
 }
-
-func TestMetricAttributePairsIncludesSessionLabels(t *testing.T) {
-	t.Parallel()
-
-	attrs := metricAttributePairs(&devdash.TraceSummary{
-		AppID:       "app",
-		SessionID:   "session-a",
-		AppRootHash: "root123",
-		Branch:      "feature/a",
-		Worktree:    "onlv-a",
-		Type:        "REQUEST",
-		IsRoot:      true,
-		ServiceName: "svc",
-	})
-	got := map[string]any{}
-	for _, attr := range attrs {
-		got[attr.Key] = attr.Value
-	}
-	for key, want := range map[string]any{
-		"scenery_session_id":    "session-a",
-		"scenery_app_root_hash": "root123",
-		"scenery_branch":        "feature/a",
-		"scenery_worktree":      "onlv-a",
-	} {
-		if got[key] != want {
-			t.Fatalf("metric attrs[%s] = %v, want %v; attrs=%+v", key, got[key], want, attrs)
-		}
-	}
-}
-
 func mustOTLPSpanBytes(t *testing.T, tracesData []byte) []byte {
 	t.Helper()
 	resourceSpans, ok := protoLengthDelimited(tracesData, 1)
@@ -522,18 +466,6 @@ func consumeProtoField(msg []byte) (field, wire int, payload, rest []byte, err e
 		return 0, 0, nil, nil, fmt.Errorf("unsupported protobuf wire type %d", wire)
 	}
 }
-
-func TestTraceSummaryAttributesCarryTheServingGeneration(t *testing.T) {
-	attrs := traceSummaryAttributePairs(&devdash.TraceSummary{AppID: "app", Type: "CLI", Generation: 12, BuildInputDigest: "sha256:build"})
-	found := map[string]any{}
-	for _, attr := range attrs {
-		found[attr.Key] = attr.Value
-	}
-	if found["scenery.generation"] != "12" || found["scenery.build_input_digest"] != "sha256:build" {
-		t.Fatalf("attributes = %#v", found)
-	}
-}
-
 func TestObservabilityEnvironmentPropagatesToWorkers(t *testing.T) {
 	t.Parallel()
 

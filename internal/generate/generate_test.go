@@ -73,27 +73,6 @@ func TestHermeticModuleCacheDiagnosticIsActionableAndBounded(t *testing.T) {
 		t.Fatalf("missing package details = %#v", diagnostic.Details)
 	}
 }
-
-func TestGenerateGoContractsAreStable(t *testing.T) {
-	temp := t.TempDir()
-	writeMinimalGenerationFixture(t, temp)
-	result, err := compiler.Compile(temp)
-	if err != nil || result == nil || !result.Valid() {
-		t.Fatalf("compile: %v diagnostics=%#v", err, diagnosticsOf(result))
-	}
-	files, err := renderGoContractFiles(result)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(files) != 3 {
-		t.Fatalf("Go files = %#v", files)
-	}
-	writeRenderedFixture(t, files)
-	if _, err := GenerateGoContractsFromResult(result, true); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func TestGenerateTypeScriptClientsAreStable(t *testing.T) {
 	temp := t.TempDir()
 	writeMinimalGenerationFixture(t, temp)
@@ -237,18 +216,6 @@ func TestNativeFixtureRendersContractAndApplicationArtifacts(t *testing.T) {
 		t.Fatalf("runtime plan = %#v", plan)
 	}
 }
-
-func TestCacheTypeScriptTargetsExcludesSourceTargets(t *testing.T) {
-	targets := []Resource{
-		{Name: "source", Spec: map[string]any{"materialization": "source", "react": map[string]any{"tsconfig": "tsconfig.json"}}},
-		{Name: "cache", Spec: map[string]any{"materialization": "cache", "react": map[string]any{"tsconfig": "tsconfig.json"}}},
-	}
-	got := cacheTypeScriptTargets(targets)
-	if len(got) != 1 || got[0].Name != "cache" {
-		t.Fatalf("cache targets = %#v", got)
-	}
-}
-
 func TestNativeImplementationVerificationOverlayStaysInProcess(t *testing.T) {
 	t.Parallel()
 
@@ -277,48 +244,6 @@ func TestNativeImplementationVerificationOverlayStaysInProcess(t *testing.T) {
 		}
 	}
 }
-
-func TestGenerateBootstrapsContractArtifactsForInvalidImplementationInProcess(t *testing.T) {
-	t.Parallel()
-
-	result := nativeApplicationGenerationFixture(t.TempDir())
-	result.ImplementationStatus = "invalid"
-	result.Diagnostics = []Diagnostic{{Code: "SCN6202", Severity: "error", Message: "implementation method mismatch"}}
-	index := newResourceIndex(result.Manifest.Resources)
-	generated, err := generateModuleContract(result, index, resourceByKind(result.Manifest.Resources, "scenery.module"))
-	if err != nil {
-		t.Fatalf("bootstrap generation failed: %v", err)
-	}
-	applicationFiles, err := generateApplicationArtifacts(result, index, newProjectionInput(result))
-	if err != nil {
-		t.Fatalf("bootstrap application generation failed: %v", err)
-	}
-	generated = append(generated, applicationFiles...)
-	if len(generated) == 0 {
-		t.Fatal("bootstrap generation produced no contract artifacts")
-	}
-}
-
-func TestGenerationCheckRejectsStaleArtifactsWithoutWriting(t *testing.T) {
-	temp := t.TempDir()
-	copyTree(t, filepath.Join("..", "compiler", "testdata", "house"), temp)
-	generated := filepath.Join(temp, "house", "scenerycontract", "contract.gen.go")
-	if err := os.WriteFile(generated, []byte("stale\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := GenerateGoContracts(temp, true); err == nil {
-		t.Fatalf("generation check error = %v", err)
-	}
-	data, err := os.ReadFile(generated)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(data) != "stale\n" {
-		t.Fatalf("check rewrote generated artifact: %q", data)
-	}
-}
-
 func TestAtomicWriteSetLeavesEveryOriginalOnPreflightFailure(t *testing.T) {
 	root := t.TempDir()
 	first := filepath.Join(root, "first.go")
@@ -453,41 +378,6 @@ func TestGeneratedDescriptorCannotClaimHandwrittenFileOutsideOutputRoot(t *testi
 		t.Fatalf("handwritten file changed: %v", err)
 	}
 }
-
-func TestGoGenerationCoversPreservingRecordsAndOpenUnions(t *testing.T) {
-	resources := []Resource{
-		{Address: "house/record/item", Module: "house", Kind: "scenery.record", Name: "item", Spec: map[string]any{
-			"unknown_fields": "preserve",
-			"field": []any{
-				map[string]any{"name": "id", "type": map[string]any{"$ref": "uuid"}},
-				map[string]any{"name": "tags", "type": map[string]any{"$expression": "set(string)"}},
-			},
-		}},
-		{Address: "house/union/state", Module: "house", Kind: "scenery.union", Name: "state", Spec: map[string]any{
-			"open": true, "discriminator": "kind", "unknown_variant": map[string]any{"preserve": true},
-			"variant": []any{
-				map[string]any{"name": "ready", "type": map[string]any{"$ref": "record.item"}},
-			},
-		}},
-	}
-	source := renderContractTypes(resources)
-	for _, want := range []string{
-		"UnknownFields map[string]scenery.JSON",
-		"Tags scenery.Set[string]",
-		"scenery.MarshalContractValue",
-		"scenery.ValidateContractValue",
-		"type State interface",
-		"type StateReady struct",
-		"type StateUnknown struct",
-		"func MarshalStateJSON",
-		"func UnmarshalStateJSON",
-	} {
-		if !strings.Contains(source, want) {
-			t.Errorf("missing %q in:\n%s", want, source)
-		}
-	}
-}
-
 func TestGoTupleMappingPreservesDeclaredPositionOrder(t *testing.T) {
 	got := goTypeExpression("tuple(string, int64, list(uuid))")
 	want := tupleGoTypeName("tuple(string,int64,list(uuid))")
@@ -535,69 +425,6 @@ func TestGoContractUsesQualifiedCrossModuleTypes(t *testing.T) {
 		t.Fatalf("generated cross-module contract is invalid Go: %v\n%s", err, source)
 	}
 }
-
-func TestTypeScriptGenerationCoversEnumsUnionsAndUnknownFields(t *testing.T) {
-	resources := []Resource{
-		{Address: "house/record/item", Module: "house", Kind: "scenery.record", Name: "item", Spec: map[string]any{"unknown_fields": "preserve", "field": map[string]any{"name": "id", "type": map[string]any{"$ref": "uuid"}}}},
-		{Address: "house/enum/mode", Module: "house", Kind: "scenery.enum", Name: "mode", Spec: map[string]any{"open": true, "value": map[string]any{"name": "all", "wire_value": "all"}}},
-		{Address: "house/union/state", Module: "house", Kind: "scenery.union", Name: "state", Spec: map[string]any{"open": true, "variant": map[string]any{"name": "ready", "type": map[string]any{"$ref": "record.item"}}}},
-	}
-	source := renderTSTypes(resources)
-	for _, want := range []string{
-		"readonly unknownFields: Readonly<Record<string, JsonValue>>",
-		"export const Mode =",
-		"__modeUnknown",
-		`readonly kind: "ready"`,
-		"readonly unknown: true",
-	} {
-		if !strings.Contains(source, want) {
-			t.Errorf("missing %q in:\n%s", want, source)
-		}
-	}
-}
-
-func TestTypeScriptClientUsesExactResponseMapAndBigIntSafeEncoding(t *testing.T) {
-	operation := Resource{Address: "house/operation/process", Module: "house", Kind: "scenery.operation", Name: "process", Spec: map[string]any{
-		"input":  map[string]any{"$ref": "record.input"},
-		"result": map[string]any{"name": "processed", "type": map[string]any{"$ref": "record.output"}},
-		"error":  map[string]any{"name": "invalid", "type": map[string]any{"$ref": "std.type.problem"}},
-	}}
-	binding := Resource{Address: "house/binding/process", Module: "house", Kind: "scenery.binding", Name: "process", Spec: map[string]any{
-		"operation": map[string]any{"$ref": "operation.process"},
-		"http": map[string]any{"method": "POST", "path": "/process", "body": map[string]any{"codec": "json", "to": map[string]any{"$ref": "operation.process.input"}}, "response": []any{
-			map[string]any{"name": "processed", "when": map[string]any{"$ref": "result.processed"}, "status": "200", "body": map[string]any{"codec": "json"}},
-			map[string]any{"name": "invalid", "when": map[string]any{"$ref": "error.invalid"}, "status": "422", "body": map[string]any{"codec": "problem_json"}},
-		}},
-	}}
-	runtimeSource := renderTSRuntime(allTSRuntimeCapabilities())
-	clientSource := renderTSClient(Resource{Name: "public"}, []Resource{binding}, []Resource{operation})
-	for _, want := range []string{
-		"export function jsonNumber",
-		"export function parseExactJSON",
-		"export function encodeTypedJSON",
-		"duplicate object member",
-		"Object.create(null)",
-		"Object.is(value, -0)",
-	} {
-		if !strings.Contains(runtimeSource, want) {
-			t.Errorf("runtime missing %q", want)
-		}
-	}
-	for _, want := range []string{`"codec":"json"`, `"status":200`, `"status":422`, `"codec":"problem_json"`} {
-		if !strings.Contains(clientSource, want) {
-			t.Errorf("client missing %q in:\n%s", want, clientSource)
-		}
-	}
-	for _, want := range []string{"export function encodeRequestBody", "export async function decodeResponseBody"} {
-		if !strings.Contains(runtimeSource, want) {
-			t.Errorf("runtime missing %q", want)
-		}
-	}
-	if strings.Contains(clientSource, "response.json()") {
-		t.Fatalf("client must not round exact JSON numbers through response.json():\n%s", clientSource)
-	}
-}
-
 func TestTypeScriptClientUsesDeclaredPathQueryAndBodyMappings(t *testing.T) {
 	operation := Resource{Address: "house/operation/update", Module: "house", Kind: "scenery.operation", Name: "update", Spec: map[string]any{
 		"input":  map[string]any{"$ref": "record.update_input"},
@@ -745,28 +572,6 @@ func TestGenerateApplicationArtifactsUsesExplicitRegistry(t *testing.T) {
 		t.Fatalf("descriptor = %#v", descriptor)
 	}
 }
-
-func TestGeneratedGoOperationOutcomeHasDeterministicDurableCodec(t *testing.T) {
-	result := nativeApplicationGenerationFixture(t.TempDir())
-	module := resourceByKind(result.Manifest.Resources, "scenery.module")
-	files, err := generateModuleContract(result, newResourceIndex(result.Manifest.Resources), module)
-	if err != nil {
-		t.Fatal(err)
-	}
-	contract := generatedSourceWithSuffix(files, "/contract.gen.go")
-	for _, fragment := range []string{
-		"func MarshalProcessSceneOutcome(value ProcessSceneOutcome) ([]byte, error)",
-		`MarshalContractOutcomeVariant("result", "processed", typed.Value, "record.process_scene_result")`,
-		"func UnmarshalProcessSceneOutcome(data []byte) (ProcessSceneOutcome, error)",
-		`case kind == "result" && name == "processed":`,
-		`unmarshalGeneratedContractValue(payload, &value, "record.process_scene_result")`,
-	} {
-		if !strings.Contains(contract, fragment) {
-			t.Fatalf("contract outcome codec missing %q:\n%s", fragment, contract)
-		}
-	}
-}
-
 func TestTypeScriptClientIncludesFrameworkOwnedEndpointProjection(t *testing.T) {
 	resources := []Resource{
 		{

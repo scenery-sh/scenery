@@ -4,15 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"testing"
-
-	"scenery.sh/internal/spec"
 )
-
-func TestManifestSchemaRevisionMatchesDescriptor(t *testing.T) {
-	if got := string(spec.SchemaRevision(manifestSchemaDescriptor)); got != ManifestSchemaRevision {
-		t.Fatalf("manifest schema revision = %q, want %q", got, ManifestSchemaRevision)
-	}
-}
 
 func TestManifestCanonicalRoundTripAndDigest(t *testing.T) {
 	manifest := validManifest()

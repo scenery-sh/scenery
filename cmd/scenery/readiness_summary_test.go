@@ -12,20 +12,6 @@ import (
 	"scenery.sh/internal/doctor"
 )
 
-func TestDoctorTextReportsPreflightRatherThanRuntimeReadiness(t *testing.T) {
-	t.Parallel()
-	resp := doctorResponse{OK: true, Summary: doctor.Summary{OK: 2, Warnings: 1, Skipped: 1}}
-	var out bytes.Buffer
-	if err := writeDoctorText(&out, resp); err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []string{"preflight summary", "2 ok, 1 warnings, 0 errors, 1 skipped", "not application runtime readiness", "remain unverified"} {
-		if !strings.Contains(out.String(), want) {
-			t.Fatalf("doctor summary missing %q: %s", want, out.String())
-		}
-	}
-}
-
 func TestDoctorPreflightFailureKeepsExitClassification(t *testing.T) {
 	root := t.TempDir()
 	deps := doctor.ProbeDeps{

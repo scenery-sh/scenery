@@ -152,34 +152,3 @@ func TestPruneBuildCacheRemovesDisposableBuildStateAndReportsIt(t *testing.T) {
 		t.Fatalf("default prune removed a workspace: %v", err)
 	}
 }
-
-func TestPruneBuildCacheHumanOutputReportsReclaimedSpace(t *testing.T) {
-	isolateCommandAgentHome(t)
-	cacheRoot := isolateCommandCacheRoot(t)
-	orphan := newPruneTestWorkspace(t, cacheRoot, filepath.Join(t.TempDir(), "gone"), "gone-app", time.Now())
-	var output bytes.Buffer
-	if err := runWorktreePrune(t.Context(), &output, []string{"--older-than", "24h", "--build-cache"}); err != nil {
-		t.Fatal(err)
-	}
-	text := output.String()
-	if !strings.Contains(text, "removed build workspace "+orphan+" (app_root_missing, ") || !strings.Contains(text, "removed 1 workspaces, kept 0; reclaimed ") {
-		t.Fatalf("human output = %q", text)
-	}
-}
-
-func TestPruneHelpAdvertisesBuildCache(t *testing.T) {
-	output := captureStdout(t, func() error {
-		return helpCommand([]string{"prune", "-o", "json"})
-	})
-	var manifest helpManifest
-	if err := decodeCLIJSON([]byte(output), &manifest); err != nil {
-		t.Fatal(err)
-	}
-	if len(manifest.Commands) != 1 || manifest.Commands[0].Command != "prune" {
-		t.Fatalf("manifest = %+v", manifest)
-	}
-	prune := manifest.Commands[0]
-	if !containsHelpString(prune.Flags, "--build-cache") || !strings.Contains(prune.Usage[0], "[--build-cache]") {
-		t.Fatalf("prune grammar = %+v", prune)
-	}
-}

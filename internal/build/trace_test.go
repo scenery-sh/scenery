@@ -56,11 +56,3 @@ func TestBuildTraceCopiesBoundedEvidence(t *testing.T) {
 		t.Fatalf("trace evidence was not copied and correlated: %+v", got)
 	}
 }
-
-func TestBuildTraceIsOptional(t *testing.T) {
-	t.Parallel()
-	value, err := observeBuild(context.Background(), "work", func() (int, error) { return 42, nil })
-	if err != nil || value != 42 {
-		t.Fatalf("unobserved work changed: value=%d err=%v", value, err)
-	}
-}

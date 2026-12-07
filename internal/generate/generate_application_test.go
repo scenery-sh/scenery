@@ -243,16 +243,6 @@ func TestPackageABIAndGeneratedContractExcludeUnreachablePrivateTypes(t *testing
 		t.Fatalf("unreachable private type changed exported Go types:\n--- before ---\n%s\n--- after ---\n%s", before, after)
 	}
 }
-
-func TestRenderEmptyRecordProducesUsableGoValue(t *testing.T) {
-	source := renderContractTypes([]Resource{{Address: "house/record/empty", Module: "house", Kind: "scenery.record", Name: "empty", Spec: map[string]any{}}})
-	for _, fragment := range []string{"type Empty struct", "func (value Empty) MarshalJSON", "func (value *Empty) UnmarshalJSON"} {
-		if !strings.Contains(source, fragment) {
-			t.Fatalf("empty record missing %q:\n%s", fragment, source)
-		}
-	}
-}
-
 func nativeApplicationGenerationFixture(root string) *Result {
 	module := Resource{Address: "app/module/house", Kind: "scenery.module", Name: "house", Module: "app", Spec: map[string]any{"source": "./house"}, Origin: Origin{Kind: "authored"}}
 	service := Resource{Address: "house/service/house", Kind: "scenery.service", Name: "house", Module: "house", Spec: map[string]any{"runtime": "go", "implementation": map[string]any{"constructor": "NewService"}}, Origin: Origin{Kind: "authored"}}

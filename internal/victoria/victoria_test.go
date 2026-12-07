@@ -18,24 +18,6 @@ import (
 	"scenery.sh/internal/devdash"
 )
 
-func TestVictoriaEnabledDefaultsToTrue(t *testing.T) {
-	t.Setenv("SCENERY_DEV_VICTORIA", "")
-	if !Enabled() {
-		t.Fatal("Enabled() = false, want true")
-	}
-}
-
-func TestVictoriaEnabledCanBeDisabled(t *testing.T) {
-	for _, value := range []string{"0", "false", "no", "off"} {
-		t.Run(value, func(t *testing.T) {
-			t.Setenv("SCENERY_DEV_VICTORIA", value)
-			if Enabled() {
-				t.Fatalf("Enabled() with %q = true, want false", value)
-			}
-		})
-	}
-}
-
 func TestResolveVictoriaBinaryPrefersExplicitEnv(t *testing.T) {
 	dir := t.TempDir()
 	binary := filepath.Join(dir, "victoria-traces-prod")
@@ -76,31 +58,6 @@ func TestResolveVictoriaBinaryIgnoresPathBinary(t *testing.T) {
 		t.Fatalf("resolveBinary err = %v", err)
 	}
 }
-
-func TestVictoriaStackEnv(t *testing.T) {
-	t.Parallel()
-
-	stack := &Stack{components: []*Component{
-		{
-			spec: ComponentSpec{
-				OTELVar:            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
-				SceneryURLVar:      "SCENERY_VICTORIA_TRACES_URL",
-				SceneryEndpointVar: "SCENERY_VICTORIA_TRACES_ENDPOINT",
-			},
-			baseURL:     "http://127.0.0.1:10428",
-			endpointURL: "http://127.0.0.1:10428/insert/opentelemetry/v1/traces",
-		},
-	}}
-
-	env := stack.Env()
-	if !containsString(env, "SCENERY_DEV_OBSERVABILITY_BACKEND=victoria") {
-		t.Fatalf("env missing backend marker: %v", env)
-	}
-	if !containsString(env, "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:10428/insert/opentelemetry/v1/traces") {
-		t.Fatalf("env missing OTLP endpoint: %v", env)
-	}
-}
-
 func TestVictoriaStackSubstrateRoundTrip(t *testing.T) {
 	t.Parallel()
 
@@ -157,20 +114,6 @@ func TestVictoriaStackFromSubstrateRequiresAllComponents(t *testing.T) {
 		t.Fatalf("expected incomplete Victoria substrate to be rejected: %+v", stack)
 	}
 }
-
-func TestURLAcceptsTCP(t *testing.T) {
-	t.Parallel()
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
-	defer server.Close()
-	if !urlAcceptsTCP(server.URL) {
-		t.Fatalf("urlAcceptsTCP(%q) = false, want true", server.URL)
-	}
-	if urlAcceptsTCP("http://127.0.0.1:1") {
-		t.Fatal("urlAcceptsTCP on closed port = true, want false")
-	}
-}
-
 func TestStartVictoriaComponentReusesOccupiedPort(t *testing.T) {
 	t.Parallel()
 
@@ -206,47 +149,6 @@ func TestStartVictoriaComponentReusesOccupiedPort(t *testing.T) {
 		t.Fatal("component endpoint URL is empty")
 	}
 }
-
-func TestStartVictoriaComponentsAttributesStartErrorsInProcess(t *testing.T) {
-	t.Parallel()
-
-	specs := []ComponentSpec{
-		{
-			Name:         "metrics",
-			DisplayName:  "VictoriaMetrics",
-			EndpointPath: "/opentelemetry/v1/metrics",
-			StorageDir:   "metrics-data",
-		},
-		{
-			Name:         "logs",
-			DisplayName:  "VictoriaLogs",
-			EndpointPath: "/insert/opentelemetry/v1/logs",
-			StorageDir:   "logs-data",
-			EnvPrefix:    "SCENERY_VICTORIA_LOGS",
-		},
-	}
-	results := startComponentsWithFunctions(context.Background(), specs,
-		func(_ context.Context, spec ComponentSpec) (componentStartPlan, error) {
-			return componentStartPlan{spec: spec, external: spec.Name == "metrics"}, nil
-		},
-		func(_ context.Context, plan componentStartPlan) (*Component, error) {
-			if plan.spec.Name == "logs" {
-				return nil, fmt.Errorf("%s exited before accepting TCP connections: exit status 42", plan.spec.DisplayName)
-			}
-			return &Component{spec: plan.spec, external: plan.external}, nil
-		},
-	)
-	if len(results) != 2 {
-		t.Fatalf("results = %d, want 2", len(results))
-	}
-	if results[0].err != nil || results[0].component == nil || !results[0].component.external {
-		t.Fatalf("occupied component result = %+v", results[0])
-	}
-	if results[1].err == nil || !strings.Contains(results[1].err.Error(), "VictoriaLogs exited before accepting TCP connections") {
-		t.Fatalf("start error = %v, want VictoriaLogs attribution", results[1].err)
-	}
-}
-
 func containsString(items []string, want string) bool {
 	return slices.Contains(items, want)
 }

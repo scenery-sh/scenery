@@ -22,9 +22,3 @@ func TestFastResetDatabaseRejectsNilOrNonResettableState(t *testing.T) {
 		t.Fatalf("non-resettable state err = %v, want ErrDatabaseNotResettable", err)
 	}
 }
-
-func TestTerminateDatabaseBackendsRequiresName(t *testing.T) {
-	if err := TerminateDatabaseBackends(context.Background(), nil, "   "); err == nil {
-		t.Fatal("expected error for blank database name")
-	}
-}

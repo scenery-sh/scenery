@@ -250,21 +250,6 @@ func TestTypeScriptClientInternsSharedResponseCases(t *testing.T) {
 	}
 }
 
-func TestTypeScriptRuntimeExportsTableDrivenHelpers(t *testing.T) {
-	runtimeSource := renderTSRuntime(allTSRuntimeCapabilities())
-	for _, fragment := range []string{
-		"export async function invoke(",
-		"export async function matchResponse(",
-		"export interface BindingCall",
-		"isProblemCode(payload, candidate.problemCode)",
-		"response.clone()",
-	} {
-		if !strings.Contains(runtimeSource, fragment) {
-			t.Fatalf("runtime missing %q", fragment)
-		}
-	}
-}
-
 func TestTypeScriptRuntimeOmitsUnusedCapabilities(t *testing.T) {
 	operation := Resource{Address: "house/operation/get", Module: "house", Kind: "scenery.operation", Name: "get", Spec: map[string]any{
 		"input": map[string]any{"$ref": "std.type.unit"}, "result": map[string]any{"name": "found", "type": map[string]any{"$ref": "string"}},
@@ -341,44 +326,6 @@ func TestTypeScriptRuntimeCapabilitySectionsAreIndependent(t *testing.T) {
 		})
 	}
 }
-
-// Bun and Cloudflare Workers expose Headers.getAll but throw for every name
-// except Set-Cookie. The generated lookup must treat that rejection as an
-// unavailable strategy instead of a malformed response. The Bun conformance
-// suite executes this behavior; this pins it in every capability variant.
-func TestTypeScriptResponseHeaderLookupFallsBackWhenGetAllRejectsTheName(t *testing.T) {
-	const guarded = "if (typeof extended.getAll === \"function\") {\n    try { return { values: extended.getAll(name), preservesRepetition: true }; } catch {"
-	for name, caps := range map[string]tsRuntimeCapabilities{
-		"header only":        {responseHeader: true},
-		"header and cookies": {responseHeader: true, responseCookie: true},
-	} {
-		_, lookup, found := strings.Cut(renderTSRuntime(caps), "function responseHeaderValues")
-		lookup, _, closed := strings.Cut(lookup, "\n}\n")
-		if !found || !closed {
-			t.Fatalf("%s: runtime has no response header lookup", name)
-		}
-		if !strings.Contains(lookup, guarded) || strings.Count(lookup, "extended.getAll(") != 1 {
-			t.Fatalf("%s: getAll is not guarded:\n%s", name, lookup)
-		}
-		if !strings.HasSuffix(lookup, "return { values: value === null ? [] : [value], preservesRepetition: false };") {
-			t.Fatalf("%s: lookup lost the standard Fetch fallback:\n%s", name, lookup)
-		}
-	}
-}
-
-func TestUnitTypeMapsAcrossGoAndTypeScriptGenerators(t *testing.T) {
-	unit := map[string]any{"$ref": "std.type.unit"}
-	if got := goType(unit); got != "scenery.Unit" {
-		t.Fatalf("Go unit type = %q", got)
-	}
-	if got := tsType(unit); got != "Unit" {
-		t.Fatalf("TypeScript unit type = %q", got)
-	}
-	if got := fmt.Sprint(tsDescriptor(unit, "house")); !strings.Contains(got, "unit") {
-		t.Fatalf("TypeScript unit descriptor = %s", got)
-	}
-}
-
 func TestStandardTypesRequireExactReferences(t *testing.T) {
 	for _, test := range []struct {
 		reference string

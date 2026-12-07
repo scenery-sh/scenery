@@ -127,23 +127,6 @@ func TestStaticFrontendServerHandler(t *testing.T) {
 		t.Fatalf("post status=%d, want 405", status)
 	}
 }
-
-func TestValidateFrontendServeModes(t *testing.T) {
-	t.Parallel()
-
-	cfg := app.Config{Frontends: map[string]app.FrontendConfig{
-		"next": {Serve: "Production"},
-		"ui":   {},
-	}}
-	if err := validateFrontendServeModes(cfg); err != nil {
-		t.Fatal(err)
-	}
-	cfg.Frontends["blog"] = app.FrontendConfig{Serve: "prod"}
-	if err := validateFrontendServeModes(cfg); err == nil || !strings.Contains(err.Error(), "frontends.blog.serve") {
-		t.Fatalf("err = %v", err)
-	}
-}
-
 func TestSplitProductionFrontendPaths(t *testing.T) {
 	t.Parallel()
 

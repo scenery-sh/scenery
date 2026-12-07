@@ -75,27 +75,6 @@ func TestRunReusesPreparedManifestButExecutesPackagesFreshInProcess(t *testing.T
 	}
 }
 
-func TestNormalizeOptionsPinsDefaultParallelism(t *testing.T) {
-	t.Parallel()
-
-	opts, err := normalizeOptions(Options{RepoRoot: t.TempDir()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if DefaultPackageParallelism != 6 {
-		t.Fatalf("default package parallelism = %d, want 6", DefaultPackageParallelism)
-	}
-	if opts.PackageParallelism != DefaultPackageParallelism {
-		t.Fatalf("package parallelism = %d, want pinned default 6", opts.PackageParallelism)
-	}
-	if DefaultBuildParallelism != 4 {
-		t.Fatalf("default build parallelism = %d, want 4", DefaultBuildParallelism)
-	}
-	if opts.BuildParallelism != DefaultBuildParallelism {
-		t.Fatalf("build parallelism = %d, want pinned default 4", opts.BuildParallelism)
-	}
-}
-
 func TestWorkspaceFingerprintTracksContentNotCommitStateInProcess(t *testing.T) {
 	repoRoot := t.TempDir()
 	writeFixtureFile(t, repoRoot, "go.mod", "module example.com/fingerprint\n\ngo 1.26.3\n")

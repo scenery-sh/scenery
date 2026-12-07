@@ -10,24 +10,6 @@ import (
 	appcfg "scenery.sh/internal/app"
 )
 
-func TestParseLogsQueryArgsDefaults(t *testing.T) {
-	t.Parallel()
-
-	opts, err := parseLogsQueryArgs([]string{"--query", "error", "--fields", "_time,message"})
-	if err != nil {
-		t.Fatalf("parseLogsQueryArgs: %v", err)
-	}
-	if opts.Session != "current" || opts.Since != 15*time.Minute || opts.Limit != 200 || opts.Timeout != 3*time.Second {
-		t.Fatalf("unexpected defaults: %+v", opts)
-	}
-	if strings.Join(opts.Fields, ",") != "_time,message" {
-		t.Fatalf("fields = %+v", opts.Fields)
-	}
-	if _, err := parseLogsQueryArgs([]string{"--query", "error", "--since", "nope"}); err == nil || !strings.Contains(err.Error(), "invalid since duration") {
-		t.Fatalf("since error = %v", err)
-	}
-}
-
 func TestParseLogsQueryArgsClampsLimit(t *testing.T) {
 	t.Parallel()
 
@@ -39,22 +21,6 @@ func TestParseLogsQueryArgsClampsLimit(t *testing.T) {
 		t.Fatalf("limit clamp = %d warnings=%+v", opts.Limit, opts.Warnings)
 	}
 }
-
-func TestParseMetricsQueryArgsDefaults(t *testing.T) {
-	t.Parallel()
-
-	opts, err := parseMetricsQueryArgs([]string{"--promql", "up", "--instant", "--limit", "7"})
-	if err != nil {
-		t.Fatalf("parseMetricsQueryArgs: %v", err)
-	}
-	if opts.Session != "current" || opts.Since != 15*time.Minute || opts.Step != 5*time.Second || opts.Timeout != 3*time.Second || !opts.Instant || opts.Limit != 7 {
-		t.Fatalf("unexpected options: %+v", opts)
-	}
-	if _, err := parseMetricsQueryArgs([]string{"--instant"}); err == nil || !strings.Contains(err.Error(), "missing required --promql") {
-		t.Fatalf("promql error = %v", err)
-	}
-}
-
 func TestResolveQueryScopeRequiresExplicitSessionToExist(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()

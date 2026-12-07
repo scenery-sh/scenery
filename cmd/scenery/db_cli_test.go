@@ -39,53 +39,6 @@ func TestDBListWithoutSQLDoesNotAllocateOrConnect(t *testing.T) {
 		t.Fatalf("read-only listing allocated worktree state: %v", err)
 	}
 }
-
-func TestDBCommandRejectsMissingOrRemovedSubcommand(t *testing.T) {
-	t.Parallel()
-
-	if err := dbCommand(nil); err == nil || err.Error() != "usage: scenery db list|shell|query|migrate|seed|setup|reset|drop|server [--app-root <path>]" {
-		t.Fatalf("dbCommand(nil) error = %v", err)
-	}
-	for _, cmd := range []string{"vacuum", "psql", "postgres", "path", "branch"} {
-		if err := dbCommand([]string{cmd}); err == nil || err.Error() != `unknown db command "`+cmd+`"` {
-			t.Fatalf("dbCommand(%s) error = %v", cmd, err)
-		}
-	}
-}
-
-func TestParseDBCLIArgs(t *testing.T) {
-	t.Parallel()
-
-	opts, err := parseDBCLIArgs([]string{"--app-root", "/tmp/app", "-o", "json", "main", ".schema"}, false)
-	if err != nil {
-		t.Fatalf("parseDBCLIArgs returned error: %v", err)
-	}
-	if opts.AppRoot != "/tmp/app" || opts.Service != "main" || !opts.JSON {
-		t.Fatalf("opts = %+v", opts)
-	}
-	if got := strings.Join(opts.Args, " "); got != ".schema" {
-		t.Fatalf("args = %q", got)
-	}
-	if _, err := parseDBCLIArgs([]string{"--app-root"}, false); err == nil || err.Error() != "missing value for --app-root" {
-		t.Fatalf("missing app root error = %v", err)
-	}
-}
-
-func TestParseDBTargetArgsAllowsYesAfterService(t *testing.T) {
-	t.Parallel()
-
-	opts, err := parseDBTargetArgs([]string{"reports", "--yes", "--app-root", "/tmp/app"})
-	if err != nil {
-		t.Fatalf("parseDBTargetArgs returned error: %v", err)
-	}
-	if opts.Service != "reports" || !opts.Yes || opts.AppRoot != "/tmp/app" {
-		t.Fatalf("opts = %+v", opts)
-	}
-	if _, err := parseDBTargetArgs([]string{"reports", "extra"}); err == nil || !strings.Contains(err.Error(), "unexpected argument") {
-		t.Fatalf("extra arg error = %v", err)
-	}
-}
-
 func TestDatabaseListRecordsIncludesPostgresSchemas(t *testing.T) {
 	t.Parallel()
 

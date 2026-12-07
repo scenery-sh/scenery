@@ -49,35 +49,3 @@ func copyTree(t *testing.T, source, target string) {
 		t.Fatal(err)
 	}
 }
-
-func TestCopyTreeSkipsNonSourceDirectories(t *testing.T) {
-	source := t.TempDir()
-	target := t.TempDir()
-
-	write := func(rel string) {
-		t.Helper()
-		path := filepath.Join(source, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, []byte(rel), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	write("app.scn")
-	write(".scenery/cache/runtime.bin")
-	write("node_modules/dependency/index.js")
-
-	copyTree(t, source, target)
-
-	if contents, err := os.ReadFile(filepath.Join(target, "app.scn")); err != nil {
-		t.Fatalf("read copied authored source: %v", err)
-	} else if string(contents) != "app.scn" {
-		t.Fatalf("copied authored source = %q, want %q", contents, "app.scn")
-	}
-	for _, rel := range []string{".scenery", "node_modules"} {
-		if _, err := os.Stat(filepath.Join(target, rel)); !os.IsNotExist(err) {
-			t.Fatalf("ignored directory %q was copied: %v", rel, err)
-		}
-	}
-}

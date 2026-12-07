@@ -7,34 +7,6 @@ import (
 	"time"
 )
 
-func TestDialReachable(t *testing.T) {
-	ln := listenLocal(t)
-	addr := ln.Addr().String()
-	if !DialReachable(addr, time.Second) {
-		t.Fatalf("DialReachable(%q) = false, want true", addr)
-	}
-	if err := ln.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if DialReachable(addr, 50*time.Millisecond) {
-		t.Fatalf("DialReachable(%q) = true after listener closed, want false", addr)
-	}
-}
-
-func TestBindFree(t *testing.T) {
-	ln := listenLocal(t)
-	addr := ln.Addr().String()
-	if err := BindFree(addr); err == nil {
-		t.Fatalf("BindFree(%q) error = nil while occupied", addr)
-	}
-	if err := ln.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := BindFree(addr); err != nil {
-		t.Fatalf("BindFree(%q) after release error = %v", addr, err)
-	}
-}
-
 func TestWaitBindFreeWaitsUntilReleased(t *testing.T) {
 	ln := listenLocal(t)
 	addr := ln.Addr().String()

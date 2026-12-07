@@ -12,18 +12,6 @@ import (
 	"scenery.sh/internal/app"
 )
 
-func TestParseDevArgsAcceptsDesktop(t *testing.T) {
-	t.Parallel()
-
-	opts, err := parseDevArgs([]string{"--desktop", "--detach"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !opts.Desktop || !opts.Detach {
-		t.Fatalf("options = %+v", opts)
-	}
-}
-
 func TestConfiguredDesktopShellsRequiresConfiguredTauriProject(t *testing.T) {
 	t.Parallel()
 

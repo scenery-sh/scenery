@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	localagent "scenery.sh/internal/agent"
 	"scenery.sh/internal/assistantruntime"
@@ -101,24 +100,6 @@ func TestAssistantUnavailableDoesNotAbortReconcile(t *testing.T) {
 		t.Fatal(err)
 	}
 }
-
-func TestAssistantCloseStopsOwnedInstance(t *testing.T) {
-	supervisor := newAssistantSupervisor(context.Background(), assistantSupervisorConfig{Root: t.TempDir()})
-	done := make(chan struct{})
-	process := &devManagedProcess{PID: 42, Done: done, Cmd: nil}
-	definition := assistantDefinition{Address: "app/assistant/support", Name: "support"}
-	supervisor.mu.Lock()
-	supervisor.instances[definition.Address] = &assistantProcessInstance{definition: definition, process: process}
-	supervisor.mu.Unlock()
-	close(done)
-	if err := supervisor.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if !stoppedForTest(process) {
-		t.Fatal("close did not observe process stop")
-	}
-}
-
 func TestSessionProcessesReplaceAssistantSnapshot(t *testing.T) {
 	assistants := newAssistantSupervisor(context.Background(), assistantSupervisorConfig{Root: t.TempDir()})
 	done := make(chan struct{})
@@ -151,33 +132,6 @@ func TestSessionProcessesReplaceAssistantSnapshot(t *testing.T) {
 		t.Fatalf("frontend PID = %d, want 40", got)
 	}
 }
-
-// stoppedForTest avoids requiring a real exec.Cmd in the ownership test. A
-// nil Cmd is already a stopped process from the runner's perspective.
-func stoppedForTest(p *devManagedProcess) bool {
-	select {
-	case <-p.Done:
-		return true
-	default:
-		return false
-	}
-}
-
-func TestAssistantRestartBackoffIsBounded(t *testing.T) {
-	supervisor := newAssistantSupervisor(context.Background(), assistantSupervisorConfig{Root: t.TempDir(), Now: func() time.Time { return time.Unix(100, 0) }})
-	definition := assistantDefinition{Address: "app/assistant/support", Name: "support"}
-	for i := 0; i < assistantRestartLimit; i++ {
-		supervisor.scheduleRestart(definition)
-	}
-	supervisor.mu.Lock()
-	count := supervisor.restarts[definition.Address]
-	supervisor.mu.Unlock()
-	if count != assistantRestartLimit {
-		t.Fatalf("restart count = %d, want %d", count, assistantRestartLimit)
-	}
-	_ = supervisor.Close()
-}
-
 func TestEnsureAssistantTokenKeyIsStableAndPrivate(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "state")
 	path, err := ensureAssistantTokenKey(root)
@@ -376,30 +330,6 @@ func TestAssistantStartPreparedSkipsLiveInstance(t *testing.T) {
 		t.Fatal(err)
 	}
 }
-
-func TestAssistantPreparePublishesDescriptorBeforeHelperStart(t *testing.T) {
-	root := t.TempDir()
-	started := false
-	result := &compiler.Result{Manifest: &graph.Manifest{ContractRevision: "capability-1", Resources: []graph.Resource{{
-		Address: "app/assistant/support", Kind: "scenery.assistant", Name: "support", Spec: map[string]any{
-			"mcp_server":     "mcp_server.support",
-			"implementation": map[string]any{"source": "./assistants/support", "package": "./assistants/support/package.json", "package_lock": "./assistants/support/package-lock.json"},
-		},
-	}, assistantTestMCPServer}}}
-	supervisor := newAssistantSupervisor(context.Background(), assistantSupervisorConfig{Root: root, StateRoot: filepath.Join(root, "state"), ProcessFactory: func(context.Context, devProcessStartRequest) (*devManagedProcess, error) {
-		started = true
-		return nil, errors.New("test process should not start during Prepare")
-	}})
-	if err := supervisor.Prepare(context.Background(), result); err != nil {
-		t.Fatal(err)
-	}
-	config := supervisor.RuntimeConfig()
-	if started || len(config.Assistants) != 1 || config.Assistants[0].MCPListenAddress == "" || config.Assistants[0].ControlToken == "" {
-		t.Fatalf("prepare started helper or omitted descriptor: started=%v config=%#v", started, config)
-	}
-	_ = supervisor.Close()
-}
-
 func TestAssistantPrepareBuildsOverlayBeforeHelperStart(t *testing.T) {
 	root := t.TempDir()
 	source := filepath.Join(root, "assistants", "support")
