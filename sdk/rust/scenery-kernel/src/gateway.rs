@@ -352,10 +352,11 @@ pub(crate) async fn ingress(
         return attest(response, &generation, None);
     };
     let policy = &selected.binding.policy;
-    if let Some(deadlines) = request
+    let deadlines = request
         .extensions()
         .get::<Arc<crate::http_timeout::DeadlineControl>>()
-    {
+        .cloned();
+    if let Some(deadlines) = &deadlines {
         deadlines.apply_policy(policy);
     }
     if preflight {
@@ -404,7 +405,17 @@ pub(crate) async fn ingress(
         .operations
         .get(&selected.binding.operation)
         .is_some_and(|op| op.audit);
-    let pending_audit = std::sync::Mutex::new(None::<crate::audit::PendingAudit>);
+    let audit_guard = audit_enabled.then(|| {
+        crate::audit::PendingAuditGuard::new(
+            host.clone(),
+            selected.service.address.clone(),
+            selected.binding.operation.clone(),
+            selected.binding.address.clone(),
+            selected.binding.delivery.clone(),
+            call.clone(),
+            deadlines,
+        )
+    });
     let started = Instant::now();
     host.telemetry
         .started(&call, selected.service, &selected.binding.address);
@@ -418,15 +429,55 @@ pub(crate) async fn ingress(
             &selected,
             &mut call,
             private,
-            audit_enabled.then_some(&pending_audit),
+            audit_guard.as_ref().map(|g| g.state()),
         ),
     )
     .await;
-    if audit_enabled {
-        let pending = pending_audit.lock().expect("pending audit mutex").take();
-        if let Some(pending) = pending {
-            crate::audit::record_operation_audit_bounded(
-                host,
+    if let Some(guard) = audit_guard {
+        let to_record = {
+            let mut state = guard.state().lock().expect("pending audit mutex");
+            state.call.principal = call.principal.clone();
+            if !state.armed {
+                None
+            } else if let Some(pending) = state.pending.clone() {
+                Some((state.event_id.clone(), pending))
+            } else if let Err(fault) = &result {
+                let audit_outcome = if matches!(
+                    fault.status,
+                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                ) {
+                    Some("denied")
+                } else if fault.code == "deadline_exceeded"
+                    || fault.code == "dispatch.wait_timeout"
+                {
+                    Some(
+                        if call.cancel.is_cancelled()
+                            && call.resolved_cancel_cause() == scenery_wire::CancelCause::Cancel
+                        {
+                            "canceled"
+                        } else {
+                            "timeout"
+                        },
+                    )
+                } else {
+                    None
+                };
+                audit_outcome.map(|outcome| {
+                    let pending = crate::audit::PendingAudit {
+                        input: state.input.clone(),
+                        outcome,
+                        detail: Some(fault.code.to_owned()),
+                        execution_id: state.call.execution_id.clone(),
+                    };
+                    state.pending = Some(pending.clone());
+                    (state.event_id.clone(), pending)
+                })
+            } else {
+                None
+            }
+        };
+        if let Some((event_id, pending)) = to_record {
+            let mut event = crate::audit::build_operation_audit_event(
                 &call,
                 selected.service,
                 &selected.binding.operation,
@@ -435,44 +486,18 @@ pub(crate) async fn ingress(
                 &pending.input,
                 pending.outcome,
                 pending.detail.as_deref(),
+                pending.execution_id.as_deref(),
+                None,
+            );
+            event.id = event_id;
+            crate::audit::record_operation_audit_event_bounded(
+                host,
+                &selected.binding.operation,
+                event,
             )
             .await;
-        } else if let Err(fault) = &result {
-            let audit_outcome = if matches!(
-                fault.status,
-                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
-            ) {
-                Some("denied")
-            } else if fault.code == "deadline_exceeded"
-                || fault.code == "dispatch.wait_timeout"
-            {
-                Some(
-                    if call.cancel.is_cancelled()
-                        && call.resolved_cancel_cause() == scenery_wire::CancelCause::Cancel
-                    {
-                        "canceled"
-                    } else {
-                        "timeout"
-                    },
-                )
-            } else {
-                None
-            };
-            if let Some(outcome) = audit_outcome {
-                crate::audit::record_operation_audit_bounded(
-                    host,
-                    &call,
-                    selected.service,
-                    &selected.binding.operation,
-                    &selected.binding.address,
-                    &selected.binding.delivery,
-                    &Value::Null,
-                    outcome,
-                    Some(fault.code),
-                )
-                .await;
-            }
         }
+        guard.disarm();
     }
     let (mut response, worker, error) = match result {
         Ok((response, worker, error)) => (response, worker, error),
@@ -613,7 +638,7 @@ async fn serve_route(
     selected: &Match<'_>,
     call: &mut Call,
     private: bool,
-    deferred_audit: Option<&std::sync::Mutex<Option<crate::audit::PendingAudit>>>,
+    deferred_audit: Option<&Arc<std::sync::Mutex<crate::audit::PendingAuditState>>>,
 ) -> Result<(Reply, Option<(u32, String)>, String), Fault> {
     let policy = &selected.binding.policy;
     let peer_ip = request.extensions().get::<std::net::IpAddr>().copied();
@@ -653,6 +678,9 @@ async fn serve_route(
             });
         host.authenticate_http_policy(call, headers, &authority, policy, private)
             .await?;
+        if let Some(state) = deferred_audit {
+            state.lock().expect("pending audit mutex").call.principal = call.principal.clone();
+        }
     }
     if let Some(limit) = &policy.rate_limit
         && limit.key != "ip"

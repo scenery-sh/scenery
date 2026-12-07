@@ -7,7 +7,7 @@
 //! available.
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -38,11 +38,16 @@ const MAX_LIMIT: usize = 200;
 const MAX_OFFSET: usize = 100_000;
 const MAX_MEMORY_EVENTS: usize = 10_000;
 const DECLARATIVE_AUDIT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Earliest supported UTC audit timestamp: `1970-01-01T00:00:00.000000Z`.
+pub(crate) const MIN_AUDIT_TIMESTAMP_US: i64 = 0;
+/// Latest supported UTC audit timestamp: `9999-12-31T23:59:59.999999Z`.
+pub(crate) const MAX_AUDIT_TIMESTAMP_US: i64 = 253_402_300_799_999_999;
 
 pub(crate) const AUDIT_SCHEMA_LOCK_KEY: &str = "scenery.audit.schema";
 pub(crate) const AUDIT_SCHEMA_VERSION: i32 = 1;
 pub(crate) const AUDIT_SCHEMA_NAME: &str = "unified_audit_and_auth_backfill";
-pub(crate) const AUDIT_SCHEMA_CHECKSUM: &str = "audit-postgres-v1";
+pub(crate) const AUDIT_SCHEMA_CHECKSUM: &str = "audit-postgres-v1-auth-trigger";
+pub(crate) const AUDIT_AUTH_SYNC_TRIGGER_NAME: &str = "scenery_auth_events_sync_audit_trg";
 
 pub(crate) const AUDIT_SCHEMA_SQL: &str = r#"
 CREATE SCHEMA IF NOT EXISTS scenery;
@@ -91,6 +96,105 @@ CREATE INDEX IF NOT EXISTS audit_events_tenant_actor_idx
 
 CREATE INDEX IF NOT EXISTS audit_events_tenant_resource_idx
   ON scenery.audit_events (tenant_id, resource_type, resource_id, created_at DESC, seq DESC);
+"#;
+
+pub(crate) const AUDIT_AUTH_SYNC_TRIGGER_SQL: &str = r#"
+CREATE OR REPLACE FUNCTION scenery.sync_auth_event_to_audit()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  meta_json JSONB;
+BEGIN
+  IF NEW.metadata IS NOT NULL
+     AND length(NEW.metadata) > 0
+     AND left(btrim(convert_from(NEW.metadata, 'UTF8')), 1) = '{'
+  THEN
+    BEGIN
+      meta_json := convert_from(NEW.metadata, 'UTF8')::jsonb;
+    EXCEPTION WHEN others THEN
+      meta_json := '{}'::jsonb;
+    END;
+  ELSE
+    meta_json := '{}'::jsonb;
+  END IF;
+
+  INSERT INTO scenery.audit_events (
+    id,
+    tenant_id,
+    actor_id,
+    actor_type,
+    impersonator_id,
+    session_id,
+    category,
+    action,
+    resource_type,
+    resource_id,
+    outcome,
+    service,
+    operation,
+    request_id,
+    trace_id,
+    client_ip,
+    user_agent,
+    metadata,
+    created_at
+  ) VALUES (
+    'auth_' || NEW.id::text,
+    COALESCE(NEW.tenant_id::text, ''),
+    CASE
+      WHEN NEW.event_type IN ('superadmin_granted', 'superadmin_revoked')
+      THEN COALESCE(NULLIF(meta_json->>'operator', ''), COALESCE(NEW.actor_user_id::text, COALESCE(NEW.user_id::text, '')))
+      ELSE COALESCE(NULLIF(NEW.user_id::text, ''), COALESCE(NEW.actor_user_id::text, ''))
+    END,
+    CASE
+      WHEN NEW.event_type IN ('superadmin_granted', 'superadmin_revoked') THEN 'operator'
+      ELSE 'user'
+    END,
+    COALESCE(NEW.actor_user_id::text, ''),
+    COALESCE(NEW.session_id::text, ''),
+    'auth',
+    NEW.event_type,
+    'auth',
+    COALESCE(NULLIF(NEW.user_id::text, ''), COALESCE(NEW.session_id::text, '')),
+    CASE
+      WHEN NEW.event_type LIKE '%\_failed' ESCAPE '\'
+        OR NEW.event_type LIKE '%\_denied' ESCAPE '\'
+      THEN 'failure'
+      ELSE 'success'
+    END,
+    'scenery/auth',
+    NEW.event_type,
+    '',
+    '',
+    COALESCE(NEW.ip_hash, ''),
+    LEFT(COALESCE(NEW.user_agent, ''), 512),
+    meta_json,
+    COALESCE(NEW.created_at, now())
+  )
+  ON CONFLICT (id) DO NOTHING;
+
+  RETURN NEW;
+END;
+$$;
+
+DO $$
+BEGIN
+  IF to_regclass('scenery.scenery_auth_auth_events') IS NOT NULL THEN
+    IF NOT EXISTS (
+      SELECT 1
+      FROM pg_trigger
+      WHERE tgrelid = 'scenery.scenery_auth_auth_events'::regclass
+        AND tgname = 'scenery_auth_events_sync_audit_trg'
+        AND NOT tgisinternal
+    ) THEN
+      CREATE TRIGGER scenery_auth_events_sync_audit_trg
+        AFTER INSERT ON scenery.scenery_auth_auth_events
+        FOR EACH ROW
+        EXECUTE FUNCTION scenery.sync_auth_event_to_audit();
+    END IF;
+  END IF;
+END $$;
 "#;
 
 pub(crate) const AUDIT_AUTH_BACKFILL_SQL: &str = r#"
@@ -224,12 +328,14 @@ struct MemoryAudit {
 
 pub(crate) struct AuditStore {
     schema_ready: OnceCell<()>,
+    auth_sync_ready: OnceCell<()>,
     memory: Mutex<MemoryAudit>,
 }
 
-/// Installs `scenery.audit_events` and idempotently backfills historical
-/// `scenery.scenery_auth_auth_events` rows under a single shared advisory lock
-/// and versioned migration ledger.
+/// Installs `scenery.audit_events`, installs the `AFTER INSERT` mirror trigger
+/// on `scenery.scenery_auth_auth_events` when that table exists, and
+/// idempotently backfills historical auth rows under a single shared advisory
+/// lock and versioned migration ledger.
 pub(crate) async fn install_schema(client: &mut tokio_postgres::Client) -> Result<()> {
     let tx = client
         .transaction()
@@ -269,6 +375,9 @@ pub(crate) async fn install_schema(client: &mut tokio_postgres::Client) -> Resul
     tx.batch_execute(AUDIT_SCHEMA_SQL)
         .await
         .context("create audit_events table")?;
+    tx.batch_execute(AUDIT_AUTH_SYNC_TRIGGER_SQL)
+        .await
+        .context("install auth audit sync trigger")?;
     tx.batch_execute(AUDIT_AUTH_BACKFILL_SQL)
         .await
         .context("backfill legacy auth audit events")?;
@@ -289,10 +398,68 @@ pub(crate) async fn install_schema(client: &mut tokio_postgres::Client) -> Resul
     Ok(())
 }
 
+/// Idempotently ensures the `AFTER INSERT` sync trigger and backfill on
+/// `scenery.scenery_auth_auth_events` are installed once the auth table exists.
+/// Returns immediately without taking DDL locks when the trigger is already
+/// present.
+pub(crate) async fn ensure_auth_sync_trigger_installed(
+    client: &mut tokio_postgres::Client,
+) -> Result<()> {
+    let tx = client
+        .transaction()
+        .await
+        .context("ensure auth audit sync trigger")?;
+    tx.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        &[&AUDIT_SCHEMA_LOCK_KEY],
+    )
+    .await
+    .context("lock audit schema for auth trigger")?;
+    let auth_table_exists: bool = tx
+        .query_one(
+            "SELECT to_regclass('scenery.scenery_auth_auth_events') IS NOT NULL",
+            &[],
+        )
+        .await
+        .context("check auth events table")?
+        .get(0);
+    if !auth_table_exists {
+        tx.commit().await.context("commit auth trigger check")?;
+        return Ok(());
+    }
+    let trigger_exists: bool = tx
+        .query_one(
+            "SELECT EXISTS (
+                SELECT 1
+                FROM pg_trigger
+                WHERE tgrelid = 'scenery.scenery_auth_auth_events'::regclass
+                  AND tgname = $1
+                  AND NOT tgisinternal
+            )",
+            &[&AUDIT_AUTH_SYNC_TRIGGER_NAME],
+        )
+        .await
+        .context("check auth audit sync trigger")?
+        .get(0);
+    if trigger_exists {
+        tx.commit().await.context("commit auth trigger check")?;
+        return Ok(());
+    }
+    tx.batch_execute(AUDIT_AUTH_SYNC_TRIGGER_SQL)
+        .await
+        .context("install auth audit sync trigger")?;
+    tx.batch_execute(AUDIT_AUTH_BACKFILL_SQL)
+        .await
+        .context("backfill legacy auth audit events")?;
+    tx.commit().await.context("commit auth audit sync trigger")?;
+    Ok(())
+}
+
 impl AuditStore {
     pub(crate) fn new() -> Self {
         Self {
             schema_ready: OnceCell::new(),
+            auth_sync_ready: OnceCell::new(),
             memory: Mutex::new(MemoryAudit::default()),
         }
     }
@@ -305,6 +472,20 @@ impl AuditStore {
             .get_or_try_init(|| async {
                 let (mut client, _driver) = crate::durable::connect().await?;
                 install_schema(&mut client).await
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn ensure_auth_sync_trigger(&self) -> Result<()> {
+        if crate::plan::resolve_app_database_url().is_err() {
+            return Ok(());
+        }
+        self.ensure_schema().await?;
+        self.auth_sync_ready
+            .get_or_try_init(|| async {
+                let (mut client, _driver) = crate::durable::connect().await?;
+                ensure_auth_sync_trigger_installed(&mut client).await
             })
             .await?;
         Ok(())
@@ -353,6 +534,9 @@ impl AuditStore {
             (now.unix_timestamp_nanos() / 1_000) as i64
         });
         let mut mem = self.memory.lock().expect("audit memory mutex");
+        if mem.events.iter().any(|stored| stored.event.id == event.id) {
+            return Ok(event);
+        }
         mem.next_seq += 1;
         let seq = mem.next_seq;
         mem.events.push_back(StoredEvent {
@@ -459,8 +643,84 @@ pub(crate) async fn insert_auth_event(
         metadata: meta,
         created_at: String::new(),
     };
-    let _ = insert_row(db, &event).await?;
+    let _ = upsert_auth_row(db, &event).await?;
     Ok(())
+}
+
+/// Inserts an `AuditEvent` inside an existing PostgreSQL transaction so durable
+/// state transitions and job creation commit atomically with their audit rows.
+pub(crate) async fn insert_event_in_tx(
+    db: &impl GenericClient,
+    event: &AuditEvent,
+) -> Result<AuditEvent> {
+    let mut normalized = event.clone();
+    if normalized.id.is_empty() {
+        normalized.id = format!("aud_{}", random_hex::<16>()?);
+    }
+    if normalized.created_at.is_empty() {
+        normalized.created_at = stamp(OffsetDateTime::now_utc());
+    }
+    if !normalized.metadata.is_object() {
+        normalized.metadata = json!({});
+    }
+    let row = insert_row(db, &normalized).await?;
+    if !row.1.is_empty() {
+        normalized.created_at = row.1;
+    }
+    Ok(normalized)
+}
+
+async fn upsert_auth_row(db: &impl GenericClient, event: &AuditEvent) -> Result<(i64, String)> {
+    let row = db
+        .query_opt(
+            "INSERT INTO scenery.audit_events (
+                id, tenant_id, actor_id, actor_type, impersonator_id, session_id,
+                category, action, resource_type, resource_id, outcome,
+                service, operation, request_id, trace_id, client_ip, user_agent, metadata
+             ) VALUES (
+                $1, $2, $3, $4, $5, $6,
+                $7, $8, $9, $10, $11,
+                $12, $13, $14, $15, $16, $17, $18
+             )
+             ON CONFLICT (id) DO UPDATE SET
+                tenant_id = excluded.tenant_id,
+                actor_id = excluded.actor_id,
+                actor_type = excluded.actor_type,
+                impersonator_id = excluded.impersonator_id,
+                session_id = excluded.session_id,
+                resource_id = excluded.resource_id,
+                outcome = excluded.outcome,
+                client_ip = excluded.client_ip,
+                user_agent = excluded.user_agent,
+                metadata = excluded.metadata
+             RETURNING seq, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')",
+            &[
+                &event.id,
+                &event.tenant_id,
+                &event.actor_id,
+                &event.actor_type,
+                &event.impersonator_id,
+                &event.session_id,
+                &event.category,
+                &event.action,
+                &event.resource_type,
+                &event.resource_id,
+                &event.outcome,
+                &event.service,
+                &event.operation,
+                &event.request_id,
+                &event.trace_id,
+                &event.client_ip,
+                &event.user_agent,
+                &event.metadata,
+            ],
+        )
+        .await
+        .context("upsert auth audit event")?;
+    if let Some(row) = row {
+        return Ok((row.get(0), row.get(1)));
+    }
+    Ok((0, event.created_at.clone()))
 }
 
 async fn insert_row(db: &impl GenericClient, event: &AuditEvent) -> Result<(i64, String)> {
@@ -802,53 +1062,148 @@ pub(crate) async fn serve_query(
 
 /// Captures a declarative audit payload synchronously before a request
 /// deadline can cancel the surrounding HTTP future.
+#[derive(Clone, Debug)]
 pub(crate) struct PendingAudit {
     pub input: Value,
     pub outcome: &'static str,
     pub detail: Option<String>,
+    pub execution_id: Option<String>,
 }
 
-/// Records an automatic audit event for an operation declared with `audit = true`
-/// under its own bounded timeout so it can run safely outside an expired
-/// request deadline without blocking indefinitely.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn record_operation_audit_bounded(
-    host: &Host,
-    call: &Call,
-    service: &Service,
-    operation_address: &str,
-    binding_address: &str,
-    delivery: &str,
-    input: &Value,
-    outcome: &str,
-    outcome_detail: Option<&str>,
-) {
-    let result = tokio::time::timeout(
-        DECLARATIVE_AUDIT_TIMEOUT,
-        record_operation_audit(
-            host,
+/// Shared state tracked by `PendingAuditGuard` across an in-flight audited HTTP
+/// request so premature outer transport cancellation still persists an audit
+/// record with the latest authenticated call/input context.
+pub(crate) struct PendingAuditState {
+    pub armed: bool,
+    pub event_id: String,
+    pub call: Call,
+    pub input: Value,
+    pub pending: Option<PendingAudit>,
+}
+
+/// RAII drop-guard armed before dispatching an `audit = true` HTTP operation.
+/// If the outer transport timeout or client disconnect drops `gateway::public`
+/// before normal audit persistence finishes, `Drop` spawns a detached bounded
+/// write recording `timeout` (when deadline expired) or `canceled`.
+pub(crate) struct PendingAuditGuard {
+    host: Arc<Host>,
+    service_address: String,
+    operation_address: String,
+    binding_address: String,
+    delivery: String,
+    deadlines: Option<Arc<crate::http_timeout::DeadlineControl>>,
+    state: Arc<Mutex<PendingAuditState>>,
+}
+
+impl PendingAuditGuard {
+    pub(crate) fn new(
+        host: Arc<Host>,
+        service_address: String,
+        operation_address: String,
+        binding_address: String,
+        delivery: String,
+        call: Call,
+        deadlines: Option<Arc<crate::http_timeout::DeadlineControl>>,
+    ) -> Self {
+        let event_id = random_hex::<16>()
+            .map(|hex| format!("aud_{hex}"))
+            .unwrap_or_default();
+        let state = Arc::new(Mutex::new(PendingAuditState {
+            armed: true,
+            event_id,
             call,
-            service,
+            input: Value::Null,
+            pending: None,
+        }));
+        Self {
+            host,
+            service_address,
             operation_address,
             binding_address,
             delivery,
-            input,
-            outcome,
-            outcome_detail,
-        ),
-    )
-    .await;
-    if result.is_err() {
-        eprintln!("declarative operation audit timed out for {operation_address}");
-        host.record_runtime_fault("audit", operation_address, "timeout")
-            .await;
+            deadlines,
+            state,
+        }
+    }
+
+    pub(crate) fn state(&self) -> &Arc<Mutex<PendingAuditState>> {
+        &self.state
+    }
+
+    pub(crate) fn disarm(&self) {
+        self.state.lock().expect("pending audit mutex").armed = false;
     }
 }
 
-/// Records an automatic audit event for an operation declared with `audit = true`.
+impl Drop for PendingAuditGuard {
+    fn drop(&mut self) {
+        let snapshot = {
+            let mut state = self.state.lock().expect("pending audit mutex");
+            if !state.armed {
+                return;
+            }
+            state.armed = false;
+            let event_id = state.event_id.clone();
+            let call = state.call.clone();
+            if let Some(pending) = state.pending.take() {
+                (
+                    event_id,
+                    call,
+                    pending.input,
+                    pending.outcome,
+                    pending.detail,
+                    pending.execution_id,
+                )
+            } else {
+                let expired = tokio::time::Instant::now() >= call.deadline
+                    || self
+                        .deadlines
+                        .as_ref()
+                        .is_some_and(|d| d.write_expired());
+                let (outcome, detail) = if expired {
+                    ("timeout", Some("deadline_exceeded".to_owned()))
+                } else {
+                    ("canceled", Some("request_canceled".to_owned()))
+                };
+                let exec_id = call.execution_id.clone();
+                (event_id, call, state.input.clone(), outcome, detail, exec_id)
+            }
+        };
+        let (event_id, call, input, outcome, detail, execution_id) = snapshot;
+        let host = self.host.clone();
+        let service_address = self.service_address.clone();
+        let operation_address = self.operation_address.clone();
+        let binding_address = self.binding_address.clone();
+        let delivery = self.delivery.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let Some(service) = host.service(&service_address) else {
+                    return;
+                };
+                let mut event = build_operation_audit_event(
+                    &call,
+                    service,
+                    &operation_address,
+                    &binding_address,
+                    &delivery,
+                    &input,
+                    outcome,
+                    detail.as_deref(),
+                    execution_id.as_deref(),
+                    None,
+                );
+                event.id = event_id;
+                record_operation_audit_event_bounded(&host, &operation_address, event).await;
+            });
+        }
+    }
+}
+
+/// Builds a declarative operation `AuditEvent` without performing I/O so callers
+/// can persist it either via `AuditStore::record` or inside an existing
+/// PostgreSQL transaction via `insert_event_in_tx`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn record_operation_audit(
-    host: &Host,
+pub(crate) fn build_operation_audit_event(
     call: &Call,
     service: &Service,
     operation_address: &str,
@@ -857,7 +1212,9 @@ pub(crate) async fn record_operation_audit(
     input: &Value,
     outcome: &str,
     outcome_detail: Option<&str>,
-) {
+    execution_id_override: Option<&str>,
+    extra_metadata: Option<&serde_json::Map<String, Value>>,
+) -> AuditEvent {
     let short_op = operation_address
         .rsplit('/')
         .next()
@@ -895,14 +1252,24 @@ pub(crate) async fn record_operation_audit(
         "path": call.path,
         "declarative": true,
     });
-    if let Some(execution_id) = call.execution_id.as_deref().filter(|id| !id.is_empty()) {
+    let effective_execution_id = execution_id_override
+        .filter(|id| !id.is_empty())
+        .or_else(|| call.execution_id.as_deref().filter(|id| !id.is_empty()));
+    if let Some(execution_id) = effective_execution_id {
         metadata["execution_id"] = json!(execution_id);
     }
     if let Some(detail) = outcome_detail.filter(|d| !d.is_empty()) {
         metadata["detail"] = json!(detail);
     }
+    if let Some(extra) = extra_metadata
+        && let Some(obj) = metadata.as_object_mut()
+    {
+        for (k, v) in extra {
+            obj.insert(k.clone(), v.clone());
+        }
+    }
 
-    let event = AuditEvent {
+    AuditEvent {
         id: String::new(),
         tenant_id,
         actor_id,
@@ -922,16 +1289,62 @@ pub(crate) async fn record_operation_audit(
         user_agent: extract_call_user_agent(call),
         metadata,
         created_at: String::new(),
-    };
+    }
+}
 
-    if let Err(fault) = host.audit.record(host, event).await {
-        eprintln!(
-            "declarative operation audit failed for {operation_address}: {}",
-            fault.code
-        );
-        host.record_runtime_fault("audit", operation_address, fault.code)
+/// Persists a pre-built declarative operation `AuditEvent` under a bounded 2s
+/// timeout so it can run safely outside an expired request deadline.
+pub(crate) async fn record_operation_audit_event_bounded(
+    host: &Host,
+    operation_address: &str,
+    event: AuditEvent,
+) {
+    let result = tokio::time::timeout(DECLARATIVE_AUDIT_TIMEOUT, async {
+        if let Err(fault) = host.audit.record(host, event).await {
+            eprintln!(
+                "declarative operation audit failed for {operation_address}: {}",
+                fault.code
+            );
+            host.record_runtime_fault("audit", operation_address, fault.code)
+                .await;
+        }
+    })
+    .await;
+    if result.is_err() {
+        eprintln!("declarative operation audit timed out for {operation_address}");
+        host.record_runtime_fault("audit", operation_address, "timeout")
             .await;
     }
+}
+
+/// Records an automatic audit event for an operation declared with `audit = true`
+/// under its own bounded timeout so it can run safely outside an expired
+/// request deadline without blocking indefinitely.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn record_operation_audit_bounded(
+    host: &Host,
+    call: &Call,
+    service: &Service,
+    operation_address: &str,
+    binding_address: &str,
+    delivery: &str,
+    input: &Value,
+    outcome: &str,
+    outcome_detail: Option<&str>,
+) {
+    let event = build_operation_audit_event(
+        call,
+        service,
+        operation_address,
+        binding_address,
+        delivery,
+        input,
+        outcome,
+        outcome_detail,
+        None,
+        None,
+    );
+    record_operation_audit_event_bounded(host, operation_address, event).await;
 }
 
 pub(crate) fn is_operator(call: &Call) -> bool {
@@ -1091,7 +1504,7 @@ fn resolve_query_tenant(
     ))
 }
 
-fn default_actor_type(call: &Call) -> &'static str {
+pub(crate) fn default_actor_type(call: &Call) -> &'static str {
     if let Some(principal) = call.principal.as_ref() {
         if principal.superadmin && principal.operator_mode && call.workload.is_none() {
             "operator"
@@ -1214,9 +1627,14 @@ fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
     &input[..end]
 }
 
+pub(crate) fn is_valid_timestamp_us(us: i64) -> bool {
+    (MIN_AUDIT_TIMESTAMP_US..=MAX_AUDIT_TIMESTAMP_US).contains(&us)
+}
+
 fn parse_timestamp_us(raw: &str) -> Option<i64> {
     let parsed = OffsetDateTime::parse(raw, &Rfc3339).ok()?;
-    i64::try_from(parsed.unix_timestamp_nanos() / 1_000).ok()
+    let us = i64::try_from(parsed.unix_timestamp_nanos().div_euclid(1_000)).ok()?;
+    is_valid_timestamp_us(us).then_some(us)
 }
 
 fn encode_cursor(created_at_us: i64, seq: i64) -> String {
@@ -1227,7 +1645,15 @@ fn decode_cursor(raw: &str) -> Option<(i64, i64)> {
     let bytes = URL_SAFE_NO_PAD.decode(raw).ok()?;
     let text = std::str::from_utf8(&bytes).ok()?;
     let (ts, seq) = text.split_once(':')?;
-    Some((ts.parse::<i64>().ok()?, seq.parse::<i64>().ok()?))
+    let ts = ts.parse::<i64>().ok()?;
+    if !is_valid_timestamp_us(ts) {
+        return None;
+    }
+    let seq = seq.parse::<i64>().ok()?;
+    if seq < 0 {
+        return None;
+    }
+    Some((ts, seq))
 }
 
 fn query_memory(mem: &MemoryAudit, filter: &AuditQuery) -> AuditPage {
@@ -1342,15 +1768,13 @@ impl QueryParam {
 }
 
 fn micros_to_system_time(us: i64) -> Result<SystemTime> {
-    if us >= 0 {
-        UNIX_EPOCH
-            .checked_add(Duration::from_micros(us as u64))
-            .context("timestamp out of range")
-    } else {
-        UNIX_EPOCH
-            .checked_sub(Duration::from_micros(us.unsigned_abs()))
-            .context("timestamp out of range")
-    }
+    anyhow::ensure!(
+        is_valid_timestamp_us(us),
+        "timestamp out of supported UTC range"
+    );
+    UNIX_EPOCH
+        .checked_add(Duration::from_micros(us as u64))
+        .context("timestamp out of range")
 }
 
 fn build_postgres_query(filter: &AuditQuery) -> Result<(String, Vec<QueryParam>)> {
@@ -1761,6 +2185,10 @@ mod tests {
     fn audit_migration_and_backfill_sql_are_consolidated_and_idempotent() {
         assert!(AUDIT_SCHEMA_SQL.contains("scenery.audit_schema_migrations"));
         assert!(AUDIT_SCHEMA_SQL.contains("scenery.audit_events"));
+        assert!(AUDIT_AUTH_SYNC_TRIGGER_SQL.contains("scenery.sync_auth_event_to_audit()"));
+        assert!(AUDIT_AUTH_SYNC_TRIGGER_SQL.contains("AFTER INSERT ON scenery.scenery_auth_auth_events"));
+        assert!(AUDIT_AUTH_SYNC_TRIGGER_SQL.contains("'auth_' || NEW.id::text"));
+        assert!(AUDIT_AUTH_SYNC_TRIGGER_SQL.contains("ON CONFLICT (id) DO NOTHING"));
         assert!(AUDIT_AUTH_BACKFILL_SQL.contains("scenery.scenery_auth_auth_events"));
         assert!(AUDIT_AUTH_BACKFILL_SQL.contains("'auth_' || src.id::text"));
         assert!(AUDIT_AUTH_BACKFILL_SQL.contains("ON CONFLICT (id) DO NOTHING"));
@@ -1820,6 +2248,29 @@ mod tests {
             .await?
             .get(0);
         assert_eq!(count, 1);
+
+        // Simulate an older replica inserting into scenery_auth_auth_events
+        // after migration v1: the AFTER INSERT trigger must mirror it in the
+        // same transaction without duplicates.
+        let rolling_id = "44444444-4444-4444-8444-444444444444";
+        client
+            .execute(
+                "INSERT INTO scenery.scenery_auth_auth_events
+                   (id, event_type, user_id, tenant_id, metadata, created_at)
+                 VALUES ($1::uuid, 'login_email', $2::uuid, $3::uuid, '{\"source\":\"old_replica\"}'::bytea, '2026-01-15T12:30:45.500000Z'::timestamptz)
+                 ON CONFLICT (id) DO NOTHING",
+                &[&rolling_id, &user_id, &tenant_id],
+            )
+            .await?;
+        let rolling_expected_id = format!("auth_{rolling_id}");
+        let rolling_count: i64 = client
+            .query_one(
+                "SELECT count(*) FROM scenery.audit_events WHERE id = $1",
+                &[&rolling_expected_id],
+            )
+            .await?
+            .get(0);
+        assert_eq!(rolling_count, 1);
 
         let since_us = parse_timestamp_us("2026-01-15T12:30:45.000000Z").unwrap();
         let until_us = parse_timestamp_us("2026-01-15T12:30:46.000000Z").unwrap();
@@ -1982,8 +2433,91 @@ mod tests {
 
     #[test]
     fn cursor_roundtrip_and_rejection() {
+        use bytes::BytesMut;
+        use tokio_postgres::types::Type;
+
         let encoded = encode_cursor(1_700_000_000_123_456, 42);
         assert_eq!(decode_cursor(&encoded), Some((1_700_000_000_123_456, 42)));
         assert_eq!(decode_cursor("not-valid!!!"), None);
+
+        // Out-of-range timestamps must be rejected before SystemTime/Postgres binding.
+        for bad_ts in [
+            i64::MIN,
+            -1,
+            MAX_AUDIT_TIMESTAMP_US + 1,
+            i64::MAX,
+        ] {
+            let raw = encode_cursor(bad_ts, 1);
+            assert_eq!(
+                decode_cursor(&raw),
+                None,
+                "cursor with timestamp {bad_ts} must be rejected"
+            );
+            assert!(
+                micros_to_system_time(bad_ts).is_err(),
+                "micros_to_system_time({bad_ts}) must fail"
+            );
+        }
+        // Negative seq is rejected too.
+        assert_eq!(decode_cursor(&encode_cursor(MIN_AUDIT_TIMESTAMP_US, -1)), None);
+
+        // Pre-1970 RFC3339 timestamps are rejected.
+        assert_eq!(parse_timestamp_us("1969-12-31T23:59:59.999999Z"), None);
+        assert_eq!(
+            parse_timestamp_us("1970-01-01T00:00:00.000000Z"),
+            Some(MIN_AUDIT_TIMESTAMP_US)
+        );
+        assert_eq!(
+            parse_timestamp_us("9999-12-31T23:59:59.999999Z"),
+            Some(MAX_AUDIT_TIMESTAMP_US)
+        );
+
+        // Boundary timestamps must serialize cleanly into Postgres TIMESTAMPTZ without panicking.
+        for boundary in [MIN_AUDIT_TIMESTAMP_US, MAX_AUDIT_TIMESTAMP_US] {
+            let ts = micros_to_system_time(boundary).unwrap();
+            let mut buf = BytesMut::new();
+            ts.to_sql(&Type::TIMESTAMPTZ, &mut buf).unwrap();
+            assert_eq!(buf.len(), 8);
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_query_returns_400_for_out_of_range_cursors_and_timestamps() {
+        let host = test_host(true);
+        let scope = scope_with_claims(Some(Claims {
+            user: "u1".into(),
+            tenant: "t1".into(),
+            session: "s1".into(),
+            ..Claims::default()
+        }));
+
+        for bad_ts in [i64::MIN, -1, MAX_AUDIT_TIMESTAMP_US + 1, i64::MAX] {
+            let cursor = encode_cursor(bad_ts, 7);
+            let query = format!("cursor={cursor}");
+            let err = serve_query(&host, &scope, Some(&query))
+                .await
+                .err()
+                .expect("out-of-range cursor must return 400");
+            assert_eq!(err.status, StatusCode::BAD_REQUEST, "ts={bad_ts}");
+            assert_eq!(err.code, "invalid_argument", "ts={bad_ts}");
+        }
+
+        let pre_epoch = serve_query(&host, &scope, Some("since=1969-12-31T23:59:59Z"))
+            .await
+            .err()
+            .expect("pre-1970 since must return 400");
+        assert_eq!(pre_epoch.status, StatusCode::BAD_REQUEST);
+        assert_eq!(pre_epoch.code, "invalid_argument");
+
+        // Boundary cursor values succeed with 200.
+        for ok_ts in [MIN_AUDIT_TIMESTAMP_US, MAX_AUDIT_TIMESTAMP_US] {
+            let cursor = encode_cursor(ok_ts, 7);
+            let query = format!("cursor={cursor}");
+            let reply = serve_query(&host, &scope, Some(&query))
+                .await
+                .ok()
+                .expect("in-range boundary cursor must succeed");
+            assert_eq!(reply.status(), StatusCode::OK);
+        }
     }
 }

@@ -368,6 +368,14 @@ impl Event {
         let input = values::encode(payload).into_bytes();
         let caller = call.principal_id();
         let mut memo = dispatch_memo(call);
+        let any_sub_audited = self.subscriptions.iter().any(|sub| {
+            host.service(&sub.service)
+                .and_then(|owner| owner.operations.get(&sub.operation))
+                .is_some_and(|op| op.audit)
+        });
+        if any_sub_audited {
+            host.audit.ensure_schema().await?;
+        }
         let mut conn = host.engine.tx_pool.checkout().await?;
         let tx = conn.client_mut().transaction().await?;
         if !key.is_empty() {
@@ -415,14 +423,37 @@ impl Event {
         memo["event_depth"] = json!(call.event_depth + 1);
         let mut deliveries = 0i32;
         for subscription in &self.subscriptions {
-            let plan = host
+            let owner = host
                 .service(&subscription.service)
-                .and_then(|owner| owner.durable.get(&subscription.execution))
+                .context("subscriber service is absent from bundle")?;
+            let plan = owner
+                .durable
+                .get(&subscription.execution)
                 .filter(|plan| plan.operation == subscription.operation)
                 .context("subscriber execution is absent from bundle")?;
             memo["caller_binding"] = json!(subscription.address);
             let key = format!("event:{id}:{}", subscription.address);
-            let (_, inserted) = enqueue_job(&tx, plan, payload, &memo, Some(key)).await?;
+            let (sub_job, inserted) = enqueue_job(&tx, plan, payload, &memo, Some(key)).await?;
+            if inserted
+                && owner
+                    .operations
+                    .get(&plan.operation)
+                    .is_some_and(|op| op.audit)
+            {
+                let event = crate::audit::build_operation_audit_event(
+                    call,
+                    owner,
+                    &plan.operation,
+                    &subscription.address,
+                    "enqueue",
+                    payload,
+                    "accepted",
+                    Some("dispatch.enqueued"),
+                    Some(&sub_job.id),
+                    None,
+                );
+                crate::audit::insert_event_in_tx(&tx, &event).await?;
+            }
             deliveries += i32::from(inserted);
         }
         tx.execute(
@@ -476,6 +507,14 @@ impl Event {
         let input = values::encode(payload).into_bytes();
         let caller = call.principal_id();
         let mut memo = dispatch_memo(call);
+        let any_sub_audited = self.subscriptions.iter().any(|sub| {
+            host.service(&sub.service)
+                .and_then(|owner| owner.operations.get(&sub.operation))
+                .is_some_and(|op| op.audit)
+        });
+        if any_sub_audited {
+            host.audit.ensure_schema().await?;
+        }
         let mut conn = host.engine.tx_pool.checkout().await?;
         let tx = conn.client_mut().transaction().await?;
         if !key.is_empty() {
@@ -548,14 +587,17 @@ impl Event {
         memo["event_depth"] = json!(call.event_depth + 1);
         let mut deliveries = 0i32;
         for subscription in &self.subscriptions {
-            let plan = host
+            let owner = host
                 .service(&subscription.service)
-                .and_then(|owner| owner.durable.get(&subscription.execution))
+                .context("subscriber service is absent from bundle")?;
+            let plan = owner
+                .durable
+                .get(&subscription.execution)
                 .filter(|plan| plan.operation == subscription.operation)
                 .context("subscriber execution is absent from bundle")?;
             memo["caller_binding"] = json!(subscription.address);
             let sub_key = format!("event:{id}:{}", subscription.address);
-            let (_, sub_inserted, _) = stage_job(
+            let (sub_job, sub_inserted, _) = stage_job(
                 &tx,
                 plan,
                 payload,
@@ -566,6 +608,26 @@ impl Event {
                 Some(&id),
             )
             .await?;
+            if sub_inserted
+                && owner
+                    .operations
+                    .get(&plan.operation)
+                    .is_some_and(|op| op.audit)
+            {
+                let event = crate::audit::build_operation_audit_event(
+                    call,
+                    owner,
+                    &plan.operation,
+                    &subscription.address,
+                    "stage",
+                    payload,
+                    "accepted",
+                    Some("dispatch.staged"),
+                    Some(&sub_job.id),
+                    None,
+                );
+                crate::audit::insert_event_in_tx(&tx, &event).await?;
+            }
             deliveries += i32::from(sub_inserted);
         }
         tx.execute(

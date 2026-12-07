@@ -28,9 +28,14 @@ use crate::process::{DRAIN_TIMEOUT, random_hex};
 use crate::{transport, values};
 
 const SCHEMA: &str = include_str!("durable_schema.sql");
+const BASE_SCHEMA_VERSION: i32 = 6;
 const SCHEMA_VERSION: i32 = 7;
 const SCHEMA_NAME: &str = "durable_active_state_index";
 const SCHEMA_CHECKSUM: &str = "durable-postgres-v7-active-idx";
+pub(crate) const ACTIVE_STATE_INDEX_SQL: &str =
+    "CREATE INDEX IF NOT EXISTS durable_jobs_active_state_idx ON scenery.durable_jobs (state) WHERE state <> 'succeeded'";
+pub(crate) const ACTIVE_STATE_INDEX_CONCURRENTLY_SQL: &str =
+    "CREATE INDEX CONCURRENTLY IF NOT EXISTS durable_jobs_active_state_idx ON scenery.durable_jobs (state) WHERE state <> 'succeeded'";
 const DEFAULT_STAGE_TTL_SECS: u32 = 60;
 const MAX_STAGE_TTL_SECS: u32 = 300;
 const QUEUE_DEPTH_CACHE_TTL: Duration = Duration::from_secs(3);
@@ -248,8 +253,15 @@ impl Engine {
         self.wake.notify_waiters();
     }
 
-    pub(crate) async fn enqueue(&self, call: &Call, plan: &Durable, input: &Value) -> Result<Job> {
-        self.enqueue_with_replay(call, plan, input, false).await
+    pub(crate) async fn enqueue(
+        &self,
+        call: &Call,
+        plan: &Durable,
+        input: &Value,
+        audit: Option<&DurableAuditContext<'_>>,
+    ) -> Result<Job> {
+        self.enqueue_with_replay(call, plan, input, false, audit)
+            .await
     }
 
     async fn enqueue_with_replay(
@@ -258,13 +270,35 @@ impl Engine {
         plan: &Durable,
         input: &Value,
         replay: bool,
+        audit: Option<&DurableAuditContext<'_>>,
     ) -> Result<Job> {
-        let client = self.connection().await?;
         let mut memo = dispatch_memo(call);
         if replay {
             memo["replay"] = json!(true);
         }
-        let (job, inserted) = enqueue_job(&*client, plan, input, &memo, None).await?;
+        let audit_ctx = audit.filter(|ctx| {
+            ctx.service
+                .operations
+                .get(&plan.operation)
+                .is_some_and(|op| op.audit)
+        });
+        let (job, inserted) = if let Some(ctx) = audit_ctx {
+            ctx.host.audit.ensure_schema().await?;
+            let mut conn = self.tx_pool.checkout().await?;
+            let tx = conn.client_mut().transaction().await?;
+            let (job, inserted) = enqueue_job(&tx, plan, input, &memo, None).await?;
+            if inserted {
+                let event =
+                    build_durable_accepted_audit_event(ctx, plan, input, &job.id, "dispatch.enqueued");
+                crate::audit::insert_event_in_tx(&tx, &event).await?;
+            }
+            tx.commit().await?;
+            conn.release();
+            (job, inserted)
+        } else {
+            let client = self.connection().await?;
+            enqueue_job(&*client, plan, input, &memo, None).await?
+        };
         if inserted {
             self.wake_consumers();
         }
@@ -299,6 +333,8 @@ impl Engine {
         plan: &Durable,
         delivery: &str,
         input: &Value,
+        audit: Option<&DurableAuditContext<'_>>,
+        accepted_execution_id: Option<&std::sync::Mutex<Option<String>>>,
     ) -> Result<Outcome, Fault> {
         const MAX_ENVELOPE_INPUT: usize = scenery_wire::MAX_METADATA - (256 << 10);
         let wire_len = serde_json::to_vec(input).map_err(Fault::internal)?.len();
@@ -311,9 +347,12 @@ impl Engine {
         }
         let reg = &plan.registration;
         let job = self
-            .enqueue(call, plan, input)
+            .enqueue(call, plan, input, audit)
             .await
             .map_err(|_| Fault::new(409, "dispatch.rejected", "could not enqueue execution"))?;
+        if let Some(slot) = accepted_execution_id {
+            *slot.lock().expect("accepted execution id lock") = Some(job.id.clone());
+        }
         if delivery == "wait" {
             let (job, timed_out) = self
                 .observe(&reg.service, job, call.deadline)
@@ -369,6 +408,7 @@ impl Engine {
         plan: &Durable,
         input: &Value,
         ttl_seconds: Option<u32>,
+        audit: Option<&DurableAuditContext<'_>>,
     ) -> Result<Value, Fault> {
         const MAX_ENVELOPE_INPUT: usize = scenery_wire::MAX_METADATA - (256 << 10);
         let wire_len = serde_json::to_vec(input).map_err(Fault::internal)?.len();
@@ -379,12 +419,46 @@ impl Engine {
                 "request exceeds the worker invocation limit",
             ));
         }
-        let client = self.connection().await.map_err(Fault::internal)?;
         let memo = dispatch_memo(call);
         let commit_token = random_hex::<32>().map_err(Fault::internal)?;
         let token_hash = stage_token_hash(&commit_token);
         let ttl_ms = normalize_stage_ttl_ms(ttl_seconds);
-        let (job, inserted, expires_at) =
+        let audit_ctx = audit.filter(|ctx| {
+            ctx.service
+                .operations
+                .get(&plan.operation)
+                .is_some_and(|op| op.audit)
+        });
+        let (job, inserted, expires_at) = if let Some(ctx) = audit_ctx {
+            ctx.host.audit.ensure_schema().await.map_err(Fault::internal)?;
+            let mut conn = self.tx_pool.checkout().await.map_err(Fault::internal)?;
+            let tx = conn
+                .client_mut()
+                .transaction()
+                .await
+                .map_err(Fault::internal)?;
+            let (job, inserted, expires_at) =
+                stage_job(&tx, plan, input, &memo, None, &token_hash, ttl_ms, None)
+                    .await
+                    .map_err(|error| {
+                        if error.is::<DuplicateExecution>() {
+                            Fault::new(409, "dispatch.rejected", "could not stage execution")
+                        } else {
+                            Fault::internal(error)
+                        }
+                    })?;
+            if inserted {
+                let event =
+                    build_durable_accepted_audit_event(ctx, plan, input, &job.id, "dispatch.staged");
+                crate::audit::insert_event_in_tx(&tx, &event)
+                    .await
+                    .map_err(Fault::internal)?;
+            }
+            tx.commit().await.map_err(Fault::internal)?;
+            conn.release();
+            (job, inserted, expires_at)
+        } else {
+            let client = self.connection().await.map_err(Fault::internal)?;
             stage_job(&*client, plan, input, &memo, None, &token_hash, ttl_ms, None)
                 .await
                 .map_err(|error| {
@@ -393,7 +467,8 @@ impl Engine {
                     } else {
                         Fault::internal(error)
                     }
-                })?;
+                })?
+        };
         let reg = &plan.registration;
         Ok(json!({
             "durable_identity": format!("{}::{}", reg.engine_address, reg.address),
@@ -598,8 +673,21 @@ impl Engine {
                 random_hex::<16>().map_err(Fault::internal)?
             ));
         }
+        let audit_ctx = audit_enabled.then(|| DurableAuditContext {
+            host,
+            service,
+            binding_address: address,
+            delivery: if schedule.is_some() {
+                "schedule"
+            } else if command.wait {
+                "wait"
+            } else {
+                "enqueue"
+            },
+            audit_call: &call,
+        });
         let mut job = self
-            .enqueue_with_replay(&call, plan, &input, command.replay)
+            .enqueue_with_replay(&call, plan, &input, command.replay, audit_ctx.as_ref())
             .await
             .map_err(Fault::internal)?;
         let mut timed_out = false;
@@ -851,9 +939,121 @@ pub(crate) fn dispatch_memo(call: &Call) -> Value {
     })
 }
 
+/// Context for writing an `accepted` declarative audit event in the same
+/// PostgreSQL transaction as durable job creation (`enqueue`, `stage`, `wait`,
+/// `schedule`).
+pub(crate) struct DurableAuditContext<'a> {
+    pub host: &'a Host,
+    pub service: &'a Service,
+    pub binding_address: &'a str,
+    pub delivery: &'a str,
+    pub audit_call: &'a Call,
+}
+
+/// Builds the `accepted` audit event for a newly created durable job, always
+/// stamping the newly created job's `job_id` as `metadata.execution_id` rather
+/// than any enclosing caller execution's ID.
+pub(crate) fn build_durable_accepted_audit_event(
+    ctx: &DurableAuditContext<'_>,
+    plan: &Durable,
+    input: &Value,
+    job_id: &str,
+    detail: &str,
+) -> crate::audit::AuditEvent {
+    crate::audit::build_operation_audit_event(
+        ctx.audit_call,
+        ctx.service,
+        &plan.operation,
+        ctx.binding_address,
+        ctx.delivery,
+        input,
+        "accepted",
+        Some(detail),
+        Some(job_id),
+        None,
+    )
+}
+
+/// Builds a clean durable execution `Call` from persisted `memo_json` without
+/// inheriting any unrelated caller principal, workload, or request metadata.
+pub(crate) fn build_durable_call(
+    generation: Arc<crate::supervisor::Generation>,
+    plan: &Durable,
+    job_id: &str,
+    memo: &Value,
+) -> Result<Call> {
+    let mut headers = HeaderMap::new();
+    if let Some(parent) = memo["traceparent"].as_str() {
+        crate::host::header(&mut headers, "traceparent", parent);
+    }
+    let mut call = Call::new(
+        generation,
+        &headers,
+        "DURABLE",
+        &plan.registration.external_name,
+        effective_timeout(&plan.registration),
+    )?;
+    call.invocation_id = job_id.to_owned();
+    call.execution_id = Some(job_id.to_owned());
+    restore_call_from_memo(&mut call, memo);
+    Ok(call)
+}
+
+/// Builds the terminal `canceled` audit event for a canceled durable job using
+/// a clean job `Call` restored from `memo_json` and recording the canceler's
+/// `actor_id`/`actor_type` separately under `metadata.canceled_by`.
+pub(crate) fn build_durable_cancel_audit_event(
+    canceler_call: &Call,
+    service: &Service,
+    plan: &Durable,
+    execution_id: &str,
+    memo: &Value,
+    input: &Value,
+) -> Result<crate::audit::AuditEvent> {
+    let job_call = build_durable_call(
+        canceler_call.generation.clone(),
+        plan,
+        execution_id,
+        memo,
+    )?;
+    let binding_ref = if job_call.caller.is_empty() {
+        plan.registration.address.as_str()
+    } else {
+        job_call.caller.as_str()
+    };
+    let canceler_actor_id = canceler_call
+        .principal_id()
+        .filter(|id| !id.is_empty())
+        .unwrap_or(service.address.as_str());
+    let canceler_actor_type = crate::audit::default_actor_type(canceler_call);
+    let mut extra = serde_json::Map::new();
+    extra.insert(
+        "canceled_by".to_owned(),
+        json!({
+            "actor_id": canceler_actor_id,
+            "actor_type": canceler_actor_type,
+        }),
+    );
+    Ok(crate::audit::build_operation_audit_event(
+        &job_call,
+        service,
+        &plan.operation,
+        binding_ref,
+        "durable",
+        input,
+        "canceled",
+        Some("job.canceled"),
+        Some(execution_id),
+        Some(&extra),
+    ))
+}
+
 /// Reconstructs a `Call`'s trusted origin, workload, and principal context
-/// from a persisted durable job `memo_json`.
+/// from a persisted durable job `memo_json`. Always clears any pre-existing
+/// `principal` and `workload` so anonymous jobs never inherit caller identity.
 pub(crate) fn restore_call_from_memo(call: &mut Call, memo: &Value) {
+    call.workload = None;
+    call.principal = None;
     call.event_depth = memo["event_depth"]
         .as_u64()
         .map_or(0, |depth| u32::try_from(depth).unwrap_or(u32::MAX));
@@ -1100,30 +1300,58 @@ pub(crate) async fn stage_job(
     Ok((job, true, expires_at))
 }
 
-/// Installs the durable and schedule tables. Once the current schema version is
-/// recorded in `scenery.durable_schema_migrations`, startup skips DDL so live
-/// consumers and schedulers never contend with `ALTER TABLE` or index locks.
-pub(crate) async fn install_schema(client: &mut Client) -> Result<()> {
-    let tx = client
-        .transaction()
-        .await
-        .context("initialize durable schema")?;
-    tx.execute(
-        "SELECT pg_advisory_xact_lock(hashtextextended('scenery.durable.store', 0))",
-        &[],
-    )
-    .await
-    .context("initialize durable schema")?;
-    let ledger_exists: bool = tx
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DurableMigrationPlan {
+    UpToDate,
+    BootstrapFresh,
+    UpgradeV6ToV7Concurrently,
+    UpgradePreV6,
+}
+
+pub(crate) fn plan_durable_migration(
+    current_installed: bool,
+    max_version: Option<i32>,
+    jobs_table_exists: bool,
+) -> DurableMigrationPlan {
+    if current_installed {
+        return DurableMigrationPlan::UpToDate;
+    }
+    if jobs_table_exists && max_version.is_some_and(|v| v >= BASE_SCHEMA_VERSION) {
+        return DurableMigrationPlan::UpgradeV6ToV7Concurrently;
+    }
+    if jobs_table_exists {
+        return DurableMigrationPlan::UpgradePreV6;
+    }
+    DurableMigrationPlan::BootstrapFresh
+}
+
+/// Returns the non-transactional upgrade SQL statements executed for a given
+/// migration plan. For v6->v7, only `CREATE INDEX CONCURRENTLY` runs outside a
+/// transaction and none of the v1..v6 `ALTER TABLE` statements are re-executed.
+pub(crate) fn concurrent_upgrade_sql(plan: DurableMigrationPlan) -> Option<&'static str> {
+    match plan {
+        DurableMigrationPlan::UpgradeV6ToV7Concurrently | DurableMigrationPlan::UpgradePreV6 => {
+            Some(ACTIVE_STATE_INDEX_CONCURRENTLY_SQL)
+        }
+        DurableMigrationPlan::UpToDate | DurableMigrationPlan::BootstrapFresh => None,
+    }
+}
+
+async fn check_durable_migration_state(client: &impl GenericClient) -> Result<DurableMigrationPlan> {
+    let row = client
         .query_one(
-            "SELECT to_regclass('scenery.durable_schema_migrations') IS NOT NULL",
+            "SELECT to_regclass('scenery.durable_schema_migrations') IS NOT NULL,
+                    to_regclass('scenery.durable_jobs') IS NOT NULL",
             &[],
         )
         .await
-        .context("initialize durable schema")?
-        .get(0);
+        .context("initialize durable schema")?;
+    let ledger_exists: bool = row.get(0);
+    let jobs_table_exists: bool = row.get(1);
+    let mut current_installed = false;
+    let mut max_version = None;
     if ledger_exists {
-        let installed: bool = tx
+        current_installed = client
             .query_one(
                 "SELECT EXISTS (
                     SELECT 1 FROM scenery.durable_schema_migrations
@@ -1134,25 +1362,156 @@ pub(crate) async fn install_schema(client: &mut Client) -> Result<()> {
             .await
             .context("initialize durable schema")?
             .get(0);
-        if installed {
+        if !current_installed {
+            max_version = client
+                .query_one(
+                    "SELECT MAX(version) FROM scenery.durable_schema_migrations",
+                    &[],
+                )
+                .await
+                .context("initialize durable schema")?
+                .get(0);
+        }
+    }
+    Ok(plan_durable_migration(
+        current_installed,
+        max_version,
+        jobs_table_exists,
+    ))
+}
+
+async fn record_schema_version(client: &impl GenericClient) -> Result<()> {
+    client
+        .execute(
+            "INSERT INTO scenery.durable_schema_migrations(version,name,checksum)
+             VALUES($1,$2,$3)
+             ON CONFLICT(version) DO UPDATE
+               SET name = excluded.name, checksum = excluded.checksum, applied_at = now()",
+            &[&SCHEMA_VERSION, &SCHEMA_NAME, &SCHEMA_CHECKSUM],
+        )
+        .await
+        .context("initialize durable schema")?;
+    Ok(())
+}
+
+/// Installs the durable and schedule tables. Once the current schema version is
+/// recorded in `scenery.durable_schema_migrations`, startup skips DDL so live
+/// consumers and schedulers never contend with `ALTER TABLE` or index locks.
+/// When upgrading an existing v6 database to v7, builds only
+/// `durable_jobs_active_state_idx` with `CREATE INDEX CONCURRENTLY` outside a
+/// transaction so live lease heartbeats and updates are never blocked.
+pub(crate) async fn install_schema(client: &mut Client) -> Result<()> {
+    let plan = check_durable_migration_state(client).await?;
+    if plan == DurableMigrationPlan::UpToDate {
+        return Ok(());
+    }
+    if plan == DurableMigrationPlan::BootstrapFresh {
+        let tx = client
+            .transaction()
+            .await
+            .context("initialize durable schema")?;
+        tx.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended('scenery.durable.store', 0))",
+            &[],
+        )
+        .await
+        .context("initialize durable schema")?;
+        let recheck = check_durable_migration_state(&tx).await?;
+        if recheck == DurableMigrationPlan::UpToDate {
             tx.commit().await.context("initialize durable schema")?;
             return Ok(());
         }
+        if recheck == DurableMigrationPlan::BootstrapFresh {
+            tx.batch_execute(SCHEMA)
+                .await
+                .context("initialize durable schema")?;
+            tx.batch_execute(ACTIVE_STATE_INDEX_SQL)
+                .await
+                .context("initialize durable active state index")?;
+            record_schema_version(&tx).await?;
+            tx.commit().await.context("initialize durable schema")?;
+            return Ok(());
+        }
+        tx.commit().await.context("initialize durable schema")?;
     }
-    tx.batch_execute(SCHEMA)
+
+    // Upgrading an existing database requires running CREATE INDEX CONCURRENTLY
+    // outside a transaction. Serialize concurrent upgraders with a session-level
+    // advisory lock and always release it before returning.
+    client
+        .execute(
+            "SELECT pg_advisory_lock(hashtextextended('scenery.durable.store', 0))",
+            &[],
+        )
         .await
-        .context("initialize durable schema")?;
-    tx.execute(
-        "INSERT INTO scenery.durable_schema_migrations(version,name,checksum)
-         VALUES($1,$2,$3)
-         ON CONFLICT(version) DO UPDATE
-           SET name = excluded.name, checksum = excluded.checksum, applied_at = now()",
-        &[&SCHEMA_VERSION, &SCHEMA_NAME, &SCHEMA_CHECKSUM],
-    )
-    .await
-    .context("initialize durable schema")?;
-    tx.commit().await.context("initialize durable schema")?;
-    Ok(())
+        .context("lock durable schema upgrade")?;
+    let upgrade_result: Result<()> = async {
+        let locked_plan = check_durable_migration_state(client).await?;
+        match locked_plan {
+            DurableMigrationPlan::UpToDate => Ok(()),
+            DurableMigrationPlan::BootstrapFresh => {
+                let tx = client
+                    .transaction()
+                    .await
+                    .context("initialize durable schema")?;
+                tx.batch_execute(SCHEMA)
+                    .await
+                    .context("initialize durable schema")?;
+                tx.batch_execute(ACTIVE_STATE_INDEX_SQL)
+                    .await
+                    .context("initialize durable active state index")?;
+                record_schema_version(&tx).await?;
+                tx.commit().await.context("initialize durable schema")?;
+                Ok(())
+            }
+            DurableMigrationPlan::UpgradePreV6 => {
+                let tx = client
+                    .transaction()
+                    .await
+                    .context("upgrade durable schema base")?;
+                tx.batch_execute(SCHEMA)
+                    .await
+                    .context("upgrade durable schema base")?;
+                tx.commit().await.context("commit durable schema base")?;
+                if let Some(sql) = concurrent_upgrade_sql(locked_plan) {
+                    client
+                        .batch_execute(sql)
+                        .await
+                        .context("build durable active state index concurrently")?;
+                }
+                let tx = client
+                    .transaction()
+                    .await
+                    .context("record durable schema v7")?;
+                record_schema_version(&tx).await?;
+                tx.commit().await.context("commit durable schema v7")?;
+                Ok(())
+            }
+            DurableMigrationPlan::UpgradeV6ToV7Concurrently => {
+                if let Some(sql) = concurrent_upgrade_sql(locked_plan) {
+                    client
+                        .batch_execute(sql)
+                        .await
+                        .context("build durable active state index concurrently")?;
+                }
+                let tx = client
+                    .transaction()
+                    .await
+                    .context("record durable schema v7")?;
+                record_schema_version(&tx).await?;
+                tx.commit().await.context("commit durable schema v7")?;
+                Ok(())
+            }
+        }
+    }
+    .await;
+    let _ = client
+        .execute(
+            "SELECT pg_advisory_unlock(hashtextextended('scenery.durable.store', 0))",
+            &[],
+        )
+        .await;
+    upgrade_result
 }
 
 /// Brings the stored task declarations in line with this deployment, as the
@@ -1398,20 +1757,7 @@ async fn execute_next(
     drop(client);
     let Some(row) = row else { return Ok(false) };
     let job = Job::from_row(&row);
-    let mut headers = HeaderMap::new();
-    if let Some(parent) = job.memo["traceparent"].as_str() {
-        crate::host::header(&mut headers, "traceparent", parent);
-    }
-    let mut call = Call::new(
-        generation,
-        &headers,
-        "DURABLE",
-        &reg.external_name,
-        effective_timeout(reg),
-    )?;
-    call.invocation_id.clone_from(&job.id);
-    call.execution_id = Some(job.id.clone());
-    restore_call_from_memo(&mut call, &job.memo);
+    let call = build_durable_call(generation, plan, &job.id, &job.memo)?;
     let audit_enabled = service
         .operations
         .get(&plan.operation)
@@ -1698,6 +2044,33 @@ async fn execute_next(
             return Ok(true);
         }
     };
+    let terminal_audit_event = audit_enabled.then(|| {
+        let binding_ref = if call.caller.is_empty() {
+            plan.registration.address.as_str()
+        } else {
+            call.caller.as_str()
+        };
+        crate::audit::build_operation_audit_event(
+            &call,
+            service,
+            &plan.operation,
+            binding_ref,
+            "durable",
+            &audit_input,
+            terminal_audit.0,
+            terminal_audit.1.as_deref(),
+            Some(&job.id),
+            None,
+        )
+    });
+    let on_failure_audited = plan
+        .on_failure_address()
+        .and_then(|addr| service.durable.get(addr))
+        .and_then(|target| service.operations.get(&target.operation))
+        .is_some_and(|op| op.audit);
+    if terminal_audit_event.is_some() || on_failure_audited {
+        host.audit.ensure_schema().await?;
+    }
     let delay = retry_delay(reg, job.attempt);
     let recorded_state = record_attempt_completion(
         host,
@@ -1708,21 +2081,10 @@ async fn execute_next(
         lease_deadline,
         delay,
         &completion,
+        terminal_audit_event.as_ref(),
     )
     .await?;
     if let Some(state) = recorded_state.filter(|s| matches!(s.as_str(), "succeeded" | "failed")) {
-        if audit_enabled {
-            record_durable_terminal_audit(
-                host,
-                &call,
-                service,
-                plan,
-                &audit_input,
-                terminal_audit.0,
-                terminal_audit.1.as_deref(),
-            )
-            .await;
-        }
         host.live_hub.publish_job(crate::live_hub::JobProgressEvent {
             execution_id: job.id.clone(),
             service: reg.service.clone(),
@@ -1740,8 +2102,9 @@ async fn execute_next(
     Ok(true)
 }
 
-/// Emits the terminal declarative audit event for a durable operation once it
-/// reaches a final state (`succeeded`, `failed`, `timeout`, or `canceled`).
+/// Emits the terminal declarative audit event for a durable operation in
+/// development/test mode when no PostgreSQL transaction is active.
+#[cfg(test)]
 pub(crate) async fn record_durable_terminal_audit(
     host: &Host,
     call: &Call,
@@ -1806,8 +2169,27 @@ pub(crate) async fn serve_cancel(
     if owned_addresses.is_empty() {
         return Ok(json_reply(StatusCode::OK, &json!({"canceled": false})));
     }
-    let client = host.engine.connection().await.map_err(Fault::internal)?;
-    let row = client
+    let any_audited = service.durable.values().any(|plan| {
+        service
+            .operations
+            .get(&plan.operation)
+            .is_some_and(|op| op.audit)
+    });
+    if any_audited {
+        host.audit.ensure_schema().await.map_err(Fault::internal)?;
+    }
+    let mut conn = host
+        .engine
+        .tx_pool
+        .checkout()
+        .await
+        .map_err(Fault::internal)?;
+    let tx = conn
+        .client_mut()
+        .transaction()
+        .await
+        .map_err(Fault::internal)?;
+    let row = tx
         .query_opt(
             "WITH canceled AS (
                 UPDATE scenery.durable_jobs j
@@ -1828,36 +2210,40 @@ pub(crate) async fn serve_cancel(
         )
         .await
         .map_err(Fault::internal)?;
-    let canceled = if let Some(row) = row {
+    let canceled_tenant = if let Some(row) = row {
         let memo: Value = row.get(1);
         let input_blob: Vec<u8> = row.get(2);
         let execution_address: String = row.get(3);
-        let tenant = memo["tenant_id"]
-            .as_str()
-            .or_else(|| scope.call.principal.as_ref().map(|p| p.tenant.as_str()))
-            .unwrap_or_default()
-            .to_owned();
-        host.engine
-            .cancel_active_attempt(&service.address, execution_id);
-        if let Some(plan) = service.durable.get(&execution_address) {
-            let mut cancel_call = scope.call.clone();
-            cancel_call.invocation_id = execution_id.to_owned();
-            cancel_call.execution_id = Some(execution_id.to_owned());
-            if memo.is_object() {
-                restore_call_from_memo(&mut cancel_call, &memo);
-            }
+        let tenant = memo["tenant_id"].as_str().unwrap_or_default().to_owned();
+        if let Some(plan) = service.durable.get(&execution_address)
+            && service
+                .operations
+                .get(&plan.operation)
+                .is_some_and(|op| op.audit)
+        {
             let cancel_input = values::parse(&input_blob).unwrap_or(Value::Null);
-            record_durable_terminal_audit(
-                host,
-                &cancel_call,
+            let event = build_durable_cancel_audit_event(
+                &scope.call,
                 service,
                 plan,
+                execution_id,
+                &memo,
                 &cancel_input,
-                "canceled",
-                Some("job.canceled"),
             )
-            .await;
+            .map_err(Fault::internal)?;
+            crate::audit::insert_event_in_tx(&tx, &event)
+                .await
+                .map_err(Fault::internal)?;
         }
+        Some(tenant)
+    } else {
+        None
+    };
+    tx.commit().await.map_err(Fault::internal)?;
+    conn.release();
+    let canceled = if let Some(tenant) = canceled_tenant {
+        host.engine
+            .cancel_active_attempt(&service.address, execution_id);
         host.live_hub.publish_job(crate::live_hub::JobProgressEvent {
             execution_id: execution_id.to_owned(),
             service: service.name.clone(),

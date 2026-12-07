@@ -822,9 +822,18 @@ async fn queue_depth_snapshot_uses_active_filter_index_and_ttl_cache() {
         "queue depth query must exclude completed succeeded history"
     );
     assert!(
-        SCHEMA.contains("durable_jobs_active_state_idx")
-            && SCHEMA.contains("WHERE state <> 'succeeded'"),
-        "durable schema must define partial index for active states"
+        !SCHEMA.contains("durable_jobs_active_state_idx"),
+        "v1..v6 durable_schema.sql must not build durable_jobs_active_state_idx inside the base DDL transaction"
+    );
+    assert!(
+        ACTIVE_STATE_INDEX_SQL.contains("durable_jobs_active_state_idx")
+            && ACTIVE_STATE_INDEX_SQL.contains("WHERE state <> 'succeeded'"),
+        "fresh durable schema install must define partial index for active states"
+    );
+    assert!(
+        ACTIVE_STATE_INDEX_CONCURRENTLY_SQL.contains("CREATE INDEX CONCURRENTLY IF NOT EXISTS durable_jobs_active_state_idx")
+            && ACTIVE_STATE_INDEX_CONCURRENTLY_SQL.contains("WHERE state <> 'succeeded'"),
+        "v6->v7 upgrade must build partial index CONCURRENTLY"
     );
 
     let engine = Engine::new();
@@ -852,4 +861,37 @@ async fn queue_depth_snapshot_uses_active_filter_index_and_ttl_cache() {
     // After TTL expires, cached_queue_depth returns None so a fresh isolated query runs.
     let after_ttl = now + QUEUE_DEPTH_CACHE_TTL + Duration::from_millis(1);
     assert!(engine.cached_queue_depth(after_ttl).is_none());
+}
+
+#[test]
+fn durable_v6_to_v7_upgrade_uses_concurrent_index_without_alter_table() {
+    assert_eq!(
+        plan_durable_migration(true, Some(7), true),
+        DurableMigrationPlan::UpToDate
+    );
+    assert_eq!(
+        plan_durable_migration(false, None, false),
+        DurableMigrationPlan::BootstrapFresh
+    );
+    assert_eq!(
+        plan_durable_migration(false, Some(6), true),
+        DurableMigrationPlan::UpgradeV6ToV7Concurrently
+    );
+    assert_eq!(
+        plan_durable_migration(false, Some(5), true),
+        DurableMigrationPlan::UpgradePreV6
+    );
+
+    let upgrade_sql =
+        concurrent_upgrade_sql(DurableMigrationPlan::UpgradeV6ToV7Concurrently).unwrap();
+    assert!(
+        upgrade_sql.starts_with("CREATE INDEX CONCURRENTLY IF NOT EXISTS durable_jobs_active_state_idx"),
+        "v6->v7 upgrade SQL must use CREATE INDEX CONCURRENTLY: {upgrade_sql}"
+    );
+    assert!(
+        !upgrade_sql.to_ascii_uppercase().contains("ALTER TABLE"),
+        "v6->v7 upgrade SQL must not re-execute v1..v6 ALTER TABLE statements: {upgrade_sql}"
+    );
+    assert!(concurrent_upgrade_sql(DurableMigrationPlan::BootstrapFresh).is_none());
+    assert!(concurrent_upgrade_sql(DurableMigrationPlan::UpToDate).is_none());
 }

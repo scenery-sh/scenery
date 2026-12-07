@@ -384,16 +384,19 @@ pub(crate) async fn invoke(host: &Host, service: &Service, schedule: &Schedule) 
         return Err(fault);
     }
     if let Some(plan) = service.durable.get(&schedule.execution) {
+        let audit_ctx = audit_enabled.then(|| crate::durable::DurableAuditContext {
+            host,
+            service,
+            binding_address: &schedule.address,
+            delivery: "schedule",
+            audit_call: &call,
+        });
         let enqueued = host
             .engine
-            .enqueue(&call, plan, &input)
+            .enqueue(&call, plan, &input, audit_ctx.as_ref())
             .await
             .map_err(Fault::internal);
-        if audit_enabled {
-            let (audit_outcome, detail) = match &enqueued {
-                Ok(_) => ("accepted", Some("dispatch.enqueued")),
-                Err(fault) => ("failure", Some(fault.code)),
-            };
+        if audit_enabled && let Err(fault) = &enqueued {
             crate::audit::record_operation_audit_bounded(
                 host,
                 &call,
@@ -402,8 +405,8 @@ pub(crate) async fn invoke(host: &Host, service: &Service, schedule: &Schedule) 
                 &schedule.address,
                 "schedule",
                 &input,
-                audit_outcome,
-                detail,
+                "failure",
+                Some(fault.code),
             )
             .await;
         }

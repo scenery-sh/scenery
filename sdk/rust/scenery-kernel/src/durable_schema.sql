@@ -316,7 +316,3 @@ BEGIN
   RETURN v_jobs;
 END;
 $$;
-
-CREATE INDEX IF NOT EXISTS durable_jobs_active_state_idx
-ON scenery.durable_jobs(state)
-WHERE state <> 'succeeded';

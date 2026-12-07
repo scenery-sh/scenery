@@ -1052,9 +1052,9 @@ impl Host {
             tx.commit().await?;
             Ok::<_, anyhow::Error>(())
         }).await?;
-        // Ensure unified audit schema + auth-event backfill under its own shared
-        // advisory lock after the auth bootstrap transaction has committed.
-        self.audit.ensure_schema().await?;
+        // Ensure unified audit schema + auth-event sync trigger and backfill
+        // under its own shared advisory lock after auth bootstrap has committed.
+        self.audit.ensure_auth_sync_trigger().await?;
         Ok(())
     }
 
@@ -1371,18 +1371,27 @@ impl Host {
                 .durable
                 .get(&binding.execution)
                 .ok_or_else(|| Fault::internal("execution is not declared"))?;
-            self.engine.stage(&child, plan, &input, ttl_seconds).await
+            let audit_ctx = audit_enabled.then(|| crate::durable::DurableAuditContext {
+                host: self,
+                service,
+                binding_address: &binding.address,
+                delivery: "stage",
+                audit_call: call,
+            });
+            self.engine
+                .stage(&child, plan, &input, ttl_seconds, audit_ctx.as_ref())
+                .await
         }
         .await;
-        if audit_enabled {
-            let (audit_outcome, detail) = match &outcome {
-                Ok(_) => ("accepted", Some("dispatch.staged")),
-                Err(fault) if matches!(fault.status, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED) => {
+        if audit_enabled && let Err(fault) = &outcome {
+            let (audit_outcome, detail) =
+                if matches!(fault.status, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED) {
                     ("denied", Some(fault.code))
-                }
-                Err(fault) if fault.code == "deadline_exceeded" => ("timeout", Some(fault.code)),
-                Err(fault) => ("failure", Some(fault.code)),
-            };
+                } else if fault.code == "deadline_exceeded" {
+                    ("timeout", Some(fault.code))
+                } else {
+                    ("failure", Some(fault.code))
+                };
             crate::audit::record_operation_audit_bounded(
                 self,
                 call,
@@ -1422,7 +1431,7 @@ impl Host {
         binding: &Binding,
         input: Value,
         binary: Option<(String, Vec<Bytes>, usize)>,
-        deferred_audit: Option<&Mutex<Option<crate::audit::PendingAudit>>>,
+        deferred_audit: Option<&Arc<Mutex<crate::audit::PendingAuditState>>>,
     ) -> Result<Outcome, Fault> {
         let operation = service
             .operations
@@ -1431,6 +1440,9 @@ impl Host {
         let audit_enabled = operation.audit;
         let input = values::normalize(&self.bundle.types, &operation.input, input)
             .map_err(|_| Fault::invalid())?;
+        if let Some(state) = deferred_audit {
+            state.lock().expect("pending audit mutex").input = input.clone();
+        }
         let is_durable = binding.delivery == "enqueue"
             || binding.delivery == "wait"
             || (binding.mcp && service.durable.contains_key(&binding.execution));
@@ -1439,6 +1451,7 @@ impl Host {
         } else {
             "wait"
         };
+        let accepted_execution_id = Mutex::new(None::<String>);
         let outcome = async {
             Self::authorize(call, &binding.policy, &input)?;
             if let Some(check) = &binding.policy.authz_check {
@@ -1459,10 +1472,37 @@ impl Host {
                     .durable
                     .get(&binding.execution)
                     .ok_or_else(|| Fault::internal("execution is not declared"))?;
-                return self
+                let audit_ctx = audit_enabled.then(|| crate::durable::DurableAuditContext {
+                    host: self,
+                    service,
+                    binding_address: &binding.address,
+                    delivery: durable_delivery,
+                    audit_call: call,
+                });
+                let result = self
                     .engine
-                    .dispatch(&child, plan, durable_delivery, &input)
+                    .dispatch(
+                        &child,
+                        plan,
+                        durable_delivery,
+                        &input,
+                        audit_ctx.as_ref(),
+                        Some(&accepted_execution_id),
+                    )
                     .await;
+                if let Some(job_id) = accepted_execution_id
+                    .lock()
+                    .expect("accepted execution id lock")
+                    .clone()
+                    && let Some(state) = deferred_audit
+                {
+                    let mut guard = state.lock().expect("pending audit mutex");
+                    guard.call.execution_id = Some(job_id);
+                    if durable_delivery == "enqueue" && result.is_ok() {
+                        guard.armed = false;
+                    }
+                }
+                return result;
             }
             self.invoke_with_binary(
                 &child,
@@ -1479,17 +1519,21 @@ impl Host {
         if audit_enabled {
             let pending =
                 classify_dispatch_audit_outcome(&outcome, call, is_durable, durable_delivery);
+            let accepted_id = accepted_execution_id
+                .lock()
+                .expect("accepted execution id lock")
+                .clone();
             if let Some((audit_outcome, detail)) = pending {
-                if let Some(slot) = deferred_audit {
-                    *slot.lock().expect("pending audit mutex") =
+                if let Some(state) = deferred_audit {
+                    state.lock().expect("pending audit mutex").pending =
                         Some(crate::audit::PendingAudit {
                             input,
                             outcome: audit_outcome,
                             detail,
+                            execution_id: accepted_id,
                         });
                 } else {
-                    crate::audit::record_operation_audit_bounded(
-                        self,
+                    let event = crate::audit::build_operation_audit_event(
                         call,
                         service,
                         &binding.operation,
@@ -1498,9 +1542,18 @@ impl Host {
                         &input,
                         audit_outcome,
                         detail.as_deref(),
+                        accepted_id.as_deref(),
+                        None,
+                    );
+                    crate::audit::record_operation_audit_event_bounded(
+                        self,
+                        &binding.operation,
+                        event,
                     )
                     .await;
                 }
+            } else if let Some(state) = deferred_audit {
+                state.lock().expect("pending audit mutex").armed = false;
             }
         }
         outcome
@@ -1908,9 +1961,11 @@ mod control;
 use control::forward_invocation_authorization;
 
 /// Maps a binding dispatch result to its declarative audit outcome label.
-/// For durable `enqueue`, acceptance records `"accepted"` (not `"success"`).
-/// For durable `wait`, terminal execution outcomes are audited by the durable
-/// runner so only pre-enqueue rejections and wait timeouts are audited here.
+/// For durable `enqueue` and `wait`, job creation records `"accepted"`
+/// atomically in the same PostgreSQL transaction as `INSERT INTO durable_jobs`
+/// with the new job's `execution_id`, and terminal outcomes are recorded
+/// atomically by the durable runner — so only pre-enqueue rejections and wait
+/// timeouts are audited here.
 pub(crate) fn classify_dispatch_audit_outcome(
     outcome: &Result<Outcome, Fault>,
     call: &Call,
@@ -1918,10 +1973,7 @@ pub(crate) fn classify_dispatch_audit_outcome(
     durable_delivery: &str,
 ) -> Option<(&'static str, Option<String>)> {
     match outcome {
-        Ok(out) if out.kind == "result" && out.name == "dispatch.enqueued" => {
-            Some(("accepted", Some(out.name.clone())))
-        }
-        Ok(_) if is_durable && durable_delivery == "wait" => None,
+        Ok(_) if is_durable => None,
         Ok(out) if out.kind == "result" => Some(("success", Some(out.name.clone()))),
         Ok(out) => Some(("error", Some(out.name.clone()))),
         Err(fault)

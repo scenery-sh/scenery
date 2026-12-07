@@ -76,7 +76,7 @@ func TestSuperadminAuditEventsDualWritesUnifiedAuditLog(t *testing.T) {
 		}
 	})
 
-	t.Run("when audit_events table does not yet exist", func(t *testing.T) {
+	t.Run("when audit_events table does not yet exist CLI never runs DDL", func(t *testing.T) {
 		tx := &fakeSuperadminTx{
 			auditTableExists: false,
 			authEventID:      "33333333-3333-4333-8333-333333333333",
@@ -84,17 +84,11 @@ func TestSuperadminAuditEventsDualWritesUnifiedAuditLog(t *testing.T) {
 		if err := recordSuperadminAuditEvents(context.Background(), tx, "superadmin_revoked", "44444444-4444-4444-8444-444444444444", "bob@host", meta); err != nil {
 			t.Fatalf("recordSuperadminAuditEvents: %v", err)
 		}
-		if len(tx.execs) != 3 {
-			t.Fatalf("expected 3 execs (advisory lock + DDL + unified insert), got %d", len(tx.execs))
+		if len(tx.queries) != 2 {
+			t.Fatalf("expected 2 queries (legacy insert + regclass check), got %d", len(tx.queries))
 		}
-		if !strings.Contains(tx.execs[0].sql, "pg_advisory_xact_lock") || tx.execs[0].args[0] != superadminUnifiedAuditSchemaLockKey {
-			t.Fatalf("expected shared audit advisory lock, got %+v", tx.execs[0])
-		}
-		if !strings.Contains(tx.execs[1].sql, "CREATE TABLE IF NOT EXISTS scenery.audit_events") {
-			t.Fatalf("expected audit_events table DDL, got %s", tx.execs[1].sql)
-		}
-		if !strings.Contains(tx.execs[2].sql, "INSERT INTO scenery.audit_events") {
-			t.Fatalf("expected unified audit insert, got %s", tx.execs[2].sql)
+		if len(tx.execs) != 0 {
+			t.Fatalf("expected 0 execs when audit_events does not exist (no CREATE TABLE from CLI), got %d: %+v", len(tx.execs), tx.execs)
 		}
 	})
 }

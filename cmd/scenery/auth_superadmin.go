@@ -260,40 +260,16 @@ func executeAuthSuperadmin(ctx context.Context, opts authSuperadminOptions, data
 	}
 }
 
-const superadminUnifiedAuditSchemaLockKey = "scenery.audit.schema"
-
-const superadminAuditTableSQL = `
-CREATE SCHEMA IF NOT EXISTS scenery;
-
-CREATE TABLE IF NOT EXISTS scenery.audit_events (
-  id TEXT PRIMARY KEY,
-  seq BIGSERIAL UNIQUE,
-  tenant_id TEXT NOT NULL DEFAULT '',
-  actor_id TEXT NOT NULL DEFAULT '',
-  actor_type TEXT NOT NULL DEFAULT 'user',
-  impersonator_id TEXT NOT NULL DEFAULT '',
-  session_id TEXT NOT NULL DEFAULT '',
-  category TEXT NOT NULL CHECK (category IN ('auth', 'app')),
-  action TEXT NOT NULL,
-  resource_type TEXT NOT NULL DEFAULT '',
-  resource_id TEXT NOT NULL DEFAULT '',
-  outcome TEXT NOT NULL DEFAULT 'success',
-  service TEXT NOT NULL DEFAULT '',
-  operation TEXT NOT NULL DEFAULT '',
-  request_id TEXT NOT NULL DEFAULT '',
-  trace_id TEXT NOT NULL DEFAULT '',
-  client_ip TEXT NOT NULL DEFAULT '',
-  user_agent TEXT NOT NULL DEFAULT '',
-  metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-`
-
 type superadminAuditTx interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
 }
 
+// recordSuperadminAuditEvents records the superadmin grant/revoke event into
+// scenery.scenery_auth_auth_events and mirrors it into scenery.audit_events
+// only when the Host-owned unified audit table already exists. The CLI never
+// runs DDL against scenery.audit_events so Host migrations always own the table
+// and backfill any earlier auth events when Host boots.
 func recordSuperadminAuditEvents(ctx context.Context, tx superadminAuditTx, eventType, targetUserID, operator string, meta []byte) error {
 	var authEventID string
 	if err := tx.QueryRow(ctx, `
@@ -307,12 +283,7 @@ func recordSuperadminAuditEvents(ctx context.Context, tx superadminAuditTx, even
 		return fmt.Errorf("check unified audit table: %w", err)
 	}
 	if !auditTableExists {
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, superadminUnifiedAuditSchemaLockKey); err != nil {
-			return fmt.Errorf("lock unified audit schema: %w", err)
-		}
-		if _, err := tx.Exec(ctx, superadminAuditTableSQL); err != nil {
-			return fmt.Errorf("ensure unified audit table: %w", err)
-		}
+		return nil
 	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO scenery.audit_events (

@@ -390,7 +390,7 @@ impl DeadlineControl {
         }
     }
 
-    fn write_expired(&self) -> bool {
+    pub(crate) fn write_expired(&self) -> bool {
         self.state
             .lock()
             .expect("deadline lock")
