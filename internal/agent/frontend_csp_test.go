@@ -89,31 +89,56 @@ func TestInjectHTMLNonceMatchesRustHTML5ScannerRules(t *testing.T) {
 	t.Parallel()
 
 	// Quoted attribute containing <script> must not be corrupted.
-	got := injectHTMLNonce(`<div title="<script>x</script>"><script>real()</script></div>`, "N1", false)
+	got := injectHTMLNonce(`<div title="<script>x</script>"><script>real()</script></div>`, "N1", false, false)
 	want := `<div title="<script>x</script>"><script nonce="N1">real()</script></div>`
 	if got != want {
 		t.Fatalf("attr scan:\ngot  %s\nwant %s", got, want)
 	}
 
 	// HTML namespace: <script src="a.js" /> is NOT self-closing.
-	got = injectHTMLNonce(`<script src="a.js" /><script>inside()</script></script><script>after()</script>`, "N2", false)
+	got = injectHTMLNonce(`<script src="a.js" /><script>inside()</script></script><script>after()</script>`, "N2", false, false)
 	want = `<script nonce="N2" src="a.js" /><script>inside()</script></script><script nonce="N2">after()</script>`
 	if got != want {
 		t.Fatalf("html self-closing:\ngot  %s\nwant %s", got, want)
 	}
 
 	// SVG foreign content: <script href="a.js" /> IS self-closing, CDATA skipped.
-	got = injectHTMLNonce(`<svg><![CDATA[<script>cdata()</script>]]><script href="a.js" /><script>ok()</script></svg>`, "N3", false)
+	got = injectHTMLNonce(`<svg><![CDATA[<script>cdata()</script>]]><script href="a.js" /><script>ok()</script></svg>`, "N3", false, false)
 	want = `<svg><![CDATA[<script>cdata()</script>]]><script nonce="N3" href="a.js" /><script nonce="N3">ok()</script></svg>`
 	if got != want {
 		t.Fatalf("svg foreign content:\ngot  %s\nwant %s", got, want)
 	}
 
 	// Stale, empty, duplicate, and valueless nonce attributes are replaced cleanly.
-	got = injectHTMLNonce(`<script nonce="stale" defer nonce="" nonce='dup' nonce src="/v.js"></script><style nonce="old">.a{}</style>`, "FRESH", true)
+	got = injectHTMLNonce(`<script nonce="stale" defer nonce="" nonce='dup' nonce src="/v.js"></script><style nonce="old">.a{}</style>`, "FRESH", true, false)
 	want = `<script nonce="FRESH" defer src="/v.js"></script><style nonce="FRESH">.a{}</style>`
 	if got != want {
 		t.Fatalf("stale nonce replacement:\ngot  %s\nwant %s", got, want)
+	}
+
+	// HTML5 raw-text elements (iframe, noembed, noframes, xmp) must be skipped intact.
+	got = injectHTMLNonce(`<iframe><script>fallback</script></iframe><noembed><script>ne</script></noembed><noframes><script>nf</script></noframes><xmp><script>x</script></xmp><script>real()</script>`, "H1", false, false)
+	want = `<iframe><script>fallback</script></iframe><noembed><script>ne</script></noembed><noframes><script>nf</script></noframes><xmp><script>x</script></xmp><script nonce="H1">real()</script>`
+	if got != want {
+		t.Fatalf("html5 raw-text elements:\ngot  %s\nwant %s", got, want)
+	}
+
+	// XHTML (XML 1.0): self-closing <script/> and <style/> work anywhere, XML comments/CDATA/PIs are skipped,
+	// and HTML raw-text skipping is not entered for <iframe>/<textarea>.
+	xhtmlIn := `<?xml version="1.0"?><?pi <script>ignored()</script> ?><!-- <script>c()</script> --><html xmlns="http://www.w3.org/1999/xhtml"><head><script src="/a.js" /><script>run()</script><style href="/s.css" /><style>body{}</style><script><![CDATA[const s = "</script><script>cdata()</script>";]]></script></head><body><iframe><script>inIframe()</script></iframe><textarea><script>inTextarea()</script></textarea></body></html>`
+	got = injectHTMLNonce(xhtmlIn, "X1", true, true)
+	for _, substr := range []string{
+		`<?pi <script>ignored()</script> ?>`,
+		`<!-- <script>c()</script> -->`,
+		`<script nonce="X1" src="/a.js" /><script nonce="X1">run()</script>`,
+		`<style nonce="X1" href="/s.css" /><style nonce="X1">body{}</style>`,
+		`<script nonce="X1"><![CDATA[const s = "</script><script>cdata()</script>";]]></script>`,
+		`<iframe><script nonce="X1">inIframe()</script></iframe>`,
+		`<textarea><script nonce="X1">inTextarea()</script></textarea>`,
+	} {
+		if !strings.Contains(got, substr) {
+			t.Fatalf("xhtml scan missing %q in:\n%s", substr, got)
+		}
 	}
 }
 
@@ -187,6 +212,20 @@ func TestLocalAgentFrontendRouterAppliesDevCSPAndPerRequestNonce(t *testing.T) {
 			w.Header().Set("Content-Type", "text/html")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte{'<', 's', 'c', 'r', 'i', 'p', 't', '>', 0xff, 0xfe})
+		case "/error-404":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Content-Security-Policy", "default-src 'unsafe-inline'")
+			w.Header().Set("ETag", `"err-etag"`)
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `<!doctype html><html><body><script>alert(1)</script></body></html>`)
+		case "/error-500":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, `<!doctype html><html><body><script>alert(1)</script></body></html>`)
+		case "/xhtml":
+			w.Header().Set("Content-Type", "application/xhtml+xml; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><head><script src="/a.js" /><script>run()</script></head></html>`)
 		case "/assets/app.js":
 			w.Header().Set("Content-Type", "application/javascript")
 			w.Header().Set("ETag", `"js-etag"`)
@@ -380,6 +419,54 @@ func TestLocalAgentFrontendRouterAppliesDevCSPAndPerRequestNonce(t *testing.T) {
 		if r.Header.Get("Content-Security-Policy") != "" {
 			t.Fatalf("GET %s must not emit CSP header on fail-closed 502: %q", failPath, r.Header.Get("Content-Security-Policy"))
 		}
+	}
+
+	// 5b. Non-2xx error HTML responses receive strict CSP header (with unused nonce + no-store)
+	// WITHOUT injecting nonces into `<script>` tags in the error body.
+	for _, tc := range []struct {
+		path   string
+		status int
+	}{
+		{path: "/error-404", status: http.StatusNotFound},
+		{path: "/error-500", status: http.StatusInternalServerError},
+	} {
+		// Use non-HTML Accept so SPA fallback doesn't rewrite 404 to /.
+		errResp := doPathReq(http.MethodGet, tc.path, map[string]string{"Accept": "*/*"})
+		errBodyBytes, _ := io.ReadAll(errResp.Body)
+		_ = errResp.Body.Close()
+		errBody := string(errBodyBytes)
+		if errResp.StatusCode != tc.status {
+			t.Fatalf("GET %s status = %d, want %d", tc.path, errResp.StatusCode, tc.status)
+		}
+		if errResp.Header.Get("Cache-Control") != "no-store" {
+			t.Fatalf("GET %s Cache-Control = %q, want no-store", tc.path, errResp.Header.Get("Cache-Control"))
+		}
+		if errResp.Header.Get("ETag") != "" {
+			t.Fatalf("GET %s ETag should be stripped, got %q", tc.path, errResp.Header.Get("ETag"))
+		}
+		errCSP := errResp.Header.Get("Content-Security-Policy")
+		if strings.Contains(errCSP, "'unsafe-inline'") {
+			t.Fatalf("GET %s upstream CSP was not stripped: %q", tc.path, errCSP)
+		}
+		errNonce := extractCSPNonce(t, errCSP)
+		if strings.Contains(errBody, "nonce=") || strings.Contains(errBody, errNonce) {
+			t.Fatalf("GET %s must NOT inject nonce into error HTML body: %s", tc.path, errBody)
+		}
+		if !strings.Contains(errBody, `<script>alert(1)</script>`) {
+			t.Fatalf("GET %s error HTML body unexpectedly modified: %s", tc.path, errBody)
+		}
+	}
+
+	// 5c. 200 OK application/xhtml+xml uses XML tokenization for self-closing <script/>.
+	xhtmlResp := doPathReq(http.MethodGet, "/xhtml", nil)
+	xhtmlBodyBytes, _ := io.ReadAll(xhtmlResp.Body)
+	_ = xhtmlResp.Body.Close()
+	if xhtmlResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /xhtml status = %d, want 200", xhtmlResp.StatusCode)
+	}
+	xhtmlNonce := extractCSPNonce(t, xhtmlResp.Header.Get("Content-Security-Policy"))
+	if !strings.Contains(string(xhtmlBodyBytes), `<script nonce="`+xhtmlNonce+`" src="/a.js" /><script nonce="`+xhtmlNonce+`">run()</script>`) {
+		t.Fatalf("XHTML self-closing script nonce injection failed: %s", string(xhtmlBodyBytes))
 	}
 
 	// 6. Non-HTML assets do NOT receive HTML CSP rewriting.

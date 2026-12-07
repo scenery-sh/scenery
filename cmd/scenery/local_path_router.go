@@ -674,10 +674,26 @@ func localPathRouterProxySessionBackend(w http.ResponseWriter, req *http.Request
 		proxy := reverseProxyForLocalBackend(backend)
 		configureQuietLocalProxyWith(proxy, fmt.Sprintf("backend %s (%s)", record.Backend, backend.Addr), record.Backend, phase, errOut, onFault)
 		rewrite := proxy.Rewrite
-		if strings.TrimSpace(record.Kind) == "frontend" {
+		isFrontend := strings.TrimSpace(record.Kind) == "frontend"
+		var frontendCSP = localagent.ActiveDevFrontendCSP(session.FrontendCSP)
+		if !isFrontend {
+			frontendCSP = nil
+		}
+		if isFrontend {
 			proxy.ModifyResponse = func(resp *http.Response) error {
+				if frontendCSP != nil {
+					var rewriteHTML func([]byte) []byte
+					if record.StripPrefix != "" {
+						rewriteHTML = func(body []byte) []byte {
+							return localPathRouterRewriteHTMLRootRefs(body, record.StripPrefix)
+						}
+					}
+					if err := localagent.ApplyFrontendCSPResponse(resp, frontendCSP, rewriteHTML); err != nil {
+						return err
+					}
+				}
 				contentType := strings.ToLower(resp.Header.Get("Content-Type"))
-				if strings.Contains(contentType, "text/html") {
+				if frontendCSP == nil && strings.Contains(contentType, "text/html") {
 					return localPathRouterRewriteResponseBody(resp, func(body []byte) []byte {
 						return localPathRouterRewriteHTMLRootRefs(body, record.StripPrefix)
 					})
@@ -710,6 +726,7 @@ func localPathRouterProxySessionBackend(w http.ResponseWriter, req *http.Request
 					out.URL.Path = "/"
 				}
 			}
+			localagent.PrepareFrontendCSPRequest(request.In, out, frontendCSP)
 		}
 		return proxy
 	}

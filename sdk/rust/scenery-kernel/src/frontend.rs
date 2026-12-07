@@ -209,10 +209,11 @@ pub(crate) async fn serve(
     reply
 }
 
-/// Serves an HTML document with a fresh per-request CSPRNG nonce injected into
-/// `<script>` tags (and `<style>` tags if configured). Pre-compressed `.br`/`.gz`
-/// variants, ETags, conditional 304 responses, and byte ranges are bypassed so a
-/// response nonce is never cached or reused across requests.
+/// Serves a trusted `200 OK` static build shell HTML document with a fresh
+/// per-request CSPRNG nonce injected into `<script>` tags (and `<style>` tags
+/// if configured). Pre-compressed `.br`/`.gz` variants, ETags, conditional 304
+/// responses, and byte ranges are bypassed so a response nonce is never cached
+/// or reused across requests.
 async fn serve_nonced_html(
     path: &Path,
     content_type: &str,
@@ -234,10 +235,12 @@ async fn serve_nonced_html(
     let Ok(html) = String::from_utf8(raw) else {
         return empty(StatusCode::INTERNAL_SERVER_ERROR);
     };
+    let is_xhtml = content_type == "application/xhtml+xml";
     let output = Bytes::from(crate::csp::inject_html_nonce(
         &html,
         &nonce,
         policy.needs_style_nonce(),
+        is_xhtml,
     ));
     let mut reply = empty(StatusCode::OK);
     header(reply.headers_mut(), "cache-control", "no-store");

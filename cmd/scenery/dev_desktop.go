@@ -222,8 +222,8 @@ func (s *devSupervisor) updateDesktopSessionProcess(ctx context.Context, name st
 		Backends:       session.Backends,
 		RouteNamespace: session.RouteNamespace,
 		RouteManifest:  session.RouteManifest,
-		FrontendCSP:    session.FrontendCSP,
-		ReportToken:    s.reportToken,
+		// Omit FrontendCSP so concurrent compile updates or ClearFrontendCSP remain authoritative in the agent.
+		ReportToken: s.reportToken,
 	})
 	if err != nil {
 		return err

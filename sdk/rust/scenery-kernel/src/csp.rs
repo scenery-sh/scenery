@@ -279,12 +279,25 @@ pub(crate) fn generate_nonce() -> Result<String> {
 /// tags when `inject_styles` is true), replacing any existing stale/empty `nonce`
 /// attributes so every targeted element matches the per-request CSP header.
 ///
-/// Performs HTML5-aware tag/attribute/comment/CDATA scanning so quoted
-/// attribute values containing `<script>` are untouched, raw-text elements
-/// (`<script>`, `<style>`, `<textarea>`, `<title>`) are skipped properly, and
-/// `/` self-closing syntax is honored on those elements only inside `<svg>` /
-/// `<math>` foreign content.
-pub(crate) fn inject_html_nonce(html: &str, nonce: &str, inject_styles: bool) -> String {
+/// Automatic nonce rewriting is intended strictly for trusted `2xx` static or
+/// managed Vite build shell HTML documents — never for untrusted or non-`2xx`
+/// error HTML responses.
+///
+/// When `is_xhtml` is true (`application/xhtml+xml`, XML 1.0), `/>` self-closing
+/// syntax is honored on `<script/>` and `<style/>` anywhere, XML comments
+/// (`<!--...-->`), CDATA (`<![CDATA[...]]>`), and processing instructions
+/// (`<?...?>`) are skipped, and HTML raw-text skipping is never entered.
+///
+/// When `is_xhtml` is false (HTML5), raw-text bodies of `script`, `style`,
+/// `textarea`, `title`, `iframe`, `noembed`, `noframes`, and `xmp` are skipped
+/// until their matching close tag, and `/>` self-closing is honored only inside
+/// `<svg>` / `<math>` foreign content.
+pub(crate) fn inject_html_nonce(
+    html: &str,
+    nonce: &str,
+    inject_styles: bool,
+    is_xhtml: bool,
+) -> String {
     let bytes = html.as_bytes();
     let mut out = String::with_capacity(html.len() + 64);
     let mut last_copied = 0usize;
@@ -298,12 +311,12 @@ pub(crate) fn inject_html_nonce(html: &str, nonce: &str, inject_styles: bool) ->
         };
         let lt = i + rel;
 
-        // Skip HTML comments (`<!-- ... -->`, including abrupt `<!-->` and `<!--->`).
+        // Skip comments (`<!-- ... -->`; HTML5 also allows abrupt `<!-->` and `<!--->`).
         if bytes[lt..].starts_with(b"<!--") {
             let after_open = lt + 4;
-            if bytes[after_open..].starts_with(b">") {
+            if !is_xhtml && bytes[after_open..].starts_with(b">") {
                 i = after_open + 1;
-            } else if bytes[after_open..].starts_with(b"->") {
+            } else if !is_xhtml && bytes[after_open..].starts_with(b"->") {
                 i = after_open + 2;
             } else {
                 i = find_subslice(&bytes[after_open..], b"-->")
@@ -325,8 +338,21 @@ pub(crate) fn inject_html_nonce(html: &str, nonce: &str, inject_styles: bool) ->
             break;
         }
 
-        // Skip declarations and processing instructions (`<!...>`, `<?...>`).
-        if matches!(bytes[after_lt], b'!' | b'?') {
+        // Skip processing instructions (`<?...?>` in XML, `<?...>` in HTML5) and declarations (`<!...>`).
+        if bytes[after_lt] == b'?' {
+            i = if is_xhtml {
+                let after_open = after_lt + 1;
+                find_subslice(&bytes[after_open..], b"?>")
+                    .map_or(bytes.len(), |end| after_open + end + 2)
+            } else {
+                bytes[after_lt..]
+                    .iter()
+                    .position(|&b| b == b'>')
+                    .map_or(bytes.len(), |gt| after_lt + gt + 1)
+            };
+            continue;
+        }
+        if bytes[after_lt] == b'!' {
             i = bytes[after_lt..]
                 .iter()
                 .position(|&b| b == b'>')
@@ -334,18 +360,21 @@ pub(crate) fn inject_html_nonce(html: &str, nonce: &str, inject_styles: bool) ->
             continue;
         }
 
-        // Skip end tags (`</...>`) and track leaving foreign content.
+        // Skip end tags (`</...>`) and track leaving foreign content in HTML5.
         if bytes[after_lt] == b'/' {
             let name_start = after_lt + 1;
             let mut name_end = name_start;
             while name_end < bytes.len() && !is_tag_name_delimiter(bytes[name_end]) {
                 name_end += 1;
             }
-            let close_name = &bytes[name_start..name_end];
-            if (close_name.eq_ignore_ascii_case(b"svg") || close_name.eq_ignore_ascii_case(b"math"))
-                && foreign_depth > 0
-            {
-                foreign_depth -= 1;
+            if !is_xhtml {
+                let close_name = &bytes[name_start..name_end];
+                if (close_name.eq_ignore_ascii_case(b"svg")
+                    || close_name.eq_ignore_ascii_case(b"math"))
+                    && foreign_depth > 0
+                {
+                    foreign_depth -= 1;
+                }
             }
             i = bytes[name_end..]
                 .iter()
@@ -354,7 +383,7 @@ pub(crate) fn inject_html_nonce(html: &str, nonce: &str, inject_styles: bool) ->
             continue;
         }
 
-        // Only ASCII alphabetic characters start an HTML/SVG opening tag name.
+        // Only ASCII alphabetic characters start an HTML/SVG/XHTML opening tag name.
         if !bytes[after_lt].is_ascii_alphabetic() {
             i = after_lt;
             continue;
@@ -367,10 +396,9 @@ pub(crate) fn inject_html_nonce(html: &str, nonce: &str, inject_styles: bool) ->
         let tag_name = &bytes[after_lt..name_end];
         let is_script = tag_name.eq_ignore_ascii_case(b"script");
         let is_style = tag_name.eq_ignore_ascii_case(b"style");
-        let is_textarea = tag_name.eq_ignore_ascii_case(b"textarea");
-        let is_title = tag_name.eq_ignore_ascii_case(b"title");
         let should_inject = is_script || (is_style && inject_styles);
-        let is_raw_text = is_script || is_style || is_textarea || is_title;
+        let is_html_raw_text =
+            !is_xhtml && (is_script || is_style || is_html_raw_text_element(tag_name));
 
         nonce_spans.clear();
         let Some((tag_end, self_closing)) =
@@ -379,7 +407,8 @@ pub(crate) fn inject_html_nonce(html: &str, nonce: &str, inject_styles: bool) ->
             break;
         };
 
-        if (tag_name.eq_ignore_ascii_case(b"svg") || tag_name.eq_ignore_ascii_case(b"math"))
+        if !is_xhtml
+            && (tag_name.eq_ignore_ascii_case(b"svg") || tag_name.eq_ignore_ascii_case(b"math"))
             && !self_closing
         {
             foreign_depth += 1;
@@ -412,13 +441,22 @@ pub(crate) fn inject_html_nonce(html: &str, nonce: &str, inject_styles: bool) ->
         }
 
         i = tag_end + 1;
-        if is_raw_text && !(self_closing && foreign_depth > 0) {
+        if is_html_raw_text && !(self_closing && foreign_depth > 0) {
             i = skip_until_close_tag(bytes, i, tag_name);
         }
     }
 
     out.push_str(&html[last_copied..]);
     out
+}
+
+fn is_html_raw_text_element(tag_name: &[u8]) -> bool {
+    tag_name.eq_ignore_ascii_case(b"textarea")
+        || tag_name.eq_ignore_ascii_case(b"title")
+        || tag_name.eq_ignore_ascii_case(b"iframe")
+        || tag_name.eq_ignore_ascii_case(b"noembed")
+        || tag_name.eq_ignore_ascii_case(b"noframes")
+        || tag_name.eq_ignore_ascii_case(b"xmp")
 }
 
 fn is_tag_name_delimiter(b: u8) -> bool {
@@ -598,7 +636,7 @@ mod tests {
             "<style nonce=\"keep-when-style-off\">.a { color: red; }</style>",
             "</head><body></body></html>"
         );
-        let injected = inject_html_nonce(html, "NONCE123", false);
+        let injected = inject_html_nonce(html, "NONCE123", false, false);
         assert!(injected.contains("<!-- <script>commented()</script> -->"));
         assert!(injected.contains(
             "<script nonce=\"NONCE123\" data-theme-bootstrap>const s = '<script>fake</script>'; applyTheme();</script>"
@@ -639,7 +677,7 @@ mod tests {
     fn html5_scanner_preserves_attributes_cdata_and_distinguishes_html_vs_svg_self_closing() {
         let attr_html = "<div title=\"<script>x</script>\"><script>real()</script></div>";
         assert_eq!(
-            inject_html_nonce(attr_html, "N1", false),
+            inject_html_nonce(attr_html, "N1", false, false),
             "<div title=\"<script>x</script>\"><script nonce=\"N1\">real()</script></div>"
         );
 
@@ -648,7 +686,7 @@ mod tests {
         let html_slash =
             "<script src=\"a.js\" /><script>inside()</script></script><script>after()</script>";
         assert_eq!(
-            inject_html_nonce(html_slash, "N2", false),
+            inject_html_nonce(html_slash, "N2", false, false),
             "<script nonce=\"N2\" src=\"a.js\" /><script>inside()</script></script><script nonce=\"N2\">after()</script>"
         );
 
@@ -656,7 +694,7 @@ mod tests {
         // and CDATA sections are skipped intact.
         let svg_html = "<svg><![CDATA[<script>cdata()</script>]]><script href=\"a.js\" /><script>ok()</script></svg>";
         assert_eq!(
-            inject_html_nonce(svg_html, "N3", false),
+            inject_html_nonce(svg_html, "N3", false, false),
             "<svg><![CDATA[<script>cdata()</script>]]><script nonce=\"N3\" href=\"a.js\" /><script nonce=\"N3\">ok()</script></svg>"
         );
     }
@@ -664,10 +702,81 @@ mod tests {
     #[test]
     fn injects_style_nonce_only_when_enabled_and_replaces_stale_style_nonce() {
         let html = "<style nonce=\"old\" data-critical>body{margin:0}</style><script>x()</script>";
-        let with_style = inject_html_nonce(html, "ABC", true);
+        let with_style = inject_html_nonce(html, "ABC", true, false);
         assert_eq!(
             with_style,
             "<style nonce=\"ABC\" data-critical>body{margin:0}</style><script nonce=\"ABC\">x()</script>"
+        );
+    }
+
+    #[test]
+    fn xhtml_mode_honors_self_closing_scripts_and_skips_xml_comments_cdata_and_pis() {
+        let xhtml = concat!(
+            "<?xml version=\"1.0\"?>",
+            "<?pi <script>ignored()</script> ?>",
+            "<!-- <script>comment()</script> -->",
+            "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head>",
+            "<script src=\"/a.js\" /><script>run()</script>",
+            "<style href=\"/s.css\" /><style>body{}</style>",
+            "<script><![CDATA[const s = \"</script><script>cdata()</script>\";]]></script>",
+            "</head><body>",
+            "<iframe><script>inIframe()</script></iframe>",
+            "<textarea><script>inTextarea()</script></textarea>",
+            "</body></html>"
+        );
+        let injected = inject_html_nonce(xhtml, "X1", true, true);
+        assert!(
+            injected.contains("<?pi <script>ignored()</script> ?>"),
+            "{injected}"
+        );
+        assert!(
+            injected.contains("<!-- <script>comment()</script> -->"),
+            "{injected}"
+        );
+        assert!(
+            injected.contains(
+                "<script nonce=\"X1\" src=\"/a.js\" /><script nonce=\"X1\">run()</script>"
+            ),
+            "{injected}"
+        );
+        assert!(
+            injected.contains(
+                "<style nonce=\"X1\" href=\"/s.css\" /><style nonce=\"X1\">body{}</style>"
+            ),
+            "{injected}"
+        );
+        assert!(
+            injected.contains("<script nonce=\"X1\"><![CDATA[const s = \"</script><script>cdata()</script>\";]]></script>"),
+            "{injected}"
+        );
+        assert!(
+            injected.contains("<iframe><script nonce=\"X1\">inIframe()</script></iframe>"),
+            "{injected}"
+        );
+        assert!(
+            injected.contains("<textarea><script nonce=\"X1\">inTextarea()</script></textarea>"),
+            "{injected}"
+        );
+    }
+
+    #[test]
+    fn html5_mode_skips_raw_text_elements_iframe_noembed_noframes_and_xmp() {
+        let html = concat!(
+            "<iframe><script>fallback</script></iframe>",
+            "<noembed><script>noembed</script></noembed>",
+            "<noframes><script>noframes</script></noframes>",
+            "<xmp><script>xmp</script></xmp>",
+            "<script>real()</script>"
+        );
+        assert_eq!(
+            inject_html_nonce(html, "H1", false, false),
+            concat!(
+                "<iframe><script>fallback</script></iframe>",
+                "<noembed><script>noembed</script></noembed>",
+                "<noframes><script>noframes</script></noframes>",
+                "<xmp><script>xmp</script></xmp>",
+                "<script nonce=\"H1\">real()</script>"
+            )
         );
     }
 

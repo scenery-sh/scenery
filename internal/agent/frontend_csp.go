@@ -48,7 +48,9 @@ func cloneFrontendCSPPolicy(src workerplan.FrontendCSPPolicy) workerplan.Fronten
 	}
 }
 
-func activeDevFrontendCSP(csp *workerplan.FrontendCSP) *workerplan.FrontendCSPPolicy {
+// ActiveDevFrontendCSP returns the active development CSP policy for a session,
+// falling back to Prod when no Dev override is configured.
+func ActiveDevFrontendCSP(csp *workerplan.FrontendCSP) *workerplan.FrontendCSPPolicy {
 	if csp == nil {
 		return nil
 	}
@@ -56,6 +58,22 @@ func activeDevFrontendCSP(csp *workerplan.FrontendCSP) *workerplan.FrontendCSPPo
 		return csp.Dev
 	}
 	return &csp.Prod
+}
+
+// PrepareFrontendCSPRequest disables upstream response compression and strips
+// conditional/range headers on non-upgrade requests when per-request nonce
+// injection is enabled so any HTML response arrives as a complete, uncached
+// representation that can be rewritten.
+func PrepareFrontendCSPRequest(in, out *http.Request, policy *workerplan.FrontendCSPPolicy) {
+	if out == nil || policy == nil || !policy.Nonce || isUpgradeRequest(in) {
+		return
+	}
+	// Explicitly request identity so Go's http.Transport does not auto-add
+	// Accept-Encoding: gzip and upstream does not serve brotli/deflate HTML.
+	out.Header.Set("Accept-Encoding", "identity")
+	out.Header.Del("If-None-Match")
+	out.Header.Del("If-Modified-Since")
+	out.Header.Del("Range")
 }
 
 func isUpgradeRequest(req *http.Request) bool {
@@ -180,10 +198,23 @@ func responseMediaType(header http.Header) string {
 	return strings.ToLower(strings.TrimSpace(ct))
 }
 
-func applyFrontendCSPResponse(resp *http.Response, policy *workerplan.FrontendCSPPolicy, htmlPrefix string) error {
+// ApplyFrontendCSPResponse attaches the configured frontend CSP header to HTML
+// responses and, when nonce injection is enabled, injects a fresh per-request
+// CSPRNG nonce into trusted 2xx HTML shell documents (served from the managed
+// Vite dev server or static frontend bundle).
+//
+// Non-2xx HTML error responses never receive automatic nonce injection so
+// untrusted or reflected `<script>` tags in error bodies remain blocked by the
+// CSP header rather than being authorized.
+func ApplyFrontendCSPResponse(resp *http.Response, policy *workerplan.FrontendCSPPolicy, rewriteHTML func([]byte) []byte) error {
+	if policy == nil {
+		return nil
+	}
 	media := responseMediaType(resp.Header)
-	isHTML := media == "text/html" || media == "application/xhtml+xml"
+	isXHTML := media == "application/xhtml+xml"
+	isHTML := media == "text/html" || isXHTML
 	isHead := resp.Request != nil && resp.Request.Method == http.MethodHead
+	isSuccess := resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices
 	if !isHead && policy.Nonce && resp.StatusCode == http.StatusNotModified && (isHTML || media == "") {
 		return fmt.Errorf("refusing 304 Not Modified response when CSP nonce injection is enabled")
 	}
@@ -218,26 +249,45 @@ func applyFrontendCSPResponse(resp *http.Response, policy *workerplan.FrontendCS
 		return nil
 	}
 
-	if !policy.Nonce {
-		if htmlPrefix != "" && media == "text/html" && resp.StatusCode != http.StatusNotModified && resp.StatusCode != http.StatusNoContent {
-			body, err := io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
+	// Non-2xx HTML responses (e.g. 4xx/5xx error pages, redirects) must never
+	// have nonces injected into their body; attach the CSP header (with a fresh
+	// unused nonce when nonce mode is enabled) so any scripts in the body stay blocked.
+	if !isSuccess {
+		if policy.Nonce {
+			nonce, err := generateFrontendCSPNonce()
 			if err != nil {
 				return err
 			}
-			body = rewriteHTMLRootRefs(body, htmlPrefix)
-			resp.Body = io.NopCloser(bytes.NewReader(body))
-			resp.ContentLength = int64(len(body))
-			resp.TransferEncoding = nil
-			resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
+			resp.Header.Del("ETag")
+			resp.Header.Del("Last-Modified")
+			resp.Header.Set("Cache-Control", "no-store")
+			resp.Header.Set(frontendCSPHeaderName(policy), frontendCSPHeaderValue(policy, nonce))
+		} else {
+			resp.Header.Set(frontendCSPHeaderName(policy), frontendCSPHeaderValue(policy, ""))
+		}
+		return nil
+	}
+
+	if !policy.Nonce {
+		if rewriteHTML != nil && media == "text/html" && resp.StatusCode != http.StatusNoContent {
+			enc := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+			if enc == "" || enc == "identity" {
+				body, err := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if err != nil {
+					return err
+				}
+				body = rewriteHTML(body)
+				resp.Body = io.NopCloser(bytes.NewReader(body))
+				resp.ContentLength = int64(len(body))
+				resp.TransferEncoding = nil
+				resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
+			}
 		}
 		resp.Header.Set(frontendCSPHeaderName(policy), frontendCSPHeaderValue(policy, ""))
 		return nil
 	}
 
-	if resp.StatusCode == http.StatusNotModified {
-		return fmt.Errorf("refusing 304 Not Modified HTML response when CSP nonce injection is enabled")
-	}
 	if resp.StatusCode == http.StatusPartialContent || resp.Header.Get("Content-Range") != "" {
 		return fmt.Errorf("refusing partial HTML response when CSP nonce injection is enabled")
 	}
@@ -278,14 +328,14 @@ func applyFrontendCSPResponse(resp *http.Response, policy *workerplan.FrontendCS
 	if !utf8.Valid(raw) {
 		return fmt.Errorf("refusing non-UTF-8 HTML response when CSP nonce injection is enabled")
 	}
-	if htmlPrefix != "" && media == "text/html" {
-		raw = rewriteHTMLRootRefs(raw, htmlPrefix)
+	if rewriteHTML != nil && media == "text/html" {
+		raw = rewriteHTML(raw)
 	}
 	nonce, err := generateFrontendCSPNonce()
 	if err != nil {
 		return err
 	}
-	rewritten := []byte(injectHTMLNonce(string(raw), nonce, frontendCSPNeedsStyleNonce(policy)))
+	rewritten := []byte(injectHTMLNonce(string(raw), nonce, frontendCSPNeedsStyleNonce(policy), isXHTML))
 	resp.Body = io.NopCloser(bytes.NewReader(rewritten))
 	resp.ContentLength = int64(len(rewritten))
 	resp.TransferEncoding = nil
@@ -321,12 +371,15 @@ type byteSpan struct {
 	end   int
 }
 
-// injectHTMLNonce mirrors the Rust kernel's HTML5-aware nonce injector: it
-// skips comments, CDATA, declarations, and quoted attributes on all opening
-// tags, tracks `<svg>`/`<math>` foreign-content depth for `/` self-closing
-// behavior, and replaces any stale/empty/duplicate `nonce` attributes on
-// targeted `<script>` (and `<style>` when injectStyles is true) tags.
-func injectHTMLNonce(htmlText, nonce string, injectStyles bool) string {
+// injectHTMLNonce mirrors the Rust kernel's HTML5/XHTML-aware nonce injector.
+// When isXHTML is true (application/xhtml+xml, XML 1.0), it honors `/>`
+// self-closing on `<script/>` and `<style/>` anywhere, skips XML comments
+// (`<!--...-->`), CDATA (`<![CDATA[...]]>`), and PIs (`<?...?>`), and never
+// enters HTML raw-text skipping. When isXHTML is false (HTML5), it skips
+// raw-text bodies of `script`, `style`, `textarea`, `title`, `iframe`,
+// `noembed`, `noframes`, and `xmp` until their matching close tag, and honors
+// `/>` self-closing only inside `<svg>`/`<math>` foreign content.
+func injectHTMLNonce(htmlText, nonce string, injectStyles, isXHTML bool) string {
 	n := len(htmlText)
 	var out strings.Builder
 	out.Grow(n + 64)
@@ -342,12 +395,12 @@ func injectHTMLNonce(htmlText, nonce string, injectStyles bool) string {
 		}
 		lt := i + rel
 
-		// 1. HTML comments (`<!-- ... -->`, including abrupt `<!-->` and `<!--->`).
+		// 1. Comments (`<!-- ... -->`; HTML5 also allows abrupt `<!-->` and `<!--->`).
 		if strings.HasPrefix(htmlText[lt:], "<!--") {
 			afterOpen := lt + 4
-			if strings.HasPrefix(htmlText[afterOpen:], ">") {
+			if !isXHTML && strings.HasPrefix(htmlText[afterOpen:], ">") {
 				i = afterOpen + 1
-			} else if strings.HasPrefix(htmlText[afterOpen:], "->") {
+			} else if !isXHTML && strings.HasPrefix(htmlText[afterOpen:], "->") {
 				i = afterOpen + 2
 			} else if end := strings.Index(htmlText[afterOpen:], "-->"); end >= 0 {
 				i = afterOpen + end + 3
@@ -373,8 +426,22 @@ func injectHTMLNonce(htmlText, nonce string, injectStyles bool) string {
 			break
 		}
 
-		// 3. Declarations and processing instructions (`<!...>`, `<?...>`).
-		if htmlText[afterLT] == '!' || htmlText[afterLT] == '?' {
+		// 3. Processing instructions (`<?...?>` in XML, `<?...>` in HTML5) and declarations (`<!...>`).
+		if htmlText[afterLT] == '?' {
+			if isXHTML {
+				if end := strings.Index(htmlText[afterLT+1:], "?>"); end >= 0 {
+					i = afterLT + 1 + end + 2
+				} else {
+					i = n
+				}
+			} else if gt := strings.IndexByte(htmlText[afterLT:], '>'); gt >= 0 {
+				i = afterLT + gt + 1
+			} else {
+				i = n
+			}
+			continue
+		}
+		if htmlText[afterLT] == '!' {
 			if gt := strings.IndexByte(htmlText[afterLT:], '>'); gt >= 0 {
 				i = afterLT + gt + 1
 			} else {
@@ -383,16 +450,18 @@ func injectHTMLNonce(htmlText, nonce string, injectStyles bool) string {
 			continue
 		}
 
-		// 4. End tags (`</...>`) and leaving foreign content.
+		// 4. End tags (`</...>`) and leaving foreign content in HTML5.
 		if htmlText[afterLT] == '/' {
 			nameStart := afterLT + 1
 			nameEnd := nameStart
 			for nameEnd < n && !isHTMLTagNameDelimiter(htmlText[nameEnd]) {
 				nameEnd++
 			}
-			closeName := htmlText[nameStart:nameEnd]
-			if (strings.EqualFold(closeName, "svg") || strings.EqualFold(closeName, "math")) && foreignDepth > 0 {
-				foreignDepth--
+			if !isXHTML {
+				closeName := htmlText[nameStart:nameEnd]
+				if (strings.EqualFold(closeName, "svg") || strings.EqualFold(closeName, "math")) && foreignDepth > 0 {
+					foreignDepth--
+				}
 			}
 			if gt := strings.IndexByte(htmlText[nameEnd:], '>'); gt >= 0 {
 				i = nameEnd + gt + 1
@@ -415,10 +484,8 @@ func injectHTMLNonce(htmlText, nonce string, injectStyles bool) string {
 		tagName := htmlText[afterLT:nameEnd]
 		isScript := strings.EqualFold(tagName, "script")
 		isStyle := strings.EqualFold(tagName, "style")
-		isTextarea := strings.EqualFold(tagName, "textarea")
-		isTitle := strings.EqualFold(tagName, "title")
 		shouldInject := isScript || (isStyle && injectStyles)
-		isRawText := isScript || isStyle || isTextarea || isTitle
+		isHTMLRawText := !isXHTML && (isScript || isStyle || isHTMLRawTextElement(tagName))
 
 		nonceSpans = nonceSpans[:0]
 		var targetSpans *[]byteSpan
@@ -430,7 +497,7 @@ func injectHTMLNonce(htmlText, nonce string, injectStyles bool) string {
 			break
 		}
 
-		if (strings.EqualFold(tagName, "svg") || strings.EqualFold(tagName, "math")) && !selfClosing {
+		if !isXHTML && (strings.EqualFold(tagName, "svg") || strings.EqualFold(tagName, "math")) && !selfClosing {
 			foreignDepth++
 		}
 
@@ -459,13 +526,22 @@ func injectHTMLNonce(htmlText, nonce string, injectStyles bool) string {
 		}
 
 		i = tagEnd + 1
-		if isRawText && !(selfClosing && foreignDepth > 0) {
+		if isHTMLRawText && !(selfClosing && foreignDepth > 0) {
 			i = skipUntilHTMLCloseTag(htmlText, i, tagName)
 		}
 	}
 
 	out.WriteString(htmlText[lastCopied:])
 	return out.String()
+}
+
+func isHTMLRawTextElement(tagName string) bool {
+	return strings.EqualFold(tagName, "textarea") ||
+		strings.EqualFold(tagName, "title") ||
+		strings.EqualFold(tagName, "iframe") ||
+		strings.EqualFold(tagName, "noembed") ||
+		strings.EqualFold(tagName, "noframes") ||
+		strings.EqualFold(tagName, "xmp")
 }
 
 func builderEndsWithSep(b *strings.Builder) bool {

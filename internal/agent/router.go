@@ -91,7 +91,7 @@ func (s *Server) handleFrontendRoute(w http.ResponseWriter, req *http.Request, s
 	}
 	s.proxyBackendWithOptions(w, req, backend, proxyBackendOptions{
 		spaFallback: shouldUseSPAFallback(req),
-		frontendCSP: activeDevFrontendCSP(session.FrontendCSP),
+		frontendCSP: ActiveDevFrontendCSP(session.FrontendCSP),
 	})
 }
 
@@ -181,12 +181,7 @@ func (s *Server) proxyBackendWithOptions(w http.ResponseWriter, req *http.Reques
 		if opts.publicURL != "" {
 			out.Header.Set("X-Scenery-Public-URL", opts.publicURL)
 		}
-		if opts.frontendCSP != nil && opts.frontendCSP.Nonce && !isUpgradeRequest(request.In) {
-			out.Header.Del("Accept-Encoding")
-			out.Header.Del("If-None-Match")
-			out.Header.Del("If-Modified-Since")
-			out.Header.Del("Range")
-		}
+		PrepareFrontendCSPRequest(request.In, out, opts.frontendCSP)
 	}
 	if opts.spaFallback || opts.htmlPrefix != "" || opts.frontendCSP != nil {
 		proxy.ModifyResponse = func(resp *http.Response) error {
@@ -214,7 +209,13 @@ func (s *Server) proxyBackendWithOptions(w http.ResponseWriter, req *http.Reques
 				resp.Trailer = fallbackResp.Trailer
 			}
 			if opts.frontendCSP != nil {
-				return applyFrontendCSPResponse(resp, opts.frontendCSP, opts.htmlPrefix)
+				var rewriteHTML func([]byte) []byte
+				if opts.htmlPrefix != "" {
+					rewriteHTML = func(body []byte) []byte {
+						return rewriteHTMLRootRefs(body, opts.htmlPrefix)
+					}
+				}
+				return ApplyFrontendCSPResponse(resp, opts.frontendCSP, rewriteHTML)
 			}
 			if opts.htmlPrefix == "" || !strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/html") {
 				return nil
@@ -485,7 +486,7 @@ func (s *Server) handlePathModeRoute(w http.ResponseWriter, req *http.Request, s
 			backend,
 			pathProxyOptions(session, record).
 				withSPAFallback(shouldUseSPAFallback(req)).
-				withFrontendCSP(activeDevFrontendCSP(session.FrontendCSP)),
+				withFrontendCSP(ActiveDevFrontendCSP(session.FrontendCSP)),
 		)
 		return
 	}
