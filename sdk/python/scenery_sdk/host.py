@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+from datetime import timedelta
+import inspect
 import json
+import math
 from types import MappingProxyType
-from typing import Any, AsyncIterable, AsyncIterator, Iterable, Mapping
+from typing import Any, AsyncIterable, AsyncIterator, Awaitable, Callable, Iterable, Mapping, TypeVar
 from urllib.parse import urlencode
 
 from ._h2c import H2Client, H2Response
 from .codec import parse_exact_json
 
 MAX_METADATA = 32 << 20
+_StepT = TypeVar("_StepT")
 
 
 class CapabilityError(Exception):
@@ -22,6 +26,22 @@ class CapabilityError(Exception):
         super().__init__(message)
         self.delivery = delivery
         self.details = details or {}
+
+
+class SuspendedError(Exception):
+    """Raised when a durable workflow cleanly suspends for a timer or event."""
+
+    def __init__(self) -> None:
+        super().__init__("scenery durable workflow suspended")
+
+
+class WaitTimeoutError(Exception):
+    """Raised when Context.wait_for_event times out before a matching event arrives."""
+
+    def __init__(self, step_name: str, event_name: str) -> None:
+        super().__init__(f'durable wait "{step_name}" for event "{event_name}" timed out')
+        self.step_name = step_name
+        self.event_name = event_name
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,6 +214,106 @@ class Context:
     ) -> dict[str, Any]:
         params = {"prefix": prefix, "cursor": cursor, "limit": limit}
         return json.loads(await self._read("GET", _storage_path("list", store, params), 200))
+
+    def _has_durable_host(self) -> bool:
+        return bool(self._scope and self.invocation.execution_id and self.invocation.execution_id.strip())
+
+    async def step(self, name: str, fn: Callable[[], Awaitable[_StepT] | _StepT]) -> _StepT:
+        """Run a named checkpointed step inside a durable workflow."""
+        step_name = name.strip() if isinstance(name, str) else ""
+        if not step_name:
+            raise ValueError("durable step name is required")
+        if not callable(fn):
+            raise TypeError("durable step function is required")
+        if not self._has_durable_host():
+            value = fn()
+            return await value if inspect.isawaitable(value) else value  # type: ignore[return-value]
+        loaded = await self._post_json("durable/step/load", {"step_name": step_name})
+        if isinstance(loaded, dict) and loaded.get("found"):
+            return loaded.get("output")  # type: ignore[return-value]
+        value = fn()
+        result = await value if inspect.isawaitable(value) else value
+        await self._post_json("durable/step/save", {"step_name": step_name, "output": result})
+        return result  # type: ignore[return-value]
+
+    async def sleep(self, name: str, duration: float | timedelta) -> None:
+        """Durably pause the current workflow under name for duration (seconds or timedelta)."""
+        step_name = name.strip() if isinstance(name, str) else ""
+        if not step_name:
+            raise ValueError("durable sleep name is required")
+        seconds = duration.total_seconds() if isinstance(duration, timedelta) else float(duration)
+        if not math.isfinite(seconds) or seconds < 0:
+            raise ValueError("durable sleep duration must be non-negative")
+        if not self._has_durable_host():
+            if seconds > 0:
+                await asyncio.sleep(seconds)
+            return
+        duration_ms = 0 if seconds == 0 else max(1, math.ceil(seconds * 1000.0))
+        reply = await self._post_json(
+            "durable/wait",
+            {"step_name": step_name, "kind": "sleep", "duration_ms": duration_ms},
+        )
+        status = reply.get("status") if isinstance(reply, dict) else None
+        if status == "resolved":
+            return
+        if status == "suspended":
+            raise SuspendedError()
+        raise CapabilityError(f"unexpected durable sleep status: {status!r}", "unknown")
+
+    async def wait_for_event(
+        self,
+        name: str,
+        event_name: str,
+        *,
+        match_field: str | None = None,
+        match_value: str | None = None,
+        timeout: float | timedelta | None = None,
+    ) -> Any:
+        """Durably suspend the workflow until a matching event arrives or timeout elapses."""
+        step_name = name.strip() if isinstance(name, str) else ""
+        event = event_name.strip() if isinstance(event_name, str) else ""
+        if not step_name:
+            raise ValueError("durable wait name is required")
+        if not event:
+            raise ValueError("durable wait event name is required")
+        if not self._has_durable_host():
+            raise CapabilityError("durable wait requires an active durable execution", "not_sent")
+        body: dict[str, Any] = {"step_name": step_name, "kind": "event", "event_name": event}
+        if match_field is not None and match_field.strip():
+            body["match_field"] = match_field.strip()
+        if match_value is not None and match_value.strip():
+            body["match_value"] = match_value.strip()
+        if timeout is not None:
+            seconds = timeout.total_seconds() if isinstance(timeout, timedelta) else float(timeout)
+            if not math.isfinite(seconds) or seconds < 0:
+                raise ValueError("durable wait timeout must be non-negative")
+            body["timeout_ms"] = 0 if seconds == 0 else max(1, math.ceil(seconds * 1000.0))
+        reply = await self._post_json("durable/wait", body)
+        status = reply.get("status") if isinstance(reply, dict) else None
+        if status == "resolved":
+            return reply.get("output")
+        if status == "timed_out":
+            raise WaitTimeoutError(step_name, event)
+        if status == "suspended":
+            raise SuspendedError()
+        raise CapabilityError(f"unexpected durable wait status: {status!r}", "unknown")
+
+    async def signal_event(
+        self,
+        event_name: str,
+        payload: Any = None,
+        *,
+        match_key: str | None = None,
+    ) -> int:
+        """Deliver an in-service workflow signal, returning the number of woken workflows."""
+        event = event_name.strip() if isinstance(event_name, str) else ""
+        if not event:
+            raise ValueError("durable signal event name is required")
+        body: dict[str, Any] = {"event_name": event, "payload": payload}
+        if match_key is not None and match_key.strip():
+            body["match_key"] = match_key.strip()
+        reply = await self._post_json("durable/signal", body)
+        return int(reply.get("woken", 0)) if isinstance(reply, dict) else 0
 
     async def _post_json(self, path: str, value: Any) -> Any:
         body = json.dumps(value, separators=(",", ":")).encode("utf-8")

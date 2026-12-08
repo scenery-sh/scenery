@@ -35,6 +35,10 @@ impl Outcome {
         self.stream.is_some() || self.object.is_some() || self.events.is_some()
     }
 
+    pub(crate) fn is_suspended(&self) -> bool {
+        self.kind == "suspended"
+    }
+
     pub(crate) fn json(&self) -> Value {
         let key = if self.kind == "result" {
             "value"
@@ -113,6 +117,19 @@ impl Worker {
         }
         match reply.status() {
             StatusCode::OK => {}
+            StatusCode::ACCEPTED => {
+                let _ = read(reply.into_body(), 4 << 10).await;
+                guard.finish().await;
+                return Ok(Outcome {
+                    kind: "suspended".into(),
+                    name: "durable.suspended".into(),
+                    payload: Value::Null,
+                    stream: None,
+                    object: None,
+                    events: None,
+                    worker: Some((self.pid(), identity.implementation_revision.clone())),
+                });
+            }
             StatusCode::CONFLICT => return Err(Fault::unavailable(Delivery::NotSent)),
             StatusCode::INTERNAL_SERVER_ERROR => {
                 return Err(Fault::internal("worker implementation failed"));

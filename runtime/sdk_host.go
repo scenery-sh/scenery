@@ -81,6 +81,14 @@ func (sdkHost) SaveDurableStep(ctx context.Context, name string, output []byte) 
 	return SaveDurableStep(ctx, name, output)
 }
 
+func (sdkHost) WaitDurable(ctx context.Context, req appsdk.DurableWaitRequest) (appsdk.DurableWaitResult, error) {
+	return WaitDurable(ctx, req)
+}
+
+func (sdkHost) SignalDurableEvent(ctx context.Context, eventName, matchKey string, payload []byte) (int, error) {
+	return SignalDurableEvent(ctx, eventName, matchKey, payload)
+}
+
 func (sdkHost) WakeDurable(ctx context.Context) error {
 	return WakeDurable(ctx)
 }

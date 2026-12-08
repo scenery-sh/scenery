@@ -2168,6 +2168,12 @@ impl Host {
         self.telemetry
             .span(call, service, address, started.elapsed(), code);
         let validated = result.and_then(|mut result| {
+            if result.is_suspended() {
+                if mode != "durable" {
+                    return Err(Fault::internal("only durable executions may suspend"));
+                }
+                return Ok(result);
+            }
             let operation = service
                 .operations
                 .get(address)
@@ -2274,6 +2280,12 @@ impl Host {
             }
             (Method::POST, "/host/v1/durable/step/save") => {
                 crate::durable::serve_step_save(self, scope, service, request.into_body()).await
+            }
+            (Method::POST, "/host/v1/durable/wait") => {
+                crate::durable::serve_wait(self, scope, service, request.into_body()).await
+            }
+            (Method::POST, "/host/v1/durable/signal") => {
+                crate::durable::serve_signal(self, scope, service, request.into_body()).await
             }
             (Method::POST, "/host/v1/durable/wake") => crate::durable::serve_wake(self).await,
             (Method::POST, "/host/v1/durable/stage") => {

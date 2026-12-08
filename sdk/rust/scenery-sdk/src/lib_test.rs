@@ -359,6 +359,250 @@ fn streamed_binary_invocation_decodes_field_and_top_level_and_rejects_mismatch()
 }
 
 #[test]
+fn durable_workflow_step_sleep_wait_and_202_suspension_over_h2() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let dir = std::env::temp_dir().join(format!(
+            "scenery-sdk-wf-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let host_socket = dir.join("host.sock");
+        let worker_socket = dir.join("worker.sock");
+        let token = "rust-sdk-workflow-test-token-at-least-32-chars";
+
+        // Mock Host capability server storing step checkpoints & wait state.
+        let steps: Arc<Mutex<std::collections::HashMap<String, serde_json::Value>>> =
+            Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let sleep_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let event_mode = Arc::new(Mutex::new("suspended".to_string()));
+        let host_steps = Arc::clone(&steps);
+        let host_sleep_ready = Arc::clone(&sleep_ready);
+        let host_event_mode = Arc::clone(&event_mode);
+        let host_listener = UnixListener::bind(&host_socket).unwrap();
+        let host_task = tokio::spawn(async move {
+            while let Ok((socket, _)) = host_listener.accept().await {
+                let steps = Arc::clone(&host_steps);
+                let sleep_ready = Arc::clone(&host_sleep_ready);
+                let event_mode = Arc::clone(&host_event_mode);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let steps = Arc::clone(&steps);
+                        let sleep_ready = Arc::clone(&sleep_ready);
+                        let event_mode = Arc::clone(&event_mode);
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                            let body: serde_json::Value =
+                                serde_json::from_slice(&bytes).unwrap_or_default();
+                            let reply = match path.as_str() {
+                                "/host/v1/durable/step/load" => {
+                                    let name = body["step_name"].as_str().unwrap_or("");
+                                    let map = steps.lock().await;
+                                    match map.get(name) {
+                                        Some(v) => serde_json::json!({ "found": true, "output": v }),
+                                        None => serde_json::json!({ "found": false }),
+                                    }
+                                }
+                                "/host/v1/durable/step/save" => {
+                                    let name = body["step_name"].as_str().unwrap_or("").to_owned();
+                                    steps.lock().await.insert(name, body["output"].clone());
+                                    serde_json::json!({ "ok": true })
+                                }
+                                "/host/v1/durable/wait" => match body["kind"].as_str() {
+                                    Some("sleep") => {
+                                        if sleep_ready.load(Ordering::SeqCst) {
+                                            serde_json::json!({ "status": "resolved", "output": { "woke_at": "2026-12-08T00:00:00Z" } })
+                                        } else {
+                                            serde_json::json!({ "status": "suspended", "wake_at": "2026-12-08T00:00:00Z" })
+                                        }
+                                    }
+                                    Some("event") => match event_mode.lock().await.as_str() {
+                                        "resolved" => serde_json::json!({ "status": "resolved", "output": { "order_id": "ord-7", "paid": true } }),
+                                        "timed_out" => serde_json::json!({ "status": "timed_out" }),
+                                        _ => serde_json::json!({ "status": "suspended" }),
+                                    },
+                                    _ => serde_json::json!({ "status": "invalid" }),
+                                },
+                                "/host/v1/durable/signal" => serde_json::json!({ "woken": 1 }),
+                                _ => serde_json::json!({}),
+                            };
+                            Ok::<_, Infallible>(json(serde_json::to_vec(&reply).unwrap()))
+                        }
+                    });
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(socket), svc)
+                        .await;
+                });
+            }
+        });
+
+        let identity = Identity {
+            abi: scenery_wire::VERSION,
+            service: "orders/service/orders".into(),
+            contract_revision: "rev-wf".into(),
+            implementation_revision: "impl-wf".into(),
+        };
+        let launch = Launch {
+            worker_socket: worker_socket.clone(),
+            host_socket: host_socket.clone(),
+            token: token.into(),
+            identity: identity.clone(),
+            parent_death_fd: None,
+        };
+        let reserve_runs = Arc::new(AtomicUsize::new(0));
+        let worker_runs = Arc::clone(&reserve_runs);
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let worker_task = tokio::spawn(async move {
+            let _ = serve_until(
+                launch,
+                move |_inv, ctx| {
+                    let runs = Arc::clone(&worker_runs);
+                    Box::pin(async move {
+                        let _res: String = ctx
+                            .step("reserve", || async {
+                                runs.fetch_add(1, Ordering::SeqCst);
+                                Ok("res-7".to_string())
+                            })
+                            .await?;
+                        ctx.sleep("cooldown", std::time::Duration::from_secs(60))
+                            .await?;
+                        let ev: serde_json::Value = match ctx
+                            .wait_for_event(
+                                "wait-payment",
+                                "payments.settled",
+                                WaitForEventOptions {
+                                    match_field: Some("order_id".into()),
+                                    match_value: Some("ord-7".into()),
+                                    timeout: Some(std::time::Duration::from_secs(300)),
+                                },
+                            )
+                            .await
+                        {
+                            Ok(v) => v,
+                            Err(err) if err.downcast_ref::<WaitTimeout>().is_some() => {
+                                serde_json::json!({ "compensated": true })
+                            }
+                            Err(err) => return Err(err),
+                        };
+                        let woken = ctx
+                            .signal_event("audit.done", Some("ord-7"), &serde_json::json!({"ok": true}))
+                            .await?;
+                        let out = encode_outcome(
+                            &serde_json::json!({ "ev": ev, "woken": woken }),
+                            "result",
+                            "ok",
+                        )?;
+                        Ok(Output::json(out))
+                    })
+                },
+                async move {
+                    let _ = stop_rx.wait_for(|&done| done).await;
+                },
+            )
+            .await;
+        });
+
+        // Wait for worker socket.
+        for _ in 0..50 {
+            if worker_socket.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let invoke_once = || {
+            let worker_socket = worker_socket.clone();
+            let identity = identity.clone();
+            async move {
+                let stream = UnixStream::connect(&worker_socket).await.unwrap();
+                let (mut sender, conn) = hyper::client::conn::http2::handshake(
+                    TokioExecutor::new(),
+                    TokioIo::new(stream),
+                )
+                .await
+                .unwrap();
+                tokio::spawn(conn);
+                let inv = Invocation {
+                    service: identity.service,
+                    operation: "orders/operation/checkout".into(),
+                    binding: None,
+                    mode: "durable".into(),
+                    context: InvocationContext {
+                        invocation_id: "inv-1".into(),
+                        scope: "scope-1".into(),
+                        generation: 1,
+                        contract_revision: identity.contract_revision,
+                        principal: None,
+                        tenant_id: None,
+                        traceparent: None,
+                        deadline: None,
+                        locale: None,
+                        execution_id: Some("exec-rust-1".into()),
+                        metadata: None,
+                        staged_object: None,
+                    },
+                    input: RawValue::from_string("{}".into()).unwrap(),
+                };
+                let req = Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("http://worker{INVOKE_PATH}"))
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(full(serde_json::to_vec(&inv).unwrap()))
+                    .unwrap();
+                let resp = sender.send_request(req).await.unwrap();
+                let status = resp.status();
+                let body = resp.into_body().collect().await.unwrap().to_bytes();
+                (status, body)
+            }
+        };
+
+        // Pass 1: reserve executes once, sleep suspends with HTTP 202.
+        let (status, body) = invoke_once().await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(&body[..], br#"{"suspended":true}"#);
+        assert_eq!(reserve_runs.load(Ordering::SeqCst), 1);
+
+        // Pass 2: sleep resolved, wait_for_event suspends with HTTP 202; reserve NOT re-run.
+        sleep_ready.store(true, Ordering::SeqCst);
+        let (status, _) = invoke_once().await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(reserve_runs.load(Ordering::SeqCst), 1);
+
+        // Pass 3: timeout branch runs compensation and completes with 200 OK.
+        *event_mode.lock().await = "timed_out".into();
+        let (status, body) = invoke_once().await;
+        assert_eq!(status, StatusCode::OK);
+        let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(doc["outcome"]["value"]["ev"]["compensated"], true);
+        assert_eq!(doc["outcome"]["value"]["woken"], 1);
+        assert_eq!(reserve_runs.load(Ordering::SeqCst), 1);
+
+        // Pass 4: resolved event decodes payload cleanly.
+        *event_mode.lock().await = "resolved".into();
+        let (status, body) = invoke_once().await;
+        assert_eq!(status, StatusCode::OK);
+        let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(doc["outcome"]["value"]["ev"]["order_id"], "ord-7");
+        assert_eq!(doc["outcome"]["value"]["ev"]["paid"], true);
+
+        let _ = stop_tx.send(true);
+        let _ = worker_task.await;
+        host_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+#[test]
 fn startup_config_parses_native_sql_databases_map() {
     let raw = r#"{"config":null,"databases":{"orders":"postgres://app:pw@127.0.0.1:5432/db?search_path=orders,scenery"}}"#;
     let parsed: StartupConfig = serde_json::from_str(raw).expect("parse StartupConfig");

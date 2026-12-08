@@ -221,3 +221,40 @@ func TestWorkerHandlerDeliversTypedCancelCause(t *testing.T) {
 		t.Fatalf("invalid cancel cause status = %d, want 400", badRec.Code)
 	}
 }
+
+func TestHandlerAndClientRoundTripSuspended202(t *testing.T) {
+	t.Parallel()
+	identity := Identity{ABI: Version, Service: "orders/service/orders", ContractRevision: "contract", ImplementationRevision: "impl"}
+	launch := Launch{Token: "private-test-token-at-least-32-chars", Identity: identity}
+	invocation := Invocation{
+		Service:   identity.Service,
+		Operation: "orders/operation/checkout",
+		Mode:      "durable",
+		Context: InvocationContext{
+			ContractRevision: identity.ContractRevision,
+			InvocationID:     "inv-suspend-1",
+			ExecutionID:      "exec-suspend-1",
+			Scope:            "scope-suspend-1",
+		},
+		Input: json.RawMessage(`{}`),
+	}
+	data, err := json.Marshal(invocation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, InvokePath, bytes.NewReader(data))
+	req.Header.Set("Authorization", "Bearer "+launch.Token)
+	rec := httptest.NewRecorder()
+	launch.Handler(func(context.Context, Invocation) (Result, error) {
+		return Result{Suspended: true}, nil
+	}).ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("suspended status = %d, want 202 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get(ContractHeader) != identity.ContractRevision || rec.Header().Get(ImplementationHeader) != identity.ImplementationRevision {
+		t.Fatalf("suspended response missing identity attestation headers")
+	}
+	if strings.TrimSpace(rec.Body.String()) != `{"suspended":true}` {
+		t.Fatalf("suspended body = %q, want {\"suspended\":true}", rec.Body.String())
+	}
+}

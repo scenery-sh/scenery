@@ -373,6 +373,7 @@ pub(crate) struct DurableQueueSummary {
     pub staged: u64,
     pub queued: u64,
     pub running: u64,
+    pub suspended: u64,
     pub failed: u64,
     pub dead_letter: u64,
     pub canceled: u64,

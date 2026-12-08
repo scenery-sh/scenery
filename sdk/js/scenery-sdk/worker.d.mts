@@ -45,6 +45,12 @@ export interface EventReceipt {
   readonly deduplicated: boolean;
 }
 
+export interface WaitForEventOptions {
+  readonly matchField?: string;
+  readonly matchValue?: string;
+  readonly timeoutMs?: number;
+}
+
 export interface Context {
   readonly invocation: Invocation;
   readonly signal: AbortSignal;
@@ -61,6 +67,10 @@ export interface Context {
   storageDelete(store: string, key: string, options?: StorageConditions): Promise<void>;
   storageDeletePrefix(store: string, prefix?: string): Promise<void>;
   storageList(store: string, options?: { prefix?: string; cursor?: string; limit?: number }): Promise<unknown>;
+  step<T>(name: string, fn: () => Promise<T> | T): Promise<T>;
+  sleep(name: string, durationMs: number): Promise<void>;
+  waitForEvent<T = unknown>(name: string, eventName: string, options?: WaitForEventOptions): Promise<T>;
+  signalEvent(eventName: string, payload?: unknown, matchKey?: string): Promise<number>;
 }
 
 export interface StandaloneContextOptions {
@@ -78,6 +88,13 @@ export function standaloneContext(options?: StandaloneContextOptions): Context;
 export class CapabilityError extends Error {
   readonly delivery: "not_sent" | "unknown" | undefined;
   readonly details: unknown;
+}
+
+export class SuspendedError extends Error {}
+
+export class WaitTimeoutError extends Error {
+  readonly stepName: string;
+  readonly eventName: string;
 }
 
 declare const streamMarker: unique symbol;

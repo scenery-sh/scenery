@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"scenery.sh/internal/appsdk"
 	"scenery.sh/internal/postgresdb"
 	"scenery.sh/internal/runtimeapi"
 	"scenery.sh/internal/workerabi"
@@ -224,6 +225,10 @@ func invokeGoWorker(ctx context.Context, invocation workerabi.Invocation) (worke
 		return workerabi.Result{Outcome: outcome, Events: events}, err
 	}
 	outcome, stream, err := operation(ctx, invocation.Input)
+	if errors.Is(err, appsdk.ErrSuspended) {
+		_ = stream.Close()
+		return workerabi.Result{Suspended: true}, nil
+	}
 	var objRef *workerabi.ObjectRef
 	if stream.ObjectRef != nil {
 		objRef = &workerabi.ObjectRef{

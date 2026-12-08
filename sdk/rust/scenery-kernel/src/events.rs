@@ -180,7 +180,7 @@ pub(crate) async fn emit(
     let call = scope.call.child_span()?;
     let result = async {
         let payload = event.admit(&host.bundle.types, &call, request.payload.get().as_bytes())?;
-        let receipt = event
+        let (receipt, woken) = event
             .persist(host, service, &call, &payload)
             .await
             .map_err(|error| {
@@ -190,7 +190,7 @@ pub(crate) async fn emit(
                     Fault::internal(error)
                 }
             })?;
-        if !receipt.deduplicated && receipt.deliveries > 0 {
+        if !receipt.deduplicated && (receipt.deliveries > 0 || woken > 0) {
             host.engine.wake_consumers();
         }
         Ok::<_, Fault>(json_reply(StatusCode::OK, &json!({"output": receipt})))
@@ -298,22 +298,53 @@ pub(crate) async fn wake(host: &Host, scope: &Scope, body: Incoming) -> Result<R
     host.engine.wake_consumers();
     let event_name = req.event.trim();
     if !event_name.is_empty() {
+        let event_id = req.event_id.trim();
+        let tenant_id_opt = scope
+            .call
+            .principal
+            .as_ref()
+            .map(|p| p.tenant.clone())
+            .filter(|t| !t.is_empty());
+        // Post-commit Dekker pass for workflows that registered durable_waits
+        // concurrently with commit_staged_event's transaction.
+        if !event_id.is_empty()
+            && let Ok(client) = host.engine.connection().await
+            && let Ok(Some(row)) = client
+                .query_opt(
+                    "SELECT payload_blob, COALESCE(metadata_json->>'tenant_id', '')
+                     FROM scenery.domain_events
+                     WHERE id = $1 AND state = 'published' LIMIT 1",
+                    &[&event_id],
+                )
+                .await
+        {
+            let blob: Vec<u8> = row.get(0);
+            let ev_tenant: String = row.get(1);
+            let parsed = if blob.is_empty() {
+                json!({})
+            } else {
+                values::parse(&blob).unwrap_or_else(|_| json!({}))
+            };
+            if let Ok(row) = client
+                .query_one(
+                    "SELECT scenery.resolve_durable_event_waits($1, $2, $3, '', $4, NULL)",
+                    &[&event_id, &event_name, &ev_tenant, &parsed],
+                )
+                .await
+                && row.get::<_, i32>(0) > 0
+            {
+                host.engine.wake_consumers();
+            }
+        }
         let matched = host
             .bundle
             .host
             .events
             .iter()
             .find(|e| e.external_name == event_name);
-        if let Some(tenant_id) = scope
-            .call
-            .principal
-            .as_ref()
-            .map(|p| p.tenant.clone())
-            .filter(|t| !t.is_empty())
-        {
+        if let Some(tenant_id) = tenant_id_opt {
             host.authz_cache
                 .invalidate_tenant_event(&tenant_id, event_name);
-            let event_id = req.event_id.trim();
             if let Some(event) = matched.filter(|e| e.client_visible)
                 && !event_id.is_empty()
             {
@@ -396,7 +427,7 @@ impl Event {
         service: &Service,
         call: &Call,
         payload: &Value,
-    ) -> Result<EventReceipt> {
+    ) -> Result<(EventReceipt, u32)> {
         let key = event_dedupe_key(payload, &self.dedupe)?;
         let id = random_hex::<16>()?;
         let input = values::encode(payload).into_bytes();
@@ -445,12 +476,15 @@ impl Event {
             }
             tx.commit().await?;
             conn.release();
-            return Ok(EventReceipt {
-                event_id: row.get(0),
-                event: self.external_name.clone(),
-                deliveries: u32::try_from(row.get::<_, i32>(1))?,
-                deduplicated: true,
-            });
+            return Ok((
+                EventReceipt {
+                    event_id: row.get(0),
+                    event: self.external_name.clone(),
+                    deliveries: u32::try_from(row.get::<_, i32>(1))?,
+                    deduplicated: true,
+                },
+                0,
+            ));
         }
         memo["event_id"] = json!(id);
         memo["event_name"] = json!(self.external_name);
@@ -491,6 +525,18 @@ impl Event {
             }
             deliveries += i32::from(inserted);
         }
+        let event_tenant = call
+            .principal
+            .as_ref()
+            .map(|p| p.tenant.as_str())
+            .unwrap_or_default();
+        let woken_in_tx: i32 = tx
+            .query_one(
+                "SELECT scenery.resolve_durable_event_waits($1, $2, $3, '', $4, NULL)",
+                &[&id, &self.external_name, &event_tenant, payload],
+            )
+            .await?
+            .get(0);
         tx.execute(
             "UPDATE scenery.domain_events SET delivery_count = $2 WHERE id = $1",
             &[&id, &deliveries],
@@ -498,6 +544,21 @@ impl Event {
         .await?;
         tx.commit().await?;
         conn.release();
+        // Post-commit pass guarantees visibility of any durable_waits row
+        // committed concurrently with this transaction.
+        let woken_post: i32 = if let Ok(client) = host.engine.connection().await {
+            client
+                .query_one(
+                    "SELECT scenery.resolve_durable_event_waits($1, $2, $3, '', $4, NULL)",
+                    &[&id, &self.external_name, &event_tenant, payload],
+                )
+                .await
+                .map(|row| row.get(0))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let total_woken = u32::try_from((woken_in_tx + woken_post).max(0)).unwrap_or(0);
         if let Some(tenant_id) = call
             .principal
             .as_ref()
@@ -520,12 +581,15 @@ impl Event {
             host.authz_cache
                 .invalidate_event_all_tenants(&self.external_name);
         }
-        Ok(EventReceipt {
-            event_id: id,
-            event: self.external_name.clone(),
-            deliveries: u32::try_from(deliveries)?,
-            deduplicated: false,
-        })
+        Ok((
+            EventReceipt {
+                event_id: id,
+                event: self.external_name.clone(),
+                deliveries: u32::try_from(deliveries)?,
+                deduplicated: false,
+            },
+            total_woken,
+        ))
     }
 
     async fn persist_staged(

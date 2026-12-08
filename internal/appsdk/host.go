@@ -31,6 +31,8 @@ type Host interface {
 	ReportDurableProgress(ctx context.Context, stage string, progress float64, meta any) error
 	LoadDurableStep(ctx context.Context, name string) ([]byte, bool, error)
 	SaveDurableStep(ctx context.Context, name string, output []byte) error
+	WaitDurable(ctx context.Context, req DurableWaitRequest) (DurableWaitResult, error)
+	SignalDurableEvent(ctx context.Context, eventName, matchKey string, payload []byte) (int, error)
 	WakeDurable(ctx context.Context) error
 	WakeEvent(ctx context.Context, eventName, eventID string) error
 	SealSecret(ctx context.Context, purpose, aad, tenantID string, plaintext []byte) ([]byte, error)
@@ -70,9 +72,36 @@ type Auth struct {
 	Data any
 }
 
+// DurableWaitRequest describes a durable timer (`kind: "sleep"`) or event
+// (`kind: "event"`) wait issued against `/host/v1/durable/wait`.
+type DurableWaitRequest struct {
+	StepName   string
+	Kind       string
+	DurationMS *int64
+	EventName  string
+	MatchField string
+	MatchValue string
+	TimeoutMS  *int64
+}
+
+// DurableWaitResult is the Host's response to a durable wait request.
+type DurableWaitResult struct {
+	Status string
+	Output []byte
+	WakeAt string
+}
+
 // ErrNoHost reports a call that needs the runtime in a process that did not
 // link it.
 var ErrNoHost = errors.New("scenery runtime is not linked into this process")
+
+// ErrSuspended is returned by Sleep and WaitForEvent when the durable workflow
+// cleanly suspends to release its worker until a timer or event resumes it.
+var ErrSuspended = errors.New("scenery durable workflow suspended")
+
+// ErrWaitTimeout is returned by WaitForEvent when its optional timeout elapses
+// before a matching event arrives.
+var ErrWaitTimeout = errors.New("scenery durable wait timed out")
 
 var host struct {
 	sync.RWMutex

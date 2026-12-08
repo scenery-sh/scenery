@@ -209,6 +209,12 @@ func (launch Launch) serveInvocation(w http.ResponseWriter, request *http.Reques
 		writeFault(w, http.StatusInternalServerError)
 		return
 	}
+	if result.Suspended {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"suspended":true}`))
+		return
+	}
 	if len(result.Outcome) == 0 || result.Stream != nil && result.StreamSize < 0 || result.Stream != nil && result.Events != nil || result.ObjectRef != nil && (result.Stream != nil || result.Events != nil) {
 		logInvocationFailure(ctx, invocation, "worker returned invalid invocation result", fmt.Errorf(
 			"outcome_bytes=%d has_stream=%t stream_size=%d has_events=%t has_object=%t",

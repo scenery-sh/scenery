@@ -611,7 +611,8 @@ fn staged_helpers_hash_tokens_and_bound_ttl() {
 #[test]
 fn incremental_v7_schema_does_not_touch_live_durable_tables() {
     assert_eq!(SCHEMA_V7_VERSION, 7);
-    assert_eq!(SCHEMA_VERSION, 8);
+    assert_eq!(SCHEMA_V8_VERSION, 8);
+    assert_eq!(SCHEMA_VERSION, 9);
     assert_eq!(SCHEMA_LOCK_TIMEOUT_SQL, "SET LOCAL lock_timeout = '5s'");
     for expected in [
         "scenery.live_events",
@@ -950,6 +951,7 @@ async fn queue_depth_snapshot_uses_active_filter_index_and_ttl_cache() {
         staged: 1,
         queued: 4,
         running: 2,
+        suspended: 3,
         failed: 1,
         dead_letter: 1,
         canceled: 0,
@@ -971,35 +973,39 @@ async fn queue_depth_snapshot_uses_active_filter_index_and_ttl_cache() {
 }
 
 #[test]
-fn durable_v6_and_v7_to_v8_upgrades_use_concurrent_index_without_alter_table() {
+fn durable_v6_and_v7_to_v9_upgrades_use_concurrent_index_without_alter_table() {
     assert_eq!(
-        plan_durable_migration(true, true, Some(8), true),
+        plan_durable_migration(true, true, true, Some(9), true),
         DurableMigrationPlan::UpToDate
     );
     assert_eq!(
-        plan_durable_migration(false, false, None, false),
+        plan_durable_migration(false, false, false, None, false),
         DurableMigrationPlan::BootstrapFresh
     );
     assert_eq!(
-        plan_durable_migration(false, true, Some(7), true),
-        DurableMigrationPlan::UpgradeV7ToV8Concurrently
+        plan_durable_migration(false, true, true, Some(8), true),
+        DurableMigrationPlan::UpgradeV8ToV9
     );
     assert_eq!(
-        plan_durable_migration(false, false, Some(6), true),
-        DurableMigrationPlan::UpgradeV6ToV8Concurrently
+        plan_durable_migration(false, false, true, Some(7), true),
+        DurableMigrationPlan::UpgradeV7ToV9Concurrently
     );
     assert_eq!(
-        plan_durable_migration(true, false, Some(8), true),
-        DurableMigrationPlan::UpgradeV6ToV8Concurrently
+        plan_durable_migration(false, false, false, Some(6), true),
+        DurableMigrationPlan::UpgradeV6ToV9Concurrently
     );
     assert_eq!(
-        plan_durable_migration(false, false, Some(5), true),
+        plan_durable_migration(false, true, false, Some(8), true),
+        DurableMigrationPlan::UpgradeV6ToV9Concurrently
+    );
+    assert_eq!(
+        plan_durable_migration(false, false, false, Some(5), true),
         DurableMigrationPlan::UpgradePreV6
     );
 
     for plan in [
-        DurableMigrationPlan::UpgradeV7ToV8Concurrently,
-        DurableMigrationPlan::UpgradeV6ToV8Concurrently,
+        DurableMigrationPlan::UpgradeV7ToV9Concurrently,
+        DurableMigrationPlan::UpgradeV6ToV9Concurrently,
     ] {
         let upgrade_sql = concurrent_upgrade_sql(plan).unwrap();
         assert!(
@@ -1015,6 +1021,27 @@ fn durable_v6_and_v7_to_v8_upgrades_use_concurrent_index_without_alter_table() {
     }
     assert!(concurrent_upgrade_sql(DurableMigrationPlan::BootstrapFresh).is_none());
     assert!(concurrent_upgrade_sql(DurableMigrationPlan::UpToDate).is_none());
+    assert!(concurrent_upgrade_sql(DurableMigrationPlan::UpgradeV8ToV9).is_none());
+
+    // v9 durable workflows migration DDL and deterministic checksum.
+    for expected in [
+        "scenery.durable_waits",
+        "durable_waits_due_idx",
+        "durable_waits_event_idx",
+        "'suspended'",
+        "NOT VALID",
+        "scenery.resolve_durable_event_waits",
+        "scenery.commit_staged_event",
+    ] {
+        assert!(
+            DURABLE_SCHEMA_V9_SQL.contains(expected),
+            "DURABLE_SCHEMA_V9_SQL missing {expected}"
+        );
+    }
+    assert!(VALIDATE_STATE_CHECK_SQL.contains("VALIDATE CONSTRAINT durable_jobs_state_check"));
+    let v9_checksum = durable_schema_v9_checksum();
+    assert_eq!(v9_checksum, durable_schema_v9_checksum());
+    assert!(v9_checksum.starts_with("durable-postgres-v9:"));
 
     // Upgrade lock must poll with pg_try_advisory_lock (never blocking pg_advisory_lock
     // inside SQL, which holds a snapshot and can deadlock CREATE INDEX CONCURRENTLY).
@@ -1072,4 +1099,291 @@ fn postgres_server_version_enforces_minimum_major_19() {
             "expected {invalid:?} to fail"
         );
     }
+}
+
+#[tokio::test]
+#[ignore = "requires a local PostgreSQL database in DATABASE_URL"]
+async fn postgres_durable_workflows_sleep_event_signal_and_staged_commit() -> Result<()> {
+    let (mut client, _driver) = connect().await?;
+    let reg = registration("wf-worker", 1);
+    reconcile(&mut client, &[&reg]).await?;
+    for stmt in [
+        "DELETE FROM scenery.durable_waits WHERE service = 'orders-probe'",
+        "DELETE FROM scenery.durable_steps WHERE service = 'orders-probe'",
+        "DELETE FROM scenery.durable_jobs WHERE service = 'orders-probe'",
+        "DELETE FROM scenery.domain_events WHERE event_name = 'wf.payment.settled'",
+    ] {
+        client.execute(stmt, &[]).await?;
+    }
+
+    // 1. Sleep workflow: max_attempts = 1 survives suspend & wake without exhausting attempts.
+    client
+        .execute(
+            "INSERT INTO scenery.durable_jobs(service, id, task_name, task_version, state, input_blob, memo_json, max_attempts, attempt, lease_id, lease_until)
+             VALUES('orders-probe', 'wf-sleep-1', 'wf-worker', 1, 'running', '{}'::bytea, '{\"tenant_id\":\"tenant-a\"}'::jsonb, 1, 1, 'lease-sleep-1', now() + interval '60 seconds')",
+            &[],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO scenery.durable_waits(service, job_id, step_name, kind, status, wake_at, tenant_id)
+             VALUES('orders-probe', 'wf-sleep-1', 'cooldown', 'sleep', 'waiting', now() - interval '1 second', 'tenant-a')",
+            &[],
+        )
+        .await?;
+    client
+        .execute(
+            "UPDATE scenery.durable_jobs
+             SET state = 'suspended', attempt = GREATEST(attempt - 1, 0), lease_id = NULL, lease_until = NULL
+             WHERE service = 'orders-probe' AND id = 'wf-sleep-1'",
+            &[],
+        )
+        .await?;
+    client
+        .execute(
+            "WITH due AS (
+                SELECT j.service, j.id AS job_id, w.step_name, w.kind
+                FROM scenery.durable_jobs j
+                JOIN scenery.durable_waits w ON w.service = j.service AND w.job_id = j.id
+                WHERE j.service = 'orders-probe' AND j.task_name = 'wf-worker'
+                  AND j.state = 'suspended' AND w.status = 'waiting'
+                  AND w.wake_at IS NOT NULL AND w.wake_at <= now()
+                FOR UPDATE OF j, w SKIP LOCKED
+             ), resolved_waits AS (
+                UPDATE scenery.durable_waits w
+                SET status = CASE WHEN d.kind = 'sleep' THEN 'resolved' ELSE 'timed_out' END,
+                    result_json = CASE WHEN d.kind = 'sleep' THEN jsonb_build_object('woke_at', '2026-12-08T00:00:00Z') ELSE NULL END,
+                    resolved_at = now()
+                FROM due d
+                WHERE w.service = d.service AND w.job_id = d.job_id AND w.step_name = d.step_name AND w.status = 'waiting'
+                RETURNING w.service, w.job_id, w.step_name, w.kind, w.result_json
+             ), memoized AS (
+                INSERT INTO scenery.durable_steps(service, job_id, step_name, output_json)
+                SELECT service, job_id, step_name, result_json FROM resolved_waits
+                WHERE kind = 'sleep' AND result_json IS NOT NULL
+                ON CONFLICT (service, job_id, step_name) DO NOTHING
+             )
+             UPDATE scenery.durable_jobs j
+             SET state = 'queued', run_after = now(), updated_at = now()
+             FROM (SELECT DISTINCT service, job_id FROM resolved_waits) d
+             WHERE j.service = d.service AND j.id = d.job_id AND j.state = 'suspended'",
+            &[],
+        )
+        .await?;
+    let sleep_row = client
+        .query_one(
+            "SELECT j.state, j.attempt, w.status, s.output_json->>'woke_at'
+             FROM scenery.durable_jobs j
+             JOIN scenery.durable_waits w ON w.service = j.service AND w.job_id = j.id
+             JOIN scenery.durable_steps s ON s.service = j.service AND s.job_id = j.id AND s.step_name = w.step_name
+             WHERE j.service = 'orders-probe' AND j.id = 'wf-sleep-1'",
+            &[],
+        )
+        .await?;
+    assert_eq!(sleep_row.get::<_, String>(0), "queued");
+    assert_eq!(sleep_row.get::<_, i32>(1), 0);
+    assert_eq!(sleep_row.get::<_, String>(2), "resolved");
+    assert_eq!(sleep_row.get::<_, String>(3), "2026-12-08T00:00:00Z");
+
+    // 2. Event wait + tenant isolation + staged event commit atomicity.
+    client
+        .execute(
+            "INSERT INTO scenery.durable_jobs(service, id, task_name, task_version, state, input_blob, memo_json, max_attempts)
+             VALUES('orders-probe', 'wf-ev-1', 'wf-worker', 1, 'suspended', '{}'::bytea, '{\"tenant_id\":\"tenant-a\"}'::jsonb, 1)",
+            &[],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO scenery.durable_waits(service, job_id, step_name, kind, status, event_name, match_field, match_value, tenant_id)
+             VALUES('orders-probe', 'wf-ev-1', 'wait-pay', 'event', 'waiting', 'wf.payment.settled', 'order_id', 'ord-42', 'tenant-a')",
+            &[],
+        )
+        .await?;
+
+    let wrong_tenant: i32 = client
+        .query_one(
+            "SELECT scenery.resolve_durable_event_waits('ev-wrong-t', 'wf.payment.settled', 'tenant-b', '', '{\"order_id\":\"ord-42\"}'::jsonb, NULL)",
+            &[],
+        )
+        .await?
+        .get(0);
+    assert_eq!(wrong_tenant, 0);
+
+    let wrong_key: i32 = client
+        .query_one(
+            "SELECT scenery.resolve_durable_event_waits('ev-wrong-k', 'wf.payment.settled', 'tenant-a', '', '{\"order_id\":\"ord-99\"}'::jsonb, NULL)",
+            &[],
+        )
+        .await?
+        .get(0);
+    assert_eq!(wrong_key, 0);
+
+    let ev_id = "ev-wf-staged-1";
+    let ev_tok_hash = stage_token_hash("wf-stage-token-1");
+    client
+        .execute(
+            "INSERT INTO scenery.domain_events(
+                id, event_name, event_address, publisher_service, state,
+                staged_expires_at, stage_token_hash, payload_blob, metadata_json, delivery_count
+             ) VALUES (
+                $1, 'wf.payment.settled', 'orders/event/settled', 'orders/service/orders',
+                'staged', now() + interval '60 seconds', $2,
+                '{\"order_id\":\"ord-42\",\"amount\":500}'::bytea,
+                '{\"tenant_id\":\"tenant-a\"}'::jsonb, 0
+             )",
+            &[&ev_id, &ev_tok_hash],
+        )
+        .await?;
+    {
+        let tx = client.transaction().await?;
+        let woken: i32 = tx
+            .query_one(
+                "SELECT scenery.commit_staged_event($1, $2)",
+                &[&ev_id, &ev_tok_hash],
+            )
+            .await?
+            .get(0);
+        assert_eq!(woken, 1);
+        tx.rollback().await?;
+    }
+    let still_suspended: String = client
+        .query_one(
+            "SELECT state FROM scenery.durable_jobs WHERE service = 'orders-probe' AND id = 'wf-ev-1'",
+            &[],
+        )
+        .await?
+        .get(0);
+    assert_eq!(still_suspended, "suspended");
+
+    {
+        let tx = client.transaction().await?;
+        let woken: i32 = tx
+            .query_one(
+                "SELECT scenery.commit_staged_event($1, $2)",
+                &[&ev_id, &ev_tok_hash],
+            )
+            .await?
+            .get(0);
+        assert_eq!(woken, 1);
+        tx.commit().await?;
+    }
+    let ev_row = client
+        .query_one(
+            "SELECT j.state, w.status, w.matched_event_id, (s.output_json->>'amount')::int
+             FROM scenery.durable_jobs j
+             JOIN scenery.durable_waits w ON w.service = j.service AND w.job_id = j.id
+             JOIN scenery.durable_steps s ON s.service = j.service AND s.job_id = j.id AND s.step_name = w.step_name
+             WHERE j.service = 'orders-probe' AND j.id = 'wf-ev-1'",
+            &[],
+        )
+        .await?;
+    assert_eq!(ev_row.get::<_, String>(0), "queued");
+    assert_eq!(ev_row.get::<_, String>(1), "resolved");
+    assert_eq!(ev_row.get::<_, String>(2), ev_id);
+    assert_eq!(ev_row.get::<_, i32>(3), 500);
+
+    // 3. Signal with service isolation (p_service) wakes matching service only.
+    client
+        .execute(
+            "INSERT INTO scenery.durable_jobs(service, id, task_name, task_version, state, input_blob, memo_json, max_attempts)
+             VALUES('orders-probe', 'wf-sig-1', 'wf-worker', 1, 'suspended', '{}'::bytea, '{}'::jsonb, 1)",
+            &[],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO scenery.durable_waits(service, job_id, step_name, kind, status, event_name, match_value, tenant_id)
+             VALUES('orders-probe', 'wf-sig-1', 'wait-approve', 'event', 'waiting', 'order.approved', 'ord-77', '')",
+            &[],
+        )
+        .await?;
+    let wrong_svc: i32 = client
+        .query_one(
+            "SELECT scenery.resolve_durable_event_waits('', 'order.approved', '', 'ord-77', '{\"by\":\"alice\"}'::jsonb, 'other-service')",
+            &[],
+        )
+        .await?
+        .get(0);
+    assert_eq!(wrong_svc, 0);
+    let right_svc: i32 = client
+        .query_one(
+            "SELECT scenery.resolve_durable_event_waits('', 'order.approved', '', 'ord-77', '{\"by\":\"alice\"}'::jsonb, 'orders-probe')",
+            &[],
+        )
+        .await?
+        .get(0);
+    assert_eq!(right_svc, 1);
+    let sig_state: String = client
+        .query_one(
+            "SELECT state FROM scenery.durable_jobs WHERE service = 'orders-probe' AND id = 'wf-sig-1'",
+            &[],
+        )
+        .await?
+        .get(0);
+    assert_eq!(sig_state, "queued");
+
+    // 4. Expired event wait transitions wait to timed_out and resumes job for compensation.
+    client
+        .execute(
+            "INSERT INTO scenery.durable_jobs(service, id, task_name, task_version, state, input_blob, memo_json, max_attempts)
+             VALUES('orders-probe', 'wf-to-1', 'wf-worker', 1, 'suspended', '{}'::bytea, '{}'::jsonb, 1)",
+            &[],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO scenery.durable_waits(service, job_id, step_name, kind, status, wake_at, event_name, tenant_id)
+             VALUES('orders-probe', 'wf-to-1', 'wait-exp', 'event', 'waiting', now() - interval '1 second', 'never.arrives', '')",
+            &[],
+        )
+        .await?;
+    client
+        .execute(
+            "WITH due AS (
+                SELECT j.service, j.id AS job_id, w.step_name, w.kind
+                FROM scenery.durable_jobs j
+                JOIN scenery.durable_waits w ON w.service = j.service AND w.job_id = j.id
+                WHERE j.service = 'orders-probe' AND j.task_name = 'wf-worker'
+                  AND j.state = 'suspended' AND w.status = 'waiting'
+                  AND w.wake_at IS NOT NULL AND w.wake_at <= now()
+                FOR UPDATE OF j, w SKIP LOCKED
+             ), resolved_waits AS (
+                UPDATE scenery.durable_waits w
+                SET status = CASE WHEN d.kind = 'sleep' THEN 'resolved' ELSE 'timed_out' END,
+                    resolved_at = now()
+                FROM due d
+                WHERE w.service = d.service AND w.job_id = d.job_id AND w.step_name = d.step_name AND w.status = 'waiting'
+                RETURNING w.service, w.job_id
+             )
+             UPDATE scenery.durable_jobs j
+             SET state = 'queued', run_after = now(), updated_at = now()
+             FROM (SELECT DISTINCT service, job_id FROM resolved_waits) d
+             WHERE j.service = d.service AND j.id = d.job_id AND j.state = 'suspended'",
+            &[],
+        )
+        .await?;
+    let to_row = client
+        .query_one(
+            "SELECT j.state, w.status
+             FROM scenery.durable_jobs j
+             JOIN scenery.durable_waits w ON w.service = j.service AND w.job_id = j.id
+             WHERE j.service = 'orders-probe' AND j.id = 'wf-to-1'",
+            &[],
+        )
+        .await?;
+    assert_eq!(to_row.get::<_, String>(0), "queued");
+    assert_eq!(to_row.get::<_, String>(1), "timed_out");
+
+    // Clean up test rows so subsequent Postgres tests sharing orders-probe reconcile cleanly.
+    for stmt in [
+        "DELETE FROM scenery.durable_waits WHERE service = 'orders-probe'",
+        "DELETE FROM scenery.durable_steps WHERE service = 'orders-probe'",
+        "DELETE FROM scenery.durable_jobs WHERE service = 'orders-probe'",
+        "DELETE FROM scenery.durable_tasks WHERE service = 'orders-probe' AND name = 'wf-worker'",
+        "DELETE FROM scenery.domain_events WHERE event_name = 'wf.payment.settled'",
+    ] {
+        client.execute(stmt, &[]).await?;
+    }
+    Ok(())
 }

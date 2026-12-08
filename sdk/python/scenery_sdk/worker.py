@@ -17,7 +17,7 @@ from typing import Any, AsyncIterable, Awaitable, Callable, Generic, Iterable, M
 
 from ._h2c import ERR_INTERNAL_ERROR, H2Server, H2ServerStream
 from .codec import parse_exact_json
-from .host import Context, Host, MAX_METADATA
+from .host import Context, Host, MAX_METADATA, SuspendedError
 
 T = TypeVar("T")
 E = TypeVar("E")
@@ -309,6 +309,10 @@ async def serve(
             if remaining != 0:
                 raise ValueError("worker stream ended before declared size")
             await req.write_chunk(b"", end_stream=True)
+        except SuspendedError:
+            if not req.closed and not req.cancel_event.is_set() and not req.headers_sent:
+                await respond_json(202, b'{"suspended":true}')
+            return
         except asyncio.CancelledError:
             return
         except Exception:

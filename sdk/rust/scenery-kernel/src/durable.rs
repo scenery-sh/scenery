@@ -21,6 +21,7 @@ use crate::abi::Outcome;
 use crate::auth::Claims;
 use crate::durable_lifecycle::{
     AttemptCompletion, TIMEOUT_ERROR_JSON, expire_stale_jobs, record_attempt_completion,
+    wake_due_waits,
 };
 use crate::host::{Call, Fault, Host, Reply, json_reply};
 use crate::plan::{Durable, Key, Registration, Schedule, Service};
@@ -33,10 +34,14 @@ const SCHEMA_V6_NAME: &str = "staged_durable_dispatch";
 const SCHEMA_V6_CHECKSUM: &str = "durable-postgres-v6";
 const SCHEMA_V7_VERSION: i32 = 7;
 const SCHEMA_V7_NAME: &str = "multi_replica_state";
-const SCHEMA_VERSION: i32 = 8;
-const SCHEMA_NAME: &str = "durable_active_state_index";
-const SCHEMA_CHECKSUM: &str = "durable-postgres-v8-active-idx";
+const SCHEMA_V8_VERSION: i32 = 8;
+const SCHEMA_V8_NAME: &str = "durable_active_state_index";
+const SCHEMA_V8_CHECKSUM: &str = "durable-postgres-v8-active-idx";
+const SCHEMA_VERSION: i32 = 9;
+const SCHEMA_NAME: &str = "durable_workflows";
 const SCHEMA_LOCK_TIMEOUT_SQL: &str = "SET LOCAL lock_timeout = '5s'";
+pub(crate) const VALIDATE_STATE_CHECK_SQL: &str =
+    "ALTER TABLE scenery.durable_jobs VALIDATE CONSTRAINT durable_jobs_state_check";
 pub(crate) const ACTIVE_STATE_INDEX_SQL: &str =
     "CREATE INDEX IF NOT EXISTS durable_jobs_active_state_idx ON scenery.durable_jobs (state) WHERE state <> 'succeeded'";
 pub(crate) const ACTIVE_STATE_INDEX_CONCURRENTLY_SQL: &str =
@@ -214,6 +219,219 @@ CREATE TABLE IF NOT EXISTS scenery.durable_steps (
 pub(crate) fn durable_schema_v7_checksum() -> String {
     let digest = Sha256::digest(DURABLE_SCHEMA_V7_SQL.as_bytes());
     format!("durable-postgres-v7:{}", crate::process::hex(&digest))
+}
+
+/// Incremental schema v9 DDL adding durable workflow waits (`Sleep` and
+/// `WaitForEvent`), the `'suspended'` job state, atomic event wait resolution,
+/// and staged event wait promotion.
+pub(crate) const DURABLE_SCHEMA_V9_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS scenery.durable_waits (
+  service TEXT NOT NULL,
+  job_id TEXT NOT NULL,
+  step_name TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('sleep', 'event')),
+  status TEXT NOT NULL DEFAULT 'waiting' CHECK (status IN ('waiting', 'resolved', 'timed_out', 'canceled')),
+  wake_at TIMESTAMPTZ,
+  event_name TEXT,
+  match_field TEXT,
+  match_value TEXT,
+  tenant_id TEXT NOT NULL DEFAULT '',
+  matched_event_id TEXT,
+  result_json JSONB,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  resolved_at TIMESTAMPTZ,
+  PRIMARY KEY (service, job_id, step_name)
+);
+
+CREATE INDEX IF NOT EXISTS durable_waits_due_idx
+ON scenery.durable_waits(service, wake_at)
+WHERE status = 'waiting' AND wake_at IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS durable_waits_event_idx
+ON scenery.durable_waits(event_name, match_value)
+WHERE status = 'waiting' AND kind = 'event';
+
+DO $$
+DECLARE
+  c RECORD;
+BEGIN
+  FOR c IN
+    SELECT conname
+    FROM pg_constraint
+    WHERE conrelid = 'scenery.durable_jobs'::regclass
+      AND contype = 'c'
+      AND pg_get_constraintdef(oid) LIKE '%queued%'
+      AND pg_get_constraintdef(oid) NOT LIKE '%suspended%'
+  LOOP
+    EXECUTE format('ALTER TABLE scenery.durable_jobs DROP CONSTRAINT %I', c.conname);
+  END LOOP;
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_constraint
+    WHERE conrelid = 'scenery.durable_jobs'::regclass
+      AND conname = 'durable_jobs_state_check'
+  ) THEN
+    ALTER TABLE scenery.durable_jobs
+      ADD CONSTRAINT durable_jobs_state_check
+      CHECK (state IN ('staged', 'queued', 'running', 'suspended', 'succeeded', 'failed', 'canceled'))
+      NOT VALID;
+  END IF;
+END $$;
+
+CREATE OR REPLACE FUNCTION scenery.resolve_durable_event_waits(
+  p_event_id TEXT,
+  p_event_name TEXT,
+  p_tenant_id TEXT,
+  p_match_key TEXT,
+  p_payload JSONB,
+  p_service TEXT DEFAULT NULL
+) RETURNS INTEGER
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  v_job RECORD;
+  v_state TEXT;
+  v_attempt INTEGER;
+  v_resolved INTEGER := 0;
+  v_woken INTEGER := 0;
+BEGIN
+  FOR v_job IN
+    SELECT DISTINCT w.service, w.job_id
+    FROM scenery.durable_waits w
+    WHERE w.status = 'waiting'
+      AND w.kind = 'event'
+      AND w.event_name = p_event_name
+      AND (p_service IS NULL OR w.service = p_service)
+      AND (w.tenant_id = '' OR COALESCE(p_tenant_id, '') = '' OR w.tenant_id = p_tenant_id)
+      AND (
+        (COALESCE(w.match_field, '') <> '' AND p_payload IS NOT NULL AND (p_payload ->> w.match_field) = COALESCE(w.match_value, ''))
+        OR (COALESCE(w.match_field, '') = '' AND (
+          COALESCE(w.match_value, '') = ''
+          OR w.match_value = COALESCE(p_match_key, '')
+          OR (COALESCE(p_event_id, '') <> '' AND w.match_value = p_event_id)
+        ))
+      )
+    ORDER BY w.service, w.job_id
+  LOOP
+    SELECT state, attempt INTO v_state, v_attempt
+    FROM scenery.durable_jobs
+    WHERE service = v_job.service AND id = v_job.job_id
+    FOR UPDATE;
+    IF NOT FOUND THEN
+      CONTINUE;
+    END IF;
+
+    WITH resolved AS (
+      UPDATE scenery.durable_waits w
+      SET status = 'resolved',
+          matched_event_id = NULLIF(COALESCE(p_event_id, ''), ''),
+          result_json = COALESCE(p_payload, '{}'::jsonb),
+          resolved_at = now()
+      WHERE w.service = v_job.service
+        AND w.job_id = v_job.job_id
+        AND w.status = 'waiting'
+        AND w.kind = 'event'
+        AND w.event_name = p_event_name
+        AND (p_service IS NULL OR w.service = p_service)
+        AND (w.tenant_id = '' OR COALESCE(p_tenant_id, '') = '' OR w.tenant_id = p_tenant_id)
+        AND (
+          (COALESCE(w.match_field, '') <> '' AND p_payload IS NOT NULL AND (p_payload ->> w.match_field) = COALESCE(w.match_value, ''))
+          OR (COALESCE(w.match_field, '') = '' AND (
+            COALESCE(w.match_value, '') = ''
+            OR w.match_value = COALESCE(p_match_key, '')
+            OR (COALESCE(p_event_id, '') <> '' AND w.match_value = p_event_id)
+          ))
+        )
+      RETURNING w.service, w.job_id, w.step_name, w.result_json
+    ),
+    memoized AS (
+      INSERT INTO scenery.durable_steps(service, job_id, step_name, output_json)
+      SELECT service, job_id, step_name, result_json FROM resolved
+      ON CONFLICT (service, job_id, step_name) DO NOTHING
+    )
+    SELECT count(*) INTO v_resolved FROM resolved;
+
+    IF v_resolved > 0 THEN
+      IF v_state = 'suspended' THEN
+        UPDATE scenery.durable_jobs
+        SET state = 'queued', run_after = now(), updated_at = now()
+        WHERE service = v_job.service AND id = v_job.job_id AND state = 'suspended';
+
+        INSERT INTO scenery.durable_job_events(service, job_id, attempt, event_type, payload_blob)
+        VALUES (v_job.service, v_job.job_id, v_attempt, 'job.resumed', '{}'::bytea);
+      END IF;
+      v_woken := v_woken + 1;
+    END IF;
+  END LOOP;
+  RETURN v_woken;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION scenery.commit_staged_event(
+  p_event_id TEXT,
+  p_token_hash TEXT
+) RETURNS INTEGER
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  v_event_name TEXT;
+  v_payload_blob BYTEA;
+  v_metadata JSONB;
+  v_payload JSONB;
+  v_jobs INTEGER := 0;
+  v_woken INTEGER := 0;
+BEGIN
+  UPDATE scenery.domain_events
+  SET state = 'published',
+      staged_expires_at = NULL,
+      stage_token_hash = NULL
+  WHERE id = p_event_id
+    AND state = 'staged'
+    AND stage_token_hash = p_token_hash
+    AND staged_expires_at > now()
+  RETURNING event_name, payload_blob, metadata_json
+  INTO v_event_name, v_payload_blob, v_metadata;
+  IF NOT FOUND THEN
+    RETURN -1;
+  END IF;
+  WITH promoted AS (
+    UPDATE scenery.durable_jobs
+    SET state = 'queued',
+        staged_expires_at = NULL,
+        stage_token_hash = NULL,
+        updated_at = now()
+    WHERE staged_event_id = p_event_id
+      AND state = 'staged'
+      AND stage_token_hash = p_token_hash
+      AND staged_expires_at > now()
+    RETURNING service, id
+  ), recorded AS (
+    INSERT INTO scenery.durable_job_events (service, job_id, event_type, payload_blob)
+    SELECT service, id, 'job.created', '{}'::bytea FROM promoted
+  )
+  SELECT count(*) INTO v_jobs FROM promoted;
+
+  v_payload := CASE
+    WHEN v_payload_blob IS NULL OR octet_length(v_payload_blob) = 0 THEN '{}'::jsonb
+    ELSE convert_from(v_payload_blob, 'UTF8')::jsonb
+  END;
+  v_woken := scenery.resolve_durable_event_waits(
+    p_event_id,
+    v_event_name,
+    COALESCE(v_metadata->>'tenant_id', ''),
+    '',
+    v_payload,
+    NULL
+  );
+  RETURN v_jobs + v_woken;
+END;
+$$;
+"#;
+
+/// Deterministic SHA-256 checksum for `DURABLE_SCHEMA_V9_SQL`.
+pub(crate) fn durable_schema_v9_checksum() -> String {
+    let digest = Sha256::digest(DURABLE_SCHEMA_V9_SQL.as_bytes());
+    format!("durable-postgres-v9:{}", crate::process::hex(&digest))
 }
 
 type ActiveCancelMap = std::sync::Mutex<std::collections::HashMap<(String, String), Call>>;
@@ -436,10 +654,14 @@ impl Engine {
                                completed_at <= now() - (failure_retention_ms * interval '1 millisecond'))
                         )
                         RETURNING service, id
+                     ), deleted_steps AS (
+                        DELETE FROM scenery.durable_steps s
+                        USING deleted d
+                        WHERE s.service = d.service AND s.job_id = d.id
                      )
-                     DELETE FROM scenery.durable_steps s
+                     DELETE FROM scenery.durable_waits w
                      USING deleted d
-                     WHERE s.service = d.service AND s.job_id = d.id",
+                     WHERE w.service = d.service AND w.job_id = d.id",
                     &[&services],
                 )
                 .await?;
@@ -525,7 +747,7 @@ impl Engine {
 
     async fn observe(&self, service: &str, mut job: Job, deadline: Instant) -> Result<(Job, bool)> {
         let client = self.connection().await?;
-        while matches!(job.state.as_str(), "queued" | "running") {
+        while matches!(job.state.as_str(), "queued" | "running" | "suspended") {
             let next = tokio::time::timeout_at(deadline, async {
                 sleep(Duration::from_millis(50)).await;
                 client
@@ -1010,6 +1232,7 @@ async fn fetch_queue_depth_isolated(
                 "staged" => summary.staged = count,
                 "queued" => summary.queued = count,
                 "running" => summary.running = count,
+                "suspended" => summary.suspended = count,
                 "failed" => {
                     summary.failed = count;
                     summary.dead_letter = dead;
@@ -1750,25 +1973,30 @@ pub(crate) async fn stage_job(
 pub(crate) enum DurableMigrationPlan {
     UpToDate,
     BootstrapFresh,
-    UpgradeV7ToV8Concurrently,
-    UpgradeV6ToV8Concurrently,
+    UpgradeV8ToV9,
+    UpgradeV7ToV9Concurrently,
+    UpgradeV6ToV9Concurrently,
     UpgradePreV6,
 }
 
 pub(crate) fn plan_durable_migration(
+    v9_installed: bool,
     v8_installed: bool,
     v7_installed: bool,
     max_version: Option<i32>,
     jobs_table_exists: bool,
 ) -> DurableMigrationPlan {
-    if v8_installed && v7_installed {
+    if v9_installed && v8_installed && v7_installed {
         return DurableMigrationPlan::UpToDate;
     }
+    if jobs_table_exists && v8_installed && v7_installed {
+        return DurableMigrationPlan::UpgradeV8ToV9;
+    }
     if jobs_table_exists && v7_installed {
-        return DurableMigrationPlan::UpgradeV7ToV8Concurrently;
+        return DurableMigrationPlan::UpgradeV7ToV9Concurrently;
     }
     if jobs_table_exists && max_version.is_some_and(|v| v >= SCHEMA_V6_VERSION) {
-        return DurableMigrationPlan::UpgradeV6ToV8Concurrently;
+        return DurableMigrationPlan::UpgradeV6ToV9Concurrently;
     }
     if jobs_table_exists {
         return DurableMigrationPlan::UpgradePreV6;
@@ -1782,10 +2010,12 @@ pub(crate) fn plan_durable_migration(
 /// transaction and never re-executes v1..v6 `ALTER TABLE` statements on live tables.
 pub(crate) fn concurrent_upgrade_sql(plan: DurableMigrationPlan) -> Option<&'static str> {
     match plan {
-        DurableMigrationPlan::UpgradeV7ToV8Concurrently
-        | DurableMigrationPlan::UpgradeV6ToV8Concurrently
+        DurableMigrationPlan::UpgradeV7ToV9Concurrently
+        | DurableMigrationPlan::UpgradeV6ToV9Concurrently
         | DurableMigrationPlan::UpgradePreV6 => Some(ACTIVE_STATE_INDEX_CONCURRENTLY_SQL),
-        DurableMigrationPlan::UpToDate | DurableMigrationPlan::BootstrapFresh => None,
+        DurableMigrationPlan::UpToDate
+        | DurableMigrationPlan::BootstrapFresh
+        | DurableMigrationPlan::UpgradeV8ToV9 => None,
     }
 }
 
@@ -1800,11 +2030,13 @@ async fn check_durable_migration_state(client: &impl GenericClient) -> Result<Du
         .context("initialize durable schema")?;
     let ledger_exists: bool = row.get(0);
     let jobs_table_exists: bool = row.get(1);
+    let mut v9_installed = false;
     let mut v8_installed = false;
     let mut v7_installed = false;
     let mut max_version = None;
     if ledger_exists {
         let v7_checksum = durable_schema_v7_checksum();
+        let v9_checksum = durable_schema_v9_checksum();
         let row = client
             .query_one(
                 "SELECT
@@ -1815,19 +2047,26 @@ async fn check_durable_migration_state(client: &impl GenericClient) -> Result<Du
                     EXISTS (
                         SELECT 1 FROM scenery.durable_schema_migrations
                         WHERE version = $3 AND checksum = $4
+                    ),
+                    EXISTS (
+                        SELECT 1 FROM scenery.durable_schema_migrations
+                        WHERE version = $5 AND checksum = $6
                     )",
                 &[
                     &SCHEMA_VERSION,
-                    &SCHEMA_CHECKSUM,
+                    &v9_checksum,
+                    &SCHEMA_V8_VERSION,
+                    &SCHEMA_V8_CHECKSUM,
                     &SCHEMA_V7_VERSION,
                     &v7_checksum,
                 ],
             )
             .await
             .context("initialize durable schema")?;
-        v8_installed = row.get(0);
-        v7_installed = row.get(1);
-        if !(v8_installed && v7_installed) {
+        v9_installed = row.get(0);
+        v8_installed = row.get(1);
+        v7_installed = row.get(2);
+        if !(v9_installed && v8_installed && v7_installed) {
             max_version = client
                 .query_one(
                     "SELECT MAX(version) FROM scenery.durable_schema_migrations",
@@ -1839,6 +2078,7 @@ async fn check_durable_migration_state(client: &impl GenericClient) -> Result<Du
         }
     }
     Ok(plan_durable_migration(
+        v9_installed,
         v8_installed,
         v7_installed,
         max_version,
@@ -1873,17 +2113,57 @@ async fn record_v7_version(client: &impl GenericClient) -> Result<()> {
     Ok(())
 }
 
-async fn record_schema_version(client: &impl GenericClient) -> Result<()> {
+async fn record_v8_version(client: &impl GenericClient) -> Result<()> {
     client
         .execute(
             "INSERT INTO scenery.durable_schema_migrations(version,name,checksum)
              VALUES($1,$2,$3)
              ON CONFLICT(version) DO UPDATE
                SET name = excluded.name, checksum = excluded.checksum, applied_at = now()",
-            &[&SCHEMA_VERSION, &SCHEMA_NAME, &SCHEMA_CHECKSUM],
+            &[&SCHEMA_V8_VERSION, &SCHEMA_V8_NAME, &SCHEMA_V8_CHECKSUM],
         )
         .await
-        .context("initialize durable schema")?;
+        .context("initialize durable schema v8")?;
+    Ok(())
+}
+
+async fn record_schema_version(client: &impl GenericClient) -> Result<()> {
+    let v9_checksum = durable_schema_v9_checksum();
+    client
+        .execute(
+            "INSERT INTO scenery.durable_schema_migrations(version,name,checksum)
+             VALUES($1,$2,$3)
+             ON CONFLICT(version) DO UPDATE
+               SET name = excluded.name, checksum = excluded.checksum, applied_at = now()",
+            &[&SCHEMA_VERSION, &SCHEMA_NAME, &v9_checksum],
+        )
+        .await
+        .context("initialize durable schema v9")?;
+    Ok(())
+}
+
+async fn apply_v9_upgrade(client: &mut Client) -> Result<()> {
+    let tx = client
+        .transaction()
+        .await
+        .context("upgrade durable schema v9")?;
+    tx.batch_execute(SCHEMA_LOCK_TIMEOUT_SQL)
+        .await
+        .context("upgrade durable schema v9")?;
+    tx.batch_execute(DURABLE_SCHEMA_V9_SQL)
+        .await
+        .context("upgrade durable schema v9")?;
+    tx.commit().await.context("commit durable schema v9")?;
+    client
+        .batch_execute(VALIDATE_STATE_CHECK_SQL)
+        .await
+        .context("validate durable jobs state constraint")?;
+    let tx = client
+        .transaction()
+        .await
+        .context("record durable schema v9")?;
+    record_schema_version(&tx).await?;
+    tx.commit().await.context("commit durable schema v9 version")?;
     Ok(())
 }
 
@@ -1999,6 +2279,13 @@ pub(crate) async fn install_schema(client: &mut Client) -> Result<()> {
             tx.batch_execute(ACTIVE_STATE_INDEX_SQL)
                 .await
                 .context("initialize durable active state index")?;
+            record_v8_version(&tx).await?;
+            tx.batch_execute(DURABLE_SCHEMA_V9_SQL)
+                .await
+                .context("initialize durable schema v9")?;
+            tx.batch_execute(VALIDATE_STATE_CHECK_SQL)
+                .await
+                .context("validate durable jobs state constraint")?;
             record_schema_version(&tx).await?;
             tx.commit().await.context("initialize durable schema")?;
             return Ok(());
@@ -2035,6 +2322,13 @@ pub(crate) async fn install_schema(client: &mut Client) -> Result<()> {
                 tx.batch_execute(ACTIVE_STATE_INDEX_SQL)
                     .await
                     .context("initialize durable active state index")?;
+                record_v8_version(&tx).await?;
+                tx.batch_execute(DURABLE_SCHEMA_V9_SQL)
+                    .await
+                    .context("initialize durable schema v9")?;
+                tx.batch_execute(VALIDATE_STATE_CHECK_SQL)
+                    .await
+                    .context("validate durable jobs state constraint")?;
                 record_schema_version(&tx).await?;
                 tx.commit().await.context("initialize durable schema")?;
                 Ok(())
@@ -2063,11 +2357,11 @@ pub(crate) async fn install_schema(client: &mut Client) -> Result<()> {
                     .transaction()
                     .await
                     .context("record durable schema v8")?;
-                record_schema_version(&tx).await?;
+                record_v8_version(&tx).await?;
                 tx.commit().await.context("commit durable schema v8")?;
-                Ok(())
+                apply_v9_upgrade(client).await
             }
-            DurableMigrationPlan::UpgradeV6ToV8Concurrently => {
+            DurableMigrationPlan::UpgradeV6ToV9Concurrently => {
                 let tx = client
                     .transaction()
                     .await
@@ -2087,11 +2381,11 @@ pub(crate) async fn install_schema(client: &mut Client) -> Result<()> {
                     .transaction()
                     .await
                     .context("record durable schema v8")?;
-                record_schema_version(&tx).await?;
+                record_v8_version(&tx).await?;
                 tx.commit().await.context("commit durable schema v8")?;
-                Ok(())
+                apply_v9_upgrade(client).await
             }
-            DurableMigrationPlan::UpgradeV7ToV8Concurrently => {
+            DurableMigrationPlan::UpgradeV7ToV9Concurrently => {
                 if let Some(sql) = concurrent_upgrade_sql(locked_plan) {
                     ensure_active_state_index_concurrently(client, sql).await?;
                 }
@@ -2099,10 +2393,11 @@ pub(crate) async fn install_schema(client: &mut Client) -> Result<()> {
                     .transaction()
                     .await
                     .context("record durable schema v8")?;
-                record_schema_version(&tx).await?;
+                record_v8_version(&tx).await?;
                 tx.commit().await.context("commit durable schema v8")?;
-                Ok(())
+                apply_v9_upgrade(client).await
             }
+            DurableMigrationPlan::UpgradeV8ToV9 => apply_v9_upgrade(client).await,
         }
     }
     .await;
@@ -2141,7 +2436,7 @@ async fn reconcile(client: &mut Client, registrations: &[&Registration]) -> Resu
     let active: Vec<ActiveRevision> = tx
         .query(
             "SELECT service, task_name, task_version, count(*) FROM scenery.durable_jobs
-             WHERE service = ANY($1::text[]) AND state IN ('queued','running')
+             WHERE service = ANY($1::text[]) AND state IN ('queued','running','suspended')
              GROUP BY service, task_name, task_version",
             &[&services],
         )
@@ -2291,6 +2586,7 @@ async fn execute_next(
     let lease_id = random_hex::<16>()?;
     let owner = std::process::id().to_string();
     expire_stale_jobs(host, service, plan, &client, DB_STEP_TIMEOUT).await?;
+    wake_due_waits(host, plan, &client, DB_STEP_TIMEOUT).await?;
     if stop.is_cancelled() {
         return Ok(false);
     }
@@ -2549,6 +2845,9 @@ async fn execute_next(
         host.engine.reset_connection(&wedged);
     }
     let (completion, lease_deadline, terminal_audit) = match run_outcome {
+        LeaseRunOutcome::Finished(Ok(value), deadline) if value.is_suspended() => {
+            (AttemptCompletion::Suspended, deadline, None)
+        }
         LeaseRunOutcome::Finished(Ok(value), deadline) => {
             let audit_label = if value.kind == "result" {
                 "success"
@@ -2559,7 +2858,7 @@ async fn execute_next(
             (
                 AttemptCompletion::Succeeded(values::encode(&value.json()).into_bytes()),
                 deadline,
-                (audit_label, Some(audit_detail)),
+                Some((audit_label, Some(audit_detail))),
             )
         }
         LeaseRunOutcome::Finished(Err(fault), deadline) if fault.code == "deadline_exceeded" => (
@@ -2571,7 +2870,7 @@ async fn execute_next(
                 reason: "timeout",
             },
             deadline,
-            ("timeout", Some(fault.code.to_owned())),
+            Some(("timeout", Some(fault.code.to_owned()))),
         ),
         LeaseRunOutcome::Finished(Err(fault), deadline) => {
             let report = host.telemetry.fault_failure(&fault, fault.code);
@@ -2593,7 +2892,7 @@ async fn execute_next(
                     reason: "exhausted",
                 },
                 deadline,
-                ("failure", Some(fault.code.to_owned())),
+                Some(("failure", Some(fault.code.to_owned()))),
             )
         }
         LeaseRunOutcome::TimedOut(deadline) => (
@@ -2605,7 +2904,7 @@ async fn execute_next(
                 reason: "timeout",
             },
             deadline,
-            ("timeout", Some("deadline_exceeded".to_owned())),
+            Some(("timeout", Some("deadline_exceeded".to_owned()))),
         ),
         LeaseRunOutcome::Drained(deadline) => {
             call.cancel_with(CancelCause::Shutdown);
@@ -2658,7 +2957,7 @@ async fn execute_next(
             return Ok(true);
         }
     };
-    let terminal_audit_event = audit_enabled.then(|| {
+    let terminal_audit_event = terminal_audit.filter(|_| audit_enabled).map(|(outcome, detail)| {
         let binding_ref = if call.caller.is_empty() {
             plan.registration.address.as_str()
         } else {
@@ -2671,8 +2970,8 @@ async fn execute_next(
             binding_ref,
             "durable",
             &audit_input,
-            terminal_audit.0,
-            terminal_audit.1.as_deref(),
+            outcome,
+            detail.as_deref(),
             Some(&job.id),
             None,
         )
@@ -2698,7 +2997,12 @@ async fn execute_next(
         terminal_audit_event.as_ref(),
     )
     .await?;
-    if let Some(state) = recorded_state.filter(|s| matches!(s.as_str(), "succeeded" | "failed")) {
+    if recorded_state.as_deref() == Some("queued") && matches!(completion, AttemptCompletion::Suspended) {
+        host.engine.wake_consumers();
+    }
+    if let Some(state) =
+        recorded_state.filter(|s| matches!(s.as_str(), "succeeded" | "failed" | "suspended"))
+    {
         host.live_hub.publish_job(crate::live_hub::JobProgressEvent {
             execution_id: job.id.clone(),
             service: reg.service.clone(),
@@ -2810,11 +3114,16 @@ pub(crate) async fn serve_cancel(
                 SET state='canceled', completed_at=now(), updated_at=now(),
                     lease_id=NULL, lease_owner=NULL, lease_until=NULL
                 FROM scenery.durable_tasks t
-                WHERE j.service=$1 AND j.id=$2 AND j.state IN ('queued','running')
+                WHERE j.service=$1 AND j.id=$2 AND j.state IN ('queued','running','suspended')
                   AND t.service=j.service AND t.name=j.task_name AND t.version=j.task_version
                   AND COALESCE(NULLIF(j.memo_json->>'execution_address', ''), t.handler_ref) = ANY($3)
                 RETURNING j.id, j.attempt, j.memo_json, j.input_blob,
                           COALESCE(NULLIF(j.memo_json->>'execution_address', ''), t.handler_ref) AS execution_address
+            ), canceled_waits AS (
+                UPDATE scenery.durable_waits w
+                SET status='canceled', resolved_at=now()
+                FROM canceled c
+                WHERE w.service=$1 AND w.job_id=c.id AND w.status='waiting'
             ), ev AS (
                 INSERT INTO scenery.durable_job_events(service, job_id, attempt, event_type, payload_blob)
                 SELECT $1, id, attempt, 'job.canceled', '{\"reason\":\"cancel\"}'::bytea FROM canceled
@@ -3055,6 +3364,456 @@ pub(crate) async fn serve_step_save(
         .await
         .map_err(Fault::internal)?;
     Ok(json_reply(StatusCode::OK, &json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DurableWaitRequest {
+    step_name: String,
+    kind: String,
+    #[serde(default)]
+    duration_ms: Option<i64>,
+    #[serde(default)]
+    event_name: Option<String>,
+    #[serde(default)]
+    match_field: Option<String>,
+    #[serde(default)]
+    match_value: Option<String>,
+    #[serde(default)]
+    timeout_ms: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DurableSignalRequest {
+    event_name: String,
+    #[serde(default)]
+    match_key: String,
+    #[serde(default)]
+    payload: Value,
+}
+
+const MAX_WAIT_MS: i64 = 365 * 24 * 60 * 60 * 1000 * 10; // 10 years
+
+/// Handles `POST /host/v1/durable/wait` from a running durable worker for both
+/// durable timers (`kind = "sleep"`) and external event waits (`kind = "event"`).
+///
+/// Fast-paths memoized completions from `scenery.durable_steps` in `<1ms`, checks
+/// already-published domain events created after the job started, and otherwise
+/// persists a pending row in `scenery.durable_waits` so the worker can cleanly
+/// return HTTP 202 and release its concurrency slot immediately.
+pub(crate) async fn serve_wait(
+    host: &Host,
+    scope: &crate::host::Scope,
+    service: &Service,
+    body: Incoming,
+) -> Result<Reply, Fault> {
+    let Some(execution_id) = scope
+        .call
+        .execution_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+    else {
+        return Err(Fault::new(
+            400,
+            "failed_precondition",
+            "durable wait requires an active durable execution",
+        ));
+    };
+    let raw = transport::read(body, 64 << 10)
+        .await
+        .map_err(|_| Fault::invalid())?;
+    let req: DurableWaitRequest = serde_json::from_slice(&raw).map_err(|_| Fault::invalid())?;
+    let step_name = req.step_name.trim();
+    if step_name.is_empty() || step_name.len() > 256 {
+        return Err(Fault::invalid());
+    }
+    let tenant_id = scope
+        .call
+        .principal
+        .as_ref()
+        .map(|p| p.tenant.clone())
+        .unwrap_or_default();
+
+    let client = host.engine.connection().await.map_err(Fault::internal)?;
+    // 1. Fast path: already memoized in scenery.durable_steps.
+    if let Some(row) = client
+        .query_opt(
+            "SELECT output_json FROM scenery.durable_steps
+             WHERE service = $1 AND job_id = $2 AND step_name = $3 LIMIT 1",
+            &[&service.name, &execution_id, &step_name],
+        )
+        .await
+        .map_err(Fault::internal)?
+    {
+        let output: Value = row.get(0);
+        return Ok(json_reply(
+            StatusCode::OK,
+            &json!({ "status": "resolved", "output": output }),
+        ));
+    }
+
+    match req.kind.as_str() {
+        "sleep" => {
+            let Some(duration_ms) = req.duration_ms else {
+                return Err(Fault::invalid());
+            };
+            if !(0..=MAX_WAIT_MS).contains(&duration_ms) {
+                return Err(Fault::invalid());
+            }
+            if duration_ms == 0 {
+                let row = client
+                    .query_one(
+                        "WITH payload AS (
+                            SELECT jsonb_build_object(
+                                'woke_at',
+                                to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')
+                            ) AS val
+                         )
+                         INSERT INTO scenery.durable_steps(service, job_id, step_name, output_json)
+                         SELECT $1, $2, $3, val FROM payload
+                         ON CONFLICT (service, job_id, step_name) DO UPDATE
+                           SET output_json = scenery.durable_steps.output_json
+                         RETURNING output_json",
+                        &[&service.name, &execution_id, &step_name],
+                    )
+                    .await
+                    .map_err(Fault::internal)?;
+                let output: Value = row.get(0);
+                return Ok(json_reply(
+                    StatusCode::OK,
+                    &json!({ "status": "resolved", "output": output }),
+                ));
+            }
+            client
+                .execute(
+                    "INSERT INTO scenery.durable_waits(
+                        service, job_id, step_name, kind, status, wake_at, tenant_id
+                     ) VALUES (
+                        $1, $2, $3, 'sleep', 'waiting',
+                        now() + ($4::bigint * interval '1 millisecond'), $5
+                     )
+                     ON CONFLICT (service, job_id, step_name) DO NOTHING",
+                    &[&service.name, &execution_id, &step_name, &duration_ms, &tenant_id],
+                )
+                .await
+                .map_err(Fault::internal)?;
+            let row = client
+                .query_one(
+                    "SELECT status, result_json,
+                            to_char(wake_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),
+                            (wake_at IS NOT NULL AND wake_at <= now()) AS due
+                     FROM scenery.durable_waits
+                     WHERE service = $1 AND job_id = $2 AND step_name = $3",
+                    &[&service.name, &execution_id, &step_name],
+                )
+                .await
+                .map_err(Fault::internal)?;
+            let status: String = row.get(0);
+            let result_json: Option<Value> = row.get(1);
+            let wake_at: Option<String> = row.get(2);
+            let due: bool = row.get(3);
+            if status == "resolved" {
+                return Ok(json_reply(
+                    StatusCode::OK,
+                    &json!({ "status": "resolved", "output": result_json.unwrap_or(Value::Null) }),
+                ));
+            }
+            if status == "waiting" && due {
+                let resolved = client
+                    .query_one(
+                        "WITH done AS (
+                            UPDATE scenery.durable_waits
+                            SET status = 'resolved',
+                                result_json = jsonb_build_object(
+                                    'woke_at',
+                                    to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')
+                                ),
+                                resolved_at = now()
+                            WHERE service = $1 AND job_id = $2 AND step_name = $3 AND status = 'waiting'
+                            RETURNING result_json
+                         ), memo AS (
+                            INSERT INTO scenery.durable_steps(service, job_id, step_name, output_json)
+                            SELECT $1, $2, $3, result_json FROM done
+                            ON CONFLICT (service, job_id, step_name) DO NOTHING
+                         )
+                         SELECT COALESCE(
+                            (SELECT result_json FROM done),
+                            (SELECT result_json FROM scenery.durable_waits WHERE service = $1 AND job_id = $2 AND step_name = $3)
+                         )",
+                        &[&service.name, &execution_id, &step_name],
+                    )
+                    .await
+                    .map_err(Fault::internal)?;
+                let output: Option<Value> = resolved.get(0);
+                return Ok(json_reply(
+                    StatusCode::OK,
+                    &json!({ "status": "resolved", "output": output.unwrap_or(Value::Null) }),
+                ));
+            }
+            Ok(json_reply(
+                StatusCode::OK,
+                &json!({ "status": "suspended", "wake_at": wake_at }),
+            ))
+        }
+        "event" => {
+            let event_name = req.event_name.as_deref().map(str::trim).unwrap_or_default();
+            if event_name.is_empty() || event_name.len() > 256 {
+                return Err(Fault::invalid());
+            }
+            let match_field = req
+                .match_field
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty());
+            let match_value = req
+                .match_value
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty());
+            if match_field.is_some_and(|v| v.len() > 128)
+                || match_value.is_some_and(|v| v.len() > 512)
+            {
+                return Err(Fault::invalid());
+            }
+            if let Some(ms) = req.timeout_ms
+                && !(0..=MAX_WAIT_MS).contains(&ms)
+            {
+                return Err(Fault::invalid());
+            }
+            let positive_timeout_ms = req.timeout_ms.filter(|&ms| ms > 0);
+            // Commit the wait registration BEFORE scanning domain_events so any
+            // concurrent Event::persist that commits after us is guaranteed to
+            // see this row in its post-commit resolve_durable_event_waits pass,
+            // while any Event::persist that committed before us is visible to our
+            // domain_events scan immediately below.
+            client
+                .execute(
+                    "INSERT INTO scenery.durable_waits(
+                        service, job_id, step_name, kind, status, wake_at,
+                        event_name, match_field, match_value, tenant_id
+                     ) VALUES (
+                        $1, $2, $3, 'event', 'waiting',
+                        CASE WHEN $4::bigint IS NULL THEN NULL ELSE now() + ($4::bigint * interval '1 millisecond') END,
+                        $5, $6, $7, $8
+                     )
+                     ON CONFLICT (service, job_id, step_name) DO NOTHING",
+                    &[
+                        &service.name,
+                        &execution_id,
+                        &step_name,
+                        &positive_timeout_ms,
+                        &event_name,
+                        &match_field,
+                        &match_value,
+                        &tenant_id,
+                    ],
+                )
+                .await
+                .map_err(Fault::internal)?;
+
+            let row = client
+                .query_one(
+                    "SELECT status, result_json,
+                            to_char(wake_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),
+                            (wake_at IS NOT NULL AND wake_at <= now()) AS due
+                     FROM scenery.durable_waits
+                     WHERE service = $1 AND job_id = $2 AND step_name = $3",
+                    &[&service.name, &execution_id, &step_name],
+                )
+                .await
+                .map_err(Fault::internal)?;
+            let status: String = row.get(0);
+            let result_json: Option<Value> = row.get(1);
+            let wake_at: Option<String> = row.get(2);
+            let due: bool = row.get(3);
+            if status == "resolved" {
+                return Ok(json_reply(
+                    StatusCode::OK,
+                    &json!({ "status": "resolved", "output": result_json.unwrap_or(Value::Null) }),
+                ));
+            }
+            if status == "timed_out" {
+                return Ok(json_reply(StatusCode::OK, &json!({ "status": "timed_out" })));
+            }
+
+            // Check for an already-published domain event created after this job
+            // started (handles events that fired before the workflow reached WaitForEvent).
+            let early_event = client
+                .query_opt(
+                    "SELECT e.id, e.payload_blob
+                     FROM scenery.domain_events e
+                     JOIN scenery.durable_jobs j
+                       ON j.service = $1 AND j.id = $2
+                     WHERE e.event_name = $3
+                       AND e.state = 'published'
+                       AND e.created_at >= j.created_at
+                       AND ($4 = '' OR COALESCE(e.metadata_json->>'tenant_id', '') = '' OR e.metadata_json->>'tenant_id' = $4)
+                       AND (
+                         ($5::text IS NOT NULL AND (convert_from(e.payload_blob, 'UTF8')::jsonb ->> $5::text) = COALESCE($6::text, ''))
+                         OR ($5::text IS NULL AND ($6::text IS NULL OR e.id = $6::text))
+                       )
+                       AND NOT EXISTS (
+                         SELECT 1 FROM scenery.durable_waits prev
+                         WHERE prev.service = $1 AND prev.job_id = $2
+                           AND prev.matched_event_id = e.id
+                       )
+                     ORDER BY e.created_at ASC
+                     LIMIT 1",
+                    &[
+                        &service.name,
+                        &execution_id,
+                        &event_name,
+                        &tenant_id,
+                        &match_field,
+                        &match_value,
+                    ],
+                )
+                .await
+                .map_err(Fault::internal)?;
+
+            if let Some(ev_row) = early_event {
+                let ev_id: String = ev_row.get(0);
+                let ev_blob: Vec<u8> = ev_row.get(1);
+                let payload = if ev_blob.is_empty() {
+                    json!({})
+                } else {
+                    values::parse(&ev_blob).map_err(Fault::internal)?
+                };
+                let mut conn = host
+                    .engine
+                    .tx_pool
+                    .checkout()
+                    .await
+                    .map_err(Fault::internal)?;
+                let tx = conn
+                    .client_mut()
+                    .transaction()
+                    .await
+                    .map_err(Fault::internal)?;
+                let _ = tx
+                    .query_opt(
+                        "SELECT 1 FROM scenery.durable_jobs WHERE service = $1 AND id = $2 FOR UPDATE",
+                        &[&service.name, &execution_id],
+                    )
+                    .await
+                    .map_err(Fault::internal)?;
+                let final_row = tx
+                    .query_one(
+                        "WITH resolved AS (
+                            UPDATE scenery.durable_waits
+                            SET status = 'resolved',
+                                matched_event_id = $4,
+                                result_json = $5,
+                                resolved_at = now()
+                            WHERE service = $1 AND job_id = $2 AND step_name = $3 AND status = 'waiting'
+                            RETURNING result_json
+                         ), memo AS (
+                            INSERT INTO scenery.durable_steps(service, job_id, step_name, output_json)
+                            SELECT $1, $2, $3, result_json FROM resolved
+                            ON CONFLICT (service, job_id, step_name) DO NOTHING
+                         )
+                         SELECT status, result_json
+                         FROM scenery.durable_waits
+                         WHERE service = $1 AND job_id = $2 AND step_name = $3",
+                        &[&service.name, &execution_id, &step_name, &ev_id, &payload],
+                    )
+                    .await
+                    .map_err(Fault::internal)?;
+                tx.commit().await.map_err(Fault::internal)?;
+                conn.release();
+                let final_status: String = final_row.get(0);
+                let final_output: Option<Value> = final_row.get(1);
+                if final_status == "resolved" {
+                    return Ok(json_reply(
+                        StatusCode::OK,
+                        &json!({ "status": "resolved", "output": final_output.unwrap_or(Value::Null) }),
+                    ));
+                }
+            }
+
+            if due || req.timeout_ms == Some(0) {
+                let timed = client
+                    .query_one(
+                        "WITH expired AS (
+                            UPDATE scenery.durable_waits
+                            SET status = 'timed_out', resolved_at = now()
+                            WHERE service = $1 AND job_id = $2 AND step_name = $3 AND status = 'waiting'
+                            RETURNING status, result_json
+                         )
+                         SELECT status, result_json
+                         FROM scenery.durable_waits
+                         WHERE service = $1 AND job_id = $2 AND step_name = $3",
+                        &[&service.name, &execution_id, &step_name],
+                    )
+                    .await
+                    .map_err(Fault::internal)?;
+                let st: String = timed.get(0);
+                if st == "resolved" {
+                    let out: Option<Value> = timed.get(1);
+                    return Ok(json_reply(
+                        StatusCode::OK,
+                        &json!({ "status": "resolved", "output": out.unwrap_or(Value::Null) }),
+                    ));
+                }
+                return Ok(json_reply(StatusCode::OK, &json!({ "status": "timed_out" })));
+            }
+
+            let mut reply = json!({ "status": "suspended" });
+            if let Some(at) = wake_at {
+                reply["wake_at"] = json!(at);
+            }
+            Ok(json_reply(StatusCode::OK, &reply))
+        }
+        _ => Err(Fault::invalid()),
+    }
+}
+
+/// Handles `POST /host/v1/durable/signal` from a worker, delivering an in-service
+/// event signal to any suspended durable workflows waiting for `(event_name, match_key)`
+/// within the calling service and tenant boundary.
+pub(crate) async fn serve_signal(
+    host: &Host,
+    scope: &crate::host::Scope,
+    service: &Service,
+    body: Incoming,
+) -> Result<Reply, Fault> {
+    let raw = transport::read(body, 1 << 20)
+        .await
+        .map_err(|_| Fault::invalid())?;
+    let req: DurableSignalRequest = serde_json::from_slice(&raw).map_err(|_| Fault::invalid())?;
+    let event_name = req.event_name.trim();
+    if event_name.is_empty() || event_name.len() > 256 {
+        return Err(Fault::invalid());
+    }
+    let match_key = req.match_key.trim();
+    if match_key.len() > 512 {
+        return Err(Fault::invalid());
+    }
+    let tenant_id = scope
+        .call
+        .principal
+        .as_ref()
+        .map(|p| p.tenant.clone())
+        .unwrap_or_default();
+    let payload = if req.payload.is_null() {
+        json!({})
+    } else {
+        req.payload
+    };
+    let client = host.engine.connection().await.map_err(Fault::internal)?;
+    let woken: i32 = client
+        .query_one(
+            "SELECT scenery.resolve_durable_event_waits('', $1, $2, $3, $4, $5)",
+            &[&event_name, &tenant_id, &match_key, &payload, &service.name],
+        )
+        .await
+        .map_err(Fault::internal)?
+        .get(0);
+    if woken > 0 {
+        host.engine.wake_consumers();
+    }
+    Ok(json_reply(StatusCode::OK, &json!({ "woken": woken })))
 }
 
 #[derive(Debug)]

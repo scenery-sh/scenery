@@ -3,9 +3,9 @@ import { once } from "node:events";
 import { closeSync, createReadStream, readFileSync } from "node:fs";
 import { createServer } from "node:http2";
 import { pipeline } from "node:stream/promises";
-import { Host, MAX_METADATA, readMetadata } from "./host.mjs";
+import { Host, MAX_METADATA, SuspendedError, readMetadata } from "./host.mjs";
 
-export { CapabilityError, standaloneContext } from "./host.mjs";
+export { CapabilityError, SuspendedError, WaitTimeoutError, standaloneContext } from "./host.mjs";
 export { outcomeCodec } from "./wire.mjs";
 
 export function readLaunch() {
@@ -168,8 +168,12 @@ export async function serve(launch, parse, dispatch) {
         "x-worker-stream-size": output.size.toString(),
       });
       await pipeline(framed(prefix, metadata, output), request, { signal: canceled.signal });
-    } catch {
+    } catch (error) {
       if (request.destroyed || canceled.signal.aborted) return;
+      if (error instanceof SuspendedError && !request.headersSent) {
+        respond(202, '{"suspended":true}');
+        return;
+      }
       if (request.headersSent) request.destroy();
       else fault(500);
     } finally {

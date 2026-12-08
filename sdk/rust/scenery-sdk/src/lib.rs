@@ -184,6 +184,54 @@ impl Output {
     }
 }
 
+/// Sentinel error returned by [`Context::sleep`] and [`Context::wait_for_event`]
+/// when the durable workflow cleanly suspends to release its worker until a
+/// timer or external event resumes it. Propagate with `?` without running
+/// compensation logic.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Suspended;
+
+impl std::fmt::Display for Suspended {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("scenery durable workflow suspended")
+    }
+}
+
+impl std::error::Error for Suspended {}
+
+/// Reports whether `err` is the [`Suspended`] control signal.
+pub fn is_suspended(err: &(dyn std::error::Error + 'static)) -> bool {
+    err.downcast_ref::<Suspended>().is_some()
+}
+
+/// Error returned by [`Context::wait_for_event`] when its optional timeout
+/// expires before a matching event arrives.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WaitTimeout {
+    pub step_name: String,
+    pub event_name: String,
+}
+
+impl std::fmt::Display for WaitTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "durable wait {:?} for event {:?} timed out",
+            self.step_name, self.event_name
+        )
+    }
+}
+
+impl std::error::Error for WaitTimeout {}
+
+/// Correlation matching and optional timeout options for [`Context::wait_for_event`].
+#[derive(Clone, Debug, Default)]
+pub struct WaitForEventOptions {
+    pub match_field: Option<String>,
+    pub match_value: Option<String>,
+    pub timeout: Option<std::time::Duration>,
+}
+
 #[derive(Clone)]
 pub struct Context {
     pub invocation: InvocationContext,
@@ -286,6 +334,180 @@ impl Context {
     ) -> Result<DispatchReceipt> {
         let reply = self.call_binding("durable/enqueue", client, input).await?;
         Ok(serde_json::from_str(reply.get())?)
+    }
+
+    fn has_durable_host(&self) -> bool {
+        !self.invocation.scope.is_empty()
+            && self
+                .invocation
+                .execution_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty())
+    }
+
+    /// Runs a named checkpointed step inside a durable workflow.
+    ///
+    /// On replay after crash or suspension, returns the memoized output from
+    /// `scenery.durable_steps` without re-running `f`. Outside a durable
+    /// execution (for example in unit tests), invokes `f` directly.
+    pub async fn step<T, F, Fut>(&self, name: &str, f: F) -> Result<T>
+    where
+        T: Serialize + serde::de::DeserializeOwned,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        let step_name = name.trim();
+        if step_name.is_empty() {
+            return Err("durable step name is required".into());
+        }
+        if !self.has_durable_host() {
+            return f().await;
+        }
+        let load_raw = self
+            .capability(
+                "durable/step/load",
+                serde_json::to_vec(&serde_json::json!({ "step_name": step_name }))?,
+            )
+            .await?;
+        let loaded: serde_json::Value = serde_json::from_slice(&load_raw)?;
+        if loaded["found"].as_bool() == Some(true) {
+            let value = loaded
+                .get("output")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            return Ok(serde_json::from_value(value)?);
+        }
+        let result = f().await?;
+        let encoded = serde_json::to_value(&result)?;
+        self.capability(
+            "durable/step/save",
+            serde_json::to_vec(&serde_json::json!({
+                "step_name": step_name,
+                "output": encoded,
+            }))?,
+        )
+        .await?;
+        Ok(result)
+    }
+
+    /// Durably pauses the current workflow under `name` for `duration`.
+    ///
+    /// Inside a durable execution, suspends immediately (returning `Err(Suspended)`)
+    /// so the worker releases its slot until the timer elapses, then replays in `<1ms`.
+    /// Outside a durable execution, awaits `tokio::time::sleep(duration)`.
+    pub async fn sleep(&self, name: &str, duration: std::time::Duration) -> Result<()> {
+        let step_name = name.trim();
+        if step_name.is_empty() {
+            return Err("durable sleep name is required".into());
+        }
+        if !self.has_durable_host() {
+            if !duration.is_zero() {
+                tokio::time::sleep(duration).await;
+            }
+            return Ok(());
+        }
+        let duration_ms: i64 = if duration.is_zero() {
+            0
+        } else {
+            i64::try_from(duration.as_millis().max(1)).map_err(|_| "sleep duration overflow")?
+        };
+        let raw = self
+            .capability(
+                "durable/wait",
+                serde_json::to_vec(&serde_json::json!({
+                    "step_name": step_name,
+                    "kind": "sleep",
+                    "duration_ms": duration_ms,
+                }))?,
+            )
+            .await?;
+        let reply: serde_json::Value = serde_json::from_slice(&raw)?;
+        match reply["status"].as_str() {
+            Some("resolved") => Ok(()),
+            Some("suspended") => Err(Box::new(Suspended)),
+            other => Err(format!("unexpected durable sleep status: {other:?}").into()),
+        }
+    }
+
+    /// Durably suspends the current workflow under `name` until a matching event
+    /// arrives (from a domain event or [`Context::signal_event`]) or `opts.timeout` expires.
+    pub async fn wait_for_event<T: serde::de::DeserializeOwned>(
+        &self,
+        name: &str,
+        event_name: &str,
+        opts: WaitForEventOptions,
+    ) -> Result<T> {
+        let step_name = name.trim();
+        let event = event_name.trim();
+        if step_name.is_empty() {
+            return Err("durable wait name is required".into());
+        }
+        if event.is_empty() {
+            return Err("durable wait event name is required".into());
+        }
+        if !self.has_durable_host() {
+            return Err("durable wait requires an active durable execution".into());
+        }
+        let mut body = serde_json::json!({
+            "step_name": step_name,
+            "kind": "event",
+            "event_name": event,
+        });
+        if let Some(field) = opts.match_field.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            body["match_field"] = serde_json::json!(field);
+        }
+        if let Some(value) = opts.match_value.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            body["match_value"] = serde_json::json!(value);
+        }
+        if let Some(timeout) = opts.timeout {
+            let ms = if timeout.is_zero() {
+                0_i64
+            } else {
+                i64::try_from(timeout.as_millis().max(1)).map_err(|_| "wait timeout overflow")?
+            };
+            body["timeout_ms"] = serde_json::json!(ms);
+        }
+        let raw = self
+            .capability("durable/wait", serde_json::to_vec(&body)?)
+            .await?;
+        let reply: serde_json::Value = serde_json::from_slice(&raw)?;
+        match reply["status"].as_str() {
+            Some("resolved") => Ok(serde_json::from_value(
+                reply.get("output").cloned().unwrap_or(serde_json::Value::Null),
+            )?),
+            Some("timed_out") => Err(Box::new(WaitTimeout {
+                step_name: step_name.to_owned(),
+                event_name: event.to_owned(),
+            })),
+            Some("suspended") => Err(Box::new(Suspended)),
+            other => Err(format!("unexpected durable wait status: {other:?}").into()),
+        }
+    }
+
+    /// Delivers an in-service workflow signal for `event_name` and optional
+    /// `match_key`, returning the number of suspended workflows woken.
+    pub async fn signal_event<T: Serialize + ?Sized>(
+        &self,
+        event_name: &str,
+        match_key: Option<&str>,
+        payload: &T,
+    ) -> Result<u64> {
+        let event = event_name.trim();
+        if event.is_empty() {
+            return Err("durable signal event name is required".into());
+        }
+        let mut body = serde_json::json!({
+            "event_name": event,
+            "payload": serde_json::to_value(payload)?,
+        });
+        if let Some(key) = match_key.map(str::trim).filter(|v| !v.is_empty()) {
+            body["match_key"] = serde_json::json!(key);
+        }
+        let raw = self
+            .capability("durable/signal", serde_json::to_vec(&body)?)
+            .await?;
+        let reply: serde_json::Value = serde_json::from_slice(&raw)?;
+        Ok(reply["woken"].as_u64().unwrap_or(0))
     }
 
     pub async fn emit_event<T: Serialize + ?Sized>(
@@ -857,13 +1079,29 @@ async fn invoke(
     let fail = StatusCode::INTERNAL_SERVER_ERROR;
     let mut future =
         catch_unwind(AssertUnwindSafe(|| handler(invocation, context))).map_err(|_| fail)?;
-    let output = poll_fn(
+    let output = match poll_fn(
         |cx| match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
-            Ok(result) => result.map(|value| value.map_err(|_| fail)),
+            Ok(Poll::Ready(Ok(value))) => Poll::Ready(Ok(Some(value))),
+            Ok(Poll::Ready(Err(err))) => {
+                if err.downcast_ref::<Suspended>().is_some() {
+                    Poll::Ready(Ok(None))
+                } else {
+                    Poll::Ready(Err(fail))
+                }
+            }
+            Ok(Poll::Pending) => Poll::Pending,
             Err(_) => Poll::Ready(Err(fail)),
         },
     )
-    .await?;
+    .await?
+    {
+        Some(output) => output,
+        None => {
+            let mut response = json(b"{\"suspended\":true}".to_vec());
+            *response.status_mut() = StatusCode::ACCEPTED;
+            return Ok(response);
+        }
+    };
     let metadata = serde_json::to_vec(&InvocationOutcome {
         outcome: output.outcome,
     })

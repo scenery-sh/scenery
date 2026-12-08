@@ -223,6 +223,72 @@ func SaveDurableStep(ctx context.Context, name string, output []byte) error {
 	return err
 }
 
+// WaitDurable asks the Host to resolve or register a durable timer (`sleep`)
+// or event (`event`) wait for the currently executing durable job.
+func WaitDurable(ctx context.Context, req appsdk.DurableWaitRequest) (appsdk.DurableWaitResult, error) {
+	data, err := callWorkerCapability(ctx, http.MethodPost, "durable/wait", struct {
+		StepName   string `json:"step_name"`
+		Kind       string `json:"kind"`
+		DurationMS *int64 `json:"duration_ms,omitempty"`
+		EventName  string `json:"event_name,omitempty"`
+		MatchField string `json:"match_field,omitempty"`
+		MatchValue string `json:"match_value,omitempty"`
+		TimeoutMS  *int64 `json:"timeout_ms,omitempty"`
+	}{
+		StepName:   strings.TrimSpace(req.StepName),
+		Kind:       strings.TrimSpace(req.Kind),
+		DurationMS: req.DurationMS,
+		EventName:  strings.TrimSpace(req.EventName),
+		MatchField: strings.TrimSpace(req.MatchField),
+		MatchValue: strings.TrimSpace(req.MatchValue),
+		TimeoutMS:  req.TimeoutMS,
+	})
+	if err != nil {
+		return appsdk.DurableWaitResult{}, err
+	}
+	var resp struct {
+		Status string          `json:"status"`
+		Output json.RawMessage `json:"output"`
+		WakeAt string          `json:"wake_at"`
+	}
+	if err := json.Unmarshal(data, &resp); err != nil || resp.Status == "" {
+		return appsdk.DurableWaitResult{}, workerUnavailable(workerabi.Unknown, fmt.Errorf("invalid durable wait response"))
+	}
+	return appsdk.DurableWaitResult{
+		Status: resp.Status,
+		Output: []byte(resp.Output),
+		WakeAt: resp.WakeAt,
+	}, nil
+}
+
+// SignalDurableEvent delivers an in-service workflow signal for eventName and
+// optional matchKey, waking any suspended durable workflows waiting for it.
+func SignalDurableEvent(ctx context.Context, eventName, matchKey string, payload []byte) (int, error) {
+	var rawPayload json.RawMessage
+	if len(payload) > 0 {
+		rawPayload = json.RawMessage(payload)
+	}
+	data, err := callWorkerCapability(ctx, http.MethodPost, "durable/signal", struct {
+		EventName string          `json:"event_name"`
+		MatchKey  string          `json:"match_key,omitempty"`
+		Payload   json.RawMessage `json:"payload,omitempty"`
+	}{
+		EventName: strings.TrimSpace(eventName),
+		MatchKey:  strings.TrimSpace(matchKey),
+		Payload:   rawPayload,
+	})
+	if err != nil {
+		return 0, err
+	}
+	var resp struct {
+		Woken int `json:"woken"`
+	}
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return 0, workerUnavailable(workerabi.Unknown, fmt.Errorf("invalid durable signal response"))
+	}
+	return resp.Woken, nil
+}
+
 // SealSecret asks the Host to encrypt plaintext with its managed symmetric
 // sealing key, bound to the calling service, tenant, purpose, and optional AAD.
 func SealSecret(ctx context.Context, purpose, aad, tenantID string, plaintext []byte) ([]byte, error) {

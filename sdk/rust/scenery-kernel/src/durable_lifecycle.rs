@@ -16,6 +16,7 @@ pub(crate) const TIMEOUT_ERROR_JSON: &[u8] =
 
 pub(crate) enum AttemptCompletion {
     Succeeded(Vec<u8>),
+    Suspended,
     Failed {
         error_blob: Vec<u8>,
         error_message: String,
@@ -345,6 +346,80 @@ pub(crate) async fn expire_stale_jobs(
     Ok(())
 }
 
+/// Promotes suspended durable workflows whose sleep timer or event-wait timeout
+/// has elapsed back to `queued`, memoizing completed sleeps into `durable_steps`
+/// and marking expired event waits `timed_out`. Uses `FOR UPDATE OF j, w SKIP
+/// LOCKED` so concurrent consumers and event resolvers never deadlock or double-wake.
+pub(crate) async fn wake_due_waits(
+    host: &Host,
+    plan: &Durable,
+    client: &Arc<Client>,
+    step_timeout: Duration,
+) -> Result<()> {
+    let reg = &plan.registration;
+    let wake_result = timeout(
+        step_timeout,
+        client.execute(
+            "WITH due AS (
+                SELECT j.service, j.id AS job_id, w.step_name, w.kind
+                FROM scenery.durable_jobs j
+                JOIN scenery.durable_waits w
+                  ON w.service = j.service AND w.job_id = j.id
+                WHERE j.service = $1 AND j.task_name = $2
+                  AND j.state = 'suspended'
+                  AND w.status = 'waiting'
+                  AND w.wake_at IS NOT NULL
+                  AND w.wake_at <= now()
+                FOR UPDATE OF j, w SKIP LOCKED
+             ), resolved_waits AS (
+                UPDATE scenery.durable_waits w
+                SET status = CASE WHEN d.kind = 'sleep' THEN 'resolved' ELSE 'timed_out' END,
+                    result_json = CASE
+                        WHEN d.kind = 'sleep' THEN jsonb_build_object(
+                            'woke_at',
+                            to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')
+                        )
+                        ELSE NULL
+                    END,
+                    resolved_at = now()
+                FROM due d
+                WHERE w.service = d.service
+                  AND w.job_id = d.job_id
+                  AND w.step_name = d.step_name
+                  AND w.status = 'waiting'
+                RETURNING w.service, w.job_id, w.step_name, w.kind, w.result_json
+             ), memoized AS (
+                INSERT INTO scenery.durable_steps(service, job_id, step_name, output_json)
+                SELECT service, job_id, step_name, result_json
+                FROM resolved_waits
+                WHERE kind = 'sleep' AND result_json IS NOT NULL
+                ON CONFLICT (service, job_id, step_name) DO NOTHING
+             ), resumed AS (
+                UPDATE scenery.durable_jobs j
+                SET state = 'queued', run_after = now(), updated_at = now()
+                FROM (SELECT DISTINCT service, job_id FROM resolved_waits) d
+                WHERE j.service = d.service AND j.id = d.job_id AND j.state = 'suspended'
+                RETURNING j.service, j.id, j.attempt
+             )
+             INSERT INTO scenery.durable_job_events(service, job_id, attempt, event_type, payload_blob)
+             SELECT service, id, attempt, 'job.resumed', '{}'::bytea FROM resumed",
+            &[&reg.service, &reg.external_name],
+        ),
+    )
+    .await;
+    match wake_result {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(error)) => {
+            host.engine.reset_connection(client);
+            Err(error.into())
+        }
+        Err(_) => {
+            host.engine.reset_connection(client);
+            Err(anyhow::anyhow!("durable wake due waits query timed out"))
+        }
+    }
+}
+
 fn build_expired_job_audit_event(
     host: &Host,
     service: &Service,
@@ -516,6 +591,163 @@ pub(crate) async fn record_attempt_completion(
             )
             .await?;
             Ok(confirmed.then(|| "succeeded".to_owned()))
+        }
+        AttemptCompletion::Suspended => {
+            let final_state = Arc::new(std::sync::Mutex::new(None::<String>));
+            let final_state_ref = final_state.clone();
+            let confirmed = retry_lease_write(
+                lease_deadline,
+                Duration::from_millis(100),
+                Duration::from_secs(2),
+                |remaining| {
+                    let final_state = final_state_ref.clone();
+                    async move {
+                        let step_budget = Duration::from_secs(5).min(remaining);
+                        let mut conn =
+                            match timeout(step_budget, host.engine.tx_pool.checkout()).await {
+                                Ok(Ok(conn)) => conn,
+                                Ok(Err(error)) => return LeaseAttempt::Retryable(error),
+                                Err(_) => {
+                                    return LeaseAttempt::Retryable(anyhow::anyhow!(
+                                        "durable suspend tx checkout timed out"
+                                    ));
+                                }
+                            };
+                        let Some(tx_budget) = lease_deadline
+                            .checked_duration_since(Instant::now())
+                            .filter(|d| !d.is_zero())
+                            .map(|d| Duration::from_secs(5).min(d))
+                        else {
+                            return LeaseAttempt::Retryable(anyhow::anyhow!(
+                                "durable suspend budget exhausted"
+                            ));
+                        };
+                        let tx_result = timeout(tx_budget, async {
+                            let tx = conn.client_mut().transaction().await?;
+                            // Acquire the job row lock FIRST so concurrent event
+                            // resolvers (which also lock durable_jobs before
+                            // updating durable_waits) strictly serialize with us.
+                            let job_row = tx
+                                .query_opt(
+                                    "SELECT attempt FROM scenery.durable_jobs
+                                     WHERE service = $1 AND id = $2 AND lease_id = $3
+                                       AND state = 'running' AND lease_until > now()
+                                     FOR UPDATE",
+                                    &[&reg.service, &job_id, &lease_ref],
+                                )
+                                .await?;
+                            if job_row.is_none() {
+                                tx.commit().await?;
+                                return Ok::<_, anyhow::Error>(None);
+                            }
+                            let wait_row = tx
+                                .query_opt(
+                                    "SELECT status, wake_at,
+                                            (wake_at IS NOT NULL AND wake_at <= now()) AS due
+                                     FROM scenery.durable_waits
+                                     WHERE service = $1 AND job_id = $2
+                                     ORDER BY (status = 'waiting') DESC, created_at DESC
+                                     LIMIT 1",
+                                    &[&reg.service, &job_id],
+                                )
+                                .await?;
+                            let next_state = match wait_row {
+                                Some(row) => {
+                                    let status: String = row.get(0);
+                                    let due: bool = row.get(2);
+                                    if status == "waiting" && !due {
+                                        "suspended"
+                                    } else {
+                                        // The wait resolved, timed out, or became due
+                                        // between /durable/wait and worker exit; resume now.
+                                        "queued"
+                                    }
+                                }
+                                None => {
+                                    // Worker returned 202 without registering a wait.
+                                    // Re-queue without returning the attempt so a buggy
+                                    // handler cannot spin indefinitely.
+                                    "invalid"
+                                }
+                            };
+                            if next_state == "invalid" {
+                                let err_blob = br#"{"code":"SCN9000","message":"durable worker suspended without a registered wait"}"#;
+                                let failed = update_failed_job(
+                                    &tx,
+                                    &reg.service,
+                                    job_id,
+                                    lease_ref,
+                                    err_blob,
+                                    true,
+                                    false,
+                                    true,
+                                    delay_ms,
+                                )
+                                .await?;
+                                tx.commit().await?;
+                                return Ok(failed.map(|(_, st)| st));
+                            }
+                            let updated = tx
+                                .query_opt(
+                                    "WITH suspended AS (
+                                        UPDATE scenery.durable_jobs j
+                                        SET state = $4,
+                                            attempt = GREATEST(j.attempt - 1, 0),
+                                            run_after = CASE
+                                                WHEN $4 = 'suspended' THEN COALESCE(
+                                                    (SELECT w.wake_at FROM scenery.durable_waits w
+                                                     WHERE w.service = j.service AND w.job_id = j.id
+                                                       AND w.status = 'waiting'
+                                                     ORDER BY w.created_at DESC LIMIT 1),
+                                                    now()
+                                                )
+                                                ELSE now()
+                                            END,
+                                            lease_id = NULL,
+                                            lease_owner = NULL,
+                                            lease_token_hash = NULL,
+                                            lease_until = NULL,
+                                            timeout_at = NULL,
+                                            updated_at = now()
+                                        WHERE j.service = $1 AND j.id = $2 AND j.lease_id = $3
+                                          AND j.state = 'running'
+                                        RETURNING j.service, j.id, j.attempt, j.state
+                                     ), ev AS (
+                                        INSERT INTO scenery.durable_job_events(service, job_id, attempt, event_type, payload_blob)
+                                        SELECT service, id, attempt,
+                                               CASE WHEN state = 'suspended' THEN 'job.suspended' ELSE 'job.resumed' END,
+                                               '{}'::bytea
+                                        FROM suspended
+                                     )
+                                     SELECT state FROM suspended",
+                                    &[&reg.service, &job_id, &lease_ref, &next_state],
+                                )
+                                .await?;
+                            tx.commit().await?;
+                            Ok(updated.map(|row| row.get::<_, String>(0)))
+                        })
+                        .await;
+                        match tx_result {
+                            Ok(Ok(Some(state))) => {
+                                conn.release();
+                                *final_state.lock().expect("final state lock") = Some(state);
+                                LeaseAttempt::Confirmed(())
+                            }
+                            Ok(Ok(None)) => {
+                                conn.release();
+                                LeaseAttempt::Lost
+                            }
+                            Ok(Err(error)) => LeaseAttempt::Retryable(error),
+                            Err(_) => LeaseAttempt::Retryable(anyhow::anyhow!(
+                                "durable suspend tx timed out"
+                            )),
+                        }
+                    }
+                },
+            )
+            .await?;
+            let recorded_state = final_state.lock().expect("final state lock").take();
+            Ok(confirmed.then_some(recorded_state).flatten())
         }
         AttemptCompletion::Failed {
             error_blob,

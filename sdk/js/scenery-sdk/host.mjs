@@ -25,6 +25,22 @@ export class CapabilityError extends Error {
   }
 }
 
+export class SuspendedError extends Error {
+  constructor() {
+    super("scenery durable workflow suspended");
+    this.name = "SuspendedError";
+  }
+}
+
+export class WaitTimeoutError extends Error {
+  constructor(stepName, eventName) {
+    super(`durable wait "${stepName}" for event "${eventName}" timed out`);
+    this.name = "WaitTimeoutError";
+    this.stepName = stepName;
+    this.eventName = eventName;
+  }
+}
+
 export function standaloneContext(options = {}) {
   const mode = options.mode ?? "direct";
   const executionId = options.executionId ?? (mode === "durable" ? "standalone" : undefined);
@@ -57,6 +73,24 @@ export function standaloneContext(options = {}) {
     storageDelete: unavailable,
     storageDeletePrefix: unavailable,
     storageList: unavailable,
+    async step(name, fn) {
+      if (typeof name !== "string" || name.trim() === "") throw new RangeError("durable step name is required");
+      if (typeof fn !== "function") throw new TypeError("durable step function is required");
+      return await fn();
+    },
+    async sleep(name, durationMs) {
+      if (typeof name !== "string" || name.trim() === "") throw new RangeError("durable sleep name is required");
+      if (!Number.isFinite(durationMs) || durationMs < 0) throw new RangeError("durable sleep duration must be non-negative");
+      signal.throwIfAborted();
+      if (durationMs === 0) return;
+      await new Promise((resolve, reject) => {
+        const onAbort = () => { clearTimeout(timer); reject(signal.reason); };
+        const timer = setTimeout(() => { signal.removeEventListener("abort", onAbort); resolve(); }, durationMs);
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
+    },
+    waitForEvent: unavailable,
+    signalEvent: unavailable,
   });
 }
 
@@ -246,6 +280,74 @@ export class Host {
         await request("DELETE", storage("delete", store, { ...(prefix === "" ? {} : { key: prefix }), recursive: "1" }), 204);
       },
       storageList: (store, options) => json("GET", storage("list", store, options), 200),
+      async step(name, fn) {
+        const stepName = typeof name === "string" ? name.trim() : "";
+        if (!stepName) throw new RangeError("durable step name is required");
+        if (typeof fn !== "function") throw new TypeError("durable step function is required");
+        if (!invocation.execution_id) return await fn();
+        const loaded = await post("durable/step/load", { step_name: stepName });
+        if (loaded?.found) return loaded.output;
+        const result = await fn();
+        await post("durable/step/save", { step_name: stepName, output: result === undefined ? null : result });
+        return result;
+      },
+      async sleep(name, durationMs) {
+        const stepName = typeof name === "string" ? name.trim() : "";
+        if (!stepName) throw new RangeError("durable sleep name is required");
+        if (!Number.isFinite(durationMs) || durationMs < 0) throw new RangeError("durable sleep duration must be non-negative");
+        if (!invocation.execution_id) {
+          signal.throwIfAborted();
+          if (durationMs === 0) return;
+          await new Promise((resolve, reject) => {
+            const onAbort = () => { clearTimeout(timer); reject(signal.reason); };
+            const timer = setTimeout(() => { signal.removeEventListener("abort", onAbort); resolve(); }, durationMs);
+            signal.addEventListener("abort", onAbort, { once: true });
+          });
+          return;
+        }
+        const ms = durationMs === 0 ? 0 : Math.max(1, Math.ceil(durationMs));
+        const reply = await post("durable/wait", { step_name: stepName, kind: "sleep", duration_ms: ms });
+        if (reply?.status === "resolved") return;
+        if (reply?.status === "suspended") throw new SuspendedError();
+        throw new CapabilityError(`unexpected durable sleep status: ${reply?.status}`, "unknown");
+      },
+      async waitForEvent(name, eventName, options = {}) {
+        const stepName = typeof name === "string" ? name.trim() : "";
+        const event = typeof eventName === "string" ? eventName.trim() : "";
+        if (!stepName) throw new RangeError("durable wait name is required");
+        if (!event) throw new RangeError("durable wait event name is required");
+        if (!invocation.execution_id) {
+          throw new CapabilityError("durable wait requires an active durable execution", "not_sent");
+        }
+        const body = { step_name: stepName, kind: "event", event_name: event };
+        if (typeof options?.matchField === "string" && options.matchField.trim() !== "") {
+          body.match_field = options.matchField.trim();
+        }
+        if (typeof options?.matchValue === "string" && options.matchValue.trim() !== "") {
+          body.match_value = options.matchValue.trim();
+        }
+        if (options?.timeoutMs !== undefined) {
+          if (!Number.isFinite(options.timeoutMs) || options.timeoutMs < 0) {
+            throw new RangeError("durable wait timeoutMs must be non-negative");
+          }
+          body.timeout_ms = options.timeoutMs === 0 ? 0 : Math.max(1, Math.ceil(options.timeoutMs));
+        }
+        const reply = await post("durable/wait", body);
+        if (reply?.status === "resolved") return reply.output;
+        if (reply?.status === "timed_out") throw new WaitTimeoutError(stepName, event);
+        if (reply?.status === "suspended") throw new SuspendedError();
+        throw new CapabilityError(`unexpected durable wait status: ${reply?.status}`, "unknown");
+      },
+      async signalEvent(eventName, payload = {}, matchKey = undefined) {
+        const event = typeof eventName === "string" ? eventName.trim() : "";
+        if (!event) throw new RangeError("durable signal event name is required");
+        const body = { event_name: event, payload: payload === undefined ? null : payload };
+        if (typeof matchKey === "string" && matchKey.trim() !== "") {
+          body.match_key = matchKey.trim();
+        }
+        const reply = await post("durable/signal", body);
+        return Number(reply?.woken ?? 0);
+      },
     });
   }
 }

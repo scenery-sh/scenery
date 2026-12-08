@@ -103,6 +103,7 @@ type ObjectRef struct {
 // bytes. The caller must close it even when it rejects the outcome.
 type Result struct {
 	Outcome                json.RawMessage
+	Suspended              bool
 	Stream                 io.ReadCloser
 	StreamSize             int64
 	ObjectRef              *ObjectRef
@@ -129,6 +130,12 @@ func (c *Client) Invoke(ctx context.Context, invocation Invocation) (Result, err
 			delivery = NotSent
 		}
 		return Result{}, &DeliveryError{Delivery: delivery, Cause: err}
+	}
+	if response.StatusCode == http.StatusAccepted {
+		if c.verifyIdentity(response) == nil {
+			_ = response.Body.Close()
+			return Result{Suspended: true}, nil
+		}
 	}
 	if response.StatusCode == http.StatusConflict || response.StatusCode == http.StatusInternalServerError {
 		if c.verifyIdentity(response) == nil {

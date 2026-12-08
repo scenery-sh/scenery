@@ -12,7 +12,14 @@ from .codec import (
     outcome_codec,
     parse_exact_json,
 )
-from .host import CapabilityError, Context, InvocationContext, StorageReadResponse
+from .host import (
+    CapabilityError,
+    Context,
+    InvocationContext,
+    StorageReadResponse,
+    SuspendedError,
+    WaitTimeoutError,
+)
 from .worker import (
     EncodedEventStream,
     EventStream,
@@ -40,6 +47,8 @@ __all__ = [
     "ServerEvent",
     "StorageReadResponse",
     "Stream",
+    "SuspendedError",
+    "WaitTimeoutError",
     "decode_worker_value",
     "encode_exact_json",
     "encode_typed_json",
