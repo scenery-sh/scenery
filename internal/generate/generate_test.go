@@ -98,7 +98,7 @@ func TestGenerateTypeScriptClientsAreStable(t *testing.T) {
 	}
 }
 
-func TestTypeScriptOutputRequiresDeclaredManagedGeneratedRoot(t *testing.T) {
+func TestTypeScriptOutputAutoManagesSourceRootAndRejectsUnsafeOutputRoot(t *testing.T) {
 	root := t.TempDir()
 	copyTree(t, filepath.Join("..", "compiler", "testdata", "house"), root)
 	if err := os.RemoveAll(filepath.Join(root, "clients")); err != nil {
@@ -109,19 +109,30 @@ func TestTypeScriptOutputRequiresDeclaredManagedGeneratedRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	updated := bytes.Replace(source, []byte(`"clients/generated/public_api"`), []byte(`"managed"`), 1)
-	if bytes.Equal(updated, source) {
+	// Removing the explicit workspace entry still succeeds for source-materialized clients.
+	withoutExplicit := bytes.Replace(source, []byte(`"clients/generated/public_api"`), []byte(`"managed"`), 1)
+	if bytes.Equal(withoutExplicit, source) {
 		t.Fatal("fixture does not declare the TypeScript managed root")
 	}
-	source = updated
-	if err := os.WriteFile(path, source, 0o644); err != nil {
+	if err := os.WriteFile(path, withoutExplicit, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := GenerateTypeScriptClients(root, "public_api", false); err == nil || !strings.Contains(err.Error(), "managed generated root") {
+	if _, err := GenerateTypeScriptClients(root, "public_api", false); err != nil {
+		t.Fatalf("expected source TypeScript output_root to be auto-managed, got %v", err)
+	}
+	if err := os.RemoveAll(filepath.Join(root, "clients")); err != nil {
+		t.Fatal(err)
+	}
+	// Forbidden workspace paths (such as node_modules) are never auto-managed.
+	unsafe := bytes.Replace(withoutExplicit, []byte(`output_root = "clients/generated/public_api"`), []byte(`output_root = "node_modules/public_api"`), 1)
+	if err := os.WriteFile(path, unsafe, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := GenerateTypeScriptClients(root, "public_api", false); err == nil || !strings.Contains(err.Error(), "safe workspace-relative path") {
 		t.Fatalf("generation error = %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(root, "clients")); !os.IsNotExist(err) {
-		t.Fatal("generation wrote outside the declared managed root")
+	if _, err := os.Stat(filepath.Join(root, "node_modules")); !os.IsNotExist(err) {
+		t.Fatal("generation wrote into a forbidden output root")
 	}
 }
 
@@ -137,15 +148,15 @@ func TestGenerateAllDoesNotCommitGoArtifactsWhenTypeScriptValidationFails(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	updated := bytes.Replace(source, []byte(`"clients/generated/public_api"`), []byte(`"managed"`), 1)
+	updated := bytes.Replace(source, []byte(`output_root = "clients/generated/public_api"`), []byte(`output_root = "node_modules/public_api"`), 1)
 	if bytes.Equal(updated, source) {
-		t.Fatal("fixture does not declare the TypeScript managed root")
+		t.Fatal("fixture does not declare the TypeScript output_root")
 	}
 	if err := os.WriteFile(manifestPath, updated, 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	if _, err := GenerateAll(root, false); err == nil || !strings.Contains(err.Error(), "managed generated root") {
+	if _, err := GenerateAll(root, false); err == nil || !strings.Contains(err.Error(), "safe workspace-relative path") {
 		t.Fatalf("generation error = %v", err)
 	}
 	got, err := os.ReadFile(goArtifact)

@@ -1,12 +1,7 @@
-package "guard" {
-  rust_contract {
-    crate = "guard"
-  }
-}
+package "guard" {}
 
 service "guard" {
   runtime = "rust"
-  implementation { constructor = "new_service" }
   dependency "assets" { instance = data_source.assets }
 
   http_defaults {
@@ -20,8 +15,6 @@ service "guard" {
 }
 
 operation "validate_and_slug" {
-  handler { method = "ValidateAndSlug" }
-
   input {
     field "target_url" { type = string }
     field "custom_slug" { type = optional(string) }
@@ -60,8 +53,6 @@ binding "validate_internal" {
 export "validate_internal" { value = binding.validate_internal }
 
 operation "qr_svg" {
-  handler { method = "QrSvg" }
-
   input {
     field "slug" { type = string }
   }

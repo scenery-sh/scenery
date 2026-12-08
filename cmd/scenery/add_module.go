@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 
+	"golang.org/x/mod/modfile"
 	"scenery.sh/internal/appwalk"
 	cp "scenery.sh/internal/clientprojection"
 	"scenery.sh/internal/compiler"
@@ -178,15 +179,12 @@ func planModuleScaffold(root string, opts addModuleOptions, resources []graph.Re
 		return result, err
 	}
 	gateway, extra := scaffoldGateway(resources, opts.name)
-	var packageMetadata, constructor, method string
 	switch opts.runtime {
 	case "go":
-		importPath, err := scaffoldGoImport(resources, opts.name)
+		importPath, err := scaffoldGoImport(root, resources, opts.name)
 		if err != nil {
 			return result, err
 		}
-		packageMetadata = fmt.Sprintf("go_contract { import_path = %q }", importPath)
-		constructor, method = "NewService", "Ping"
 		result.addGoFiles(importPath)
 	case "rust":
 		var declarations string
@@ -196,8 +194,6 @@ func planModuleScaffold(root string, opts addModuleOptions, resources []graph.Re
 		}
 		extra += declarations
 		crate := "module_" + opts.name
-		packageMetadata = fmt.Sprintf("rust_contract { crate = %q }", crate)
-		constructor, method = "new_service", "ping"
 		result.addRustFiles(crate)
 	case "js", "ts":
 		declarations, err := result.addJSWorkspace(root, resources)
@@ -205,8 +201,6 @@ func planModuleScaffold(root string, opts addModuleOptions, resources []graph.Re
 			return result, err
 		}
 		extra += declarations
-		packageMetadata = fmt.Sprintf("js_contract { entry = %q }", "service."+opts.runtime)
-		constructor, method = "newService", "ping"
 		result.addJSFiles()
 	case "python":
 		declarations, err := result.addPythonWorkspace(resources)
@@ -214,11 +208,9 @@ func planModuleScaffold(root string, opts addModuleOptions, resources []graph.Re
 			return result, err
 		}
 		extra += declarations
-		packageMetadata = `python_contract { entry = "service.py" }`
-		constructor, method = "new_service", "ping"
 		result.addPythonFiles()
 	}
-	result.create(opts.name+"/package.scn", fmt.Sprintf(modulePackageTemplate, opts.name, packageMetadata, opts.name, opts.runtime, constructor, gateway, method, opts.name))
+	result.create(opts.name+"/package.scn", fmt.Sprintf(modulePackageTemplate, opts.name, opts.name, opts.runtime, gateway, opts.name))
 	updated := bytes.Clone(app)
 	if trimmedExtra := strings.TrimSpace(extra); trimmedExtra != "" {
 		updated = fmt.Appendf(updated, "\n%s\n", trimmedExtra)
@@ -273,22 +265,24 @@ func scaffoldGateway(resources []graph.Resource, name string) (string, string) {
 	}
 	gateway := "module_" + name
 	return gateway, fmt.Sprintf(`http_gateway %q {
-  exposure = "internet"
+  exposure  = "internet"
   base_path = "/api"
-  cors = std.cors.none
-  trusted_proxies = std.trusted_proxies.none
-  forwarded = std.forwarded_headers.reject
 }
 `, gateway)
 }
 
-func scaffoldGoImport(resources []graph.Resource, name string) (string, error) {
+func scaffoldGoImport(root string, resources []graph.Resource, name string) (string, error) {
 	for _, resource := range resources {
 		if resource.Kind == "scenery.go-module" && cp.StringValue(resource.Spec["root"]) == "." {
 			return strings.TrimSuffix(cp.StringValue(resource.Spec["import_path"]), "/") + "/" + name, nil
 		}
 	}
-	return "", preconditionErrorf("adding a Go module requires a root go_module declaration")
+	if data, err := readScaffoldFile(root, "go.mod"); err == nil {
+		if parsed, parseErr := modfile.Parse("go.mod", data, nil); parseErr == nil && parsed != nil && parsed.Module != nil && parsed.Module.Mod.Path != "" {
+			return strings.TrimSuffix(parsed.Module.Mod.Path, "/") + "/" + name, nil
+		}
+	}
+	return "", preconditionErrorf("adding a Go module requires go.mod or a root go_module declaration")
 }
 
 func verifyModuleScaffold(ctx context.Context, root string, scaffold *moduleScaffold) ([]graph.Diagnostic, error) {

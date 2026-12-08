@@ -46,8 +46,19 @@ func computeDeclarationWorkspaceRevision(root string, sources []*Source) (string
 		}
 		entries[filepath.ToSlash(input.relative)] = data
 	}
-	if lockData, err := os.ReadFile(filepath.Join(root, "scenery.lock")); err == nil {
-		entries["scenery.lock"] = lockData
+	lockPath := filepath.Join(root, scn.AppLockFilename)
+	if info, err := os.Lstat(lockPath); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return "", fmt.Errorf("%s must be a regular workspace file", scn.AppLockFilename)
+		}
+		if err := rejectPathSymlinks(root, lockPath); err != nil {
+			return "", err
+		}
+		lockData, readErr := os.ReadFile(lockPath)
+		if readErr != nil {
+			return "", readErr
+		}
+		entries[scn.AppLockFilename] = lockData
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
@@ -282,7 +293,7 @@ func workspaceRevisionInputPathsWalked(root string, sources []*Source, generated
 	if workspace == nil {
 		return sortedWorkspaceRevisionInputPaths(paths), nil
 	}
-	managedRoots, err := workspaceManagedGeneratedRoots(workspace, sources)
+	managedRoots, err := workspaceManagedGeneratedRoots(root, workspace, sources)
 	if err != nil {
 		return nil, err
 	}
@@ -347,85 +358,6 @@ func sortedWorkspaceRevisionInputPaths(paths map[string]workspaceRevisionInputPa
 	return result
 }
 
-func workspaceManagedGeneratedRoots(workspace *Block, sources []*Source) ([]string, error) {
-	result := []string{}
-	seen := map[string]bool{}
-	if workspace != nil {
-		roots := literalStringList(workspace, "managed_generated_roots")
-		result = make([]string, 0, len(roots))
-		for _, declared := range roots {
-			clean := filepath.ToSlash(filepath.Clean(declared))
-			if declared == "" || filepath.IsAbs(declared) || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || forbiddenWorkspacePath(clean) {
-				return nil, fmt.Errorf("managed_generated_roots requires a safe workspace-relative path: %s", declared)
-			}
-			if !seen[clean] {
-				seen[clean] = true
-				result = append(result, clean)
-			}
-		}
-	}
-	for _, source := range sources {
-		if source == nil || source.External || source.Relative != scn.AppFilename {
-			continue
-		}
-		for _, block := range source.Blocks {
-			if block.Type != "module" {
-				continue
-			}
-			modSource, err := requireLiteralString(block, "source")
-			if err != nil || !strings.HasPrefix(modSource, "./") {
-				continue
-			}
-			clean := filepath.ToSlash(filepath.Clean(modSource))
-			if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || forbiddenWorkspacePath(clean) {
-				continue
-			}
-			contractRoot := clean + "/scenerycontract"
-			if !seen[contractRoot] {
-				seen[contractRoot] = true
-				result = append(result, contractRoot)
-			}
-		}
-	}
-	sort.Strings(result)
-	return result, nil
-}
-
-// ManagedGeneratedRoots returns declared publication scopes plus each local
-// root module's `<source>/scenerycontract` directory. Membership remains exact
-// descriptor-owned paths, rather than everything beneath these roots.
-func ManagedGeneratedRoots(result *Result) ([]string, error) {
-	if result == nil {
-		return nil, nil
-	}
-	var workspace *Block
-	for _, source := range result.Sources {
-		if source == nil || source.External {
-			continue
-		}
-		for _, block := range source.Blocks {
-			if block.Type == "workspace" {
-				workspace = block
-				break
-			}
-		}
-		if workspace != nil {
-			break
-		}
-	}
-	return workspaceManagedGeneratedRoots(workspace, result.Sources)
-}
-
-func workspacePathWithinManagedRoot(path string, roots []string) bool {
-	path = filepath.ToSlash(filepath.Clean(path))
-	for _, root := range roots {
-		if path == root || strings.HasPrefix(path, root+"/") {
-			return true
-		}
-	}
-	return false
-}
-
 func validateWorkspaceGlobs(patterns []string) error {
 	for _, pattern := range patterns {
 		if pattern == "" || filepath.IsAbs(pattern) || strings.Contains(pattern, "\\") || strings.ContainsAny(pattern, "[]\x00") || pathpkg.Clean(pattern) != pattern || strings.HasPrefix(pattern, "../") || pattern == ".." {
@@ -441,20 +373,6 @@ func validateWorkspaceGlobs(patterns []string) error {
 		}
 	}
 	return nil
-}
-
-func forbiddenWorkspacePath(path string) bool {
-	for segment := range strings.SplitSeq(filepath.ToSlash(path), "/") {
-		switch segment {
-		case ".git", ".hg", ".svn", "node_modules", ".scenery":
-			return true
-		}
-	}
-	return false
-}
-
-func declaredResourceFileInputs(_ string, _ []*Source) ([]workspaceRevisionInputPath, error) {
-	return []workspaceRevisionInputPath{}, nil
 }
 
 // walkRevisionTree walks root in the order and with the callback semantics of
@@ -517,7 +435,7 @@ func beginImplementationWalk(root string, sources []*Source) *implementationWalk
 	if workspace == nil {
 		return nil
 	}
-	managedRoots, err := workspaceManagedGeneratedRoots(workspace, sources)
+	managedRoots, err := workspaceManagedGeneratedRoots(root, workspace, sources)
 	if err != nil {
 		return nil
 	}

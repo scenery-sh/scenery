@@ -150,7 +150,7 @@ func TestInvalidSnapshotVerifiesCapturedSourceBytes(t *testing.T) {
 func TestInvalidSnapshotAcceptsReorderedDiagnostics(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
-	writeCompilerSnapshotFile(t, root, appFilename, "application \"invalid\" {}\nhttp_gateway \"api\" { exposure = \"internet\" }\n")
+	writeCompilerSnapshotFile(t, root, appFilename, "application \"invalid\" {}\nhttp_gateway \"api\" {}\ntypescript_client \"api\" {}\n")
 	result, err := compileResult(root)
 	if err != nil || len(result.Diagnostics) < 2 {
 		t.Fatalf("invalid fixture: %v %#v", err, result)

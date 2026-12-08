@@ -19,20 +19,35 @@ import (
 
 func (s *moduleScaffold) addPythonWorkspace(resources []graph.Resource) (string, error) {
 	var existingToolchain string
+	var hasPythonDecls bool
 	for _, resource := range resources {
-		if resource.Kind == "scenery.python-toolchain" && existingToolchain == "" {
-			existingToolchain = cp.StringValue(resource.Spec["version"])
+		switch resource.Kind {
+		case "scenery.python-workspace", "scenery.python-target":
+			hasPythonDecls = true
+		case "scenery.python-toolchain":
+			hasPythonDecls = true
+			if existingToolchain == "" {
+				existingToolchain = cp.StringValue(resource.Spec["version"])
+			}
 		}
 		if appWorkspaceTarget(resource, resources, "python") {
 			return "", nil
 		}
 	}
 	version := firstNonEmpty(existingToolchain, pythonbuild.DetectInstalledVersion(context.Background()), "3.14.6")
+	if !hasPythonDecls && version == "3.14.6" {
+		return "", nil
+	}
 	return scaffoldWorkspaceDeclarations(resources, "python", s.Module, ".", version), nil
 }
 
 func (s *moduleScaffold) addJSWorkspace(root string, resources []graph.Resource) (string, error) {
+	var hasJSDecls bool
 	for _, resource := range resources {
+		switch resource.Kind {
+		case "scenery.js-workspace", "scenery.js-toolchain", "scenery.js-target":
+			hasJSDecls = true
+		}
 		if appWorkspaceTarget(resource, resources, "js") {
 			return "", nil
 		}
@@ -42,18 +57,27 @@ func (s *moduleScaffold) addJSWorkspace(root string, resources []graph.Resource)
 	} else if err != nil {
 		return "", err
 	}
+	if !hasJSDecls {
+		return "", nil
+	}
 	return scaffoldWorkspaceDeclarations(resources, "js", s.Module, ".", "1.3.14"), nil
 }
 
 func (s *moduleScaffold) addRustWorkspace(root string, resources []graph.Resource) (string, error) {
-	var nestedWorkspace bool
+	var nestedWorkspace, hasRustDecls bool
 	var existingToolchain string
 	for _, resource := range resources {
-		if resource.Kind == "scenery.rust-workspace" {
+		switch resource.Kind {
+		case "scenery.rust-workspace":
+			hasRustDecls = true
 			nestedWorkspace = nestedWorkspace || filepath.Clean(cp.StringValue(resource.Spec["root"])) != "."
-		}
-		if resource.Kind == "scenery.rust-toolchain" && existingToolchain == "" {
-			existingToolchain = cp.StringValue(resource.Spec["version"])
+		case "scenery.rust-toolchain":
+			hasRustDecls = true
+			if existingToolchain == "" {
+				existingToolchain = cp.StringValue(resource.Spec["version"])
+			}
+		case "scenery.rust-target":
+			hasRustDecls = true
 		}
 		if appWorkspaceTarget(resource, resources, "rust") {
 			toolchain := workerReference(resource, resource.Spec["toolchain"], "rust_toolchain")
@@ -75,7 +99,9 @@ func (s *moduleScaffold) addRustWorkspace(root string, resources []graph.Resourc
 	var declarations string
 	if s.rustTool == "" {
 		s.rustTool = firstNonEmpty(existingToolchain, "1.99.1")
-		declarations = scaffoldWorkspaceDeclarations(resources, "rust", s.Module, s.cargoDir, s.rustTool)
+		if hasRustDecls || s.cargoDir != "." || s.rustTool != "1.99.1" {
+			declarations = scaffoldWorkspaceDeclarations(resources, "rust", s.Module, s.cargoDir, s.rustTool)
+		}
 	}
 	switch {
 	case errors.Is(err, os.ErrNotExist):

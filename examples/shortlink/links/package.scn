@@ -1,10 +1,4 @@
-package "links" {
-  go_contract {
-    import_path = "example.com/shortlink/links"
-  }
-}
-
-input "guard" { type = resource_ref("binding") }
+package "links" {}
 
 event "link_created" {
   payload               = record.link_created_event
@@ -56,9 +50,8 @@ export "link_deleted" { value = event.link_deleted }
 
 service "links" {
   runtime = "go"
-  implementation { constructor = "NewService" }
   dependency "database" { instance = data_source.shortlink }
-  client "guard" { binding = var.guard }
+  client "guard" { binding = module.guard.validate_internal }
   publisher "created" { event = event.link_created }
   publisher "clicked" { event = event.link_clicked }
   publisher "deleted" { event = event.link_deleted }
@@ -85,7 +78,6 @@ record "link_item" {
 
 operation "create_link" {
   invalidates_entities = ["stats"]
-  handler { method = "CreateLink" }
 
   input {
     field "target_url" { type = string }
@@ -141,7 +133,6 @@ operation "create_link" {
 operation "list_links" {
   input    = std.type.unit
   entities = ["links"]
-  handler { method = "ListLinks" }
 
   result "ok" {
     field "items" { type = list(record.link_item) }
@@ -178,7 +169,6 @@ record "slug_input" {
 operation "resolve_link" {
   input    = record.slug_input
   problems = ["not_found"]
-  handler { method = "ResolveLink" }
   result "ok" { type = string }
 
   http {
@@ -200,7 +190,6 @@ operation "delete_link" {
   input                = record.slug_input
   problems             = ["not_found"]
   invalidates_entities = ["stats"]
-  handler { method = "DeleteLink" }
   result "deleted" { type = std.type.unit }
 
   updates "remove_link" {

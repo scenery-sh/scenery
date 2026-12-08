@@ -24,14 +24,14 @@
   "package_contract_abi_revision": "sha256:e26f525ca795b22a4a5a4c511ac07b2b58b212188230d3bd4a09ec5838ded3a0",
   "package_identity": "service",
   "producer": {
-    "version": "v0.3.7-0.20261208220634-7ab464d50c13+dirty",
-    "commit": "7ab464d50c13002a89285bd8f74370031d52c8b7",
-    "built_at": "2026-12-08T22:06:34Z",
+    "version": "v0.3.7-0.20261208230445-2f569c3a90fe+dirty",
+    "commit": "2f569c3a90fe6cb7bbc41a07b9ccc5b08b7923b0",
+    "built_at": "2026-12-08T23:04:45Z",
     "toolchain": {
       "go_version": "go1.27.0"
     }
   },
   "runtime_abi_range": "scenery.go-runtime/v1",
   "schema_revision": "sha256:fa325f0aa48e8489c7ae85ab996efe2bd50962483ba9a3fcfc0e162384ffdca0",
-  "spec_revision": "sha256:220096388a6d73c228a60c747ab75fc94475603ce56e04d1d65471b38b84b32b"
+  "spec_revision": "sha256:c9651293b627fb656393f93fcfae9445733e17bf25da5e87f37cbf1f612d11c7"
 }

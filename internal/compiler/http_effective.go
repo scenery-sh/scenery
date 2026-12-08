@@ -86,6 +86,22 @@ func mergeHTTPDefaultsWithProvenance(resource *Resource, value any, path string,
 }
 
 func applyHTTPGatewayDefaults(gateway *Resource) {
+	if gateway.Spec["base_path"] == nil {
+		gateway.Spec["base_path"] = "/"
+		setFieldProvenance(&gateway.Origin, "/spec/base_path", gateway.Spec["base_path"], httpDefaultField())
+	}
+	if gateway.Spec["cors"] == nil {
+		gateway.Spec["cors"] = map[string]any{"$ref": "std.cors.none"}
+		setFieldProvenance(&gateway.Origin, "/spec/cors", gateway.Spec["cors"], httpDefaultField())
+	}
+	if gateway.Spec["trusted_proxies"] == nil {
+		gateway.Spec["trusted_proxies"] = map[string]any{"$ref": "std.trusted_proxies.none"}
+		setFieldProvenance(&gateway.Origin, "/spec/trusted_proxies", gateway.Spec["trusted_proxies"], httpDefaultField())
+	}
+	if gateway.Spec["forwarded"] == nil {
+		gateway.Spec["forwarded"] = map[string]any{"$ref": "std.forwarded_headers.reject"}
+		setFieldProvenance(&gateway.Origin, "/spec/forwarded", gateway.Spec["forwarded"], httpDefaultField())
+	}
 	requestDefaults := map[string]any{
 		"header_bytes": exactNumericScalar("65536"), "body_bytes": exactNumericScalar("8388608"), "decompressed_body_bytes": exactNumericScalar("16777216"),
 		"multipart_body_bytes": exactNumericScalar("16777216"), "multipart_file_part_bytes": exactNumericScalar("16777216"),

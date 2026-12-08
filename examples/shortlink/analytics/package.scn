@@ -1,22 +1,15 @@
-package "analytics" {
-  python_contract {
-    entry = "service.py"
-  }
-}
+package "analytics" {}
 
 input "jobs" {
   type     = resource_ref("execution_engine")
   phase    = "deployment"
   requires = ["execution.durable/v1"]
 }
-input "link_clicked" { type = resource_ref("event") }
-input "links_snapshot" { type = resource_ref("binding") }
 
 service "analytics" {
   runtime = "python"
-  implementation { constructor = "new_service" }
   dependency "assets" { instance = data_source.assets }
-  client "links_snapshot" { binding = var.links_snapshot }
+  client "links_snapshot" { binding = module.links.snapshot_internal }
 
   http_defaults {
     gateway        = http_gateway.public_api
@@ -29,7 +22,6 @@ service "analytics" {
 
 operation "record_click" {
   input = record.click_event
-  handler { method = "record_click" }
   result "ok" { type = string }
   idempotency {
     mode = "keyed"
@@ -63,7 +55,7 @@ execution "record_click_durable" {
 }
 
 subscription "on_link_clicked" {
-  event = var.link_clicked
+  event = module.links.link_clicked
   invoke {
     operation     = operation.record_click
     execution     = execution.record_click_durable
@@ -82,7 +74,6 @@ record "stats_summary" {
 
 operation "rollup_stats" {
   input = std.type.unit
-  handler { method = "rollup_stats" }
   result "ok" { type = record.stats_summary }
 }
 
@@ -110,7 +101,6 @@ schedule "analytics_rollup" {
 operation "get_stats" {
   input    = std.type.unit
   entities = ["stats"]
-  handler { method = "get_stats" }
   result "ok" { type = record.stats_summary }
 
   http {

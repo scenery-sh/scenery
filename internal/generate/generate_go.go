@@ -398,8 +398,10 @@ func generateModuleContract(result *Result, idx *resourceIndex, module Resource)
 	contractDir := filepath.Dir(paths[0])
 	resources := idx.moduleResources(moduleInstancePath(module))
 	packageBlock := findPackageBlock(result.Sources, source)
-	importPath := ""
-	if packageBlock != nil {
+	metadata, _ := module.Spec["package"].(map[string]any)
+	goContract, _ := metadata["go_contract"].(map[string]any)
+	importPath := stringValue(goContract["import_path"])
+	if importPath == "" && packageBlock != nil {
 		for _, child := range packageBlock.Blocks {
 			if child.Type == "go_contract" {
 				importPath, _ = literalString(child, "import_path")
@@ -432,7 +434,7 @@ func generateModuleContract(result *Result, idx *resourceIndex, module Resource)
 	if err := typeResolver.Err(); err != nil {
 		return nil, err
 	}
-	packageIdentity := module.Name
+	packageIdentity := defaultString(stringValue(metadata["name"]), module.Name)
 	if packageBlock != nil {
 		if len(packageBlock.Labels) > 0 && strings.TrimSpace(packageBlock.Labels[0]) != "" {
 			packageIdentity = packageBlock.Labels[0]

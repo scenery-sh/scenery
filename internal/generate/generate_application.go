@@ -12,7 +12,6 @@ import (
 
 	"scenery.sh/internal/compiler"
 	generateapi "scenery.sh/internal/generate/api"
-	"scenery.sh/internal/scn"
 )
 
 type applicationAdapter struct {
@@ -181,19 +180,11 @@ func providerRuntimeABIs(resources []Resource) map[string]string {
 
 func resolveApplicationGeneratedRoot(result *Result) (string, string, error) {
 	relativeRoot := "internal/scenerygen"
-	for _, source := range result.Sources {
-		if source.Relative != scn.AppFilename {
-			continue
-		}
-		for _, block := range source.Blocks {
-			if block.Type != "workspace" {
-				continue
-			}
-			for _, candidate := range literalStringList(block, "managed_generated_roots") {
-				candidate = filepath.ToSlash(filepath.Clean(candidate))
-				if candidate == "internal/scenerygen" || strings.HasSuffix(candidate, "/internal/scenerygen") {
-					relativeRoot = candidate
-				}
+	if managedRoots, err := compiler.ManagedGeneratedRoots(result); err == nil {
+		for _, candidate := range managedRoots {
+			candidate = filepath.ToSlash(filepath.Clean(candidate))
+			if candidate == "internal/scenerygen" || strings.HasSuffix(candidate, "/internal/scenerygen") {
+				relativeRoot = candidate
 			}
 		}
 	}
@@ -250,15 +241,19 @@ func planApplicationAdapter(result *Result, byAddress map[string]Resource, modul
 		moduleSource, _ = module.Spec["source"].(string)
 	}
 	packageBlock := findPackageBlock(result.Sources, moduleSource)
-	implementationImport := ""
-	packageIdentity := module.Name
+	metadata, _ := module.Spec["package"].(map[string]any)
+	goContract, _ := metadata["go_contract"].(map[string]any)
+	implementationImport := stringValue(goContract["import_path"])
+	packageIdentity := defaultString(stringValue(metadata["name"]), module.Name)
 	if packageBlock != nil {
 		if len(packageBlock.Labels) > 0 && strings.TrimSpace(packageBlock.Labels[0]) != "" {
 			packageIdentity = packageBlock.Labels[0]
 		}
-		for _, child := range packageBlock.Blocks {
-			if child.Type == "go_contract" {
-				implementationImport, _ = literalString(child, "import_path")
+		if implementationImport == "" {
+			for _, child := range packageBlock.Blocks {
+				if child.Type == "go_contract" {
+					implementationImport, _ = literalString(child, "import_path")
+				}
 			}
 		}
 	}

@@ -8,6 +8,56 @@ import (
 	"strings"
 )
 
+func applyTypeScriptClientDefaults(resources []Resource) {
+	var soleGateway *Resource
+	gatewayCount := 0
+	for index := range resources {
+		if resources[index].Kind == "scenery.http-gateway" {
+			gatewayCount++
+			if gatewayCount == 1 {
+				gw := resources[index]
+				soleGateway = &gw
+			} else {
+				soleGateway = nil
+			}
+		}
+	}
+	for index := range resources {
+		target := &resources[index]
+		if target.Kind != "scenery.typescript-client" {
+			continue
+		}
+		if target.Spec["module"] == nil {
+			target.Spec["module"] = "esm"
+			setFieldProvenance(&target.Origin, "/spec/module", "esm", FieldProvenance{
+				Kind:            "default",
+				ProvidedBy:      "spec",
+				SourceAddress:   target.Address,
+				Transformations: []string{"spec_default"},
+			})
+		}
+		if target.Spec["runtime"] == nil {
+			target.Spec["runtime"] = "fetch"
+			setFieldProvenance(&target.Origin, "/spec/runtime", "fetch", FieldProvenance{
+				Kind:            "default",
+				ProvidedBy:      "spec",
+				SourceAddress:   target.Address,
+				Transformations: []string{"spec_default"},
+			})
+		}
+		if target.Spec["gateways"] == nil && soleGateway != nil {
+			gateways := []any{map[string]any{"$ref": "http_gateway." + soleGateway.Name}}
+			target.Spec["gateways"] = gateways
+			setFieldProvenance(&target.Origin, "/spec/gateways", gateways, FieldProvenance{
+				Kind:            "default",
+				ProvidedBy:      soleGateway.Address,
+				SourceAddress:   soleGateway.Address,
+				Transformations: []string{"single_gateway_default"},
+			})
+		}
+	}
+}
+
 func validateTypeScriptResources(resources []Resource) []Diagnostic {
 	var diagnostics []Diagnostic
 	for _, target := range resources {

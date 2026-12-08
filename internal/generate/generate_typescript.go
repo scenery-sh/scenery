@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"scenery.sh/internal/compiler"
-	"scenery.sh/internal/scn"
 	"scenery.sh/internal/tscheck"
 	"scenery.sh/internal/uigen"
 )
@@ -320,20 +319,14 @@ func managedTypeScriptOutputRoot(result *Result, outputRoot string) (string, err
 	if result == nil || outputRoot == "" || filepath.IsAbs(outputRoot) || strings.Contains(outputRoot, "\\") || clean != outputRoot || clean == "." || forbiddenWorkspacePath(clean) {
 		return "", fmt.Errorf("output_root must be a normalized safe workspace-relative path")
 	}
-	for _, source := range result.Sources {
-		if source.Relative != scn.AppFilename {
-			continue
-		}
-		for _, block := range source.Blocks {
-			if block.Type != "workspace" {
-				continue
-			}
-			for _, declared := range literalStringList(block, "managed_generated_roots") {
-				managed := filepath.ToSlash(filepath.Clean(filepath.FromSlash(declared)))
-				if clean == managed || strings.HasPrefix(clean, managed+"/") {
-					return filepath.Join(result.Root, filepath.FromSlash(clean)), nil
-				}
-			}
+	managedRoots, err := compiler.ManagedGeneratedRoots(result)
+	if err != nil {
+		return "", err
+	}
+	for _, declared := range managedRoots {
+		managed := filepath.ToSlash(filepath.Clean(filepath.FromSlash(declared)))
+		if clean == managed || strings.HasPrefix(clean, managed+"/") {
+			return filepath.Join(result.Root, filepath.FromSlash(clean)), nil
 		}
 	}
 	return "", fmt.Errorf("output_root must be beneath a declared managed generated root")

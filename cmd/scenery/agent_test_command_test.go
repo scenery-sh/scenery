@@ -277,7 +277,7 @@ module "alpha" {
   source = "./alpha"
 }
 `,
-		"go.mod": "module example.test/changeddemo\n\ngo 1.23\n",
+		"go.mod": "module example.test/changeddemo\n\ngo 1.27.0\n",
 		"alpha/package.scn": `package "alpha" {}
 service "alpha" {
   runtime = "go"

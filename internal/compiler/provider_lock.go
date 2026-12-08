@@ -52,12 +52,30 @@ func PlanBuiltinProviderLocks(root string) (BuiltinProviderLockPlan, error) {
 		return plan, fmt.Errorf("failed_precondition: %w", err)
 	}
 	declared := map[string]LockEntry{}
+	explicitNames := map[string]bool{}
+	var allSources []*Source
 	for _, path := range files {
 		source, diagnostics := scn.Parse(root, path)
 		if len(diagnostics) != 0 {
 			return plan, fmt.Errorf("failed_precondition: %s: %s", filepath.Base(path), diagnostics[0].Message)
 		}
+		allSources = append(allSources, source)
 		for _, block := range source.Blocks {
+			if block.Type == "module" {
+				if modSource, ok := scn.LiteralString(block, "source"); ok && (strings.HasPrefix(modSource, "./") || strings.HasPrefix(modSource, "../")) {
+					modDir := filepath.Clean(filepath.Join(root, filepath.FromSlash(modSource)))
+					if scn.PathWithin(root, modDir) && scn.RejectPathSymlinks(root, modDir) == nil {
+						if pkgFiles, pkgErr := scn.SourceFiles(modDir, false); pkgErr == nil {
+							for _, pkgPath := range pkgFiles {
+								if pkgSrc, pkgDiags := scn.Parse(root, pkgPath); len(pkgDiags) == 0 && pkgSrc != nil {
+									allSources = append(allSources, pkgSrc)
+								}
+							}
+						}
+					}
+				}
+				continue
+			}
 			if block.Type != "provider" {
 				continue
 			}
@@ -65,6 +83,7 @@ func PlanBuiltinProviderLocks(root string) (BuiltinProviderLockPlan, error) {
 			if !ok || len(block.Labels) != 1 || !sceneryIdentifierPattern.MatchString(block.Labels[0]) {
 				return plan, fmt.Errorf("invalid_request: provider requires one lower_snake label and a literal source")
 			}
+			explicitNames[block.Labels[0]] = true
 			entry, builtin := BuiltinProviderLockEntry(block.Labels[0], identity)
 			if !builtin {
 				if _, pinned := lock.find("provider", identity); !pinned {
@@ -78,6 +97,20 @@ func PlanBuiltinProviderLocks(root string) (BuiltinProviderLockPlan, error) {
 			}
 			declared[identity] = entry
 		}
+	}
+	for name := range collectBuiltinProviderReferences(allSources) {
+		if explicitNames[name] {
+			continue
+		}
+		identity := synthesizableBuiltinProviders[name]
+		entry, ok := BuiltinProviderLockEntry(name, identity)
+		if !ok {
+			continue
+		}
+		if previous, exists := declared[identity]; exists && previous.Name < entry.Name {
+			continue
+		}
+		declared[identity] = entry
 	}
 	for _, entry := range declared {
 		plan.Providers = append(plan.Providers, entry)

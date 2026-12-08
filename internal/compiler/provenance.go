@@ -186,6 +186,10 @@ func attachPackageInterfaceBlockProvenance(resource *Resource, block *Block, pat
 }
 
 func markResolvedReferenceProvenance(resource *Resource, before, after any, path, module string, inputProvenance map[string]FieldProvenance) {
+	markResolvedReferenceProvenanceWithSiblings(resource, before, after, path, module, inputProvenance, nil)
+}
+
+func markResolvedReferenceProvenanceWithSiblings(resource *Resource, before, after any, path, module string, inputProvenance map[string]FieldProvenance, rootSiblings map[string]bool) {
 	if resource == nil {
 		return
 	}
@@ -194,6 +198,7 @@ func markResolvedReferenceProvenance(resource *Resource, before, after any, path
 			return
 		}
 		field := nearestFieldProvenance(resource.Origin, path)
+		providerModule := module
 		if after0, ok := strings.CutPrefix(reference, "var."); ok {
 			if supplied, ok := inputProvenance[after0]; ok {
 				field = supplied
@@ -201,21 +206,50 @@ func markResolvedReferenceProvenance(resource *Resource, before, after any, path
 		} else if strings.HasPrefix(reference, "module.") {
 			field.Kind = "module_export"
 			field.Transformations = appendUniqueString(field.Transformations, "module_export_substitution")
+			parts := strings.Split(reference, ".")
+			if len(parts) >= 3 && rootSiblings[parts[1]] {
+				providerModule = "app"
+			}
 		} else {
 			field.Kind = "reference"
 			field.Transformations = appendUniqueString(field.Transformations, "reference_resolution")
 		}
 		field.Input = reference
-		field.ProvidedBy = referenceProviderAddress(reference, module)
+		field.ProvidedBy = referenceProviderAddress(reference, providerModule)
 		field.SourceAddress = resource.Address
 		setFieldProvenance(&resource.Origin, path, after, field)
 		return
+	}
+	if beforeMap, ok := before.(map[string]any); ok {
+		if rawBefore, isExpr := beforeMap["$expression"].(string); isExpr {
+			afterMap, _ := after.(map[string]any)
+			if rawAfter, okAfter := afterMap["$expression"].(string); okAfter && rawAfter != rawBefore {
+				field := nearestFieldProvenance(resource.Origin, path)
+				for _, name := range typeExpressionNames(rawBefore) {
+					if strings.HasPrefix(name, "module.") {
+						parts := strings.Split(name, ".")
+						providerModule := module
+						if len(parts) >= 3 && rootSiblings[parts[1]] {
+							providerModule = "app"
+						}
+						field.Kind = "module_export"
+						field.Input = name
+						field.ProvidedBy = referenceProviderAddress(name, providerModule)
+						field.Transformations = appendUniqueString(field.Transformations, "module_export_substitution")
+						break
+					}
+				}
+				field.SourceAddress = resource.Address
+				setFieldProvenance(&resource.Origin, path, after, field)
+			}
+			return
+		}
 	}
 	switch oldValue := before.(type) {
 	case map[string]any:
 		newValue, _ := after.(map[string]any)
 		for name, child := range oldValue {
-			markResolvedReferenceProvenance(resource, child, newValue[name], provenanceChildPath(path, name), module, inputProvenance)
+			markResolvedReferenceProvenanceWithSiblings(resource, child, newValue[name], provenanceChildPath(path, name), module, inputProvenance, rootSiblings)
 		}
 	case []any:
 		newValue, _ := after.([]any)
@@ -224,7 +258,7 @@ func markResolvedReferenceProvenance(resource *Resource, before, after any, path
 			if index < len(newValue) {
 				resolved = newValue[index]
 			}
-			markResolvedReferenceProvenance(resource, child, resolved, provenanceChildPath(path, strconv.Itoa(index)), module, inputProvenance)
+			markResolvedReferenceProvenanceWithSiblings(resource, child, resolved, provenanceChildPath(path, strconv.Itoa(index)), module, inputProvenance, rootSiblings)
 		}
 	}
 }

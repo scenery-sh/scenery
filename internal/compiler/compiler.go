@@ -357,11 +357,6 @@ func compileSources(root string, sources []*Source, lockfile *Lockfile) (*Manife
 			appName = application.Labels[0]
 		}
 	}
-	resources, providerDiagnostics := resolveLockedProviders(root, resources, lockfile)
-	diagnostics = append(diagnostics, providerDiagnostics...)
-	resources, providerDiagnostics = enrichProviderInstances(resources)
-	diagnostics = append(diagnostics, providerDiagnostics...)
-
 	seenModules := map[string]bool{}
 	validModules := make([]*Block, 0, len(modules))
 	for _, module := range modules {
@@ -378,12 +373,19 @@ func compileSources(root string, sources []*Source, lockfile *Lockfile) (*Manife
 		validModules = append(validModules, module)
 	}
 	sort.Slice(validModules, func(i, j int) bool { return validModules[i].Labels[0] < validModules[j].Labels[0] })
-	rootModuleExports := map[string]map[string]any{}
-	pendingModules := append([]*Block(nil), validModules...)
 	precompiled := precompileRootPackages(root, validModules, lockfile)
-	if moduleDefaults != nil && precompiled == nil {
+	if precompiled == nil && (moduleDefaults != nil || len(validModules) > 0) {
 		precompiled = precompiledPackages{}
 	}
+
+	resources = synthesizeBuiltinProviders(root, sources, validModules, resources, lockfile, precompiled)
+	resources, providerDiagnostics := resolveLockedProviders(root, resources, lockfile)
+	diagnostics = append(diagnostics, providerDiagnostics...)
+	resources, providerDiagnostics = enrichProviderInstances(resources)
+	diagnostics = append(diagnostics, providerDiagnostics...)
+
+	rootModuleExports := map[string]map[string]any{}
+	pendingModules := append([]*Block(nil), validModules...)
 	var autoDatabases map[string]string
 	if moduleDefaults != nil {
 		var autoDBDiagnostics []Diagnostic
@@ -396,11 +398,11 @@ func compileSources(root string, sources []*Source, lockfile *Lockfile) (*Manife
 		for _, module := range pendingModules {
 			effectiveModule := applyRootModuleDefaults(root, module, moduleDefaults, autoDatabases, lockfile, precompiled)
 			prepared, unresolved := prepareNestedModuleBlock(effectiveModule, nil, rootModuleExports)
-			if len(unresolved) > 0 {
+			if len(unresolved) > 0 || unresolvedRootSiblingDependencies(root, module.Labels[0], effectiveModule, seenModules, rootModuleExports, lockfile, precompiled) {
 				remaining = append(remaining, module)
 				continue
 			}
-			compiled := compileModuleInstancePrecompiled(root, root, "app", prepared, module, resources, lockfile, map[string]bool{}, precompiled)
+			compiled := compileModuleInstancePrecompiled(root, root, "app", prepared, module, resources, lockfile, map[string]bool{}, precompiled, seenModules, rootModuleExports)
 			resources = append(resources, compiled.Resources...)
 			sourceResources = append(sourceResources, compiled.SourceResources...)
 			diagnostics = append(diagnostics, compiled.Diagnostics...)
@@ -441,6 +443,8 @@ func compileSources(root string, sources []*Source, lockfile *Lockfile) (*Manife
 	sourceNative := cloneResourceView(sourceResources)
 	resources, resourceDiagnostics := expandHTTPDefaultsAndShorthands(resources)
 	diagnostics = append(diagnostics, resourceDiagnostics...)
+	resources = synthesizeDefaultToolchainsAndTargets(root, application, resources)
+	applyServiceAndContractCoordinateDefaults(root, resources)
 	// Contextual provenance compares specs only; the before-image does not need origins.
 	preContextNative := make([]Resource, len(resources))
 	for index, resource := range resources {
@@ -452,6 +456,7 @@ func compileSources(root string, sources []*Source, lockfile *Lockfile) (*Manife
 	diagnostics = append(diagnostics, resourceDiagnostics...)
 	applyHTTPEffectiveDefaults(resources)
 	applyAuthoredEffectiveDefaults(resources)
+	applyTypeScriptClientDefaults(resources)
 	applyGoTargetContractPackageDefaults(resources)
 	diagnostics = append(diagnostics, applyHTTPDirectoryGroups(resources)...)
 	completeFieldProvenance(sourceNative, "source")

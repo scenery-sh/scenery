@@ -6,13 +6,10 @@ import (
 	cp "scenery.sh/internal/clientprojection"
 )
 
-const modulePackageTemplate = `package %q {
-  %s
-}
+const modulePackageTemplate = `package %q {}
 
 service %q {
   runtime = %q
-  implementation { constructor = %q }
 
   http_defaults {
     gateway        = http_gateway.%s
@@ -25,7 +22,6 @@ service %q {
 
 operation "ping" {
   input = std.type.unit
-  handler { method = %q }
   result "ok" { type = string }
 
   http {

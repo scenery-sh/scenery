@@ -68,7 +68,7 @@ func ordered(schema *authoredBlockSchema) authoredChildSchema {
 }
 
 var (
-	goContractSourceSchema         = sourceSchema("scenery.source.go-contract", 0, []string{"import_path"}, []string{"import_path"}, nil)
+	goContractSourceSchema         = sourceSchema("scenery.source.go-contract", 0, []string{"import_path"}, nil, nil)
 	implementationRootSourceSchema = sourceSchema("scenery.source.workspace.implementation-root", 1,
 		[]string{"path", "revision_include", "revision_exclude"}, []string{"path", "revision_include"}, nil)
 	revisionInputSourceSchema = sourceSchema("scenery.source.workspace.revision-input", 1,
@@ -133,7 +133,7 @@ var (
 	unionVariantSourceSchema = sourceSchema("scenery.union.variant", 1, []string{"type", "wire_tag"}, []string{"type"}, nil)
 
 	operationHandlerSourceSchema = sourceSchema("scenery.operation.handler", 0,
-		[]string{"method"}, []string{"method"}, nil)
+		[]string{"method"}, nil, nil)
 	operationInlineInputSourceSchema = sourceSchema("scenery.operation.input", 0,
 		nil, nil, map[string]authoredChildSchema{"field": repeated(recordFieldSourceSchema)})
 	operationOutcomeSourceSchema = sourceSchema("scenery.operation.outcome", 1,
@@ -247,9 +247,9 @@ var authoredStructuralSchemas = map[string]*authoredBlockSchema{
 	"module":          sourceSchema("scenery.source.module", 1, []string{"source", "inputs"}, []string{"source"}, nil),
 	"package": sourceSchema("scenery.source.package", 1, nil, nil, map[string]authoredChildSchema{
 		"go_contract":     singleton(goContractSourceSchema),
-		"js_contract":     singleton(sourceSchema("scenery.source.package.js_contract", 0, []string{"entry"}, []string{"entry"}, nil)),
-		"python_contract": singleton(sourceSchema("scenery.source.package.python_contract", 0, []string{"entry"}, []string{"entry"}, nil)),
-		"rust_contract":   singleton(sourceSchema("scenery.source.package.rust_contract", 0, []string{"crate"}, []string{"crate"}, nil)),
+		"js_contract":     singleton(sourceSchema("scenery.source.package.js_contract", 0, []string{"entry"}, nil, nil)),
+		"python_contract": singleton(sourceSchema("scenery.source.package.python_contract", 0, []string{"entry"}, nil, nil)),
+		"rust_contract":   singleton(sourceSchema("scenery.source.package.rust_contract", 0, []string{"crate"}, nil, nil)),
 	}),
 	"input": sourceSchema("scenery.source.input", 1,
 		[]string{"type", "phase", "default", "minimum", "maximum", "min_length", "max_length", "pattern", "format", "min_items", "max_items", "unique_items", "sensitive", "optional", "requires", "public"}, []string{"type"}, nil),
@@ -263,18 +263,23 @@ func buildAuthoredResourceSchemas() map[string]*authoredBlockSchema {
 	for kind, resource := range resourceSchemas {
 		blockType := blockTypeForKind(kind)
 		required := resource.Required
-		// Authored bindings may omit HTTP defaults and implicit direct executions;
-		// canonical resource validation still requires the full effective shape.
-		if kind == "scenery.operation" {
-			required = []string{"handler"}
-		}
-		if kind == "scenery.binding" {
+		// Authored declarations may omit safe defaults, inferred handler/constructor
+		// coordinates, and implicit direct executions; canonical resource validation
+		// still requires the full effective shape.
+		switch kind {
+		case "scenery.operation":
+			required = nil
+		case "scenery.service":
+			required = []string{"runtime"}
+		case "scenery.http-gateway":
+			required = []string{"exposure"}
+		case "scenery.typescript-client":
+			required = []string{"package", "output_root"}
+		case "scenery.binding":
 			required = []string{"operation"}
-		}
-		if kind == "scenery.go-target" {
+		case "scenery.go-target":
 			required = []string{"role", "toolchain", "module"}
-		}
-		if kind == "scenery.data-source" {
+		case "scenery.data-source":
 			required = []string{"provider"}
 		}
 		schemas[blockType] = sourceSchema(

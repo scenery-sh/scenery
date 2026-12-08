@@ -1,19 +1,13 @@
-package "preview" {
-  js_contract {
-    entry = "service.ts"
-  }
-}
+package "preview" {}
 
 input "jobs" {
   type     = resource_ref("execution_engine")
   phase    = "deployment"
   requires = ["execution.durable/v1"]
 }
-input "link_created" { type = resource_ref("event") }
 
 service "preview" {
   runtime = "ts"
-  implementation { constructor = "newService" }
   lifecycle { stop = "Stop" }
   dependency "database" { instance = data_source.shortlink }
 
@@ -83,7 +77,7 @@ execution "enrich_durable" {
 }
 
 subscription "on_link_created" {
-  event = var.link_created
+  event = module.links.link_created
   invoke {
     operation     = operation.enrich_link
     execution     = execution.enrich_durable

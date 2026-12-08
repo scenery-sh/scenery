@@ -98,24 +98,6 @@ func resolveOperationInputTarget(operation Resource, shape operationInputShape, 
 	return field, false, ok
 }
 
-func literalStringList(block *Block, name string) []string {
-	expression, ok := block.Attributes[name]
-	if !ok {
-		return nil
-	}
-	values, ok := expression.Value.([]any)
-	if !ok {
-		return nil
-	}
-	result := make([]string, 0, len(values))
-	for _, value := range values {
-		if item, ok := value.(string); ok {
-			result = append(result, item)
-		}
-	}
-	return result
-}
-
 func refOrString(value any) string {
 	if reference := refString(value); reference != "" {
 		return reference

@@ -15,12 +15,12 @@ type moduleInstanceCompilation struct {
 }
 
 func compileModuleInstanceWithSource(root, callerDirectory, callerModule string, module, sourceModule *Block, callerResources []Resource, lockfile *Lockfile, stack map[string]bool) moduleInstanceCompilation {
-	return compileModuleInstancePrecompiled(root, callerDirectory, callerModule, module, sourceModule, callerResources, lockfile, stack, nil)
+	return compileModuleInstancePrecompiled(root, callerDirectory, callerModule, module, sourceModule, callerResources, lockfile, stack, nil, nil, nil)
 }
 
 // compileModuleInstancePrecompiled is compileModuleInstanceWithSource for a
 // caller that already loaded some packages; see precompileRootPackages.
-func compileModuleInstancePrecompiled(root, callerDirectory, callerModule string, module, sourceModule *Block, callerResources []Resource, lockfile *Lockfile, stack map[string]bool, precompiled precompiledPackages) moduleInstanceCompilation {
+func compileModuleInstancePrecompiled(root, callerDirectory, callerModule string, module, sourceModule *Block, callerResources []Resource, lockfile *Lockfile, stack map[string]bool, precompiled precompiledPackages, seenRootModules map[string]bool, rootModuleExports map[string]map[string]any) moduleInstanceCompilation {
 	var result moduleInstanceCompilation
 	if module == nil || len(module.Labels) != 1 {
 		if module != nil {
@@ -68,6 +68,7 @@ func compileModuleInstancePrecompiled(root, callerDirectory, callerModule string
 		if location.LockEntry.CompileDescriptorDigest == "" || digest != location.LockEntry.CompileDescriptorDigest {
 			result.Diagnostics = append(result.Diagnostics, diagnosticForBlock("SCN3103", "locked module compile descriptor identity does not match cached package", module))
 		}
+		result.Diagnostics = append(result.Diagnostics, validateExternalPackageIsolation(packageResources, packageSources, module)...)
 	}
 	inputValues, inputProvenance, inputDiagnostics := resolveModuleInputValuesWithSourceProvenance(callerResources, packageResources, packageSources, module, sourceModule, callerModule)
 	result.Diagnostics = append(result.Diagnostics, inputDiagnostics...)
@@ -108,12 +109,44 @@ func compileModuleInstancePrecompiled(root, callerDirectory, callerModule string
 		pending = remaining
 	}
 
+	nestedNames := map[string]bool{}
+	for _, nested := range nestedBlocks {
+		if len(nested.Labels) == 1 {
+			nestedNames[nested.Labels[0]] = true
+		}
+	}
+	combinedExports := make(map[string]map[string]any, len(exportsByModule)+len(rootModuleExports))
+	rootSiblingNames := map[string]bool{}
+	if callerModule == "app" && location.LockEntry == nil {
+		for target, rng := range collectPackageModuleReferences(packageSources) {
+			if nestedNames[target] && seenRootModules[target] {
+				refRange := rng
+				result.Diagnostics = append(result.Diagnostics, Diagnostic{
+					Code:     "SCN3010",
+					Severity: "error",
+					Message:  "ambiguous module reference module." + target + ": nested module " + target + " collides with root sibling module " + target,
+					Range:    &refRange,
+				})
+			}
+		}
+		for siblingName, siblingExports := range rootModuleExports {
+			if siblingName == name || nestedNames[siblingName] {
+				continue
+			}
+			combinedExports[siblingName] = siblingExports
+			rootSiblingNames[siblingName] = true
+		}
+	}
+	for childName, childExports := range exportsByModule {
+		combinedExports[childName] = childExports
+	}
+
 	for index := range resolvedResources {
 		before := cloneMapValue(resolvedResources[index].Spec)
 		resolved := cloneMapValue(before)
-		value, unresolved := substituteModuleExports(resolved, exportsByModule)
+		value, unresolved := substituteModuleExports(resolved, combinedExports)
 		resolvedResources[index].Spec, _ = value.(map[string]any)
-		markResolvedReferenceProvenance(&resolvedResources[index], before, resolvedResources[index].Spec, "/spec", instancePath, inputProvenance)
+		markResolvedReferenceProvenanceWithSiblings(&resolvedResources[index], before, resolvedResources[index].Spec, "/spec", instancePath, inputProvenance, rootSiblingNames)
 		for _, reference := range unresolved {
 			result.Diagnostics = append(result.Diagnostics, Diagnostic{Code: "SCN3010", Severity: "error", Message: "unknown nested module export " + reference, Address: resolvedResources[index].Address})
 		}
@@ -135,9 +168,9 @@ func compileModuleInstancePrecompiled(root, callerDirectory, callerModule string
 		packageMetadata, interfaceInputs, exports, exportMetadata := packageInterfaceMetadata(packageSources)
 		interfaceInputsValue, _ := substituteModuleInputs(interfaceInputs, inputValues)
 		exportsValue, unresolvedInputs := substituteModuleInputs(exports, inputValues)
-		exportsValue, unresolvedModules := substituteModuleExports(exportsValue, exportsByModule)
+		exportsValue, unresolvedModules := substituteModuleExports(exportsValue, combinedExports)
 		exportMetadataValue, _ := substituteModuleInputs(exportMetadata, inputValues)
-		exportMetadataValue, metadataModules := substituteModuleExports(exportMetadataValue, exportsByModule)
+		exportMetadataValue, metadataModules := substituteModuleExports(exportMetadataValue, combinedExports)
 		for _, reference := range canonicalStrings(append(append(unresolvedInputs, unresolvedModules...), metadataModules...)) {
 			result.Diagnostics = append(result.Diagnostics, diagnosticForBlock("SCN3010", "module export is unresolved: "+reference, module))
 		}
@@ -166,8 +199,8 @@ func compileModuleInstancePrecompiled(root, callerDirectory, callerModule string
 		if expression, ok := sourceModule.Attributes["inputs"]; ok {
 			markResolvedReferenceProvenance(&moduleResource, expressionValue(expression), moduleResource.Spec["inputs"], "/spec/inputs", callerModule, nil)
 		}
-		markResolvedReferenceProvenance(&moduleResource, exports, normalizedExports, "/spec/exports", instancePath, inputProvenance)
-		markResolvedReferenceProvenance(&moduleResource, exportMetadata, moduleResource.Spec["export_metadata"], "/spec/export_metadata", instancePath, inputProvenance)
+		markResolvedReferenceProvenanceWithSiblings(&moduleResource, exports, normalizedExports, "/spec/exports", instancePath, inputProvenance, rootSiblingNames)
+		markResolvedReferenceProvenanceWithSiblings(&moduleResource, exportMetadata, moduleResource.Spec["export_metadata"], "/spec/export_metadata", instancePath, inputProvenance, rootSiblingNames)
 		if sourceModuleResource.Address != "" {
 			sourceModuleResource.Spec["package"] = cloneMapValue(packageMetadata)
 			sourceModuleResource.Spec["interface_inputs"] = cloneMapValue(interfaceInputs)
@@ -260,6 +293,16 @@ func substituteModuleExports(value any, exports map[string]map[string]any) (any,
 				}
 				return cloneSemanticValue(current), nil
 			}
+			if rawExpr, ok := typed["$expression"].(string); ok && strings.Contains(rawExpr, "module.") {
+				rewritten, missing, changed := substituteModuleExportsInTypeExpression(rawExpr, exports)
+				if len(missing) > 0 {
+					return typed, missing
+				}
+				if changed {
+					return map[string]any{"$expression": rewritten}, nil
+				}
+				return typed, nil
+			}
 		}
 		result := make(map[string]any, len(typed))
 		var unresolved []string
@@ -281,6 +324,58 @@ func substituteModuleExports(value any, exports map[string]map[string]any) (any,
 	default:
 		return value, nil
 	}
+}
+
+func substituteModuleExportsInTypeExpression(raw string, exports map[string]map[string]any) (string, []string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	for _, wrapper := range []string{"optional", "nullable", "list", "set", "map"} {
+		prefix := wrapper + "("
+		if strings.HasPrefix(trimmed, prefix) && strings.HasSuffix(trimmed, ")") {
+			inner := strings.TrimSpace(trimmed[len(prefix) : len(trimmed)-1])
+			rewritten, missing, changed := substituteModuleExportsInTypeExpression(inner, exports)
+			if len(missing) > 0 || !changed {
+				return raw, missing, false
+			}
+			return prefix + rewritten + ")", nil, true
+		}
+	}
+	if strings.HasPrefix(trimmed, "tuple(") && strings.HasSuffix(trimmed, ")") {
+		args := splitTypeArguments(trimmed[len("tuple(") : len(trimmed)-1])
+		changed := false
+		var unresolved []string
+		for i, arg := range args {
+			rewritten, missing, ok := substituteModuleExportsInTypeExpression(arg, exports)
+			if len(missing) > 0 {
+				unresolved = append(unresolved, missing...)
+				continue
+			}
+			if ok {
+				args[i] = rewritten
+				changed = true
+			}
+		}
+		if len(unresolved) > 0 || !changed {
+			return raw, canonicalStrings(unresolved), false
+		}
+		return "tuple(" + strings.Join(args, ", ") + ")", nil, true
+	}
+	if !strings.HasPrefix(trimmed, "module.") {
+		return raw, nil, false
+	}
+	parts := strings.Split(trimmed, ".")
+	if len(parts) == 4 && (parts[2] == "record" || parts[2] == "enum" || parts[2] == "union") {
+		if exports[parts[1]] == nil || exports[parts[1]][parts[2]] == nil {
+			return resourceAddress(parts[1], parts[2], parts[3]), nil, true
+		}
+	}
+	resolved, missing := substituteModuleExports(map[string]any{"$ref": trimmed}, exports)
+	if len(missing) > 0 {
+		return raw, missing, false
+	}
+	if ref := refString(resolved); ref != "" && ref != trimmed {
+		return ref, nil, true
+	}
+	return raw, nil, false
 }
 
 func normalizeModuleExportValue(value any, module string) any {
