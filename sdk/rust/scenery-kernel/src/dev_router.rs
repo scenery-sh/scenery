@@ -194,7 +194,7 @@ impl DevRouter {
         if let Some(csp) = &config.frontend_csp {
             csp.verify()?;
         }
-        let allowed_hosts = normalize_allowed_hosts(&config.allowed_hosts);
+        let allowed_hosts = normalize_allowed_hosts(&config.allowed_hosts)?;
         Ok(Self {
             state: RwLock::new(State {
                 lease_port: config.lease_port,
@@ -1154,7 +1154,17 @@ fn attach_error_html_csp(
     Ok(())
 }
 
-fn normalize_allowed_hosts(hosts: &[String]) -> Vec<String> {
+fn is_valid_wildcard_host(pattern: &str) -> bool {
+    if let Some(domain) = pattern.strip_prefix("*.") {
+        return !domain.is_empty()
+            && !domain.starts_with('.')
+            && !domain.ends_with('.')
+            && !domain.contains('*');
+    }
+    false
+}
+
+fn normalize_allowed_hosts(hosts: &[String]) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for raw in hosts {
         let trimmed = raw.trim().to_ascii_lowercase();
@@ -1164,11 +1174,17 @@ fn normalize_allowed_hosts(hosts: &[String]) -> Vec<String> {
         let host = split_host_port(&trimmed)
             .map(|(h, _)| h)
             .unwrap_or(trimmed.trim_matches(['[', ']']));
-        if !host.is_empty() && !out.iter().any(|existing| existing == host) {
+        if host.is_empty() {
+            continue;
+        }
+        if host.contains('*') && !is_valid_wildcard_host(host) {
+            anyhow::bail!("invalid allowed host wildcard {:?}: expected *.domain", raw);
+        }
+        if !out.iter().any(|existing| existing == host) {
             out.push(host.to_owned());
         }
     }
-    out
+    Ok(out)
 }
 
 pub(crate) fn is_allowed_loopback_host(
@@ -1200,9 +1216,12 @@ pub(crate) fn is_allowed_loopback_host(
         return true;
     }
     for allowed in extra_allowed {
-        if let Some(suffix) = allowed.strip_prefix('*') {
-            if host.len() > suffix.len() && host.ends_with(suffix) {
-                return true;
+        if allowed.contains('*') {
+            if is_valid_wildcard_host(allowed) {
+                let suffix = &allowed[1..]; // ".domain"
+                if host.len() > suffix.len() && host.ends_with(suffix) {
+                    return true;
+                }
             }
             continue;
         }
@@ -1714,7 +1733,8 @@ mod tests {
 
     #[test]
     fn loopback_host_and_origin_validation_blocks_dns_rebinding() {
-        let extra = normalize_allowed_hosts(&["dev.my-tailnet.ts.net".into(), "*.ts.net".into()]);
+        let extra = normalize_allowed_hosts(&["dev.my-tailnet.ts.net".into(), "*.ts.net".into()])
+            .expect("allowed hosts");
         assert!(is_allowed_loopback_host("localhost:4920", 4920, &[]));
         assert!(is_allowed_loopback_host("127.0.0.1:4920", 4920, &[]));
         assert!(is_allowed_loopback_host("[::1]:4920", 4920, &[]));
@@ -2398,5 +2418,37 @@ mod tests {
         router_stop.cancel();
         stop_a.cancel();
         stop_b.cancel();
+    }
+
+    #[test]
+    fn invalid_wildcard_hosts_are_rejected_and_never_match() {
+        for bad in [
+            "*",
+            "*.",
+            "*..example.com",
+            "*example.com",
+            "a.*.example.com",
+        ] {
+            assert!(
+                !is_allowed_loopback_host("evil.example", 4920, &[bad.to_owned()]),
+                "wildcard {bad:?} must never match arbitrary host"
+            );
+            let mut cfg = Config::default();
+            cfg.allowed_hosts = vec![bad.to_owned()];
+            assert!(
+                DevRouter::new(cfg).is_err(),
+                "DevRouter::new must reject invalid wildcard {bad:?}"
+            );
+        }
+        assert!(is_allowed_loopback_host(
+            "app.dev.example",
+            4920,
+            &["*.dev.example".to_owned()]
+        ));
+        assert!(!is_allowed_loopback_host(
+            "dev.example",
+            4920,
+            &["*.dev.example".to_owned()]
+        ));
     }
 }

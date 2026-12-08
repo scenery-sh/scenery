@@ -43,6 +43,13 @@ func KillTreePID(pid int) error {
 	return signalProcessIDTree(pid, syscall.SIGKILL)
 }
 
+func killOrphanedProcessGroup(cmd *exec.Cmd, pid int) {
+	if cmd == nil || cmd.SysProcAttr == nil || !cmd.SysProcAttr.Setpgid || pid <= 0 {
+		return
+	}
+	_ = syscall.Kill(-pid, syscall.SIGKILL)
+}
+
 func signalProcessTree(cmd *exec.Cmd, sig syscall.Signal) error {
 	if cmd == nil || cmd.Process == nil || cmd.Process.Pid <= 0 {
 		return nil

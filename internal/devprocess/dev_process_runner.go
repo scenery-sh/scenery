@@ -85,20 +85,30 @@ func Start(ctx context.Context, req StartRequest) (*ManagedProcess, error) {
 	if err != nil {
 		return nil, err
 	}
-	stdout, err := cmd.StdoutPipe()
+	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
 		closePrivate()
 		return nil, err
 	}
-	stderr, err := cmd.StderrPipe()
+	stderrR, stderrW, err := os.Pipe()
 	if err != nil {
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
 		closePrivate()
 		return nil, err
 	}
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
 	if err := cmd.Start(); err != nil {
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		_ = stderrR.Close()
+		_ = stderrW.Close()
 		closePrivate()
 		return nil, err
 	}
+	_ = stdoutW.Close()
+	_ = stderrW.Close()
 	started()
 	tailLines := req.TailLines
 	if tailLines <= 0 {
@@ -119,15 +129,34 @@ func Start(ctx context.Context, req StartRequest) (*ManagedProcess, error) {
 	}
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go p.captureOutput(&wg, "stdout", stdout, req.Stdout, req.OnOutput)
-	go p.captureOutput(&wg, "stderr", stderr, req.Stderr, req.OnOutput)
+	go func() {
+		defer func() { _ = stdoutR.Close() }()
+		p.captureOutput(&wg, "stdout", stdoutR, req.Stdout, req.OnOutput)
+	}()
+	go func() {
+		defer func() { _ = stderrR.Close() }()
+		p.captureOutput(&wg, "stderr", stderrR, req.Stderr, req.OnOutput)
+	}()
 	go func() {
 		wg.Wait()
 		close(p.outputDone)
+	}()
+	go func() {
+		// Wait on the child process directly instead of blocking on output
+		// pipe EOF so an orphaned grandchild keeping stdout/stderr open cannot
+		// hide the child's exit from its supervisor.
 		err := cmd.Wait()
 		p.mu.Lock()
 		p.waitErr = err
 		p.mu.Unlock()
+		killOrphanedProcessGroup(cmd, p.PID)
+		select {
+		case <-p.outputDone:
+		case <-time.After(500 * time.Millisecond):
+			_ = stdoutR.Close()
+			_ = stderrR.Close()
+			<-p.outputDone
+		}
 		close(done)
 	}()
 	return p, nil

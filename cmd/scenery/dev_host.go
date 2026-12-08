@@ -135,7 +135,8 @@ func (s *devSupervisor) RebuildAndRestart(ctx context.Context, initial bool, sna
 		// A predecessor still serving keeps the restart pending, so the next
 		// change retries it instead of reaching the host.
 		s.restartPending = s.host != nil
-		if replaced && s.host == nil {
+		hostNil := s.host == nil
+		if replaced && hostNil {
 			s.status.Running = false
 			s.status.Offline = true
 			s.status.PID = ""
@@ -144,9 +145,14 @@ func (s *devSupervisor) RebuildAndRestart(ctx context.Context, initial bool, sna
 		s.mu.Unlock()
 		if replaced {
 			s.updateAgentSession(ctx, "stopped", "")
-			if !initial && ctx.Err() == nil && (s.ctx == nil || s.ctx.Err() == nil) {
-				s.scheduleHostRecovery("replacement_start_failed", err)
+			if ctx.Err() == nil && (s.ctx == nil || s.ctx.Err() == nil) {
+				s.startStandbyRuntime()
+				if !initial {
+					s.scheduleHostRecovery("replacement_start_failed", err)
+				}
 			}
+		} else if hostNil && ctx.Err() == nil && (s.ctx == nil || s.ctx.Err() == nil) {
+			s.startStandbyRuntime()
 		}
 		return s.handleCompileError(ctx, metadata, apiEncoding, err)
 	}
@@ -379,6 +385,7 @@ func (s *devSupervisor) startHost(ctx context.Context, initial bool, captured *f
 	request.Args = append(append([]string(nil), launch.Args...), s.addr)
 	request.Configure = func(command *exec.Cmd) { configureHostCommand(command, launch.Files) }
 	replace()
+	s.pauseStandbyRuntime()
 	var process *devManagedProcess
 	if err := s.console.Phase("Starting application host", func() error {
 		process, err = startDevManagedProcess(s.ctx, request)
@@ -547,8 +554,13 @@ func (s *devSupervisor) scheduleHostRecovery(reason string, cause error) {
 		s.mu.Unlock()
 		return
 	}
-	if !s.hostStartedAt.IsZero() && time.Since(s.hostStartedAt) >= hostHealthyWindow {
-		s.hostCrashStreak = 0
+	if !s.hostStartedAt.IsZero() {
+		if time.Since(s.hostStartedAt) >= hostHealthyWindow {
+			s.hostCrashStreak = 0
+		}
+		// Consume the previous generation's start timestamp once so repeated
+		// replacement start failures cannot keep resetting the crash streak.
+		s.hostStartedAt = time.Time{}
 	}
 	s.hostCrashStreak++
 	attempt := s.hostCrashStreak

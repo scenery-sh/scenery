@@ -40,6 +40,7 @@ pub(crate) const DEFAULT_STATUS_SCHEMA: &str =
     "sha256:55fe0512941b2ce1487c3c5784fb7ff59935abe0ca0055d084d258551a655071";
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_WS_MESSAGE_BYTES: usize = 1 << 20;
 const MAX_STORAGE_RPC_BYTES: usize = 64 << 10;
 const MAX_TRACE_FETCH_BYTES: usize = 8 << 20;
@@ -178,8 +179,7 @@ impl RuntimeAdmission {
         self: &Arc<Self>,
         slots: &ConnectionSlots,
         method: &str,
-        params: Option<&Value>,
-        default_app: &str,
+        canonical_app: &str,
     ) -> std::result::Result<AdmittedCall, RuntimeFailure> {
         let class = CallClass::of(method);
         let (sem, limit, deadline) = match class {
@@ -207,12 +207,10 @@ impl RuntimeAdmission {
             ));
         };
         let app_key = if class == CallClass::Work {
-            let requested = params
-                .and_then(|v| v.get("app_id"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let app = requested.unwrap_or(default_app).to_owned();
+            // Single-worktree kernel: account all work under one canonical
+            // worktree key regardless of whether callers pass session_id,
+            // base app_id, or omit app_id.
+            let app = canonical_app.to_owned();
             if !self.acquire_app_work(&app) {
                 drop(conn_permit);
                 return Err(RuntimeFailure::capacity_exhausted(
@@ -587,6 +585,7 @@ where
     let mut in_flight = tokio::task::JoinSet::new();
 
     loop {
+        while in_flight.try_join_next().is_some() {}
         let message = tokio::select! {
             biased;
             () = conn_cancel.cancelled() => break,
@@ -597,12 +596,18 @@ where
             Ok(None) => break,
             Err(WsReadError::MessageTooBig) => {
                 let _ = write_ws_close(&writer, 1009, "message exceeds 1 MiB").await;
-                let _ = writer.lock().await.shutdown().await;
+                let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, async {
+                    let _ = writer.lock().await.shutdown().await;
+                })
+                .await;
                 break;
             }
             Err(WsReadError::Protocol) => {
                 let _ = write_ws_close(&writer, 1002, "protocol error").await;
-                let _ = writer.lock().await.shutdown().await;
+                let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, async {
+                    let _ = writer.lock().await.shutdown().await;
+                })
+                .await;
                 break;
             }
             Err(WsReadError::Io) => break,
@@ -616,7 +621,9 @@ where
                     "id": Value::Null,
                     "error": { "code": -32700, "message": "parse error" }
                 });
-                let _ = write_ws_json(&writer, &err).await;
+                if write_ws_json(&writer, &err).await.is_err() {
+                    break;
+                }
                 continue;
             }
         };
@@ -626,30 +633,32 @@ where
                 "id": req.id,
                 "error": { "code": -32600, "message": "invalid request" }
             });
-            let _ = write_ws_json(&writer, &err).await;
+            if write_ws_json(&writer, &err).await.is_err() {
+                break;
+            }
             continue;
         }
 
-        let default_app = host
+        let canonical_app = host
             .dev_router
             .as_ref()
             .map(|r| r.runtime_snapshot().default_app_id())
             .unwrap_or_default();
 
-        let admitted =
-            match admission.try_admit(&slots, &req.method, req.params.as_ref(), &default_app) {
-                Ok(admitted) => admitted,
-                Err(failure) => {
-                    let response = RpcErr::Structured(failure).to_response(req.id);
-                    if write_ws_json(&writer, &response).await.is_err() {
-                        break;
-                    }
-                    continue;
+        let admitted = match admission.try_admit(&slots, &req.method, &canonical_app) {
+            Ok(admitted) => admitted,
+            Err(failure) => {
+                let response = RpcErr::Structured(failure).to_response(req.id);
+                if write_ws_json(&writer, &response).await.is_err() {
+                    break;
                 }
-            };
+                continue;
+            }
+        };
 
         let host_clone = host.clone();
         let writer_clone = writer.clone();
+        let conn_cancel_clone = conn_cancel.clone();
         let call_cancel = conn_cancel.child_token();
         in_flight.spawn(async move {
             let deadline = admitted.deadline;
@@ -686,15 +695,23 @@ where
                     final_err.to_response(req.id)
                 }
             };
-            if !call_cancel.is_cancelled() {
-                let _ = write_ws_json(&writer_clone, &response).await;
+            if !call_cancel.is_cancelled() && write_ws_json(&writer_clone, &response).await.is_err()
+            {
+                // A stalled or broken client cannot pin slots: close the
+                // connection and cancel every remaining call on it.
+                conn_cancel_clone.cancel();
             }
             drop(admitted);
         });
     }
 
     conn_cancel.cancel();
+    drop(reader);
     while in_flight.join_next().await.is_some() {}
+    let _ = tokio::time::timeout(Duration::from_millis(100), async {
+        let _ = writer.lock().await.shutdown().await;
+    })
+    .await;
 }
 
 enum WsReadError {
@@ -783,7 +800,9 @@ where
             }
             0x9 => {
                 // Ping -> Pong.
-                let _ = write_ws_frame(writer, 0xA, &payload).await;
+                if write_ws_frame(writer, 0xA, &payload).await.is_err() {
+                    return Err(WsReadError::Io);
+                }
             }
             0xA => {
                 // Unsolicited Pong -> ignore.
@@ -836,6 +855,15 @@ async fn write_ws_frame<W: AsyncWrite + Unpin>(
     opcode: u8,
     payload: &[u8],
 ) -> io::Result<()> {
+    write_ws_frame_with_timeout(writer, opcode, payload, WS_WRITE_TIMEOUT).await
+}
+
+async fn write_ws_frame_with_timeout<W: AsyncWrite + Unpin>(
+    writer: &Arc<tokio::sync::Mutex<W>>,
+    opcode: u8,
+    payload: &[u8],
+    timeout: Duration,
+) -> io::Result<()> {
     let mut frame = BytesMut::with_capacity(10 + payload.len());
     frame.put_u8(0x80 | (opcode & 0x0f));
     let len = payload.len();
@@ -849,9 +877,13 @@ async fn write_ws_frame<W: AsyncWrite + Unpin>(
         frame.put_u64(len as u64);
     }
     frame.put_slice(payload);
-    let mut guard = writer.lock().await;
-    guard.write_all(&frame).await?;
-    guard.flush().await
+    tokio::time::timeout(timeout, async {
+        let mut guard = writer.lock().await;
+        guard.write_all(&frame).await?;
+        guard.flush().await
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "websocket write deadline exceeded"))?
 }
 
 // ---------------------------------------------------------------------------
@@ -2471,13 +2503,37 @@ pub(crate) async fn handle_storage_transfer(host: &Arc<Host>, request: Request<I
         if stdin.write_all(&header_line).await.is_err() {
             return;
         }
+        // Length-prefixed body chunks with an explicit 0-length end marker so
+        // an aborted HTTP upload closes stdin without the terminator and causes
+        // worker-storage-http to reject the truncated stream before committing.
+        let mut complete = true;
         while let Some(frame) = incoming_body.frame().await {
-            let Ok(frame) = frame else { break };
-            if let Ok(data) = frame.into_data()
-                && stdin.write_all(&data).await.is_err()
-            {
+            let Ok(frame) = frame else {
+                complete = false;
                 break;
+            };
+            if let Ok(data) = frame.into_data()
+                && !data.is_empty()
+            {
+                let mut offset = 0usize;
+                while offset < data.len() {
+                    let end = (offset + (1 << 20)).min(data.len());
+                    let chunk = &data[offset..end];
+                    let len = (chunk.len() as u32).to_be_bytes();
+                    if stdin.write_all(&len).await.is_err() || stdin.write_all(chunk).await.is_err()
+                    {
+                        complete = false;
+                        break;
+                    }
+                    offset = end;
+                }
+                if !complete {
+                    break;
+                }
             }
+        }
+        if complete {
+            let _ = stdin.write_all(&0u32.to_be_bytes()).await;
         }
         let _ = stdin.shutdown().await;
     });
@@ -2897,15 +2953,11 @@ mod tests {
         let conn1 = admission.connection_slots();
         let conn2 = admission.connection_slots();
 
-        let p1 = admission
-            .try_admit(&conn1, "db/query", None, "app1")
-            .unwrap();
-        let p2 = admission
-            .try_admit(&conn1, "db/query", None, "app1")
-            .unwrap();
+        let p1 = admission.try_admit(&conn1, "db/query", "app1").unwrap();
+        let p2 = admission.try_admit(&conn1, "db/query", "app1").unwrap();
         // 3rd work call on conn1 hits connection limit.
         let err = admission
-            .try_admit(&conn1, "db/query", None, "app1")
+            .try_admit(&conn1, "db/query", "app1")
             .err()
             .expect("connection limit");
         assert_eq!(err.diagnostic, "SCN8011");
@@ -2914,15 +2966,13 @@ mod tests {
         assert_eq!(err.details.as_ref().unwrap()["limit"], 2);
 
         // Control call on conn1 still succeeds while work slots are saturated.
-        let c1 = admission.try_admit(&conn1, "status", None, "app1").unwrap();
+        let c1 = admission.try_admit(&conn1, "status", "app1").unwrap();
         drop(c1);
 
         // conn2 takes 3rd app slot; 4th hits app limit.
-        let p3 = admission
-            .try_admit(&conn2, "db/query", None, "app1")
-            .unwrap();
+        let p3 = admission.try_admit(&conn2, "db/query", "app1").unwrap();
         let err = admission
-            .try_admit(&conn2, "db/query", None, "app1")
+            .try_admit(&conn2, "db/query", "app1")
             .err()
             .expect("app limit");
         assert_eq!(err.diagnostic, "SCN8011");
@@ -2932,9 +2982,7 @@ mod tests {
         drop(p1);
         drop(p2);
         drop(p3);
-        let p4 = admission
-            .try_admit(&conn2, "db/query", None, "app1")
-            .unwrap();
+        let p4 = admission.try_admit(&conn2, "db/query", "app1").unwrap();
         drop(p4);
     }
 
@@ -3113,5 +3161,17 @@ mod tests {
         // NaN
         let nan = [0u8, 0, 0, 0, 0xC0, 0x00, 0, 0];
         assert_eq!(decode_pg_numeric(&nan).unwrap(), "NaN");
+    }
+
+    #[tokio::test]
+    async fn ws_write_deadline_fails_fast_when_client_stalls() {
+        let (_client, server) = tokio::io::duplex(32);
+        let writer = Arc::new(tokio::sync::Mutex::new(server));
+        let large_payload = vec![b'x'; 4096];
+        let err =
+            write_ws_frame_with_timeout(&writer, 0x1, &large_payload, Duration::from_millis(40))
+                .await
+                .expect_err("stalled client write must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 }

@@ -482,6 +482,7 @@ func runWithWatch(listen devListenRequest, verbose, jsonMode, desktop bool, appR
 	supervisor.dashboardAddr = preparedSession.DashboardAddr
 	supervisor.adoptManagedFrontends(preparedSession.FrontendProcesses)
 	defer func() { _ = supervisor.Close() }()
+	supervisor.startStandbyRuntime()
 	if err := supervisor.Start(ctx); err != nil {
 		return err
 	}

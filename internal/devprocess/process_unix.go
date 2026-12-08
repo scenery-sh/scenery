@@ -37,6 +37,16 @@ func KillTreePID(pid int) error {
 	return signalProcessIDTree(pid, syscall.SIGKILL)
 }
 
+// killOrphanedProcessGroup reaps lingering descendants in the child's own
+// process group immediately after cmd.Wait returns, when Getpgid(pid) would
+// already return ESRCH.
+func killOrphanedProcessGroup(cmd *exec.Cmd, pid int) {
+	if cmd == nil || cmd.SysProcAttr == nil || !cmd.SysProcAttr.Setpgid || pid <= 0 {
+		return
+	}
+	_ = syscall.Kill(-pid, syscall.SIGKILL)
+}
+
 func signalProcessTree(cmd *exec.Cmd, sig syscall.Signal) error {
 	if cmd == nil || cmd.Process == nil || cmd.Process.Pid <= 0 {
 		return nil

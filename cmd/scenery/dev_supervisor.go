@@ -45,6 +45,7 @@ type devSupervisor struct {
 	worktreeControlPaths  *localagent.Paths
 	worktreeRootPaths     *localagent.WorktreePaths
 	browserListener       net.Listener
+	standby               standbyRuntimeServer
 	portLease             localagent.PortLease
 	dashboardAddr         string
 	victoriaDesiredEnv    []string
@@ -261,6 +262,7 @@ func (s *devSupervisor) Close() error {
 	var closeErr error
 	s.closeOnce.Do(func() {
 		s.cancelHostRestartTimer()
+		s.pauseStandbyRuntime()
 		if s.cancel != nil {
 			s.cancel()
 		}
@@ -621,6 +623,7 @@ func (s *devSupervisor) handleExit(ctx context.Context, app *runningApp) {
 	}
 	s.updateAgentSession(ctx, "stopped", "")
 	if ctx.Err() == nil && (s.ctx == nil || s.ctx.Err() == nil) {
+		s.startStandbyRuntime()
 		var exitErr error
 		if app.process != nil {
 			exitErr = app.process.WaitError()

@@ -36,6 +36,14 @@ func pathRouteManifestForLease(lease localagent.PortLease, rootFrontend string) 
 	return manifest
 }
 
+func isValidWildcardHost(pattern string) bool {
+	if !strings.HasPrefix(pattern, "*.") {
+		return false
+	}
+	domain := pattern[2:]
+	return domain != "" && !strings.HasPrefix(domain, ".") && !strings.HasSuffix(domain, ".") && !strings.Contains(domain, "*")
+}
+
 // localRouterAllowedHosts collects explicit non-loopback hostnames permitted on
 // the loopback router (from configured base/redirect URLs and SCENERY_ROUTER_ALLOWED_HOSTS).
 func localRouterAllowedHosts(port int, urls ...string) []string {
@@ -44,6 +52,9 @@ func localRouterAllowedHosts(port int, urls ...string) []string {
 	add := func(host string) {
 		host = strings.ToLower(strings.TrimSpace(host))
 		if host == "" {
+			return
+		}
+		if strings.Contains(host, "*") && !isValidWildcardHost(host) {
 			return
 		}
 		if _, ok := seen[host]; ok {
@@ -97,10 +108,12 @@ func isAllowedLoopbackHost(rawHost string, leasePort int, extraAllowed []string)
 		return true
 	}
 	for _, allowed := range extraAllowed {
-		if strings.HasPrefix(allowed, "*.") {
-			suffix := allowed[1:]
-			if len(host) > len(suffix) && strings.HasSuffix(host, suffix) {
-				return true
+		if strings.Contains(allowed, "*") {
+			if isValidWildcardHost(allowed) {
+				suffix := allowed[1:]
+				if len(host) > len(suffix) && strings.HasSuffix(host, suffix) {
+					return true
+				}
 			}
 			continue
 		}

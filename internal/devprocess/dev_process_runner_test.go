@@ -168,3 +168,21 @@ func testProcess(done <-chan struct{}) *ManagedProcess {
 	close(outputDone)
 	return &ManagedProcess{Name: "web", Kind: "frontend", Tail: &LineTail{limit: 10}, Done: done, outputDone: outputDone}
 }
+
+func TestStartDetectsChildExitEvenWhenGrandchildHoldsOutputOpen(t *testing.T) {
+	proc, err := Start(context.Background(), StartRequest{
+		Name:    "host",
+		Kind:    "app",
+		Command: "/bin/sh",
+		Args:    []string{"-c", "sleep 30 & echo child-exiting; exit 0"},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	select {
+	case <-proc.Done:
+	case <-time.After(3 * time.Second):
+		_ = proc.Stop(time.Second)
+		t.Fatal("ManagedProcess.Done did not close promptly when a grandchild held stdout/stderr open")
+	}
+}

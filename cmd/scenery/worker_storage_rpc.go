@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -201,6 +202,47 @@ func (w *streamHTTPResponseWriter) finish() {
 	}
 }
 
+// framedBodyReader decodes length-prefixed chunks (big-endian uint32) ended by
+// a 0-length terminator. If the upstream HTTP upload aborts before sending the
+// terminator, Read returns io.ErrUnexpectedEOF so storagefs.Store.Put aborts
+// instead of committing truncated bytes.
+type framedBodyReader struct {
+	r    io.Reader
+	rem  uint32
+	done bool
+}
+
+func (f *framedBodyReader) Read(p []byte) (int, error) {
+	if f.done {
+		return 0, io.EOF
+	}
+	for f.rem == 0 {
+		var hdr [4]byte
+		if _, err := io.ReadFull(f.r, hdr[:]); err != nil {
+			if errors.Is(err, io.EOF) {
+				return 0, io.ErrUnexpectedEOF
+			}
+			return 0, err
+		}
+		n := binary.BigEndian.Uint32(hdr[:])
+		if n == 0 {
+			f.done = true
+			return 0, io.EOF
+		}
+		f.rem = n
+	}
+	limit := len(p)
+	if uint32(limit) > f.rem {
+		limit = int(f.rem)
+	}
+	n, err := f.r.Read(p[:limit])
+	f.rem -= uint32(n)
+	if errors.Is(err, io.EOF) && f.rem > 0 {
+		return n, io.ErrUnexpectedEOF
+	}
+	return n, err
+}
+
 func runWorkerStorageHTTPCommand(args []string) error {
 	if len(args) != 1 {
 		return fmt.Errorf("usage: worker-storage-http <app_root>")
@@ -219,7 +261,7 @@ func runWorkerStorageHTTPCommand(args []string) error {
 	defer writer.finish()
 
 	reqURL := &url.URL{Scheme: "http", Host: "localhost", Path: "/runtime/storage", RawQuery: meta.Query}
-	req, err := http.NewRequestWithContext(context.Background(), meta.Method, reqURL.String(), io.NopCloser(reader))
+	req, err := http.NewRequestWithContext(context.Background(), meta.Method, reqURL.String(), io.NopCloser(&framedBodyReader{r: reader}))
 	if err != nil {
 		publicstorage.HTTPError(writer, err)
 		return nil

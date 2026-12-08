@@ -1,13 +1,22 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
+	"io"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
+	localagent "scenery.sh/internal/agent"
+	"scenery.sh/internal/devdash"
 )
 
 type trackingCloser struct {
@@ -95,17 +104,153 @@ func TestHandleExitReleasesGenerationAndSchedulesRecoveryWithCap(t *testing.T) {
 		t.Fatal("expected recovery restart after resetHostCrashRecovery")
 	}
 
-	// Staying healthy past hostHealthyWindow also resets the crash streak.
+	// Staying healthy past hostHealthyWindow resets the crash streak ONCE;
+	// subsequent failed replacement starts must NOT keep resetting it.
 	s.mu.Lock()
 	s.hostCrashStreak = hostCrashMaxAttempts
 	s.hostStartedAt = time.Now().Add(-2 * hostHealthyWindow)
 	s.mu.Unlock()
-	s.scheduleHostRecovery("unexpected_exit", errors.New("later-crash"))
+	s.scheduleHostRecovery("unexpected_exit", errors.New("later-crash-1"))
 	select {
 	case <-s.rebuildRequestChan():
 	case <-time.After(time.Second):
 		t.Fatal("expected crash streak reset after healthy uptime window")
 	}
+	// 2nd failure (attempt 2 == hostCrashMaxAttempts) still schedules.
+	s.scheduleHostRecovery("replacement_start_failed", errors.New("later-crash-2"))
+	select {
+	case <-s.rebuildRequestChan():
+	case <-time.After(time.Second):
+		t.Fatal("expected 2nd recovery attempt")
+	}
+	// 3rd failure exceeds hostCrashMaxAttempts (2) instead of resetting again!
+	s.scheduleHostRecovery("replacement_start_failed", errors.New("later-crash-3"))
+	select {
+	case <-s.hostStateChan():
+	case <-time.After(time.Second):
+		t.Fatal("expected crash-loop cap to trigger on repeated replacement failures after a healthy run")
+	}
+	select {
+	case <-s.rebuildRequestChan():
+		t.Fatal("did not expect restart after crash-loop cap on repeated replacement failures")
+	case <-time.After(60 * time.Millisecond):
+	}
+}
+
+func TestIsAllowedLoopbackHostRejectsInvalidWildcards(t *testing.T) {
+	for _, bad := range []string{"*", "*.", "*..example.com", "*example.com", "a.*.example.com"} {
+		if isAllowedLoopbackHost("evil.example", 4920, []string{bad}) {
+			t.Fatalf("wildcard %q must never match arbitrary host", bad)
+		}
+	}
+	if !isAllowedLoopbackHost("app.dev.example", 4920, []string{"*.dev.example"}) {
+		t.Fatal("valid *.dev.example wildcard must match subdomain")
+	}
+}
+
+func TestFramedBodyReaderDetectsTruncatedUpload(t *testing.T) {
+	// Complete framed body: "hello" + 0 terminator.
+	var complete bytes.Buffer
+	_ = binary.Write(&complete, binary.BigEndian, uint32(5))
+	complete.WriteString("hello")
+	_ = binary.Write(&complete, binary.BigEndian, uint32(0))
+	got, err := io.ReadAll(&framedBodyReader{r: &complete})
+	if err != nil || string(got) != "hello" {
+		t.Fatalf("complete framed read = (%q, %v), want (\"hello\", nil)", string(got), err)
+	}
+
+	// Truncated framed body (missing 0 terminator after chunk): must fail with ErrUnexpectedEOF.
+	var missingEnd bytes.Buffer
+	_ = binary.Write(&missingEnd, binary.BigEndian, uint32(5))
+	missingEnd.WriteString("hello")
+	if _, err := io.ReadAll(&framedBodyReader{r: &missingEnd}); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("missing terminator err = %v, want io.ErrUnexpectedEOF", err)
+	}
+
+	// Truncated mid-chunk: must fail with ErrUnexpectedEOF.
+	var midChunk bytes.Buffer
+	_ = binary.Write(&midChunk, binary.BigEndian, uint32(10))
+	midChunk.WriteString("hel")
+	if _, err := io.ReadAll(&framedBodyReader{r: &midChunk}); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("mid-chunk truncation err = %v, want io.ErrUnexpectedEOF", err)
+	}
+}
+
+func TestStandbyRuntimeServesStatusAndPausesWithoutClosingListener(t *testing.T) {
+	tcpListener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tcpListener.Close() }()
+	port := tcpListener.Addr().(*net.TCPAddr).Port
+
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "app.scn"), []byte("app \"demo\" {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := &devSupervisor{
+		ctx:             ctx,
+		cancel:          cancel,
+		root:            root,
+		browserListener: tcpListener,
+		portLease: localagent.PortLease{
+			Port: port,
+			URL:  "http://localhost:" + tcpListener.Addr().String()[len("127.0.0.1:"):],
+		},
+		status: devdash.AppRecord{
+			ID:           "demo",
+			BaseAppID:    "demo",
+			SessionID:    "sess-standby",
+			Root:         root,
+			CompileError: "syntax error in app.scn",
+		},
+		rebuildRequests: make(chan struct{}, 1),
+		hostStateCh:     make(chan struct{}, 1),
+	}
+
+	s.startStandbyRuntime()
+	defer s.pauseStandbyRuntime()
+
+	// Cross-origin WS rejected with 403.
+	badHeaders := http.Header{"Origin": []string{"http://evil.example"}}
+	_, badResp, err := websocket.DefaultDialer.Dial("ws://"+tcpListener.Addr().String()+"/runtime", badHeaders)
+	if err == nil || badResp == nil || badResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin standby WS, got err=%v resp=%v", err, badResp)
+	}
+	_ = badResp.Body.Close()
+
+	// Same-origin WS answers status with compile_error and running=false.
+	conn, resp, err := websocket.DefaultDialer.Dial("ws://"+tcpListener.Addr().String()+"/runtime", nil)
+	if err != nil {
+		t.Fatalf("dial standby WS: %v", err)
+	}
+	_ = resp.Body.Close()
+	if err := conn.WriteJSON(rpcRequest{JSONRPC: "2.0", ID: "1", Method: "status"}); err != nil {
+		t.Fatalf("write status: %v", err)
+	}
+	var answer struct {
+		ID     string        `json:"id"`
+		Result runtimeStatus `json:"result"`
+		Error  *rpcError     `json:"error"`
+	}
+	if err := conn.ReadJSON(&answer); err != nil {
+		t.Fatalf("read status: %v", err)
+	}
+	_ = conn.Close()
+	if answer.Error != nil || answer.Result.Kind != "scenery.dev-runtime.status" || answer.Result.Running || answer.Result.CompileError != "syntax error in app.scn" {
+		t.Fatalf("unexpected standby status response: %+v", answer)
+	}
+
+	// Pausing must NOT close the underlying TCPListener FD so scenery-kernel can inherit it.
+	s.pauseStandbyRuntime()
+	dup, err := tcpListener.File()
+	if err != nil {
+		t.Fatalf("expected browser TCPListener FD to stay open after pauseStandbyRuntime: %v", err)
+	}
+	_ = dup.Close()
 }
 
 func TestCanParkFileWatcherAndWaitForHostOwnedEvent(t *testing.T) {
