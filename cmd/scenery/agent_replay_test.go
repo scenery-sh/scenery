@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -504,5 +505,225 @@ func TestInvokeReplayTargetStripsContentEncoding(t *testing.T) {
 	}
 	if got := seen.Header.Get("X-App-Invocation-Authorization"); got != "Bearer usr-tok" {
 		t.Fatalf("X-App-Invocation-Authorization = %q", got)
+	}
+}
+
+func TestReplayProdFlightRecorderFetchesSeedsVCRAndEmitsTest(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SCENERY_AGENT_HOME", home)
+	t.Setenv("SCENERY_OPERATOR_TOKEN", "op-secret-xyz")
+
+	root := t.TempDir()
+	write := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(".scenery.json", `{"name":"prodapp","envs":{"local":{"default":true}}}`)
+	write("go.mod", "module example.test/prodapp\n\ngo 1.27.0\n")
+	write("app.scn", `
+application "prodapp" {}
+http_gateway "api" {
+  exposure        = "internet"
+  base_path       = "/api"
+  cors            = std.cors.none
+  trusted_proxies = std.trusted_proxies.none
+  forwarded       = std.forwarded_headers.reject
+}
+go_module "app" {
+  root        = "."
+  import_path = "example.test/prodapp"
+}
+go_toolchain "app" { version = "1.27.0" }
+go_target "dev" {
+  role      = "development"
+  platform  = "host"
+  toolchain = go_toolchain.app
+  module    = go_module.app
+  packages  = ["./..."]
+  cgo       = "disabled"
+}
+module "billing" {
+  source = "./billing"
+  inputs = { gateway = http_gateway.api }
+}
+`)
+	write("billing/package.scn", `
+package "billing" {
+  go_contract { import_path = "example.test/prodapp/billing" }
+}
+input "gateway" { type = resource_ref("http_gateway") }
+service "billing" {
+  runtime = "go"
+  implementation { constructor = "NewService" }
+}
+record "charge_input" {
+  field "amount" { type = int64 }
+}
+operation "charge" {
+  service = service.billing
+  input   = record.charge_input
+  handler { method = "Charge" }
+  result "ok" { type = record.charge_input }
+}
+execution "charge" {
+  operation = operation.charge
+  mode      = "direct"
+  timeout   = "5s"
+}
+binding "charge" {
+  gateway        = var.gateway
+  operation      = operation.charge
+  execution      = execution.charge
+  protocol       = "http"
+  delivery       = "call"
+  authentication = std.authentication.none
+  authorization  = std.authorization.public
+  pipeline       = std.pipeline.empty
+  http {
+    method        = "POST"
+    path          = "/charge"
+    codec_profile = std.codec.http_json_v1
+    body {
+      codec = "json"
+      to    = operation.charge.input
+    }
+    response "ok" {
+      when   = result.ok
+      status = 200
+      body {
+        codec = "json"
+        from  = result.ok
+      }
+    }
+  }
+}
+`)
+	write("billing/service.go", "package billing\n")
+
+	status200 := 200
+	vcrKey := strings.Repeat("a", 64)
+	prodReport := failureReport{
+		cliPayloadIdentity: newCLIPayloadIdentity(failureReportKind),
+		ReportToken:        "rpt_prodflight01",
+		Code:               "SCN9000",
+		RecordedAt:         "2026-12-09T00:00:00Z",
+		Command:            "runtime",
+		Arguments:          []string{},
+		WorkingDirectory:   "/srv/prod-container",
+		Cause:              "nil pointer dereference in Charge",
+		ProducerVersion:    "v0.3.7",
+		Origin:             "runtime",
+		Invocation: &devreport.ReplayInvocation{
+			Module:           "billing",
+			Runtime:          "go",
+			Service:          "billing/service/billing",
+			Operation:        "billing/operation/charge",
+			Binding:          "billing/binding/charge",
+			Mode:             "direct",
+			Principal:        "usr_42",
+			TenantID:         "tnt_acme",
+			ContractRevision: "sha256:test",
+			Generation:       7,
+			TraceID:          "trace-prod-01",
+			Input:            json.RawMessage(`{"amount":9900}`),
+			Capabilities: []devreport.RecordedCapability{
+				{
+					Kind:               "egress.fetch",
+					Target:             "https://api.stripe.com/v1/charges",
+					Method:             "POST",
+					Status:             &status200,
+					DurationMS:         34,
+					VCRKey:             vcrKey,
+					ResponseHeaders:    map[string][]string{"content-type": {"application/json"}},
+					ResponseBodyBase64: "eyJpZCI6ImNoXzEifQ==",
+				},
+			},
+		},
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/__scenery/operator/flight-records/rpt_prodflight01" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer op-secret-xyz" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(prodReport)
+	}))
+	defer srv.Close()
+
+	// 1. Fetch via prod://<host>/<token> shorthand + --emit-test.
+	hostPort := strings.TrimPrefix(srv.URL, "http://")
+	var out bytes.Buffer
+	if err := runAgentReplay(context.Background(), &out, []string{
+		"prod://" + hostPort + "/rpt_prodflight01",
+		"--emit-test",
+		"--app-root", root,
+		"-o", "json",
+	}); err != nil {
+		t.Fatalf("runAgentReplay(prod:// --emit-test): %v", err)
+	}
+
+	// Verify emitted Go test contains VCR env setup + capability transcript comment.
+	testPath := filepath.Join(root, "billing", "replay_prodflight01_test.go")
+	testBytes, err := os.ReadFile(testPath)
+	if err != nil {
+		t.Fatalf("read emitted test: %v", err)
+	}
+	testSrc := string(testBytes)
+	for _, want := range []string{
+		`Captured flight-recorder capability transcript (1 call(s)):`,
+		`https://api.stripe.com/v1/charges`,
+		`"scenery.sh/egress"`,
+		`t.Setenv("SCENERY_EGRESS_VCR_MODE", "replay")`,
+		`egress.WithVCRCassettes(ctx, "testdata/replay_prodflight01_vcr")`,
+	} {
+		if !strings.Contains(testSrc, want) {
+			t.Errorf("emitted test missing %q:\n%s", want, testSrc)
+		}
+	}
+
+	// Verify VCR cassette JSON was written beside the test with matching schema.
+	cassettePath := filepath.Join(root, "billing", "testdata", "replay_prodflight01_vcr", vcrKey+".json")
+	rawCassette, err := os.ReadFile(cassettePath)
+	if err != nil {
+		t.Fatalf("read emitted VCR cassette: %v", err)
+	}
+	var cassette vcrCassetteFile
+	if err := json.Unmarshal(rawCassette, &cassette); err != nil {
+		t.Fatalf("decode VCR cassette: %v", err)
+	}
+	if cassette.Version != 1 || cassette.Key != vcrKey || cassette.Response.Status != 200 || cassette.Response.Body != "eyJpZCI6ImNoXzEifQ==" {
+		t.Fatalf("unexpected VCR cassette contents: %+v", cassette)
+	}
+
+	// Verify report was cached locally for offline inspection.
+	if cached, err := readFailureReport("rpt_prodflight01"); err != nil || cached.ReportToken != "rpt_prodflight01" {
+		t.Fatalf("expected fetched prod report to be cached locally: err=%v", err)
+	}
+
+	// 2. Reject non-loopback insecure http:// --from URLs.
+	if _, _, err := resolveReplayReport(context.Background(), "prod://rpt_prodflight01", "http://prod.example.com"); err == nil {
+		t.Fatalf("expected insecure non-loopback http:// --from URL to be rejected")
+	}
+
+	// 3. Load from local exported directory via --from.
+	exportDir := t.TempDir()
+	exportedBytes, _ := json.Marshal(prodReport)
+	if err := os.WriteFile(filepath.Join(exportDir, "rpt_prodflight01.json"), exportedBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, fromProd, err := resolveReplayReport(context.Background(), "prod://rpt_prodflight01", exportDir)
+	if err != nil || !fromProd || loaded.ReportToken != "rpt_prodflight01" {
+		t.Fatalf("resolveReplayReport(local dir): fromProd=%v err=%v", fromProd, err)
 	}
 }

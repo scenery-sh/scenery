@@ -103,7 +103,7 @@ type AuthProbeResult struct {
 	Method     string `json:"method"`
 	Path       string `json:"path"`
 	Access     string `json:"access"` // "auth" or "private"
-	Probe      string `json:"probe"`  // "unauthenticated", "forged_bearer", "cross_tenant"
+	Probe      string `json:"probe"`  // "unauthenticated", "forged_bearer", "cross_tenant", "stateful_idor", "livehub_job_isolation", "livehub_event_isolation"
 	HTTPStatus int    `json:"http_status"`
 	OK         bool   `json:"ok"`
 	BranchName string `json:"branch_name,omitempty"`

@@ -192,6 +192,10 @@ func RunContractFuzz(ctx context.Context, manifest *graph.Manifest, env FuzzEnvi
 				}
 			}
 		}
+		// Phase 1b: Stateful Cross-Tenant IDOR & LiveHub SSE Isolation proofs.
+		if canMint && tenantBToken != "" {
+			runStatefulIDORAndLiveHubProbes(ctx, client, manifest, env, branch, nonPublic, tenantBToken, &report)
+		}
 		_ = branch.Close()
 	}
 

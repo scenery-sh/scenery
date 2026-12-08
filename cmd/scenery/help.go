@@ -577,12 +577,14 @@ var helpCommands = []helpCommandEntry{
 		OutputSchemas: []helpOutputSchema{{Mode: "invoke", Kind: "scenery.call.result"}}, JSON: true, Stability: "beta",
 	},
 	{
-		Command: "replay", Group: "Local dev", Summary: "Deterministically replay a runtime failure report or emit a runnable regression test.",
+		Command: "replay", Group: "Local dev", Summary: "Deterministically replay a runtime failure report or production flight record, or emit a runnable regression test.",
 		Usage: []string{
 			"scenery replay <report-token> [--wait] [--app-root <path>] [-o human|json]",
 			"scenery replay <report-token> --emit-test [--output <path>] [--app-root <path>] [-o human|json]",
+			"scenery replay prod://[host/]<report-token> [--from <url-or-path>] [--emit-test] [--output <path>] [--app-root <path>] [-o human|json]",
 		},
-		Flags:                []string{"--emit-test", "--output <path>", "--wait", "--app-root <path>", "-o human|json"},
+		Flags:                []string{"--from <url-or-path>", "--emit-test", "--output <path>", "--wait", "--app-root <path>", "-o human|json"},
+		Notes:                []string{"Use prod://<report-token> with --from <url-or-path> (or SCENERY_PROD_URL + SCENERY_OPERATOR_TOKEN) to fetch a redacted production flight record and seed offline egress VCR cassettes."},
 		RequiredCombinations: []helpRequiredCombination{{When: "--output", Requires: []string{"--emit-test"}}},
 		AppRootRequirement:   "required", SideEffectClass: "mixed",
 		OutputSchemas: []helpOutputSchema{{Mode: "replay", Kind: replayResultKind}}, JSON: true, Stability: "beta",

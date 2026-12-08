@@ -332,6 +332,29 @@ pub(crate) async fn ingress(
         .uri()
         .path_and_query()
         .map(|pq| pq.as_str().to_owned());
+    let operator_flight_path = if !private && host.bundle.frontend.is_some() {
+        path.strip_prefix("/api")
+            .filter(|tail| tail.starts_with('/'))
+            .unwrap_or(path.as_str())
+    } else {
+        path.as_str()
+    };
+    if operator_flight_path == "/__scenery/operator/flight-records"
+        || operator_flight_path
+            .strip_prefix("/__scenery/operator/flight-records/")
+            .is_some_and(|tail| !tail.is_empty() && !tail.contains('/'))
+    {
+        let mut response = crate::flight_recorder::serve_gateway_operator(
+            host,
+            &generation,
+            request,
+            operator_flight_path,
+            private,
+        )
+        .await;
+        apply_security_headers(response.headers_mut(), &host.bundle.host.security_headers);
+        return attest(response, &generation, None);
+    }
     if path.to_ascii_lowercase().contains("scenery")
         || path.starts_with("/host/v1/")
         || path.starts_with("/worker/v1/")
