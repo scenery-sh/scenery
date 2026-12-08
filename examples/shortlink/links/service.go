@@ -178,7 +178,7 @@ func (s *Service) ListLinks(ctx context.Context, _ contract.ListLinksInput) (con
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate links: %w", err)
 	}
-	return contract.ListLinksOk{Value: contract.ListLinksResult{Items: items}}, nil
+	return contract.ListLinksOk{Value: contract.ListLinksOkResult{Items: items}}, nil
 }
 
 // ResolveLink increments the click count, records the click, emits link_clicked,
@@ -220,7 +220,7 @@ func (s *Service) ResolveLink(ctx context.Context, input contract.ResolveLinkInp
 		return nil, fmt.Errorf("record click: %w", err)
 	}
 
-	if _, err := s.clicked.Emit(ctx, contract.LinkClickedEvent{
+	if _, err := s.clicked.Emit(ctx, contract.ClickEvent{
 		ClickId:   clickID,
 		Slug:      slug,
 		TargetUrl: targetURL,

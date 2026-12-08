@@ -4,9 +4,6 @@ package "preview" {
   }
 }
 
-input "gateway" { type = resource_ref("http_gateway") }
-input "database" { type = resource_ref("data_source") }
-input "session" { type = resource_ref("authentication") }
 input "jobs" {
   type     = resource_ref("execution_engine")
   phase    = "deployment"
@@ -16,32 +13,47 @@ input "link_created" { type = resource_ref("event") }
 
 service "preview" {
   runtime = "ts"
-  implementation {
-    constructor = "newService"
-  }
+  implementation { constructor = "newService" }
   lifecycle { stop = "Stop" }
-  dependency "database" { instance = var.database }
-}
+  dependency "database" { instance = data_source.shortlink }
 
-record "enrich_input" {
-  field "slug" { type = string }
-  field "target_url" { type = string }
-  field "created_by" { type = string }
-}
-
-record "enrich_result" {
-  field "slug" { type = string }
-  field "title" { type = string }
+  http_defaults {
+    gateway        = http_gateway.public_api
+    authentication = authentication.session
+    authorization  = std.authorization.public
+    pipeline       = std.pipeline.empty
+    auto_bind      = true
+  }
 }
 
 operation "enrich_link" {
-  service = service.preview
-  input   = record.enrich_input
+  input = record.link_created_event
   handler { method = "EnrichLink" }
-  result "ok" { type = record.enrich_result }
+
+  result "ok" {
+    field "slug" { type = string }
+    field "title" { type = string }
+  }
+
   idempotency {
     mode = "keyed"
     key  = [input.slug]
+  }
+
+  http {
+    delivery  = "enqueue"
+    execution = execution.enrich_durable
+    method    = "POST"
+    path      = "/links/enrich"
+
+    response "accepted" {
+      when   = dispatch.enqueued
+      status = 202
+      body {
+        codec = "json"
+        from  = dispatch.receipt
+      }
+    }
   }
 }
 
@@ -80,80 +92,17 @@ subscription "on_link_created" {
   }
 }
 
-binding "enrich_link_http" {
-  gateway        = var.gateway
-  operation      = operation.enrich_link
-  execution      = execution.enrich_durable
-  protocol       = "http"
-  delivery       = "enqueue"
-  authentication = var.session
-  authorization  = std.authorization.public
-  pipeline       = std.pipeline.empty
-
-  http {
-    method        = "POST"
-    path          = "/links/enrich"
-    codec_profile = std.codec.http_json_v1
-
-    body {
-      codec = "json"
-      to    = operation.enrich_link.input
-    }
-
-    response "accepted" {
-      when   = dispatch.enqueued
-      status = 202
-      body {
-        codec = "json"
-        from  = dispatch.receipt
-      }
-    }
-
-    response "rejected" {
-      when   = dispatch.rejected
-      status = 503
-      body {
-        codec = "problem_json"
-        from  = dispatch.problem
-      }
-    }
-  }
-}
-
-record "click_event" {
-  field "click_id" { type = string }
-  field "slug" { type = string }
-  field "target_url" { type = string }
-  field "clicked_at" { type = string }
-}
-
 operation "live_clicks" {
-  service = service.preview
-  input   = std.type.unit
+  input = std.type.unit
   handler { method = "LiveClicks" }
   result "event" { type = record.click_event }
-}
-
-execution "live_clicks_direct" {
-  operation = operation.live_clicks
-  mode      = "direct"
-  timeout   = "5m"
-}
-
-binding "live_clicks_http" {
-  gateway        = var.gateway
-  operation      = operation.live_clicks
-  execution      = execution.live_clicks_direct
-  protocol       = "http"
-  delivery       = "stream_out"
-  authentication = std.authentication.none
-  authorization  = std.authorization.public
-  pipeline       = std.pipeline.empty
 
   http {
-    method        = "GET"
-    path          = "/events/live"
-    codec_profile = std.codec.http_json_v1
+    delivery       = "stream_out"
+    authentication = std.authentication.none
+    timeout        = "5m"
+    method         = "GET"
+    path           = "/events/live"
 
     response "event" {
       when   = result.event

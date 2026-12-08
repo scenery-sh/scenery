@@ -10,47 +10,27 @@ const modulePackageTemplate = `package %q {
   %s
 }
 
-input "gateway" { type = resource_ref("http_gateway") }
-
 service %q {
   runtime = %q
   implementation { constructor = %q }
+
+  http_defaults {
+    gateway        = http_gateway.%s
+    authentication = std.authentication.none
+    authorization  = std.authorization.public
+    pipeline       = std.pipeline.empty
+    timeout        = "10s"
+  }
 }
 
 operation "ping" {
-  service = service.%s
   input = std.type.unit
   handler { method = %q }
   result "ok" { type = string }
-}
 
-execution "ping" {
-  operation = operation.ping
-  mode = "direct"
-  timeout = "10s"
-}
-
-binding "ping" {
-  gateway = var.gateway
-  operation = operation.ping
-  execution = execution.ping
-  protocol = "http"
-  delivery = "call"
-  authentication = std.authentication.none
-  authorization = std.authorization.public
-  pipeline = std.pipeline.empty
   http {
     method = "GET"
-    path = "/modules/%s/ping"
-    codec_profile = std.codec.http_json_v1
-    response "ok" {
-      when = result.ok
-      status = 200
-      body {
-        codec = "json"
-        from = result.ok
-      }
-    }
+    path   = "/modules/%s/ping"
   }
 }
 `

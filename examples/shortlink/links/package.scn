@@ -4,17 +4,7 @@ package "links" {
   }
 }
 
-input "gateway" { type = resource_ref("http_gateway") }
-input "database" { type = resource_ref("data_source") }
-input "session" { type = resource_ref("authentication") }
-input "allow_url" { type = resource_ref("authorization") }
 input "guard" { type = resource_ref("binding") }
-
-record "link_created_event" {
-  field "slug" { type = string }
-  field "target_url" { type = string }
-  field "created_by" { type = string }
-}
 
 event "link_created" {
   payload               = record.link_created_event
@@ -29,15 +19,8 @@ event "link_created" {
   }
 }
 
-record "link_clicked_event" {
-  field "click_id" { type = string }
-  field "slug" { type = string }
-  field "target_url" { type = string }
-  field "clicked_at" { type = string }
-}
-
 event "link_clicked" {
-  payload               = record.link_clicked_event
+  payload               = record.click_event
   external_name         = "shortlink.link_clicked"
   client_visible        = true
   client_visible_fields = ["click_id", "slug", "target_url", "clicked_at"]
@@ -73,14 +56,21 @@ export "link_deleted" { value = event.link_deleted }
 
 service "links" {
   runtime = "go"
-  implementation {
-    constructor = "NewService"
-  }
-  dependency "database" { instance = var.database }
+  implementation { constructor = "NewService" }
+  dependency "database" { instance = data_source.shortlink }
   client "guard" { binding = var.guard }
   publisher "created" { event = event.link_created }
   publisher "clicked" { event = event.link_clicked }
   publisher "deleted" { event = event.link_deleted }
+
+  http_defaults {
+    gateway        = http_gateway.public_api
+    authentication = authentication.session
+    authorization  = std.authorization.public
+    pipeline       = std.pipeline.empty
+    auto_bind      = true
+    timeout        = "5s"
+  }
 }
 
 record "link_item" {
@@ -93,52 +83,31 @@ record "link_item" {
   field "enriched_at" { type = optional(string) }
 }
 
-record "create_link_input" {
-  field "target_url" { type = string }
-  field "custom_slug" { type = optional(string) }
-}
-
 operation "create_link" {
-  service              = service.links
-  input                = record.create_link_input
   invalidates_entities = ["stats"]
   handler { method = "CreateLink" }
+
+  input {
+    field "target_url" { type = string }
+    field "custom_slug" { type = optional(string) }
+  }
+
   result "created" { type = record.link_item }
   error "invalid_url" { type = std.type.problem }
   error "slug_taken" { type = std.type.problem }
+
   updates "prepend_link" {
     operation  = operation.list_links
     mode       = "upsert_item"
     list_field = "items"
     key        = "slug"
   }
-}
-
-execution "create_link_direct" {
-  operation = operation.create_link
-  mode      = "direct"
-  timeout   = "10s"
-}
-
-binding "create_link_http" {
-  gateway        = var.gateway
-  operation      = operation.create_link
-  execution      = execution.create_link_direct
-  protocol       = "http"
-  delivery       = "call"
-  authentication = var.session
-  authorization  = var.allow_url
-  pipeline       = std.pipeline.empty
 
   http {
     method        = "POST"
     path          = "/links"
-    codec_profile = std.codec.http_json_v1
-
-    body {
-      codec = "json"
-      to    = operation.create_link.input
-    }
+    timeout       = "10s"
+    authorization = authorization.allow_url
 
     response "created" {
       when   = result.created
@@ -169,47 +138,19 @@ binding "create_link_http" {
   }
 }
 
-record "list_links_result" {
-  field "items" { type = list(record.link_item) }
-}
-
 operation "list_links" {
-  service  = service.links
   input    = std.type.unit
   entities = ["links"]
   handler { method = "ListLinks" }
-  result "ok" { type = record.list_links_result }
-}
 
-execution "list_links_direct" {
-  operation = operation.list_links
-  mode      = "direct"
-  timeout   = "5s"
-}
-
-binding "list_links_http" {
-  gateway        = var.gateway
-  operation      = operation.list_links
-  execution      = execution.list_links_direct
-  protocol       = "http"
-  delivery       = "call"
-  authentication = std.authentication.none
-  authorization  = std.authorization.public
-  pipeline       = std.pipeline.empty
+  result "ok" {
+    field "items" { type = list(record.link_item) }
+  }
 
   http {
-    method        = "GET"
-    path          = "/links"
-    codec_profile = std.codec.http_json_v1
-
-    response "ok" {
-      when   = result.ok
-      status = 200
-      body {
-        codec = "json"
-        from  = result.ok
-      }
-    }
+    method         = "GET"
+    path           = "/links"
+    authentication = std.authentication.none
   }
 }
 
@@ -235,37 +176,15 @@ record "slug_input" {
 }
 
 operation "resolve_link" {
-  service = service.links
-  input   = record.slug_input
+  input    = record.slug_input
+  problems = ["not_found"]
   handler { method = "ResolveLink" }
   result "ok" { type = string }
-  error "not_found" { type = std.type.problem }
-}
-
-execution "resolve_link_direct" {
-  operation = operation.resolve_link
-  mode      = "direct"
-  timeout   = "5s"
-}
-
-binding "resolve_link_http" {
-  gateway        = var.gateway
-  operation      = operation.resolve_link
-  execution      = execution.resolve_link_direct
-  protocol       = "http"
-  delivery       = "call"
-  authentication = std.authentication.none
-  authorization  = std.authorization.public
-  pipeline       = std.pipeline.empty
 
   http {
-    method        = "GET"
-    path          = "/r/{slug}"
-    codec_profile = std.codec.http_json_v1
-
-    path_parameter "slug" {
-      to = operation.resolve_link.input.slug
-    }
+    method         = "GET"
+    path           = "/r/{slug}"
+    authentication = std.authentication.none
 
     response "redirect" {
       when   = result.ok
@@ -274,71 +193,26 @@ binding "resolve_link_http" {
         from = result.ok
       }
     }
-
-    response "not_found" {
-      when   = error.not_found
-      status = 404
-      body {
-        codec = "problem_json"
-        from  = error.not_found
-      }
-    }
   }
 }
 
 operation "delete_link" {
-  service              = service.links
   input                = record.slug_input
+  problems             = ["not_found"]
   invalidates_entities = ["stats"]
   handler { method = "DeleteLink" }
   result "deleted" { type = std.type.unit }
-  error "not_found" { type = std.type.problem }
+
   updates "remove_link" {
     operation  = operation.list_links
     mode       = "remove_item"
     list_field = "items"
     key        = "slug"
   }
-}
-
-execution "delete_link_direct" {
-  operation = operation.delete_link
-  mode      = "direct"
-  timeout   = "5s"
-}
-
-binding "delete_link_http" {
-  gateway        = var.gateway
-  operation      = operation.delete_link
-  execution      = execution.delete_link_direct
-  protocol       = "http"
-  delivery       = "call"
-  authentication = var.session
-  authorization  = std.authorization.public
-  pipeline       = std.pipeline.empty
 
   http {
-    method        = "DELETE"
-    path          = "/links/{slug}"
-    codec_profile = std.codec.http_json_v1
-
-    path_parameter "slug" {
-      to = operation.delete_link.input.slug
-    }
-
-    response "deleted" {
-      when   = result.deleted
-      status = 204
-    }
-
-    response "not_found" {
-      when   = error.not_found
-      status = 404
-      body {
-        codec = "problem_json"
-        from  = error.not_found
-      }
-    }
+    method = "DELETE"
+    path   = "/links/{slug}"
   }
 }
 

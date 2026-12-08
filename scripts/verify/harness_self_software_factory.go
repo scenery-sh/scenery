@@ -373,11 +373,18 @@ func TestBranchedDatabaseAndHostHarness(t *testing.T) {
   python_contract { entry = "service.py" }
 }
 
-input "gateway" { type = resource_ref("http_gateway") }
-
 service "scoring" {
   runtime = "python"
   implementation { constructor = "new_service" }
+
+  http_defaults {
+    gateway        = http_gateway.public_api
+    authentication = std.authentication.none
+    authorization  = std.authorization.public
+    pipeline       = std.pipeline.empty
+    auto_bind      = true
+    timeout        = "10s"
+  }
 }
 
 record "score_input" {
@@ -385,43 +392,13 @@ record "score_input" {
 }
 
 operation "score" {
-  service = service.scoring
-  input   = record.score_input
+  input = record.score_input
   handler { method = "score" }
   result "ok" { type = record.score_input }
-}
 
-execution "score" {
-  operation = operation.score
-  mode      = "direct"
-  timeout   = "10s"
-}
-
-binding "score" {
-  gateway        = var.gateway
-  operation      = operation.score
-  execution      = execution.score
-  protocol       = "http"
-  delivery       = "call"
-  authentication = std.authentication.none
-  authorization  = std.authorization.public
-  pipeline       = std.pipeline.empty
   http {
-    method        = "POST"
-    path          = "/score"
-    codec_profile = std.codec.http_json_v1
-    body {
-      codec = "json"
-      to    = operation.score.input
-    }
-    response "ok" {
-      when   = result.ok
-      status = 200
-      body {
-        codec = "json"
-        from  = result.ok
-      }
-    }
+    method = "POST"
+    path   = "/score"
   }
 }
 `); err != nil {

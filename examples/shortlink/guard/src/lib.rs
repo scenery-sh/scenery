@@ -3,7 +3,7 @@ use std::io::Cursor;
 
 use scenerycontract::{
     GuardConstructorInput, GuardService, QrSvgInput, QrSvgOutcome, ValidateAndSlugInput,
-    ValidateAndSlugOutcome, ValidateResult, sdk,
+    ValidateAndSlugOkResult, ValidateAndSlugOutcome, sdk,
 };
 
 const BASE62: &[u8; 62] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -58,7 +58,7 @@ impl GuardService for Service {
             _ => deterministic_slug(&normalized_url),
         };
 
-        Ok(ValidateAndSlugOutcome::Ok(ValidateResult {
+        Ok(ValidateAndSlugOutcome::Ok(ValidateAndSlugOkResult {
             slug,
             normalized_url,
             host,

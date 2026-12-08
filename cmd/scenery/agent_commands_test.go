@@ -16,6 +16,7 @@ import (
 
 	"scenery.sh/internal/compiler"
 	"scenery.sh/internal/graph"
+	"scenery.sh/internal/scn"
 )
 
 func TestDBQueryOptionsAndServiceBinding(t *testing.T) {
@@ -183,6 +184,19 @@ func TestModuleScaffoldPublishesValidDeclarations(t *testing.T) {
 			app, err := os.ReadFile(filepath.Join(root, "app.scn"))
 			if err != nil || !bytes.Contains(app, []byte("# Keep the existing comment.")) {
 				t.Fatalf("comment was lost: %s (%v)", app, err)
+			}
+			if bytes.Contains(app, []byte("inputs =")) {
+				t.Fatalf("expected module block without legacy gateway input wiring, got:\n%s", app)
+			}
+			pkgSCN, err := os.ReadFile(filepath.Join(root, "inventory/package.scn"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Contains(pkgSCN, []byte(`input "gateway"`)) || bytes.Contains(pkgSCN, []byte("var.gateway")) {
+				t.Fatalf("expected scaffolded package.scn without input/var.gateway boilerplate, got:\n%s", pkgSCN)
+			}
+			if fmtRes, fmtErr := scn.FormatPaths(root, []string{"inventory/package.scn"}, true); fmtErr != nil {
+				t.Fatalf("scaffolded package.scn is not canonically formatted (%v): %v\n%s", fmtRes.Changed, fmtErr, pkgSCN)
 			}
 		})
 	}

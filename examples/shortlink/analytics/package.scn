@@ -4,8 +4,6 @@ package "analytics" {
   }
 }
 
-input "gateway" { type = resource_ref("http_gateway") }
-input "assets" { type = resource_ref("data_source") }
 input "jobs" {
   type     = resource_ref("execution_engine")
   phase    = "deployment"
@@ -16,23 +14,21 @@ input "links_snapshot" { type = resource_ref("binding") }
 
 service "analytics" {
   runtime = "python"
-  implementation {
-    constructor = "new_service"
-  }
-  dependency "assets" { instance = var.assets }
+  implementation { constructor = "new_service" }
+  dependency "assets" { instance = data_source.assets }
   client "links_snapshot" { binding = var.links_snapshot }
-}
 
-record "click_event_input" {
-  field "click_id" { type = string }
-  field "slug" { type = string }
-  field "target_url" { type = string }
-  field "clicked_at" { type = string }
+  http_defaults {
+    gateway        = http_gateway.public_api
+    authentication = std.authentication.none
+    authorization  = std.authorization.public
+    pipeline       = std.pipeline.empty
+    timeout        = "10s"
+  }
 }
 
 operation "record_click" {
-  service = service.analytics
-  input   = record.click_event_input
+  input = record.click_event
   handler { method = "record_click" }
   result "ok" { type = string }
   idempotency {
@@ -85,8 +81,7 @@ record "stats_summary" {
 }
 
 operation "rollup_stats" {
-  service = service.analytics
-  input   = std.type.unit
+  input = std.type.unit
   handler { method = "rollup_stats" }
   result "ok" { type = record.stats_summary }
 }
@@ -113,42 +108,14 @@ schedule "analytics_rollup" {
 }
 
 operation "get_stats" {
-  service  = service.analytics
   input    = std.type.unit
   entities = ["stats"]
   handler { method = "get_stats" }
   result "ok" { type = record.stats_summary }
-}
-
-execution "get_stats_direct" {
-  operation = operation.get_stats
-  mode      = "direct"
-  timeout   = "10s"
-}
-
-binding "get_stats_http" {
-  gateway        = var.gateway
-  operation      = operation.get_stats
-  execution      = execution.get_stats_direct
-  protocol       = "http"
-  delivery       = "call"
-  authentication = std.authentication.none
-  authorization  = std.authorization.public
-  pipeline       = std.pipeline.empty
 
   http {
-    method        = "GET"
-    path          = "/stats"
-    codec_profile = std.codec.http_json_v1
-
-    response "ok" {
-      when   = result.ok
-      status = 200
-      body {
-        codec = "json"
-        from  = result.ok
-      }
-    }
+    method = "GET"
+    path   = "/stats"
   }
 }
 

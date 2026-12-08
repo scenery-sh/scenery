@@ -14,9 +14,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/hashicorp/hcl/v2"
-	"github.com/hashicorp/hcl/v2/hclsyntax"
-
 	"scenery.sh/internal/appwalk"
 	cp "scenery.sh/internal/clientprojection"
 	"scenery.sh/internal/compiler"
@@ -221,12 +218,12 @@ func planModuleScaffold(root string, opts addModuleOptions, resources []graph.Re
 		constructor, method = "new_service", "ping"
 		result.addPythonFiles()
 	}
-	result.create(opts.name+"/package.scn", fmt.Sprintf(modulePackageTemplate, opts.name, packageMetadata, opts.name, opts.runtime, constructor, opts.name, method, opts.name))
-	updated, err := appendScaffoldRoot(app, result.GeneratedRoots[0])
-	if err != nil {
-		return result, err
+	result.create(opts.name+"/package.scn", fmt.Sprintf(modulePackageTemplate, opts.name, packageMetadata, opts.name, opts.runtime, constructor, gateway, method, opts.name))
+	updated := bytes.Clone(app)
+	if trimmedExtra := strings.TrimSpace(extra); trimmedExtra != "" {
+		updated = fmt.Appendf(updated, "\n%s\n", trimmedExtra)
 	}
-	updated = fmt.Appendf(updated, "\n%s\nmodule %q {\n  source = %q\n  inputs = { gateway = http_gateway.%s }\n}\n", extra, opts.name, "./"+opts.name, gateway)
+	updated = fmt.Appendf(updated, "\nmodule %q {\n  source = %q\n}\n", opts.name, "./"+opts.name)
 	result.update(scn.AppFilename, app, updated)
 	slices.Sort(result.CreatedFiles)
 	slices.Sort(result.UpdatedFiles)
@@ -259,34 +256,6 @@ func (s *moduleScaffold) update(path string, before, after []byte) {
 	}
 	s.UpdatedFiles = append(s.UpdatedFiles, path)
 	s.files = append(s.files, workspacetx.File{Path: path, Bytes: after, ExpectedBeforeDigest: fmt.Sprintf("sha256:%x", sha256.Sum256(before))})
-}
-
-func appendScaffoldRoot(source []byte, root string) ([]byte, error) {
-	file, diagnostics := hclsyntax.ParseConfig(source, scn.AppFilename, hcl.InitialPos)
-	if diagnostics.HasErrors() {
-		return nil, preconditionErrorf("cannot edit invalid app.scn: %s", diagnostics.Error())
-	}
-	for _, block := range file.Body.(*hclsyntax.Body).Blocks {
-		if block.Type != "workspace" {
-			continue
-		}
-		attr := block.Body.Attributes["managed_generated_roots"]
-		if attr == nil {
-			offset := block.OpenBraceRange.End.Byte
-			return insertScaffoldText(source, offset, fmt.Sprintf("\n  managed_generated_roots = [%q]\n", root)), nil
-		}
-		tuple, ok := attr.Expr.(*hclsyntax.TupleConsExpr)
-		if !ok {
-			return nil, preconditionErrorf("managed_generated_roots must be a list literal")
-		}
-		if len(tuple.Exprs) == 0 {
-			return insertScaffoldText(source, tuple.OpenRange.End.Byte, fmt.Sprintf("%q", root)), nil
-		}
-		offset := tuple.Exprs[len(tuple.Exprs)-1].Range().End.Byte
-		// Insert ahead of trailing trivia, including any comma and comments.
-		return insertScaffoldText(source, offset, fmt.Sprintf(", %q", root)), nil
-	}
-	return fmt.Appendf(bytes.Clone(source), "\nworkspace {\n  managed_generated_roots = [%q]\n}\n", root), nil
 }
 
 func insertScaffoldText(source []byte, offset int, text string) []byte {
