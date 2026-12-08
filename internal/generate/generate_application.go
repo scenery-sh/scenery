@@ -67,6 +67,7 @@ func BuildRuntimeIntegrationPlan(result *Result) (RuntimeIntegrationPlan, error)
 			Address: adapter.Address, Name: strings.TrimSuffix(adapter.RelativeDir, "_adapter"),
 			ContractRevision: compiler.ServiceContractRevision(result.Manifest, resources[adapter.Address], adapter.Covered),
 			AdapterImport:    adapter.ImportPath, RequiredAddresses: append([]string(nil), adapter.Covered...),
+			Isolated: strings.TrimSpace(stringValue(resources[adapter.Address].Spec["isolation"])) == "process",
 		})
 	}
 	sort.Strings(groupOrder)

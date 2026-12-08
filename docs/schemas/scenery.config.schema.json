@@ -197,7 +197,7 @@
       "properties": {
         "worker_mode": {
           "type": "string",
-          "enum": ["isolated", "monolith"]
+          "enum": ["packed", "isolated", "monolith"]
         },
         "worker_idle_timeout": {
           "type": "string",
@@ -234,6 +234,11 @@
           "items": {
             "type": "string"
           }
+        },
+        "worker_mode": {
+          "type": "string",
+          "enum": ["packed", "isolated"],
+          "description": "Go worker process packaging mode: packed (default, packs ungrouped Go services into one shared worker process) or isolated (one process per ungrouped Go service)."
         }
       },
       "additionalProperties": false

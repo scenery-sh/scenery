@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"scenery.sh/internal/postgresdb"
 )
 
 func TestResolveDatabaseURLPreservesInputBoundaries(t *testing.T) {
@@ -163,19 +165,20 @@ func resetDBForTest(t *testing.T) {
 	for _, key := range []string{"SCENERY_DATABASE_JSON", "DATABASE_URL", "AUTH_DATABASE_URL", "REPORTS_DATABASE_URL"} {
 		t.Setenv(key, "")
 	}
-	poolsMu.Lock()
-	for _, pool := range pools {
-		_ = pool.Close()
-	}
-	pools = map[string]*sql.DB{}
-	poolsMu.Unlock()
-
-	t.Cleanup(func() {
+	resetPools := func() {
 		poolsMu.Lock()
 		for _, pool := range pools {
 			_ = pool.Close()
 		}
+		for _, shared := range basePools {
+			shared.Close()
+		}
 		pools = map[string]*sql.DB{}
+		poolBaseKeys = map[string]string{}
+		basePools = map[string]*postgresdb.SharedPool{}
+		basePoolRefs = map[string]int{}
 		poolsMu.Unlock()
-	})
+	}
+	resetPools()
+	t.Cleanup(resetPools)
 }

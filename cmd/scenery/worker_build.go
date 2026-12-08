@@ -345,13 +345,11 @@ func buildWorkerBundle(ctx context.Context, result *compiler.Result, role, goTar
 }
 
 func prepareWorkerBundle(ctx context.Context, result *compiler.Result, role string, generateContracts bool) (workerBundle, map[string]rustbuild.Service, []rustbuild.Service, error) {
-	devMonolith := false
-	if role == "development" {
-		if _, cfg, cfgErr := app.DiscoverRoot(result.Root); cfgErr == nil {
-			devMonolith = cfg.Development.DevMonolith()
-		}
+	goWorkerMode := "packed"
+	if _, cfg, cfgErr := app.DiscoverRoot(result.Root); cfgErr == nil {
+		goWorkerMode = cfg.EffectiveGoWorkerMode(role)
 	}
-	plan, err := projectWorkerServicesForRole(result.Manifest, devMonolith)
+	plan, err := projectWorkerServicesForMode(result.Manifest, goWorkerMode)
 	if err != nil {
 		return workerBundle{}, nil, nil, err
 	}

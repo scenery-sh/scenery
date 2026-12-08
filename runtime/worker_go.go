@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -69,10 +70,6 @@ func MainGoWorkerGroup(cfg AppConfig, identityService string, services []string)
 		return err
 	}
 	bundle := CurrentLinkedContractBundle()
-	if launch.Identity.Service != identityService || launch.Identity.ContractRevision != bundle.ContractRevision ||
-		launch.Identity.ImplementationRevision != bundle.ImplementationRevision {
-		return fmt.Errorf("worker launch does not match linked service identity")
-	}
 	hosted := make(map[string]bool, len(services)+1)
 	hosted[identityService] = true
 	for _, svc := range services {
@@ -80,6 +77,12 @@ func MainGoWorkerGroup(cfg AppConfig, identityService string, services []string)
 			hosted[svc] = true
 		}
 	}
+	allowedServices, identityOK := matchWorkerLaunchIdentity(launch.Identity.Service, identityService, hosted)
+	if !identityOK || launch.Identity.ContractRevision != bundle.ContractRevision ||
+		launch.Identity.ImplementationRevision != bundle.ImplementationRevision {
+		return fmt.Errorf("worker launch does not match linked service identity")
+	}
+	hosted = allowedServices
 	SetAppConfig(cfg)
 	stopReporting := startDevelopmentReporting(cfg)
 	defer stopReporting()
@@ -322,4 +325,17 @@ func goWorkerContext(ctx context.Context, invocation workerabi.Invocation) (cont
 		})
 	}
 	return ctx, state, nil
+}
+
+// matchWorkerLaunchIdentity checks whether the Host's launch service identity
+// matches the linked worker (or a dedicated `#compute` process for one of the
+// worker's hosted services) and returns the narrowed service allowlist.
+func matchWorkerLaunchIdentity(launchService, identityService string, hosted map[string]bool) (map[string]bool, bool) {
+	if launchService == identityService {
+		return hosted, true
+	}
+	if base, isCompute := strings.CutSuffix(launchService, "#compute"); isCompute && base != "" && hosted[base] {
+		return map[string]bool{base: true}, true
+	}
+	return nil, false
 }

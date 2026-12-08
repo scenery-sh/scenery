@@ -42,9 +42,9 @@ func validateResourceSemantics(resources []Resource) []Diagnostic {
 
 func validateService(resource Resource) []Diagnostic {
 	var diagnostics []Diagnostic
+	runtime := strings.TrimSpace(stringValue(resource.Spec["runtime"]))
 	group := strings.TrimSpace(stringValue(resource.Spec["worker_group"]))
 	if group != "" {
-		runtime := strings.TrimSpace(stringValue(resource.Spec["runtime"]))
 		if runtime != "" && runtime != "go" {
 			diagnostics = append(diagnostics, resourceDiagnostic("SCN2012", "worker_group is supported only for Go runtime services", resource))
 		}
@@ -58,6 +58,15 @@ func validateService(resource Resource) []Diagnostic {
 					break
 				}
 			}
+		}
+	}
+	if isolation := strings.TrimSpace(stringValue(resource.Spec["isolation"])); isolation != "" {
+		if runtime != "" && runtime != "go" {
+			diagnostics = append(diagnostics, resourceDiagnostic("SCN2012", "isolation is supported only for Go runtime services", resource))
+		} else if isolation != "shared" && isolation != "process" {
+			diagnostics = append(diagnostics, resourceDiagnostic("SCN2012", "isolation must be \"shared\" or \"process\"", resource))
+		} else if isolation == "process" && group != "" {
+			diagnostics = append(diagnostics, resourceDiagnostic("SCN2012", "isolation = \"process\" cannot be combined with worker_group", resource))
 		}
 	}
 	if rawEgress, exists := resource.Spec["egress"]; exists && rawEgress != nil {

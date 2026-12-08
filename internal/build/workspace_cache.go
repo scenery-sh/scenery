@@ -311,7 +311,7 @@ func LoadPrimedWorkspace(appRoot string, cfg app.Config, contract *compiler.Resu
 		OwnedGoModuleSources:       cloneOwnedGoModuleSources(state.OwnedGoModuleSources),
 		DevelopmentProcessBinaries: append([]string(nil), state.DevelopmentProcessBinaries...),
 		Contract:                   contract,
-		DevMonolith:                cfg.Development.DevMonolith(),
+		GoWorkerMode:               cfg.EffectiveGoWorkerMode("development"),
 		verifiedImplementation:     state.VerifiedImplementation,
 	}
 	return result, true, nil

@@ -63,7 +63,7 @@ var resourceSchemas = map[string]resourceSchema{
 		"package": "contract", "interface_inputs": "contract", "exports": "contract", "export_metadata": "contract", "workspace_package_root": "workspace_only",
 		"locked_integrity": "contract", "compile_descriptor_digest": "contract", "package_contract_abi_revision": "implementation",
 	}},
-	"scenery.service":      {RevisionDomain: "contract", Required: []string{"runtime", "implementation"}, Attributes: []string{"runtime", "worker_group"}},
+	"scenery.service":      {RevisionDomain: "contract", Required: []string{"runtime", "implementation"}, Attributes: []string{"runtime", "worker_group", "isolation"}},
 	"scenery.record":       {"contract", nil, []string{"unknown_fields"}, nil},
 	"scenery.enum":         {"contract", []string{"value"}, []string{"open"}, nil},
 	"scenery.union":        {"contract", []string{"variant", "discriminator"}, []string{"open", "discriminator", "unknown_variant"}, nil},

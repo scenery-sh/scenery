@@ -1,7 +1,7 @@
 {
   "compatibility_catalog": "scenery.compatibility-core",
-  "content_digest": "sha256:01ccd6f1a75fb842e665eb925fb43ddaf25bb32bd76a78281e300dc229445414",
-  "contract_revision": "sha256:357e8bcfe7eb9bc02648cd77bf05ef1dca5e4540905a24755ecb0088d6080848",
+  "content_digest": "sha256:d0ea6ec6badde6a2bacf1cc5a657beaab977829bb9b3be0e0636040c66e288f7",
+  "contract_revision": "sha256:f814b6098df866cae7d210e4d70600fb288de814a1a0372ae99b02f85818092d",
   "covered_bindings": [
     "library/binding/borrow_http",
     "library/binding/create_http",
@@ -38,24 +38,22 @@
   ],
   "generator": "scenery.generate.typescript",
   "http_surface_revisions": {
-    "app/http_gateway/public_api": "sha256:a72a22df5acbbf9d91902474f457d32a9fc59db9afc2939a6d0b80f9e35aa321"
+    "app/http_gateway/public_api": "sha256:9f4ede46e0eb25dbd597ea3bbb5503c5971289b71b24d4bdf4ea2d18e0a5b764"
   },
   "javascript_target": null,
   "kind": "scenery.typescript-client-generated",
   "openapi_revisions": {
-    "app/http_gateway/public_api": "sha256:dd107ceafe7427d95bf223c5b2254abd2a6160673c96d896b969b706d342f14f"
+    "app/http_gateway/public_api": "sha256:7a9922cdbb7cfb05d43aaa7eebe5e08053caeea95d62b5306f25d8269051427b"
   },
   "package": "@example/library-client",
   "producer": {
-    "version": "v0.3.7-0.20261208230445-2f569c3a90fe+dirty",
-    "commit": "2f569c3a90fe6cb7bbc41a07b9ccc5b08b7923b0",
-    "built_at": "2026-12-08T23:04:45Z",
+    "version": "dev",
     "toolchain": {
       "go_version": "go1.27.0"
     }
   },
   "schema_revision": "sha256:02994dd4a50ed41bdbeab0ba09020de6d9b8366353b2d44bd7022981ca17e801",
-  "spec_revision": "sha256:c9651293b627fb656393f93fcfae9445733e17bf25da5e87f37cbf1f612d11c7",
+  "spec_revision": "sha256:e6b64c0587e23c2d6cc2a34924f494b040a670be86fd9c81b543448e58fd131d",
   "target": "app/typescript_client/public_api",
   "typescript_client_revision": "sha256:39488ecd9c46128fab719a61cf495a28349c453f636beb309b5f1f79971a3fd3",
   "typescript_version": null,

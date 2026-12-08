@@ -200,7 +200,9 @@ func refreshWorkerRebuildPlan(args []string) error {
 		dev.js[i].dependencies = slices.Clone(explicit.Commands[dev.js[i].program.Process])
 	}
 	hasGo := false
-	collapseGo := cfg.Development.DevMonolith() && countGoRuntimeServices(compiled.Manifest) > 1
+	goWorkerMode := cfg.EffectiveGoWorkerMode("development")
+	totalGo := countGoRuntimeServices(compiled.Manifest)
+	packableGo := countPackableGoServices(compiled.Manifest)
 	resources := cp.ResourcesByAddress(compiled.Manifest)
 	goByProcess := map[string]int{}
 	for _, service := range bundle.Host.Workers {
@@ -221,7 +223,7 @@ func refreshWorkerRebuildPlan(args []string) error {
 			program.Databases = serviceSQLDatabases(resources, resources[service.Address])
 		}
 		if service.Runtime == "go" {
-			if group := effectiveGoWorkerGroup(resources[service.Address].Spec, collapseGo); group != "" {
+			if group := effectiveGoWorkerGroup(resources[service.Address].Spec, goWorkerMode, totalGo, packableGo); group != "" {
 				program.Service = "group/" + group
 				program.Services = []string{service.Address}
 			}

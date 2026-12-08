@@ -47,7 +47,7 @@ type Result struct {
 	// process-model generation this build produced instead of one application
 	// executable.
 	DevelopmentProcessBinaries []string
-	DevMonolith                bool
+	GoWorkerMode               string
 	verification               *preparedVerification
 	// verifiedImplementation names the inputs whose implementation check last
 	// passed without a diagnostic; see implementationVerificationKey.
