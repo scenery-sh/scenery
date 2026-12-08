@@ -2401,6 +2401,7 @@ async fn handle_storage_rpc(
 
 #[derive(Serialize)]
 struct StorageHttpRequestHeader {
+    protocol_version: u32,
     method: String,
     query: String,
     headers: BTreeMap<String, Vec<String>>,
@@ -2467,6 +2468,7 @@ pub(crate) async fn handle_storage_transfer(host: &Arc<Host>, request: Request<I
         }
     }
     let meta = StorageHttpRequestHeader {
+        protocol_version: 2,
         method: method.as_str().to_owned(),
         query: request.uri().query().unwrap_or("").to_owned(),
         headers: req_headers,
@@ -2479,7 +2481,7 @@ pub(crate) async fn handle_storage_transfer(host: &Arc<Host>, request: Request<I
     header_line.push(b'\n');
 
     let mut cmd = Command::new(&snap.cli);
-    cmd.arg("worker-storage-http")
+    cmd.arg("worker-storage-http-v2")
         .arg(&snap.app_root)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())

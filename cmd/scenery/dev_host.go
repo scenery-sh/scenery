@@ -160,6 +160,7 @@ func (s *devSupervisor) RebuildAndRestart(ctx context.Context, initial bool, sna
 	generation.monitor, generation.watched = stopMonitor, make(chan struct{})
 	s.cancelHostRestartTimer()
 	s.mu.Lock()
+	s.hostStarting = false
 	s.buildFailed = false
 	s.restartPending = false
 	s.current = generation.app
@@ -293,10 +294,20 @@ func (s *devSupervisor) startHost(ctx context.Context, initial bool, captured *f
 	generation := &devHostGeneration{}
 	defer func() {
 		if returnErr != nil {
+			// Always stop a partially started candidate before clearing
+			// hostStarting or resuming standby so two processes never accept on
+			// the shared browser listener at the same time.
+			if generation.app != nil {
+				_ = generation.app.stop()
+				generation.app = nil
+			}
 			generation.release()
 			if generation.launch == nil {
 				_ = reports.Close()
 			}
+			s.mu.Lock()
+			s.hostStarting = false
+			s.mu.Unlock()
 		}
 	}()
 	var (
@@ -385,6 +396,9 @@ func (s *devSupervisor) startHost(ctx context.Context, initial bool, captured *f
 	request.Args = append(append([]string(nil), launch.Args...), s.addr)
 	request.Configure = func(command *exec.Cmd) { configureHostCommand(command, launch.Files) }
 	replace()
+	s.mu.Lock()
+	s.hostStarting = true
+	s.mu.Unlock()
 	s.pauseStandbyRuntime()
 	var process *devManagedProcess
 	if err := s.console.Phase("Starting application host", func() error {

@@ -33,7 +33,7 @@ func main() {
 			"worker-refresh-plan":     refreshWorkerRebuildPlan,
 			"worker-check-migrations": checkWorkerMigrationsCommand,
 			"worker-storage-rpc":      runWorkerStorageRPCCommand,
-			"worker-storage-http":     runWorkerStorageHTTPCommand,
+			"worker-storage-http-v2":  runWorkerStorageHTTPCommand,
 		}
 		if command := internal[os.Args[1]]; command != nil {
 			if err := command(os.Args[2:]); err != nil {

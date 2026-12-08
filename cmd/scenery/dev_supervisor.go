@@ -92,6 +92,7 @@ type devSupervisor struct {
 	// host is the running development host generation; hostRestart asks the
 	// watch loop to replace it.
 	host               *devHostGeneration
+	hostStarting       bool
 	hostRestart        bool
 	restartPending     bool
 	hostCrashStreak    int

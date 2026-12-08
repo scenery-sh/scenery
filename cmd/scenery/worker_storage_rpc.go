@@ -158,12 +158,15 @@ func executeWorkerStorageRPC(ctx context.Context, appRoot, method string, raw []
 	}
 }
 
+const workerStorageHTTPProtocolVersion = 2
+
 type workerStorageHTTPRequest struct {
-	Method    string              `json:"method"`
-	Query     string              `json:"query"`
-	Headers   map[string][]string `json:"headers"`
-	SessionID string              `json:"session_id"`
-	BaseAppID string              `json:"base_app_id"`
+	ProtocolVersion int                 `json:"protocol_version"`
+	Method          string              `json:"method"`
+	Query           string              `json:"query"`
+	Headers         map[string][]string `json:"headers"`
+	SessionID       string              `json:"session_id"`
+	BaseAppID       string              `json:"base_app_id"`
 }
 
 type workerStorageHTTPResponse struct {
@@ -245,7 +248,7 @@ func (f *framedBodyReader) Read(p []byte) (int, error) {
 
 func runWorkerStorageHTTPCommand(args []string) error {
 	if len(args) != 1 {
-		return fmt.Errorf("usage: worker-storage-http <app_root>")
+		return fmt.Errorf("usage: worker-storage-http-v2 <app_root>")
 	}
 	appRoot := strings.TrimSpace(args[0])
 	reader := bufio.NewReader(os.Stdin)
@@ -259,6 +262,10 @@ func runWorkerStorageHTTPCommand(args []string) error {
 	}
 	writer := &streamHTTPResponseWriter{out: os.Stdout, headers: http.Header{}}
 	defer writer.finish()
+	if meta.ProtocolVersion != workerStorageHTTPProtocolVersion {
+		publicstorage.HTTPError(writer, fmt.Errorf("%w: unsupported storage transfer protocol version %d (want %d)", storagefs.ErrInvalid, meta.ProtocolVersion, workerStorageHTTPProtocolVersion))
+		return nil
+	}
 
 	reqURL := &url.URL{Scheme: "http", Host: "localhost", Path: "/runtime/storage", RawQuery: meta.Query}
 	req, err := http.NewRequestWithContext(context.Background(), meta.Method, reqURL.String(), io.NopCloser(&framedBodyReader{r: reader}))

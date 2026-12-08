@@ -57,10 +57,24 @@ func (s *devSupervisor) waitForSourceSnapshot(ctx context.Context, timeout time.
 		poll = sourceWaitPollInterval
 	}
 	result := runtimeSourceWait{cliPayloadIdentity: newCLIPayloadIdentity(devRuntimeWaitKind), SourceFreshness: "unknown"}
+	var target string
+	if scanned, err := scanWatchedFiles(s.root); err == nil {
+		target = snapshotFingerprint(scanned)
+		result.TargetSourceSnapshotDigest = target
+	}
 	for {
 		if _, source := worktreeSourceStatus(s.root); source == "missing" {
 			result.SourceFreshness = "source_missing"
 			return result.finish(started, "source_missing")
+		}
+		if target != "" {
+			if currentSnap, err := scanWatchedFiles(s.root); err == nil {
+				if current := snapshotFingerprint(currentSnap); current != target {
+					result.CurrentSourceSnapshotDigest = current
+					result.SourceFreshness = "stale"
+					return result.finish(started, "superseded")
+				}
+			}
 		}
 		s.mu.RLock()
 		generation, attempt, block := s.host, s.lastBuild, s.buildBlock
@@ -69,12 +83,22 @@ func (s *devSupervisor) waitForSourceSnapshot(ctx context.Context, timeout time.
 			var served runtimeSourceWait
 			remaining := time.Until(started.Add(timeout))
 			if err := readWorkerSourceStatus(ctx, generation.endpoint, remaining, &served); err == nil {
+				if target != "" {
+					if currentSnap, scanErr := scanWatchedFiles(s.root); scanErr == nil {
+						if current := snapshotFingerprint(currentSnap); current != target {
+							result.CurrentSourceSnapshotDigest = current
+							result.SourceFreshness = "stale"
+							return result.finish(started, "superseded")
+						}
+					}
+				}
 				return served, nil
 			} else if ctx.Err() != nil {
 				return result.finish(started, "timeout")
 			}
-		} else if attempt != nil && attempt.Error != "" {
+		} else if attempt != nil && attempt.Error != "" && (attempt.SourceSnapshotDigest == "" || target == "" || attempt.SourceSnapshotDigest == target) {
 			result.CompileError, result.BuildFailure = attempt.Error, attempt.Failure
+			result.SourceFreshness = "stale"
 			return result.finish(started, "failed")
 		} else if block != nil {
 			result.BuildBlock = &runtimeBuildBlock{Reason: block.Reason, Cause: block.Cause, Since: block.Since.Format(time.RFC3339Nano), PreventedBuilds: block.Prevented}

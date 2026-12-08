@@ -457,9 +457,41 @@ async fn run(mut input: Input) -> Result<()> {
             private_stop.clone(),
         ));
     }
+    // Start serving the loopback dev router immediately on boot so /runtime and
+    // /runtime/health remain responsive while initial workers attest and publish.
+    let mut dev_router_task = if let Some(resources) = &mut resources
+        && let Some(router_listener) = resources.router.take()
+    {
+        Some(tokio::spawn(dev_router::serve(
+            TcpListener::from_std(router_listener)?,
+            host.clone(),
+            stop.clone(),
+        )))
+    } else {
+        None
+    };
     tokio::select! {
-        result = control.publish_initial(plan) => result?,
-        () = stop.cancelled() => return Ok(()),
+        result = control.publish_initial(plan) => {
+            if let Err(err) = result {
+                stop.cancel();
+                if let Some(mut task) = dev_router_task.take()
+                    && tokio::time::timeout(2 * DRAIN_TIMEOUT, &mut task).await.is_err()
+                {
+                    task.abort();
+                    let _ = task.await;
+                }
+                return Err(err);
+            }
+        }
+        () = stop.cancelled() => {
+            if let Some(mut task) = dev_router_task.take()
+                && tokio::time::timeout(2 * DRAIN_TIMEOUT, &mut task).await.is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
+            return Ok(());
+        }
     }
     let shutdown = private_stop.clone();
     let mut supervisor = tokio::spawn(control.serve(async move { shutdown.cancelled().await }));
@@ -480,17 +512,6 @@ async fn run(mut input: Input) -> Result<()> {
             .with_context(|| format!("bind public application listener {}", input.listen))?;
         validate_public_listener_rate_limits(&listener, &host)?;
         let address = listener.address()?;
-        let mut dev_router_task = if let Some(resources) = &mut resources
-            && let Some(router_listener) = resources.router.take()
-        {
-            Some(tokio::spawn(dev_router::serve(
-                TcpListener::from_std(router_listener)?,
-                host.clone(),
-                stop.clone(),
-            )))
-        } else {
-            None
-        };
         if development {
             let mut marker = std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600)
                 .open(directory.join("ready"))?;
@@ -599,6 +620,14 @@ async fn run(mut input: Input) -> Result<()> {
         result
     }.await;
     stop.cancel();
+    if let Some(mut task) = dev_router_task.take()
+        && tokio::time::timeout(2 * DRAIN_TIMEOUT, &mut task)
+            .await
+            .is_err()
+    {
+        task.abort();
+        let _ = task.await;
+    }
     if let Some(rebuild) = rebuild {
         rebuild.abort();
         let _ = rebuild.await;

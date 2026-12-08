@@ -42,3 +42,27 @@ func TestSourceWaitWithoutHostEndsOnFailureBlockAndTimeout(t *testing.T) {
 		t.Fatalf("serving state = %+v, %q", identity, freshness)
 	}
 }
+
+func TestSourceWaitIgnoresStaleFailureAndDetectsSupersededEdit(t *testing.T) {
+	s := sourceWaitSupervisor(t)
+	// A failure recorded for an earlier snapshot digest must NOT fail a wait
+	// started on a newer source snapshot.
+	s.lastBuild = &devBuildAttempt{
+		SourceSnapshotDigest: "sha256:stale-snapshot-digest",
+		Error:                "old syntax error",
+	}
+	timedOut, err := s.waitForSourceSnapshot(context.Background(), 3*testSourceWaitPoll)
+	if err != nil || timedOut.Outcome != "timeout" {
+		t.Fatalf("stale failure should not resolve newer wait, got %+v, %v", timedOut, err)
+	}
+
+	// Editing a source file while waiting must resolve as superseded.
+	go func() {
+		time.Sleep(2 * testSourceWaitPoll)
+		writeWatchFile(t, s.root, "app.scn", "app \"source-wait-edited\" {}\n")
+	}()
+	superseded, err := s.waitForSourceSnapshot(context.Background(), time.Second)
+	if err != nil || superseded.Outcome != "superseded" || superseded.OK || superseded.CurrentSourceSnapshotDigest == "" || superseded.CurrentSourceSnapshotDigest == superseded.TargetSourceSnapshotDigest {
+		t.Fatalf("superseded wait = %+v, %v", superseded, err)
+	}
+}

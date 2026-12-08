@@ -28,6 +28,8 @@ type standbyRuntimeServer struct {
 	cancel   context.CancelFunc
 	done     chan struct{}
 	server   *http.Server
+	conns    map[*websocket.Conn]struct{}
+	connsWG  sync.WaitGroup
 }
 
 type pausableTCPListener struct {
@@ -71,7 +73,12 @@ func (s *devSupervisor) startStandbyRuntime() {
 		return
 	}
 	s.standby.mu.Lock()
-	if s.standby.active {
+	// Hold standby.mu while checking Host state so a delayed handleExit can
+	// never re-enable standby while a replacement Host is starting or running.
+	s.mu.RLock()
+	hostBusy := s.host != nil || s.hostStarting
+	s.mu.RUnlock()
+	if s.standby.active || hostBusy {
 		s.standby.mu.Unlock()
 		return
 	}
@@ -86,7 +93,7 @@ func (s *devSupervisor) startStandbyRuntime() {
 	ctx, cancel := context.WithCancel(parentCtx)
 	done := make(chan struct{})
 	srv := &http.Server{
-		Handler:           http.HandlerFunc(s.handleStandbyHTTP),
+		Handler:           http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { s.handleStandbyHTTP(ctx, w, r) }),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	wrapper := &pausableTCPListener{TCPListener: tcpListener, stop: ctx.Done()}
@@ -95,6 +102,9 @@ func (s *devSupervisor) startStandbyRuntime() {
 	s.standby.cancel = cancel
 	s.standby.done = done
 	s.standby.server = srv
+	if s.standby.conns == nil {
+		s.standby.conns = make(map[*websocket.Conn]struct{})
+	}
 	s.standby.mu.Unlock()
 
 	go func() {
@@ -104,7 +114,8 @@ func (s *devSupervisor) startStandbyRuntime() {
 }
 
 // pauseStandbyRuntime stops accepting connections on the shared browser
-// listener without closing its FD, ready for scenery-kernel handoff or close.
+// listener and closes all open standby WebSocket sessions without closing the
+// underlying listener FD, ready for scenery-kernel handoff or close.
 func (s *devSupervisor) pauseStandbyRuntime() {
 	if s == nil {
 		return
@@ -118,6 +129,10 @@ func (s *devSupervisor) pauseStandbyRuntime() {
 	cancel := s.standby.cancel
 	done := s.standby.done
 	srv := s.standby.server
+	conns := make([]*websocket.Conn, 0, len(s.standby.conns))
+	for conn := range s.standby.conns {
+		conns = append(conns, conn)
+	}
 	s.standby.active = false
 	s.standby.cancel = nil
 	s.standby.done = nil
@@ -126,6 +141,10 @@ func (s *devSupervisor) pauseStandbyRuntime() {
 
 	if cancel != nil {
 		cancel()
+	}
+	for _, conn := range conns {
+		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseServiceRestart, "host handoff"), time.Now().Add(50*time.Millisecond))
+		_ = conn.Close()
 	}
 	if listener != nil {
 		_ = listener.SetDeadline(time.Now())
@@ -138,6 +157,7 @@ func (s *devSupervisor) pauseStandbyRuntime() {
 	if done != nil {
 		<-done
 	}
+	s.standby.connsWG.Wait()
 	if listener != nil {
 		_ = listener.SetDeadline(time.Time{})
 	}
@@ -174,7 +194,7 @@ func isAllowedStandbyWSOrigin(req *http.Request, leasePort int, allowedHosts []s
 	return strings.EqualFold(originHostPort, strings.TrimSpace(req.Host))
 }
 
-func (s *devSupervisor) handleStandbyHTTP(w http.ResponseWriter, req *http.Request) {
+func (s *devSupervisor) handleStandbyHTTP(standbyCtx context.Context, w http.ResponseWriter, req *http.Request) {
 	leasePort, allowedHosts := s.standbyAllowedHosts()
 	if !isAllowedLoopbackHost(req.Host, leasePort, allowedHosts) {
 		http.Error(w, "scenery: host header is not allowed on loopback router", http.StatusForbidden)
@@ -200,7 +220,7 @@ func (s *devSupervisor) handleStandbyHTTP(w http.ResponseWriter, req *http.Reque
 		}
 		_ = json.NewEncoder(w).Encode(payload)
 	case "/runtime", "/__scenery":
-		s.handleStandbyWS(w, req, leasePort, allowedHosts)
+		s.handleStandbyWS(standbyCtx, w, req, leasePort, allowedHosts)
 	default:
 		s.mu.RLock()
 		compileErr := s.status.CompileError
@@ -213,7 +233,7 @@ func (s *devSupervisor) handleStandbyHTTP(w http.ResponseWriter, req *http.Reque
 	}
 }
 
-func (s *devSupervisor) handleStandbyWS(w http.ResponseWriter, req *http.Request, leasePort int, allowedHosts []string) {
+func (s *devSupervisor) handleStandbyWS(standbyCtx context.Context, w http.ResponseWriter, req *http.Request, leasePort int, allowedHosts []string) {
 	if !isAllowedStandbyWSOrigin(req, leasePort, allowedHosts) {
 		http.Error(w, "scenery: origin is not allowed on loopback router", http.StatusForbidden)
 		return
@@ -227,7 +247,22 @@ func (s *devSupervisor) handleStandbyWS(w http.ResponseWriter, req *http.Request
 	if err != nil {
 		return
 	}
-	defer func() { _ = conn.Close() }()
+	s.standby.mu.Lock()
+	if !s.standby.active || standbyCtx.Err() != nil {
+		s.standby.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	s.standby.conns[conn] = struct{}{}
+	s.standby.connsWG.Add(1)
+	s.standby.mu.Unlock()
+	defer func() {
+		s.standby.mu.Lock()
+		delete(s.standby.conns, conn)
+		s.standby.mu.Unlock()
+		_ = conn.Close()
+		s.standby.connsWG.Done()
+	}()
 	conn.SetReadLimit(1 << 20)
 
 	var writeMu sync.Mutex
@@ -238,8 +273,10 @@ func (s *devSupervisor) handleStandbyWS(w http.ResponseWriter, req *http.Request
 		return conn.WriteJSON(v)
 	}
 
-	connCtx, cancel := context.WithCancel(req.Context())
+	connCtx, cancel := context.WithCancel(standbyCtx)
 	defer cancel()
+	stopOnReqDone := context.AfterFunc(req.Context(), cancel)
+	defer stopOnReqDone()
 
 	for {
 		var rpcReq rpcRequest
@@ -303,7 +340,11 @@ func (s *devSupervisor) dispatchStandbyRPC(ctx context.Context, method string, r
 func (s *devSupervisor) standbyRuntimeStatus(ctx context.Context) runtimeStatus {
 	s.mu.RLock()
 	st := s.status
-	block := s.buildBlock
+	var blockCopy *devBuildBlock
+	if s.buildBlock != nil {
+		copied := *s.buildBlock
+		blockCopy = &copied
+	}
 	var failure *devBuildFailure
 	if s.lastBuild != nil {
 		failure = s.lastBuild.Failure
@@ -315,7 +356,7 @@ func (s *devSupervisor) standbyRuntimeStatus(ctx context.Context) runtimeStatus 
 	sessionStatus := "starting"
 	if st.CompileError != "" {
 		sessionStatus = "compile-error"
-	} else if block != nil {
+	} else if blockCopy != nil {
 		sessionStatus = "degraded"
 	}
 	routes := map[string]string{}
@@ -332,8 +373,8 @@ func (s *devSupervisor) standbyRuntimeStatus(ctx context.Context) runtimeStatus 
 	}
 	out := runtimeStatus{
 		cliPayloadIdentity: newCLIPayloadIdentity("scenery.dev-runtime.status"),
-		AppID:              firstNonEmpty(st.SessionID, st.ID, s.cfg.AppID()),
-		BaseAppID:          firstNonEmpty(st.BaseAppID, st.ID, s.cfg.AppID()),
+		AppID:              firstNonEmpty(st.SessionID, st.ID),
+		BaseAppID:          firstNonEmpty(st.BaseAppID, st.ID),
 		SessionID:          st.SessionID,
 		AppRoot:            s.root,
 		Running:            false,
@@ -346,12 +387,12 @@ func (s *devSupervisor) standbyRuntimeStatus(ctx context.Context) runtimeStatus 
 		RebuildTiming:      timing,
 		BuildFailure:       failure,
 	}
-	if block != nil {
+	if blockCopy != nil {
 		out.BuildBlock = &runtimeBuildBlock{
-			Reason:          block.Reason,
-			Cause:           block.Cause,
-			Since:           block.Since.UTC().Format(time.RFC3339),
-			PreventedBuilds: block.Prevented,
+			Reason:          blockCopy.Reason,
+			Cause:           blockCopy.Cause,
+			Since:           blockCopy.Since.UTC().Format(time.RFC3339),
+			PreventedBuilds: blockCopy.Prevented,
 		}
 	}
 	return out

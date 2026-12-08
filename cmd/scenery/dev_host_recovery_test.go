@@ -239,13 +239,45 @@ func TestStandbyRuntimeServesStatusAndPausesWithoutClosingListener(t *testing.T)
 	if err := conn.ReadJSON(&answer); err != nil {
 		t.Fatalf("read status: %v", err)
 	}
-	_ = conn.Close()
 	if answer.Error != nil || answer.Result.Kind != "scenery.dev-runtime.status" || answer.Result.Running || answer.Result.CompileError != "syntax error in app.scn" {
 		t.Fatalf("unexpected standby status response: %+v", answer)
 	}
 
+	// Keep the WebSocket open across pauseStandbyRuntime: handoff must close
+	// active standby WebSockets immediately so clients reconnect to scenery-kernel.
+	readErrCh := make(chan error, 1)
+	go func() {
+		var msg map[string]any
+		readErrCh <- conn.ReadJSON(&msg)
+	}()
+
 	// Pausing must NOT close the underlying TCPListener FD so scenery-kernel can inherit it.
 	s.pauseStandbyRuntime()
+	select {
+	case readErr := <-readErrCh:
+		if readErr == nil {
+			t.Fatal("expected open standby WS to close on pauseStandbyRuntime")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("open standby WS survived pauseStandbyRuntime")
+	}
+	_ = conn.Close()
+
+	// Standby must refuse to activate while a Host is starting or running.
+	s.mu.Lock()
+	s.hostStarting = true
+	s.mu.Unlock()
+	s.startStandbyRuntime()
+	s.standby.mu.Lock()
+	activeWhileStarting := s.standby.active
+	s.standby.mu.Unlock()
+	if activeWhileStarting {
+		t.Fatal("standby must not activate while hostStarting is true")
+	}
+	s.mu.Lock()
+	s.hostStarting = false
+	s.mu.Unlock()
+
 	dup, err := tcpListener.File()
 	if err != nil {
 		t.Fatalf("expected browser TCPListener FD to stay open after pauseStandbyRuntime: %v", err)
