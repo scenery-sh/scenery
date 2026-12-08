@@ -6,7 +6,7 @@ export const clientMetadata = /* @__PURE__ */ freezeMetadata({
     "house/binding/process_scene_http"
   ],
   "compatibilityCatalog": "compatibility-core",
-  "contractRevision": "sha256:e9609218c994e7f40d43042d11085655e75cfab3b8797bcc1b4d5d9ec2ef4109",
+  "contractRevision": "sha256:13d8f64ef039416d36a66987adc370866140c1a6adfb49c918903d25fb5ace1b",
   "gateways": [
     "http_gateway.public_api"
   ],

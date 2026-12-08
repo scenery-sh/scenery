@@ -61,6 +61,13 @@ func ValidateInitialVerificationSQL(script string) error {
 	return nil
 }
 
+// MaskMigrationSQL replaces SQL comments, quoted strings/identifiers, and
+// dollar-quoted bodies with spaces while preserving line breaks so structural
+// statement analysis cannot be fooled by literal contents.
+func MaskMigrationSQL(script string) (string, error) {
+	return maskMigrationSQL(script)
+}
+
 func maskMigrationSQL(script string) (string, error) {
 	out := []byte(script)
 	blank := func(start, end int) {

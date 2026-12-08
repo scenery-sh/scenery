@@ -1,0 +1,204 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://scenery.sh/schemas/scenery.verify.result.schema.json",
+  "title": "scenery.verify.result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "kind",
+    "schema_revision",
+    "ok",
+    "app_root",
+    "duration_ms"
+  ],
+  "properties": {
+    "kind": {
+      "const": "scenery.verify.result"
+    },
+    "schema_revision": {
+      "const": "sha256:a96766964e1f5ea80f0b4e043d9c44474229398a5a4bc288f65748d47199b7a8"
+    },
+    "ok": {
+      "type": "boolean"
+    },
+    "app_root": {
+      "type": "string"
+    },
+    "contract_revision": {
+      "type": "string"
+    },
+    "duration_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "rolling_upgrade": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ok",
+        "baseline_ref",
+        "summary",
+        "findings"
+      ],
+      "properties": {
+        "ok": { "type": "boolean" },
+        "baseline_ref": { "type": "string" },
+        "baseline_commit": { "type": "string" },
+        "baseline_contract_revision": { "type": "string" },
+        "current_contract_revision": { "type": "string" },
+        "skipped": { "type": "boolean" },
+        "skip_reason": { "type": "string" },
+        "summary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "durable_executions_checked",
+            "openapi_gateways_checked",
+            "openapi_operations_checked",
+            "sql_migrations_checked",
+            "errors",
+            "warnings"
+          ],
+          "properties": {
+            "durable_executions_checked": { "type": "integer", "minimum": 0 },
+            "openapi_gateways_checked": { "type": "integer", "minimum": 0 },
+            "openapi_operations_checked": { "type": "integer", "minimum": 0 },
+            "sql_migrations_checked": { "type": "integer", "minimum": 0 },
+            "errors": { "type": "integer", "minimum": 0 },
+            "warnings": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "findings": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/finding" }
+        }
+      }
+    },
+    "fuzz": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ok",
+        "duration_ms",
+        "concurrency",
+        "summary",
+        "auth_probes",
+        "idempotency_probes",
+        "findings"
+      ],
+      "properties": {
+        "ok": { "type": "boolean" },
+        "duration_ms": { "type": "integer", "minimum": 0 },
+        "concurrency": { "type": "integer", "minimum": 1 },
+        "skipped": { "type": "boolean" },
+        "skip_reason": { "type": "string" },
+        "summary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "non_public_bindings_tested",
+            "auth_probes_executed",
+            "idempotent_ops_tested",
+            "database_branches_created",
+            "max_database_branch_ms",
+            "errors",
+            "warnings"
+          ],
+          "properties": {
+            "non_public_bindings_tested": { "type": "integer", "minimum": 0 },
+            "auth_probes_executed": { "type": "integer", "minimum": 0 },
+            "idempotent_ops_tested": { "type": "integer", "minimum": 0 },
+            "database_branches_created": { "type": "integer", "minimum": 0 },
+            "max_database_branch_ms": { "type": "integer", "minimum": 0 },
+            "errors": { "type": "integer", "minimum": 0 },
+            "warnings": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "auth_probes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["binding", "method", "path", "access", "probe", "http_status", "ok", "duration_ms"],
+            "properties": {
+              "binding": { "type": "string" },
+              "method": { "type": "string" },
+              "path": { "type": "string" },
+              "access": { "type": "string" },
+              "probe": { "type": "string" },
+              "http_status": { "type": "integer" },
+              "ok": { "type": "boolean" },
+              "branch_name": { "type": "string" },
+              "branch_ms": { "type": "integer", "minimum": 0 },
+              "duration_ms": { "type": "integer", "minimum": 0 },
+              "detail": { "type": "string" }
+            }
+          }
+        },
+        "idempotency_probes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "operation",
+              "binding",
+              "method",
+              "path",
+              "delivery",
+              "concurrency",
+              "http_statuses",
+              "responses_match",
+              "replay_match",
+              "db_state_match",
+              "ok",
+              "duration_ms"
+            ],
+            "properties": {
+              "operation": { "type": "string" },
+              "binding": { "type": "string" },
+              "method": { "type": "string" },
+              "path": { "type": "string" },
+              "delivery": { "type": "string" },
+              "concurrency": { "type": "integer", "minimum": 1 },
+              "http_statuses": { "type": "array", "items": { "type": "integer" } },
+              "responses_match": { "type": "boolean" },
+              "replay_match": { "type": "boolean" },
+              "db_state_match": { "type": "boolean" },
+              "parallel_branch": { "type": "string" },
+              "parallel_branch_ms": { "type": "integer", "minimum": 0 },
+              "single_branch": { "type": "string" },
+              "single_branch_ms": { "type": "integer", "minimum": 0 },
+              "parallel_row_counts": { "type": "object", "additionalProperties": { "type": "integer" } },
+              "single_row_counts": { "type": "object", "additionalProperties": { "type": "integer" } },
+              "ok": { "type": "boolean" },
+              "duration_ms": { "type": "integer", "minimum": 0 },
+              "detail": { "type": "string" }
+            }
+          }
+        },
+        "findings": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/finding" }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "finding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["category", "rule", "code", "severity", "subject", "message"],
+      "properties": {
+        "category": { "type": "string" },
+        "rule": { "type": "string" },
+        "code": { "type": "string" },
+        "severity": { "enum": ["error", "warning"] },
+        "subject": { "type": "string" },
+        "message": { "type": "string" },
+        "suggestion": { "type": "string" },
+        "details": { "type": "object" }
+      }
+    }
+  }
+}

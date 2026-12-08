@@ -382,6 +382,11 @@ SCN6316|typescript_field_constraint|A TypeScript field constraint cannot be repr
 SCN6320|typescript_react_override|A declared React override is incompatible with its generated slot contract
 SCN6321|typescript_react_application|A reachable application module has an unrelated TypeScript error
 SCN6322|typescript_react_readiness|The native React generation checker or application dependencies are unavailable
+SCN6401|rolling_upgrade_durable_payload|A durable execution payload or revision change breaks in-flight jobs
+SCN6402|rolling_upgrade_openapi_breaking|An HTTP contract change breaks OpenAPI backward compatibility
+SCN6403|rolling_upgrade_sql_migration|A SQL migration breaks rolling-upgrade safety or alters applied migration history
+SCN6410|contract_fuzz_auth_isolation|A non-public HTTP binding allowed an unauthorized or cross-tenant request
+SCN6411|contract_fuzz_idempotency|A keyed-idempotent operation diverged under concurrent duplicate calls
 SCN8001|invalid_request|The CLI or agent request is invalid
 SCN8002|revision_conflict|A request revision no longer matches current state
 SCN8003|failed_precondition|A request precondition is not satisfied

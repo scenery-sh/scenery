@@ -81,7 +81,8 @@ var rootHelpGroups = []helpRootGroup{
 	{Name: "Build and runtime", Entries: []helpRootEntry{
 		{Command: "worker", Summary: "Run app workers"},
 		{Command: "build", Summary: "Build the deployable bundle"},
-		{Command: "check", Summary: "Check the app model"},
+		{Command: "check", Summary: "Check the app model and rolling-upgrade safety"},
+		{Command: "verify", Summary: "Run automatic contract proofs (rolling-upgrade safety and DB-branch fuzzing)"},
 		{Command: "test", Summary: "Run native module tests"},
 	}},
 	{Name: "App resources", Entries: []helpRootEntry{
@@ -196,6 +197,7 @@ var helpReferenceGroups = []helpReferenceGroup{
 	{Name: "Build and checks", Commands: []string{
 		"scenery build",
 		"scenery check",
+		"scenery verify",
 	}},
 	{Name: "Harness", Commands: []string{
 		"scenery harness",
@@ -604,13 +606,30 @@ var helpCommands = []helpCommandEntry{
 		OutputSchemas: []helpOutputSchema{{Mode: "tests", Kind: "scenery.test.result"}}, JSON: true, Stability: "beta",
 	},
 	{
-		Command:   "check",
-		Group:     "Build and checks",
-		Summary:   "Check the app model.",
-		Usage:     []string{"scenery check [--app-root <path>] [-o json]"},
-		Flags:     []string{"--app-root <path>", "-o", "json"},
+		Command: "check",
+		Group:   "Build and checks",
+		Summary: "Check the app model and optional rolling-upgrade compatibility.",
+		Usage: []string{
+			"scenery check [--app-root <path>] [-o json]",
+			"scenery check --against <ref> [--app-root <path>] [-o human|json]",
+		},
+		Flags:     []string{"--against <ref>", "--app-root <path>", "-o human|json"},
 		JSON:      true,
 		Stability: "stable",
+	},
+	{
+		Command: "verify",
+		Group:   "Build and checks",
+		Summary: "Prove rolling-upgrade safety and fuzz auth/idempotency invariants over isolated DB branches.",
+		Usage: []string{
+			"scenery verify [--against <ref>] [--fuzz] [--concurrency <n>] [--app-root <path>] [--quiet] [-o human|json]",
+		},
+		Flags:              []string{"--against <ref>", "--fuzz", "--concurrency <n>", "--app-root <path>", "--quiet", "-o human|json"},
+		AppRootRequirement: "required",
+		SideEffectClass:    "local_artifacts",
+		OutputSchemas:      []helpOutputSchema{{Mode: "verify", Kind: verifyResultPayloadKind}},
+		JSON:               true,
+		Stability:          "beta",
 	},
 	{
 		Command:   "harness",

@@ -114,6 +114,7 @@ func TestHelpDescriptorsDocumentEveryParserFlag(t *testing.T) {
 		"durable run":   {ignoreParse(parseDurableRunArgs)},
 		"add module":    {ignoreParse(parseAddModuleArgs)},
 		"contract lift": {ignoreParse(parseContractLiftArgs)},
+		"verify":        {ignoreParse(parseVerifyArgs)},
 	}
 	entries := map[string]helpCommandEntry{}
 	for _, entry := range helpCommandDescriptors(helpCommands) {

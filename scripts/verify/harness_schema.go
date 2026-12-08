@@ -316,6 +316,28 @@ func buildHarnessSchemaValidationReportWithReader(repoRoot string, resp harnessS
 				"operations": 1, "content_digest": digest, "document": map[string]any{"openapi": "3.1.1"},
 			}},
 		})},
+		{"scenery.verify.result", withCLIPayloadIdentity("scenery.verify.result", map[string]any{
+			"ok": true, "app_root": "/tmp/app", "contract_revision": digest, "duration_ms": 25,
+			"rolling_upgrade": map[string]any{
+				"ok": true, "baseline_ref": "main",
+				"summary": map[string]any{
+					"durable_executions_checked": 1, "openapi_gateways_checked": 1,
+					"openapi_operations_checked": 2, "sql_migrations_checked": 1, "errors": 0, "warnings": 0,
+				},
+				"findings": []any{},
+			},
+			"fuzz": map[string]any{
+				"ok": true, "duration_ms": 18, "concurrency": 4,
+				"summary": map[string]any{
+					"non_public_bindings_tested": 1, "auth_probes_executed": 3,
+					"idempotent_ops_tested": 1, "database_branches_created": 3,
+					"max_database_branch_ms": 14, "errors": 0, "warnings": 0,
+				},
+				"auth_probes":        []any{},
+				"idempotency_probes": []any{},
+				"findings":           []any{},
+			},
+		})},
 	} {
 		rel := "docs/schemas/" + fixture.kind + ".schema.json"
 		items = append(items, struct {

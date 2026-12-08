@@ -250,6 +250,8 @@ func runWithCLITelemetry(args []string, telemetry *cliTelemetryInvocation) error
 		return runAgentTests(context.Background(), os.Stdout, args[1:])
 	case "check":
 		return checkCommand(args[1:])
+	case "verify":
+		return verifyCommand(args[1:])
 	case "fmt":
 		return runContractFmt(os.Stdout, args[1:])
 	case "compile":

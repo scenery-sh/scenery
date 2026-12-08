@@ -13,6 +13,7 @@ import (
 	"scenery.sh/internal/build"
 	"scenery.sh/internal/compiler"
 	"scenery.sh/internal/contractagent"
+	"scenery.sh/internal/contractproof"
 	"scenery.sh/internal/generate"
 	"scenery.sh/internal/graph"
 	"scenery.sh/internal/scn"
@@ -184,9 +185,35 @@ func findContractRoot(value string) (string, error) {
 var compileForContractCheck = compiler.CompileUnvalidatedContext
 
 func runContractCheck(stdout io.Writer, args []string) error {
-	opts, positionals, err := parseContractOptions("check", args)
+	return runContractCheckContext(context.Background(), stdout, args)
+}
+
+func runContractCheckContext(ctx context.Context, stdout io.Writer, args []string) error {
+	opts := contractOptions{Output: "human", View: "expanded"}
+	var against string
+	flags := newCLIFlagSet("check")
+	flags.StringVar(&opts.AppRoot, "app-root", "", "")
+	flags.StringVar(&opts.Output, "o", opts.Output, "")
+	flags.StringVar(&opts.View, "view", opts.View, "")
+	flags.BoolVar(&opts.Check, "check", false, "")
+	flags.BoolVar(&opts.NonInteractive, "non-interactive", false, "")
+	flags.BoolVar(&opts.Quiet, "quiet", false, "")
+	flags.StringVar(&against, "against", "", "")
+	positionals, err := parseCLIFlags(flags, args)
 	if err != nil {
 		return err
+	}
+	if err := validateContractOutput(opts.Output); err != nil {
+		return err
+	}
+	if opts.View != "source" && opts.View != "effective" && opts.View != "expanded" {
+		return fmt.Errorf("invalid_request: unsupported graph view %q", opts.View)
+	}
+	if cliFlagSet(flags, "against") {
+		against = strings.TrimSpace(against)
+		if against == "" {
+			return usageErrorf("--against must not be empty")
+		}
 	}
 	if len(positionals) > 0 {
 		return usageErrorf("unexpected argument %q", positionals[0])
@@ -202,10 +229,12 @@ func runContractCheck(stdout io.Writer, args []string) error {
 	if err := build.VerifyPrebuiltFramework(root, pinned, runningFrameworkVersion()); err != nil {
 		return &codedCLIError{err: err, code: 3}
 	}
-	if cached, ok := tryCheckCacheHit(root, pinned); ok {
-		return writeCachedCheckResult(stdout, opts.Output, opts.Quiet, cached)
+	if against == "" {
+		if cached, ok := tryCheckCacheHit(root, pinned); ok {
+			return writeCachedCheckResult(stdout, opts.Output, opts.Quiet, cached)
+		}
 	}
-	result, err := compileForContractCheck(context.Background(), root)
+	result, err := compileForContractCheck(ctx, root)
 	if err != nil {
 		return err
 	}
@@ -213,12 +242,21 @@ func runContractCheck(stdout io.Writer, args []string) error {
 		generate.ApplyImplementationCheck(result)
 	}
 	if result.Valid() {
-		if _, err := buildWorkerBundle(context.Background(), result, "development", "", true); err != nil {
+		if _, err := buildWorkerBundle(ctx, result, "development", "", true); err != nil {
 			result.ImplementationStatus = "invalid"
 			result.Diagnostics = append(result.Diagnostics, workerCheckDiagnostic(result, err))
 		} else {
 			result.ImplementationStatus = "valid"
 		}
+	}
+	var rollingReport *contractproof.RollingUpgradeReport
+	if against != "" && result.Manifest != nil && result.ContractStatus == "valid" {
+		report, proofErr := runRollingUpgradeProof(ctx, root, result, against)
+		if proofErr != nil {
+			return proofErr
+		}
+		rollingReport = &report
+		result.Diagnostics = append(result.Diagnostics, report.Diagnostics()...)
 	}
 	// check is a validation gate: it reports statuses, revisions, and a
 	// compact manifest summary. The full graph stays on `scenery compile`.
@@ -226,10 +264,22 @@ func runContractCheck(stdout io.Writer, args []string) error {
 	if result.PartialGraph != nil {
 		data["partial_graph"] = result.PartialGraph
 	}
+	if rollingReport != nil {
+		data["rolling_upgrade"] = rollingReport
+	}
 	if err := writeSourceResult(stdout, opts.Output, opts.Quiet, result, data); err != nil {
 		return err
 	}
-	if result.Valid() {
+	if rollingReport != nil && opts.Output == "human" && !opts.Quiet {
+		_, _ = fmt.Fprintf(stdout, "scenery: rolling-upgrade ok against %s (%d durable, %d gateways/%d ops, %d migrations, %d warnings)\n",
+			rollingReport.BaselineRef, rollingReport.Summary.DurableExecutionsChecked, rollingReport.Summary.OpenAPIGatewaysChecked, rollingReport.Summary.OpenAPIOperationsChecked, rollingReport.Summary.SQLMigrationsChecked, rollingReport.Summary.Warnings)
+		for _, f := range rollingReport.Findings {
+			if f.Severity == "warning" {
+				_, _ = fmt.Fprintf(stdout, "scenery: warning: %s (%s): %s\n", f.Code, f.Subject, f.Message)
+			}
+		}
+	}
+	if result.Valid() && against == "" {
 		recordCheckCache(root, pinned, result)
 	}
 	return nil
