@@ -104,7 +104,14 @@ type HTTPClient struct {
 	streams map[*eventStream]struct{}
 }
 
-var _ Client = (*HTTPClient)(nil)
+func (metadata RequestMetadata) controlBase(typ string) assistantcontrol.Request {
+	return assistantcontrol.Request{
+		Kind: assistantcontrol.RequestKind, SchemaRevision: assistantcontrol.RequestSchemaRevision,
+		Type: typ, RequestID: metadata.RequestID, AssistantAddress: metadata.AssistantAddress,
+		RuntimeRevision: metadata.RuntimeRevision, CapabilityRevision: metadata.CapabilityRevision,
+		Principal: metadata.Principal, ConversationDigest: metadata.ConversationDigest,
+	}
+}
 
 // NewHTTPClient validates the helper address and creates a transport with
 // proxy lookup disabled and redirects rejected. The returned client is ready

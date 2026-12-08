@@ -77,37 +77,6 @@ type Request struct {
 	Data               json.RawMessage `json:"data,omitempty"`
 }
 
-// TurnRequest is the typed payload represented by RequestSendTurn.
-type TurnRequest struct {
-	Principal          string          `json:"principal"`
-	ConversationDigest string          `json:"conversation_digest"`
-	PrivateSessionID   string          `json:"private_session_id"`
-	ContinuationToken  string          `json:"continuation_token"`
-	RunID              string          `json:"run_id,omitempty"`
-	Message            string          `json:"message,omitempty"`
-	Data               json.RawMessage `json:"data,omitempty"`
-}
-
-// ApprovalRequest is the typed payload represented by RequestResolveApproval.
-type ApprovalRequest struct {
-	Principal          string `json:"principal"`
-	ConversationDigest string `json:"conversation_digest"`
-	PrivateSessionID   string `json:"private_session_id"`
-	ContinuationToken  string `json:"continuation_token"`
-	RunID              string `json:"run_id,omitempty"`
-	ApprovalID         string `json:"approval_id"`
-	Decision           string `json:"decision"`
-}
-
-// CancelRequest is the typed payload represented by RequestCancelRun.
-type CancelRequest struct {
-	Principal          string `json:"principal"`
-	ConversationDigest string `json:"conversation_digest"`
-	PrivateSessionID   string `json:"private_session_id"`
-	ContinuationToken  string `json:"continuation_token"`
-	RunID              string `json:"run_id"`
-}
-
 type Response struct {
 	Kind               string             `json:"kind"`
 	SchemaRevision     string             `json:"schema_revision"`

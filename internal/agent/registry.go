@@ -321,10 +321,6 @@ func (r *Registry) Delete(id string) (Session, bool, error) {
 	return r.delete(id, 0, Owner{}, false)
 }
 
-func (r *Registry) DeleteOwned(id string, ownerPID int) (Session, bool, error) {
-	return r.delete(id, ownerPID, Owner{}, false)
-}
-
 func (r *Registry) DeleteOwnedIdentity(id string, ownerPID int, owner Owner, strict bool) (Session, bool, error) {
 	return r.delete(id, ownerPID, owner, strict)
 }

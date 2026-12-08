@@ -59,16 +59,8 @@ func OpenStore(home, appID string) (*Store, error) {
 	return &Store{appID: appID, dir: filepath.Join(home, "apps", appID), flush: func(file *os.File) error { return DurableFlush(file) }}, nil
 }
 
-// AppID returns the application the store belongs to.
-func (s *Store) AppID() string { return s.appID }
-
 // Dir returns the application's store directory.
 func (s *Store) Dir() string { return s.dir }
-
-// SecretsDir returns the backend-owned secret directory of an environment.
-func (s *Store) SecretsDir(environment string) string {
-	return filepath.Join(s.dir, "secrets", environment)
-}
 
 func checkEnvironment(environment string) error {
 	if !ValidIdentifier(environment) {

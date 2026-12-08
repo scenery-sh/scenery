@@ -171,43 +171,6 @@ func validateDescriptorRevision(value string) error {
 	return nil
 }
 
-// LoadRuntimeConfig reads one strict descriptor file.  Unknown
-// fields, duplicate JSON members, trailing values, and oversized files fail
-// closed before any helper client is touched.
-func LoadRuntimeConfig(path string) (RuntimeConfig, error) {
-	path = strings.TrimSpace(path)
-	if path == "" {
-		return RuntimeConfig{}, nil
-	}
-	info, err := os.Lstat(path)
-	if err != nil {
-		return RuntimeConfig{}, fmt.Errorf("%w: unable to read descriptor file", errRuntimeConfig)
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
-		return RuntimeConfig{}, fmt.Errorf("%w: descriptor file must be a private regular file", errRuntimeConfig)
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return RuntimeConfig{}, fmt.Errorf("%w: unable to read descriptor file", errRuntimeConfig)
-	}
-	defer func() { _ = file.Close() }()
-	data, err := io.ReadAll(io.LimitReader(file, runtimeConfigLimit+1))
-	if err != nil {
-		return RuntimeConfig{}, fmt.Errorf("%w: unable to read descriptor file", errRuntimeConfig)
-	}
-	if int64(len(data)) > runtimeConfigLimit {
-		return RuntimeConfig{}, fmt.Errorf("%w: descriptor file is too large", errRuntimeConfig)
-	}
-	var config RuntimeConfig
-	if err := decodeStrictJSON(data, &config); err != nil {
-		return RuntimeConfig{}, fmt.Errorf("%w: %v", errRuntimeConfig, err)
-	}
-	if err := config.Validate(); err != nil {
-		return RuntimeConfig{}, err
-	}
-	return config, nil
-}
-
 // WriteRuntimeConfig writes the private supervisor descriptor map
 // atomically with mode 0600. Unlike MarshalJSON, this explicit server-only
 // writer includes control address/token fields because it is the handoff

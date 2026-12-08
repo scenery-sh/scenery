@@ -5,7 +5,6 @@ package agent
 import (
 	"errors"
 	"os"
-	"os/exec"
 	"syscall"
 )
 
@@ -19,9 +18,4 @@ func unlockProcessLock(file *os.File) error {
 
 func processLockBusy(err error) bool {
 	return errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)
-}
-
-func inheritProcessLock(file *os.File, cmd *exec.Cmd) (bool, error) {
-	cmd.ExtraFiles = append(cmd.ExtraFiles, file)
-	return true, nil
 }

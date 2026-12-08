@@ -131,10 +131,11 @@ func runSceneryHarnessSelf(ctx context.Context, stdout io.Writer, args []string)
 		resp.Steps = append(resp.Steps, runHarnessAffectedPackageTestsStep(ctx, repoRoot, changedArea, opts.FreshTests, artifactCtx))
 	case harnessSelfModeDefault, harnessSelfModeRace, harnessSelfModeRelease:
 		var (
-			goChecks   sync.WaitGroup
-			goTestStep harnessStep
-			testTiming *harnessTestTimingReport
-			goLintStep harnessStep
+			goChecks     sync.WaitGroup
+			goTestStep   harnessStep
+			testTiming   *harnessTestTimingReport
+			goLintStep   harnessStep
+			deadCodeStep harnessStep
 		)
 		goChecks.Go(func() {
 			goTestStep, testTiming = runHarnessGoTestTimingStepForMode(ctx, repoRoot, opts.Mode, opts.FreshTests, artifactCtx)
@@ -142,9 +143,12 @@ func runSceneryHarnessSelf(ctx context.Context, stdout io.Writer, args []string)
 		goChecks.Go(func() {
 			goLintStep = runHarnessGoLintStep(ctx, repoRoot, artifactCtx)
 		})
+		goChecks.Go(func() {
+			deadCodeStep = runHarnessDeadCodeStep(ctx, repoRoot)
+		})
 		goChecks.Wait()
 		resp.TestTiming = testTiming
-		resp.Steps = append(resp.Steps, goTestStep, goLintStep)
+		resp.Steps = append(resp.Steps, goTestStep, goLintStep, deadCodeStep)
 		if opts.Mode == harnessSelfModeRace {
 			resp.Steps = append(resp.Steps, runHarnessExecStep(ctx, repoRoot, "race shortlist", []string{"go", "test", "-race", "./internal/agent", "./internal/localproxy", "./runtime", "./cmd/scenery"}, artifactCtx))
 		}

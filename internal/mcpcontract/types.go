@@ -3,7 +3,6 @@
 package mcpcontract
 
 import (
-	"context"
 	"encoding/json"
 
 	"scenery.sh/internal/spec"
@@ -16,11 +15,9 @@ const (
 	ToolNamePattern          = `^[a-z][a-z0-9_]{0,127}$`
 	MaximumInputBytes        = 16 << 20
 	MaximumResultBytes       = 16 << 20
-	// FailedOutcome names a framework failure result. Its problem carries a
-	// stable code (errs codes or InternalErrorCode) and a message. Declared
+	// FailedOutcome names a framework failure result. Declared
 	// operation outcomes cannot use the reserved name.
-	FailedOutcome     = "failed"
-	InternalErrorCode = "internal_error"
+	FailedOutcome = "failed"
 )
 
 var ManifestSchemaRevision = string(spec.SchemaRevision(manifestSchemaDescriptor))
@@ -82,27 +79,8 @@ const (
 	ApprovalAlways Approval = "always"
 )
 
-// ToolCallContext is derived from a short-lived private assertion. Principal
-// is a Scenery identity, never an application bearer token or external secret.
-type ToolCallContext struct {
-	Principal          string `json:"principal"`
-	AssistantAddress   string `json:"assistant_address"`
-	ConversationDigest string `json:"conversation_digest"`
-	// RunID names the assistant run making the call, as the helper attributes
-	// it; a process host selects the call's generation by it.
-	RunID              string            `json:"run_id,omitempty"`
-	CapabilityRevision string            `json:"capability_revision"`
-	RequestID          string            `json:"request_id"`
-	TraceContext       map[string]string `json:"trace_context,omitempty"`
-	IdempotencyKey     string            `json:"idempotency_key,omitempty"`
-}
-
 type ToolOutcome struct {
 	Outcome string          `json:"outcome"`
 	Value   json.RawMessage `json:"value,omitempty"`
 	Problem json.RawMessage `json:"problem,omitempty"`
-}
-
-type ToolDispatcher interface {
-	CallTool(context.Context, ToolCallContext, string, json.RawMessage) (ToolOutcome, error)
 }

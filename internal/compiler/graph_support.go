@@ -2,20 +2,7 @@ package compiler
 
 import graphmodel "scenery.sh/internal/graph"
 
-const ()
-
-type GraphOptions = graphmodel.GraphOptions
-type GraphEdge = graphmodel.GraphEdge
-type ResourceGraph = graphmodel.ResourceGraph
-type ContextOptions = graphmodel.ContextOptions
-type ContextBundle = graphmodel.ContextBundle
-
 var (
-	Graph                          = graphmodel.Graph
-	Context                        = graphmodel.Context
-	ContextSnapshot                = graphmodel.ContextSnapshot
-	ContextSnapshotWithDiagnostics = graphmodel.ContextSnapshotWithDiagnostics
-
 	walkRefs = graphmodel.WalkReferences
 
 	setFieldProvenance           = graphmodel.SetFieldProvenance

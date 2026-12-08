@@ -80,25 +80,6 @@ func DatabaseURLWithName(rawURL, dbName string) (string, error) {
 	return u.String(), nil
 }
 
-// EnsureTemplateDatabase materializes a sealed PostgreSQL template database
-// (`IS_TEMPLATE = true ALLOW_CONNECTIONS = false`) if not already present.
-// It returns templateHit == true when a sealed template with templateName already existed.
-func EnsureTemplateDatabase(
-	ctx context.Context,
-	admin *sql.DB,
-	adminServerURL string,
-	appID string,
-	templateName string,
-	populate func(ctx context.Context, dbURL string) error,
-) (bool, error) {
-	hit, release, err := HoldTemplateDatabase(ctx, admin, adminServerURL, appID, templateName, populate)
-	if err != nil {
-		return false, err
-	}
-	_ = release()
-	return hit, nil
-}
-
 // HoldTemplateDatabase ensures templateName exists as a sealed PostgreSQL template
 // database and returns a shared session-level advisory lock lease that prevents
 // concurrent template pruning from dropping templateName until release is called.
@@ -196,17 +177,6 @@ func HoldTemplateDatabase(
 	}
 	_ = pruneOldTemplates(ctx, conn, TemplateScopePrefix(appID), templateName)
 	return false, release, nil
-}
-
-// HasSealedTemplate reports whether templateName exists and is sealed as a template database.
-func HasSealedTemplate(ctx context.Context, admin *sql.DB, templateName string) (bool, error) {
-	var ok bool
-	err := admin.QueryRowContext(
-		ctx,
-		`SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1 AND datistemplate AND NOT datallowconn)`,
-		strings.TrimSpace(templateName),
-	).Scan(&ok)
-	return ok, err
 }
 
 // CloneDatabaseFromTemplate creates targetName using `CREATE DATABASE <target> TEMPLATE <tpl>`.

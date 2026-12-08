@@ -860,7 +860,7 @@ func harnessStepEffects(step harnessStep) []string {
 		set["external-binary"] = true
 		set["filesystem-read"] = true
 		set["tempdir"] = true
-	case "schema validation", "changed area oracle", "contract drift checks", "knowledge contract", "architecture checks":
+	case "schema validation", "changed area oracle", "contract drift checks", "knowledge contract", "architecture checks", "dead code":
 		set["filesystem-read"] = true
 	}
 	return sortedStringSet(set)

@@ -22,11 +22,6 @@ const (
 	// browser route.
 	RouteDashboard = "dashboard"
 
-	// RoutePathMode marks a registered route host that dispatches the whole
-	// path-mode manifest instead of one backend route. It is internal-only
-	// and never a valid route or alias name.
-	RoutePathMode = "__path"
-
 	PathModeRuntimePrefix = "/runtime"
 	// PathModeRuntimeStoragePath streams development runtime storage transfers.
 	PathModeRuntimeStoragePath = PathModeRuntimePrefix + "/storage"
@@ -154,18 +149,6 @@ type PortLease struct {
 	Owner         Owner     `json:"owner"`
 	CreatedAt     time.Time `json:"created_at"`
 	UpdatedAt     time.Time `json:"updated_at"`
-}
-
-type AliasLease struct {
-	Host      string    `json:"host"`
-	Route     string    `json:"route"`
-	SessionID string    `json:"session_id"`
-	AppRoot   string    `json:"app_root"`
-	OwnerPID  int       `json:"owner_pid,omitempty"`
-	Owner     Owner     `json:"owner"`
-	URL       string    `json:"url"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
 }
 
 type RegisterResponse struct {

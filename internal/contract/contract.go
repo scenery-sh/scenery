@@ -162,8 +162,6 @@ func (ref SecretRef) Lookup() ([]byte, bool, error) {
 	return secretRevealer(ref)
 }
 
-type ExecutionReceipt = runtimeapi.ExecutionReceipt
-
 type Problem struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
@@ -202,6 +200,3 @@ func WithStandaloneInvocation(ctx context.Context, opts StandaloneInvocation) co
 func InvocationFromContext(ctx context.Context) (Invocation, bool) {
 	return runtimeapi.InvocationFromContext(ctx)
 }
-
-// Registry is the generated-adapter registration boundary.
-type Registry = runtimeapi.Registry

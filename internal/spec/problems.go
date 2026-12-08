@@ -37,12 +37,3 @@ func StandardProblemHTTPStatus(name string) (int, bool) {
 	status, ok := standardProblemStatusByName[name]
 	return status, ok
 }
-
-// StandardProblemNames returns the canonical list of standard problem names.
-func StandardProblemNames() []string {
-	names := make([]string, len(standardProblems))
-	for index, entry := range standardProblems {
-		names[index] = entry.Name
-	}
-	return names
-}

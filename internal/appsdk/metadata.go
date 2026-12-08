@@ -19,12 +19,6 @@ func SetMetadata(value shared.AppMetadata) {
 	metadata.Unlock()
 }
 
-func SetPublicBaseURL(value string) {
-	metadata.Lock()
-	metadata.value.APIBaseURL = value
-	metadata.Unlock()
-}
-
 func Metadata() *shared.AppMetadata {
 	metadata.RLock()
 	value := metadata.value

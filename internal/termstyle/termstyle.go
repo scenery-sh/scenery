@@ -8,16 +8,14 @@ import (
 )
 
 const (
-	resetCode   = "\x1b[0m"
-	boldCode    = "\x1b[1m"
-	dimCode     = "\x1b[2m"
-	redCode     = "\x1b[31m"
-	greenCode   = "\x1b[32m"
-	yellowCode  = "\x1b[33m"
-	blueCode    = "\x1b[34m"
-	magentaCode = "\x1b[35m"
-	cyanCode    = "\x1b[36m"
-	inverseCode = "\x1b[7m"
+	resetCode  = "\x1b[0m"
+	boldCode   = "\x1b[1m"
+	dimCode    = "\x1b[2m"
+	redCode    = "\x1b[31m"
+	greenCode  = "\x1b[32m"
+	yellowCode = "\x1b[33m"
+	blueCode   = "\x1b[34m"
+	cyanCode   = "\x1b[36m"
 )
 
 type Palette struct {
@@ -56,16 +54,8 @@ func (p Palette) Blue(text string) string {
 	return p.wrap(blueCode, text)
 }
 
-func (p Palette) Magenta(text string) string {
-	return p.wrap(magentaCode, text)
-}
-
 func (p Palette) Cyan(text string) string {
 	return p.wrap(cyanCode, text)
-}
-
-func (p Palette) Inverse(text string) string {
-	return p.wrap(inverseCode, text)
 }
 
 func (p Palette) wrap(code, text string) string {

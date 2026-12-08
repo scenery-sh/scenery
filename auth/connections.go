@@ -5,13 +5,7 @@ import (
 
 	"scenery.sh/errs"
 	"scenery.sh/internal/appsdk"
-	"scenery.sh/internal/connectionapi"
 )
-
-type ConnectionProvider = connectionapi.ProviderConfig
-type ConnectionStartParams = connectionapi.StartParams
-type ConnectionStartResponse = connectionapi.StartResponse
-type ConnectionResponse = connectionapi.Status
 
 // ConnectionToken returns a bearer token for the authenticated standard-auth
 // user. Required scopes are permissions, not a request to downscope the token.

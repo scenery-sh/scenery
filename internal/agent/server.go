@@ -193,20 +193,6 @@ func (s *Server) RouterAddr() string {
 	return s.routerAddr
 }
 
-func (s *Server) RouterScheme() string {
-	if s == nil || s.routerScheme == "" {
-		return "http"
-	}
-	return s.routerScheme
-}
-
-func (s *Server) PublicRouterAddr() string {
-	if s == nil || strings.TrimSpace(s.publicRouterAddr) == "" {
-		return ""
-	}
-	return s.publicRouterAddr
-}
-
 func (s *Server) GetSession(id string) (Session, bool) {
 	if s == nil || s.registry == nil {
 		return Session{}, false

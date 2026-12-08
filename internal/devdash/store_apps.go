@@ -294,27 +294,6 @@ func (s *Store) UpsertApp(ctx context.Context, app AppRecord) error {
 	})
 }
 
-func (s *Store) ListApps(ctx context.Context) ([]AppRecord, error) {
-	var apps []AppRecord
-	err := s.withState(ctx, false, func(state *storeState) error {
-		for _, stored := range state.Apps {
-			app := stored.toAppRecord()
-			app.RouteID = app.ID
-			app.Offline = !app.Running
-			app = normalizeAppRecord(app)
-			apps = append(apps, app)
-		}
-		sort.SliceStable(apps, func(i, j int) bool {
-			if apps[i].Running != apps[j].Running {
-				return apps[i].Running
-			}
-			return apps[i].Name < apps[j].Name
-		})
-		return nil
-	})
-	return apps, err
-}
-
 func (s *Store) ListAppSessions(ctx context.Context) ([]AppRecord, error) {
 	var apps []AppRecord
 	err := s.withState(ctx, false, func(state *storeState) error {

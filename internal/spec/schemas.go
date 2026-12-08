@@ -398,10 +398,6 @@ func SourceSchemaRevision(schema *SourceBlockSchema) Revision {
 	return sourceSchemaRevisions(schema, sourceSchemaIndex.dynamicFields)[schema]
 }
 
-func SourceSchemaRevisionForInternalName(name string) Revision {
-	return sourceSchemaIndex.byInternal[name]
-}
-
 func sourceSchemaRevisions(
 	root *authoredBlockSchema,
 	dynamicFields map[authoredFieldKey]dynamicRevisionDomain,
@@ -595,10 +591,6 @@ func ResourceFieldRevisionDomain(kind, name string) (string, bool) {
 
 func AuthoredPublicSchema(revision string) (map[string]any, bool) {
 	return authoredPublicSchema(revision)
-}
-
-func PublicAuthoredBlockSchema(schema *SourceBlockSchema) map[string]any {
-	return publicAuthoredBlockSchema(schema)
 }
 
 func DynamicResourceRevisionDomains() map[string]map[string]DynamicRevisionDomain {

@@ -2,7 +2,6 @@ package redact
 
 import (
 	"fmt"
-	"net/http"
 	"net/url"
 	"reflect"
 	"regexp"
@@ -65,21 +64,6 @@ func URL(raw string) (string, bool) {
 		parsed.RawQuery = query.Encode()
 	}
 	return parsed.String(), true
-}
-
-func Headers(headers http.Header) map[string]string {
-	if len(headers) == 0 {
-		return nil
-	}
-	out := make(map[string]string, len(headers))
-	for key, values := range headers {
-		if SensitiveKey(key) {
-			out[key] = Placeholder
-			continue
-		}
-		out[key] = strings.Join(values, ", ")
-	}
-	return out
 }
 
 func Metadata(meta map[string]any) map[string]any {

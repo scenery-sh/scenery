@@ -2,7 +2,6 @@ package auth
 
 import (
 	"strings"
-	"time"
 )
 
 // AuthUserID is the unique identifier for a standard-auth user.
@@ -97,14 +96,4 @@ func (d *AuthData) AuditTenantID() string {
 		return ""
 	}
 	return strings.TrimSpace(string(d.TenantID))
-}
-
-type AccessTokenOptions struct {
-	UserID          AuthUserID
-	TenantID        TenantID
-	SessionID       string
-	ActorUserID     AuthUserID
-	ImpersonationID string
-	ExpiresIn       time.Duration
-	Now             time.Time
 }

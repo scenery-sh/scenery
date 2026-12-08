@@ -133,6 +133,8 @@ func firstFileForHarnessStep(repoRoot string, step harnessStep) string {
 		return ".scenery/harness/changed-area-latest.json"
 	case "architecture checks":
 		return "scripts/verify/harness_arch_layers.go"
+	case "dead code":
+		return "scripts/verify/harness_deadcode.go"
 	case "contract drift checks":
 		return "scripts/verify/harness_drift.go"
 	case "go tests":

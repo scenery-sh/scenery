@@ -153,10 +153,6 @@ func (c *Client) List(ctx context.Context, appRoot string) ([]Session, error) {
 	return out.Sessions, nil
 }
 
-func (c *Client) DeleteOwned(ctx context.Context, sessionID string, ownerPID int, signal bool) (Session, bool, error) {
-	return c.deleteOwned(ctx, sessionID, ownerPID, Owner{}, false, signal)
-}
-
 func (c *Client) DeleteOwnedSession(ctx context.Context, session Session, signal bool) (Session, bool, error) {
 	ownerPID := firstPositive(session.OwnerPID, session.Owner.PID)
 	if ownerPID <= 0 {

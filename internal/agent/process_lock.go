@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 )
 
@@ -31,23 +30,6 @@ func AcquireProcessLock(path string) (*ProcessLock, error) {
 		return nil, err
 	}
 	return &ProcessLock{file: file}, nil
-}
-
-func (l *ProcessLock) Inherit(cmd *exec.Cmd) (bool, error) {
-	if l == nil || l.file == nil || cmd == nil {
-		return false, nil
-	}
-	return inheritProcessLock(l.file, cmd)
-}
-
-// CloseParent leaves an inherited lock held by the child until it exits.
-func (l *ProcessLock) CloseParent() error {
-	if l == nil || l.file == nil {
-		return nil
-	}
-	err := l.file.Close()
-	l.file = nil
-	return err
 }
 
 func (l *ProcessLock) Release() error {

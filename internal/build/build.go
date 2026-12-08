@@ -166,12 +166,6 @@ const (
 	buildStateVersion = "10"
 )
 
-type CachedGraph struct {
-	Result      *Result
-	Metadata    json.RawMessage
-	APIEncoding json.RawMessage
-}
-
 type LatestBuildManifest struct {
 	machine.ArtifactIdentity
 	App   LatestBuildManifestApp    `json:"app"`

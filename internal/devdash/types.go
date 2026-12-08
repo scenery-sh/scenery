@@ -5,21 +5,12 @@ import (
 	"time"
 
 	"scenery.sh/internal/devreport"
-	"scenery.sh/internal/envpolicy"
 )
 
 const (
-	DashboardAddr = "127.0.0.1:9401"
 	WebSocketPath = "/__scenery"
 	ReportPath    = "/__scenery/report"
 )
-
-func ListenAddr() string {
-	if value := envpolicy.Get("SCENERY_DEV_DASHBOARD_ADDR"); value != "" {
-		return value
-	}
-	return DashboardAddr
-}
 
 type AppRecord struct {
 	RouteID             string

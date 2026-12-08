@@ -174,20 +174,6 @@ type authorizationParser struct {
 	validateOnly bool
 }
 
-// EvaluateContractAuthorizationRule evaluates one authorization rule against
-// live request variables.
-func EvaluateContractAuthorizationRule(source string, variables map[string]any) (bool, error) {
-	value, err := parseContractAuthorizationExpression(source, variables, false)
-	if err != nil {
-		return false, err
-	}
-	result, ok := value.(bool)
-	if !ok {
-		return false, fmt.Errorf("authorization expression did not produce bool")
-	}
-	return result, nil
-}
-
 func ValidateContractAuthorizationExpression(source string) error {
 	value, err := parseContractAuthorizationExpression(source, nil, true)
 	if err != nil {

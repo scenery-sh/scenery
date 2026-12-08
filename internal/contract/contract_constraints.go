@@ -23,12 +23,6 @@ type ContractConstraints struct {
 	UniqueItems bool
 }
 
-//go:fix inline
-func ContractStringConstraint(value string) *string { return new(value) }
-
-//go:fix inline
-func ContractIntConstraint(value int64) *int64 { return new(value) }
-
 // ValidateContractValue enforces one field's contract constraints against
 // the generated Go representation.
 func ValidateContractValue(value any, typeExpression string, constraints ContractConstraints) error {

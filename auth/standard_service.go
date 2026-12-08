@@ -27,64 +27,6 @@ type UserProfile struct {
 	IsSuperadmin  bool   `json:"is_superadmin"`
 }
 
-type OperatorModeState struct {
-	Eligible       bool   `json:"eligible"`
-	Active         bool   `json:"active"`
-	StepUpRequired bool   `json:"step_up_required"`
-	ExpiresAt      string `json:"expires_at,omitempty"`
-	Reason         string `json:"reason,omitempty"`
-}
-
-type OrganizationSession struct {
-	TenantID   string `json:"tenant_id"`
-	TenantName string `json:"tenant_name"`
-	Role       string `json:"role"`
-}
-
-type ImpersonationState struct {
-	ActorUserID     string `json:"actor_user_id,omitempty"`
-	ImpersonationID string `json:"impersonation_id,omitempty"`
-	Reason          string `json:"reason,omitempty"`
-}
-
-type AuthBootstrapResponse struct {
-	Token           string                `json:"token"`
-	User            UserProfile           `json:"user"`
-	CurrentTenantID string                `json:"current_tenant_id"`
-	Organizations   []OrganizationSession `json:"organizations"`
-	Impersonation   ImpersonationState    `json:"impersonation"`
-	OperatorMode    OperatorModeState     `json:"operator_mode"`
-}
-
-type AuthSessionResponse struct {
-	AuthBootstrapResponse
-	SetCookie string `json:"-" header:"Set-Cookie"`
-}
-
-type EmailSignupParams struct {
-	Email        string `json:"email"`
-	Password     string `json:"password"`
-	DisplayName  string `json:"display_name,omitempty"`
-	RedirectPath string `json:"redirect_path,omitempty"`
-}
-
-type EmailSignupResponse struct {
-	RequiresEmailVerification bool   `json:"requires_email_verification"`
-	Email                     string `json:"email"`
-	DevVerificationToken      string `json:"dev_verification_token,omitempty"`
-}
-
-type EmailLoginParams struct {
-	Email    string `json:"email"`
-	Password string `json:"password"`
-}
-
-type RefreshParams struct {
-	// RefreshToken is resolved from the runtime's refresh cookie when empty;
-	// see refreshCookieName.
-	RefreshToken string
-}
-
 func invalidArgument(message string) error {
 	return errs.B().Code(errs.InvalidArgument).Msg(message).Err()
 }

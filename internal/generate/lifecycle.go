@@ -32,24 +32,6 @@ func GenerateWithContext(ctx context.Context, root, selector string, check bool)
 	return res, err
 }
 
-// GenerationNodes exposes the same selected producers used by generation.
-// Inspection describes the plan without rendering or starting a checker.
-func GenerationNodes(result *compiler.Result, selector string, check bool) ([]lifecycle.Node, error) {
-	op, err := newGenerationOperation(result, selector, check)
-	if err != nil {
-		return nil, err
-	}
-	nodes, err := op.plan(false)
-	if err != nil {
-		return nil, err
-	}
-	plan, err := lifecycle.New(nodes)
-	if err != nil {
-		return nil, err
-	}
-	return plan.Nodes(), nil
-}
-
 type generationOperation struct {
 	compilation                     *compiler.Result
 	selector                        string

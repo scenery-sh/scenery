@@ -3,7 +3,6 @@ package connectionapi
 import (
 	"fmt"
 	"slices"
-	"strings"
 )
 
 // NormalizeScopes preserves the case and meaning of opaque OAuth scope tokens.
@@ -22,20 +21,4 @@ func NormalizeScopes(scopes []string) ([]string, error) {
 	}
 	slices.Sort(out)
 	return slices.Compact(out), nil
-}
-
-func ParseScopes(value string) ([]string, error) {
-	if value == "" {
-		return []string{}, nil
-	}
-	return NormalizeScopes(strings.Split(value, " "))
-}
-
-func ContainsScopes(have, required []string) bool {
-	for _, scope := range required {
-		if !slices.Contains(have, scope) {
-			return false
-		}
-	}
-	return true
 }

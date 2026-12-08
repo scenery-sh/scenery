@@ -636,18 +636,6 @@ func ValidateRevisions(actualRuntime, actualCapability, expectedRuntime, expecte
 	return nil
 }
 
-func (request Request) ValidateRevisions(expectedRuntime, expectedCapability string) error {
-	return ValidateRevisions(request.RuntimeRevision, request.CapabilityRevision, expectedRuntime, expectedCapability)
-}
-
-func (response Response) ValidateRevisions(expectedRuntime, expectedCapability string) error {
-	return ValidateRevisions(response.RuntimeRevision, response.CapabilityRevision, expectedRuntime, expectedCapability)
-}
-
-func (event Event) ValidateRevisions(expectedRuntime, expectedCapability string) error {
-	return ValidateRevisions(event.RuntimeRevision, event.CapabilityRevision, expectedRuntime, expectedCapability)
-}
-
 func (descriptor RuntimeDescriptor) ValidateRevisions(expectedRuntime, expectedCapability string) error {
 	return ValidateRevisions(descriptor.RuntimeRevision, descriptor.CapabilityRevision, expectedRuntime, expectedCapability)
 }

@@ -333,26 +333,6 @@ WHERE service = $1 AND id = $2
 	return job, true, nil
 }
 
-func (s *Store) PurgeExpiredJobs(ctx context.Context) (int64, error) {
-	result, err := s.db.ExecContext(ctx, `
-DELETE FROM scenery.durable_jobs
-WHERE service = $1 AND completed_at IS NOT NULL
-  AND (
-    (state = 'succeeded' AND success_retention_ms > 0 AND completed_at <= now() - (success_retention_ms * interval '1 millisecond'))
-    OR
-    (state IN ('failed', 'canceled') AND failure_retention_ms > 0 AND completed_at <= now() - (failure_retention_ms * interval '1 millisecond'))
-  )
-`, s.Service)
-	if err != nil {
-		return 0, fmt.Errorf("durable store: purge expired jobs: %w", err)
-	}
-	count, err := result.RowsAffected()
-	if err != nil {
-		return 0, fmt.Errorf("durable store: purge expired jobs rows affected: %w", err)
-	}
-	return count, nil
-}
-
 func (s *Store) JobEvents(ctx context.Context, jobID string) ([]JobEvent, error) {
 	jobID = strings.TrimSpace(jobID)
 	if jobID == "" {
@@ -402,7 +382,7 @@ func (s *Store) CancelJob(ctx context.Context, jobID string) error {
 UPDATE scenery.durable_jobs
 SET state = 'canceled', lease_id = NULL, lease_owner = NULL, lease_token_hash = NULL,
     lease_until = NULL, completed_at = now(), updated_at = now()
-WHERE service = $1 AND id = $2 AND state IN ('queued', 'running', 'failed')
+WHERE service = $1 AND id = $2 AND state IN ('queued', 'running', 'suspended', 'failed')
 `, s.Service, jobID)
 	if err != nil {
 		return rollback(tx, fmt.Errorf("durable store: cancel job %q: %w", jobID, err))

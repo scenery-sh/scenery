@@ -31,14 +31,6 @@ type Source struct {
 	positions *PositionIndex
 }
 
-// PositionIndex returns the source's byte-to-line/column index.
-func (source *Source) PositionIndex() *PositionIndex {
-	if source == nil {
-		return nil
-	}
-	return source.positions
-}
-
 type Block struct {
 	Type            string
 	Labels          []string

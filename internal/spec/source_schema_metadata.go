@@ -176,10 +176,6 @@ func authoredAttributeDefinition(revision, name string) authoredAttributeSchema 
 	return definition
 }
 
-func AuthoredAttributeDefinition(revision, name string) SourceAttributeSchema {
-	return cloneAuthoredAttributeSchema(authoredAttributeDefinition(revision, name))
-}
-
 func AuthoredFieldOverrides() map[AuthoredFieldKey]AuthoredFieldOverride {
 	result := make(map[AuthoredFieldKey]AuthoredFieldOverride, len(authoredFieldOverrides))
 	for key, override := range authoredFieldOverrides {
@@ -188,10 +184,6 @@ func AuthoredFieldOverrides() map[AuthoredFieldKey]AuthoredFieldOverride {
 		result[key] = override
 	}
 	return result
-}
-
-func AuthoredRevisionDomain(revision, name string) string {
-	return authoredRevisionDomain(revision, name)
 }
 
 func StatusBadgeVariants() []string {
