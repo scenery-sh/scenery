@@ -114,6 +114,10 @@ type devSupervisor struct {
 	// lastBuild is the outcome of the most recent build request, by the
 	// source snapshot it captured; guarded by mu.
 	lastBuild *devBuildAttempt
+	// lastSnapshot retains the most recent build's captured snapshot (and its
+	// verified compiler graph) so standby waits compute matching source digests;
+	// guarded by mu.
+	lastSnapshot fileSnapshot
 	// sourceWaitPoll overrides how often a source wait re-reads state; zero
 	// uses sourceWaitPollInterval.
 	sourceWaitPoll time.Duration

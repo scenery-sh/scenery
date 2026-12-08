@@ -14,6 +14,7 @@ import (
 
 	localagent "scenery.sh/internal/agent"
 	"scenery.sh/internal/build"
+	"scenery.sh/internal/compiler"
 	"scenery.sh/internal/devdash"
 	"scenery.sh/internal/machine"
 	"scenery.sh/internal/workspacetx"
@@ -129,6 +130,12 @@ func buildBlockKey(reason string, snapshot fileSnapshot) string {
 // the captured snapshot, and reports whether a block was or is in effect, so
 // the status that carries it must be persisted again.
 func (s *devSupervisor) recordBuildOutcome(captured fileSnapshot, err error) bool {
+	if s.root != "" && captured.contract == nil && captured.membership == nil {
+		if compiled, compileErr := compiler.Compile(s.root); compileErr == nil && compiled != nil && compiled.Valid() {
+			captured.contract = compiled
+			captured.captureCompilerRevisionFiles(s.root, captured, false)
+		}
+	}
 	attempt := &devBuildAttempt{SourceSnapshotDigest: snapshotFingerprint(captured)}
 	if err != nil && !errors.Is(err, errBuildSuperseded) && !workspacetx.IsActive(err) {
 		var modules []agentModule
@@ -141,6 +148,7 @@ func (s *devSupervisor) recordBuildOutcome(captured fileSnapshot, err error) boo
 	}
 	s.mu.Lock()
 	s.lastBuild = attempt
+	s.lastSnapshot = captured
 	previous := s.buildBlock
 	hadBlock := s.buildBlock != nil
 	reason := ""

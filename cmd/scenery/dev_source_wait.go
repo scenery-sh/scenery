@@ -58,7 +58,9 @@ func (s *devSupervisor) waitForSourceSnapshot(ctx context.Context, timeout time.
 	}
 	result := runtimeSourceWait{cliPayloadIdentity: newCLIPayloadIdentity(devRuntimeWaitKind), SourceFreshness: "unknown"}
 	var target string
-	if scanned, err := scanWatchedFiles(s.root); err == nil {
+	var targetSnap fileSnapshot
+	if scanned, err := s.scanCurrentSourceSnapshot(); err == nil {
+		targetSnap = scanned
 		target = snapshotFingerprint(scanned)
 		result.TargetSourceSnapshotDigest = target
 	}
@@ -68,7 +70,7 @@ func (s *devSupervisor) waitForSourceSnapshot(ctx context.Context, timeout time.
 			return result.finish(started, "source_missing")
 		}
 		if target != "" {
-			if currentSnap, err := scanWatchedFiles(s.root); err == nil {
+			if currentSnap, err := scanWatchedFilesReusing(s.root, targetSnap); err == nil {
 				if current := snapshotFingerprint(currentSnap); current != target {
 					result.CurrentSourceSnapshotDigest = current
 					result.SourceFreshness = "stale"
@@ -84,7 +86,7 @@ func (s *devSupervisor) waitForSourceSnapshot(ctx context.Context, timeout time.
 			remaining := time.Until(started.Add(timeout))
 			if err := readWorkerSourceStatus(ctx, generation.endpoint, remaining, &served); err == nil {
 				if target != "" {
-					if currentSnap, scanErr := scanWatchedFiles(s.root); scanErr == nil {
+					if currentSnap, scanErr := scanWatchedFilesReusing(s.root, targetSnap); scanErr == nil {
 						if current := snapshotFingerprint(currentSnap); current != target {
 							result.CurrentSourceSnapshotDigest = current
 							result.SourceFreshness = "stale"
@@ -110,6 +112,31 @@ func (s *devSupervisor) waitForSourceSnapshot(ctx context.Context, timeout time.
 		case <-time.After(poll):
 		}
 	}
+}
+
+// scanSourceSnapshot scans the watched workspace including graph-selected
+// revision inputs (such as custom implementation_root files) so standby wait
+// digests match the snapshot captured by recordBuildOutcome.
+func scanSourceSnapshot(root string, seed fileSnapshot) (fileSnapshot, error) {
+	graph := seed.membership
+	if graph == nil {
+		graph = seed.contract
+	}
+	if compiled, err := reuseStartupCompilerResult(root, graph); err == nil && compiled != nil && compiled.Valid() {
+		seed.contract = compiled
+		seed.membership = nil
+	} else {
+		seed.contract = nil
+		seed.membership = nil
+	}
+	return scanWatchedFilesReusing(root, seed)
+}
+
+func (s *devSupervisor) scanCurrentSourceSnapshot() (fileSnapshot, error) {
+	s.mu.RLock()
+	seed := s.lastSnapshot
+	s.mu.RUnlock()
+	return scanSourceSnapshot(s.root, seed)
 }
 
 func (result runtimeSourceWait) finish(started time.Time, outcome string) (runtimeSourceWait, error) {

@@ -3,13 +3,18 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
+	"syscall"
 	"time"
 
 	"github.com/gorilla/websocket"
 	"scenery.sh/internal/app"
 )
+
+const sourceWaitHandoffRetryInterval = 50 * time.Millisecond
 
 // worktreeRuntimeCall sends one development runtime RPC call to the verified
 // owner of the app root's single running session and decodes its result. The
@@ -88,35 +93,143 @@ func worktreeRuntimeCall(ctx context.Context, appRoot, method string, params map
 	}
 }
 
+// isSourceWaitHandoffError reports whether a wait call failed due to a
+// transient standby-to-kernel handoff or host restart rather than a terminal
+// precondition or protocol error.
+func isSourceWaitHandoffError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if websocket.IsCloseError(err,
+		websocket.CloseServiceRestart,
+		websocket.CloseGoingAway,
+		websocket.CloseAbnormalClosure,
+	) {
+		return true
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) {
+		return true
+	}
+	var opErr *net.OpError
+	return errors.As(err, &opErr)
+}
+
 // waitForWorktreeSource asks the running session to wait until the source as
-// it is now is served.
+// it is now is served, transparently continuing across a standby-to-kernel
+// listener handoff within the same target snapshot and timeout budget.
 func waitForWorktreeSource(ctx context.Context, appRoot string, timeout time.Duration) (runtimeSourceWait, error) {
 	if timeout <= 0 {
 		timeout = defaultSourceWaitTimeout
 	}
+	timeout = min(timeout, maxSourceWaitTimeout)
 	ctx, cancel := context.WithTimeout(ctx, timeout+10*time.Second)
 	defer cancel()
-	var result runtimeSourceWait
 	root, err := resolveStatusAppRoot(appRoot)
 	if err != nil {
+		return runtimeSourceWait{}, err
+	}
+	return waitForWorktreeSourceWith(ctx, root, timeout, sourceWaitHandoffRetryInterval, func(callCtx context.Context, remaining time.Duration) (runtimeSourceWait, error) {
+		var result runtimeSourceWait
+		endpoint, found, err := readWorkerDevEndpoint(root)
+		if err != nil {
+			return result, err
+		}
+		if found {
+			err = readWorkerSourceStatus(callCtx, endpoint, remaining, &result)
+		} else {
+			err = worktreeRuntimeCall(callCtx, root, "wait", map[string]any{"timeout_ms": remaining.Milliseconds()}, &result)
+		}
 		return result, err
+	})
+}
+
+func waitForWorktreeSourceWith(
+	ctx context.Context,
+	root string,
+	timeout time.Duration,
+	retryInterval time.Duration,
+	attempt func(context.Context, time.Duration) (runtimeSourceWait, error),
+) (runtimeSourceWait, error) {
+	started := time.Now()
+	deadline := started.Add(timeout)
+	if retryInterval <= 0 {
+		retryInterval = sourceWaitHandoffRetryInterval
 	}
-	endpoint, found, err := readWorkerDevEndpoint(root)
-	if err != nil {
-		return result, err
+	var target string
+	var targetSnap fileSnapshot
+	if scanned, err := scanSourceSnapshot(root, fileSnapshot{}); err == nil {
+		targetSnap = scanned
+		target = snapshotFingerprint(scanned)
 	}
-	if found {
-		err = readWorkerSourceStatus(ctx, endpoint, timeout, &result)
-	} else {
-		err = worktreeRuntimeCall(ctx, root, "wait", map[string]any{"timeout_ms": timeout.Milliseconds()}, &result)
+	want := newCLIPayloadIdentity(devRuntimeWaitKind)
+	reconnected := false
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return runtimeSourceWait{
+				cliPayloadIdentity:         want,
+				TargetSourceSnapshotDigest: target,
+				SourceFreshness:            "unknown",
+			}.finish(started, "timeout")
+		}
+		if reconnected && target != "" {
+			if currentSnap, scanErr := scanWatchedFilesReusing(root, targetSnap); scanErr == nil {
+				if current := snapshotFingerprint(currentSnap); current != target {
+					return runtimeSourceWait{
+						cliPayloadIdentity:          want,
+						TargetSourceSnapshotDigest:  target,
+						CurrentSourceSnapshotDigest: current,
+						SourceFreshness:             "stale",
+					}.finish(started, "superseded")
+				}
+			}
+		}
+		callTimeout := min(max(remaining, time.Millisecond), maxSourceWaitTimeout)
+		result, err := attempt(ctx, callTimeout)
+		if err == nil {
+			if result.cliPayloadIdentity != want {
+				return runtimeSourceWait{}, fmt.Errorf("failed_precondition: the running scenery up answered %s %s, not %s %s; restart it with this Scenery", result.Kind, result.SchemaRevision, want.Kind, want.SchemaRevision)
+			}
+			if reconnected && target != "" {
+				if currentSnap, scanErr := scanWatchedFilesReusing(root, targetSnap); scanErr == nil {
+					if current := snapshotFingerprint(currentSnap); current != target {
+						return runtimeSourceWait{
+							cliPayloadIdentity:          want,
+							TargetSourceSnapshotDigest:  target,
+							CurrentSourceSnapshotDigest: current,
+							SourceFreshness:             "stale",
+						}.finish(started, "superseded")
+					}
+				}
+			}
+			if reconnected {
+				if elapsed := time.Since(started).Milliseconds(); elapsed > result.WaitedMS {
+					result.WaitedMS = elapsed
+				}
+			}
+			return result, nil
+		}
+		if ctx.Err() != nil || !isSourceWaitHandoffError(err) {
+			return result, err
+		}
+		reconnected = true
+		wait := min(retryInterval, time.Until(deadline))
+		if wait <= 0 {
+			return runtimeSourceWait{
+				cliPayloadIdentity:         want,
+				TargetSourceSnapshotDigest: target,
+				SourceFreshness:            "unknown",
+			}.finish(started, "timeout")
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return runtimeSourceWait{}, ctx.Err()
+		case <-timer.C:
+		}
 	}
-	if err != nil {
-		return result, err
-	}
-	if want := newCLIPayloadIdentity(devRuntimeWaitKind); result.cliPayloadIdentity != want {
-		return runtimeSourceWait{}, fmt.Errorf("failed_precondition: the running scenery up answered %s %s, not %s %s; restart it with this Scenery", result.Kind, result.SchemaRevision, want.Kind, want.SchemaRevision)
-	}
-	return result, nil
 }
 
 // runWorktreeSourceWait reports the scenery.dev-runtime.wait result of the app

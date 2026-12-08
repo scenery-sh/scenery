@@ -407,9 +407,9 @@ async fn run(mut input: Input) -> Result<()> {
         input.snapshot,
         export,
         control.token().into(),
-        watcher
-            .as_ref()
-            .map_or(host::Mode::Production, |w| host::Mode::Development(w.status())),
+        watcher.as_ref().map_or(host::Mode::Production, |w| {
+            host::Mode::Development(w.status())
+        }),
         (stop.clone(), assistants),
         publication.clone(),
     )?
@@ -421,44 +421,9 @@ async fn run(mut input: Input) -> Result<()> {
         host_builder = host_builder.with_dev_router(router);
     }
     let host = Arc::new(host_builder);
-    host.engine.prepare(&host).await?;
-    let control_listener = UnixListener::bind(directory.join("control.sock"))?;
-    let capability_listener = UnixListener::bind(directory.join("capabilities.sock"))?;
-    let mut servers = JoinSet::new();
-    let private_stop = CancellationToken::new();
-    if host.role.serves_ingress() {
-        assistant::Gateway::listeners(&host, &private_stop, &mut servers).await?;
-    }
-    servers.spawn(serve_private(
-        control_listener,
-        host.clone(),
-        private_stop.clone(),
-        false,
-    ));
-    servers.spawn(serve_private(
-        capability_listener,
-        host.clone(),
-        private_stop.clone(),
-        true,
-    ));
-    if let Some(listener) = dev_mcp_listener.take() {
-        servers.spawn(dev_mcp::serve_listener(
-            listener,
-            host.clone(),
-            private_stop.clone(),
-        ));
-    }
-    if let Some(resources) = &mut resources
-        && let Some(listener) = resources.reports.take()
-    {
-        servers.spawn(serve_reports(
-            TcpListener::from_std(listener)?,
-            host.clone(),
-            private_stop.clone(),
-        ));
-    }
     // Start serving the loopback dev router immediately on boot so /runtime and
-    // /runtime/health remain responsive while initial workers attest and publish.
+    // /runtime/health remain responsive while engine preparation, socket setup,
+    // and initial worker attestation run.
     let mut dev_router_task = if let Some(resources) = &mut resources
         && let Some(router_listener) = resources.router.take()
     {
@@ -470,27 +435,72 @@ async fn run(mut input: Input) -> Result<()> {
     } else {
         None
     };
-    tokio::select! {
-        result = control.publish_initial(plan) => {
-            if let Err(err) = result {
-                stop.cancel();
-                if let Some(mut task) = dev_router_task.take()
-                    && tokio::time::timeout(2 * DRAIN_TIMEOUT, &mut task).await.is_err()
-                {
-                    task.abort();
-                    let _ = task.await;
-                }
-                return Err(err);
-            }
+    let mut servers = JoinSet::new();
+    let private_stop = CancellationToken::new();
+    let prepare_result: Result<bool> = async {
+        tokio::select! {
+            result = host.engine.prepare(&host) => { result?; }
+            () = stop.cancelled() => return Ok(false),
         }
-        () = stop.cancelled() => {
-            if let Some(mut task) = dev_router_task.take()
-                && tokio::time::timeout(2 * DRAIN_TIMEOUT, &mut task).await.is_err()
-            {
-                task.abort();
-                let _ = task.await;
+        let control_listener = UnixListener::bind(directory.join("control.sock"))?;
+        let capability_listener = UnixListener::bind(directory.join("capabilities.sock"))?;
+        if host.role.serves_ingress() {
+            assistant::Gateway::listeners(&host, &private_stop, &mut servers).await?;
+        }
+        servers.spawn(serve_private(
+            control_listener,
+            host.clone(),
+            private_stop.clone(),
+            false,
+        ));
+        servers.spawn(serve_private(
+            capability_listener,
+            host.clone(),
+            private_stop.clone(),
+            true,
+        ));
+        if let Some(listener) = dev_mcp_listener.take() {
+            servers.spawn(dev_mcp::serve_listener(
+                listener,
+                host.clone(),
+                private_stop.clone(),
+            ));
+        }
+        if let Some(resources) = &mut resources
+            && let Some(listener) = resources.reports.take()
+        {
+            servers.spawn(serve_reports(
+                TcpListener::from_std(listener)?,
+                host.clone(),
+                private_stop.clone(),
+            ));
+        }
+        tokio::select! {
+            result = control.publish_initial(plan) => {
+                result?;
+                Ok(true)
             }
+            () = stop.cancelled() => Ok(false),
+        }
+    }
+    .await;
+    match prepare_result {
+        Ok(true) => {}
+        Ok(false) => {
+            stop.cancel();
+            drain_dev_router(&mut dev_router_task).await;
+            private_stop.cancel();
+            servers.shutdown().await;
+            signals.abort();
             return Ok(());
+        }
+        Err(err) => {
+            stop.cancel();
+            drain_dev_router(&mut dev_router_task).await;
+            private_stop.cancel();
+            servers.shutdown().await;
+            signals.abort();
+            return Err(err);
         }
     }
     let shutdown = private_stop.clone();
@@ -565,14 +575,7 @@ async fn run(mut input: Input) -> Result<()> {
             },
         };
         stop.cancel();
-        if let Some(mut task) = dev_router_task.take()
-            && tokio::time::timeout(2 * DRAIN_TIMEOUT, &mut task)
-                .await
-                .is_err()
-        {
-            task.abort();
-            let _ = task.await;
-        }
+        drain_dev_router(&mut dev_router_task).await;
         // Running durable executions get the drain window, then release
         // their leases; the workers they call stay up until that is done.
         if let Some(mut engine) = engine
@@ -620,14 +623,7 @@ async fn run(mut input: Input) -> Result<()> {
         result
     }.await;
     stop.cancel();
-    if let Some(mut task) = dev_router_task.take()
-        && tokio::time::timeout(2 * DRAIN_TIMEOUT, &mut task)
-            .await
-            .is_err()
-    {
-        task.abort();
-        let _ = task.await;
-    }
+    drain_dev_router(&mut dev_router_task).await;
     if let Some(rebuild) = rebuild {
         rebuild.abort();
         let _ = rebuild.await;
@@ -646,6 +642,17 @@ async fn run(mut input: Input) -> Result<()> {
 }
 
 const TELEMETRY_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+async fn drain_dev_router(task: &mut Option<tokio::task::JoinHandle<Result<()>>>) {
+    if let Some(mut task) = task.take()
+        && tokio::time::timeout(2 * DRAIN_TIMEOUT, &mut task)
+            .await
+            .is_err()
+    {
+        task.abort();
+        let _ = task.await;
+    }
+}
 
 struct DevResources {
     directory: PathBuf,
