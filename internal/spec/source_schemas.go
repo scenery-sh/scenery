@@ -136,6 +136,25 @@ var (
 		[]string{"method"}, nil, nil)
 	operationInlineInputSourceSchema = sourceSchema("scenery.operation.input", 0,
 		nil, nil, map[string]authoredChildSchema{"field": repeated(recordFieldSourceSchema)})
+	eventInlinePayloadSourceSchema = sourceSchema("scenery.event.payload", 0,
+		nil, nil, map[string]authoredChildSchema{"field": repeated(recordFieldSourceSchema)})
+	operationDurableSourceSchema = sourceSchema("scenery.operation.durable", 0,
+		[]string{"name", "engine", "external_name", "revision", "timeout", "lease", "attempts", "dedicated_worker"},
+		nil,
+		map[string]authoredChildSchema{
+			"retry":         singleton(executionRetrySourceSchema),
+			"concurrency":   singleton(executionConcurrencySourceSchema),
+			"retention":     singleton(executionRetentionSourceSchema),
+			"deduplication": singleton(executionDeduplicationSourceSchema),
+			"on_failure":    singleton(executionOnFailureSourceSchema),
+		})
+	operationOnSourceSchema = sourceSchema("scenery.operation.on", 0,
+		[]string{"name", "event", "execution", "authorization", "pipeline"},
+		[]string{"event"}, nil)
+	operationScheduleSourceSchema = sourceSchema("scenery.operation.schedule", 0,
+		[]string{"name", "every", "overlap", "execution", "identity", "authorization", "pipeline", "input", "timeout"},
+		[]string{"every"},
+		map[string]authoredChildSchema{"catchup": singleton(scheduleCatchupSourceSchema)})
 	operationOutcomeSourceSchema = sourceSchema("scenery.operation.outcome", 1,
 		[]string{"type", "description"}, nil, map[string]authoredChildSchema{"field": repeated(recordFieldSourceSchema)})
 	operationIdempotencySourceSchema = sourceSchema("scenery.operation.idempotency", 0, []string{"mode", "key"}, []string{"mode"}, nil)
@@ -229,10 +248,10 @@ var authoredResourceChildren = map[string]map[string]authoredChildSchema{
 	"record":            {"field": repeated(recordFieldSourceSchema)},
 	"enum":              {"value": repeated(enumValueSourceSchema)},
 	"union":             {"variant": repeated(unionVariantSourceSchema)},
-	"operation":         {"handler": singleton(operationHandlerSourceSchema), "input": singleton(operationInlineInputSourceSchema), "result": repeated(operationOutcomeSourceSchema), "error": repeated(operationOutcomeSourceSchema), "idempotency": singleton(operationIdempotencySourceSchema), "http": singleton(operationHTTPSourceSchema), "updates": repeated(cacheUpdatesSourceSchema)},
+	"operation":         {"handler": singleton(operationHandlerSourceSchema), "input": singleton(operationInlineInputSourceSchema), "result": repeated(operationOutcomeSourceSchema), "error": repeated(operationOutcomeSourceSchema), "idempotency": singleton(operationIdempotencySourceSchema), "http": singleton(operationHTTPSourceSchema), "durable": singleton(operationDurableSourceSchema), "on": repeated(operationOnSourceSchema), "schedule": repeated(operationScheduleSourceSchema), "updates": repeated(cacheUpdatesSourceSchema)},
 	"execution":         {"retry": singleton(executionRetrySourceSchema), "concurrency": singleton(executionConcurrencySourceSchema), "retention": singleton(executionRetentionSourceSchema), "deduplication": singleton(executionDeduplicationSourceSchema), "on_failure": singleton(executionOnFailureSourceSchema)},
 	"binding":           {"http": singleton(httpSourceSchema), "internal": singleton(internalSourceSchema), "mcp": singleton(mcpBindingSourceSchema)},
-	"event":             {"idempotency": singleton(eventIdempotencySourceSchema), "updates": repeated(cacheUpdatesSourceSchema)},
+	"event":             {"payload": singleton(eventInlinePayloadSourceSchema), "idempotency": singleton(eventIdempotencySourceSchema), "updates": repeated(cacheUpdatesSourceSchema)},
 	"subscription":      {"invoke": singleton(subscriptionInvokeSourceSchema)},
 	"schedule":          {"trigger": singleton(scheduleTriggerSourceSchema), "invoke": singleton(scheduleInvokeSourceSchema), "catchup": singleton(scheduleCatchupSourceSchema)},
 	"mcp_server":        {"capability": repeated(mcpServerCapabilitySourceSchema)},
@@ -264,23 +283,25 @@ func buildAuthoredResourceSchemas() map[string]*authoredBlockSchema {
 		blockType := blockTypeForKind(kind)
 		required := resource.Required
 		// Authored declarations may omit safe defaults, inferred handler/constructor
-		// coordinates, and implicit direct executions; canonical resource validation
-		// still requires the full effective shape.
+		// coordinates, inline event payloads, and implicit direct executions;
+		// canonical resource validation still requires the full effective shape.
 		switch kind {
 		case "scenery.operation":
 			required = nil
+		case "scenery.event":
+			required = nil
 		case "scenery.service":
 			required = []string{"runtime"}
-		case "scenery.http-gateway":
-			required = []string{"exposure"}
-		case "scenery.typescript-client":
-			required = []string{"package", "output_root"}
 		case "scenery.binding":
 			required = []string{"operation"}
 		case "scenery.go-target":
 			required = []string{"role", "toolchain", "module"}
 		case "scenery.data-source":
 			required = []string{"provider"}
+		case "scenery.http-gateway":
+			required = []string{"exposure"}
+		case "scenery.typescript-client":
+			required = []string{"package", "output_root"}
 		}
 		schemas[blockType] = sourceSchema(
 			"scenery.source."+blockType,

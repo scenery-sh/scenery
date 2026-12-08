@@ -1,4 +1,6 @@
-package "guard" {}
+package "guard" {
+  rust_contract { crate = "guard" }
+}
 
 service "guard" {
   runtime = "rust"
@@ -15,6 +17,8 @@ service "guard" {
 }
 
 operation "validate_and_slug" {
+  internal = true
+
   input {
     field "target_url" { type = string }
     field "custom_slug" { type = optional(string) }
@@ -29,28 +33,7 @@ operation "validate_and_slug" {
   error "invalid_url" { type = std.type.problem }
 }
 
-execution "validate_direct" {
-  operation = operation.validate_and_slug
-  mode      = "direct"
-  timeout   = "5s"
-}
-
-binding "validate_internal" {
-  operation      = operation.validate_and_slug
-  execution      = execution.validate_direct
-  protocol       = "internal"
-  exposure       = "application"
-  delivery       = "call"
-  authentication = std.authentication.inherit
-  authorization  = std.authorization.public
-  pipeline       = std.pipeline.empty
-  internal {
-    visibility = "application"
-    principal  = "inherit"
-  }
-}
-
-export "validate_internal" { value = binding.validate_internal }
+export "validate_internal" { value = binding.validate_and_slug_internal }
 
 operation "qr_svg" {
   input {

@@ -96,6 +96,7 @@ var rootHelpGroups = []helpRootGroup{
 		{Command: "openapi", Summary: "Export OpenAPI 3.1.1 specs for HTTP gateways"},
 		{Command: "schema", Summary: "Read a resource schema"},
 		{Command: "fmt", Summary: "Format Scenery source"},
+		{Command: "lsp", Summary: "Run the .scn Language Server (stdio)"},
 		{Command: "add", Summary: "Scaffold and check an application module"},
 		{Command: "generate", Summary: "Generate clients, SQLC, and configured outputs"},
 		{Command: "provider", Summary: "Lock declared builtin providers offline"},
@@ -233,6 +234,7 @@ var helpReferenceGroups = []helpReferenceGroup{
 
 var helpCommands = []helpCommandEntry{
 	{Command: "fmt", Group: "App contract", Summary: "Format .scn source.", Usage: []string{"scenery fmt [--check] [--app-root <path>] [-o human|json]"}, Flags: []string{"--check", "--app-root <path>", "-o human|json"}, JSON: true, Stability: "stable"},
+	{Command: "lsp", Group: "App contract", Summary: "Run the .scn Language Server over stdio (diagnostics, cross-language go-to-definition, hover, completion, formatting).", Usage: []string{"scenery lsp [--app-root <path>]"}, Flags: []string{"--app-root <path>"}, JSON: false, Stability: "experimental"},
 	{Command: "compile", Group: "App contract", Summary: "Compile the canonical app manifest.", Usage: []string{"scenery compile [--view source|effective|expanded] [--app-root <path>] [-o human|json]"}, Flags: []string{"--view <view>", "--app-root <path>", "-o human|json"}, JSON: true, Stability: "stable"},
 	{Command: "contract", Group: "App contract", Summary: "Contract authoring utilities.", Usage: []string{"scenery contract lift <module-dir> [--type <Name>] [--write] [--app-root <path>] [-o human|json]"}, Subcommands: []string{"lift"}, Flags: []string{"--type <Name>", "--write", "--app-root <path>", "-o human|json"}, JSON: true, Stability: "stable"},
 	{Command: "contract lift", Group: "App contract", Summary: "Lift exported Go structs into .scn record definitions.", Usage: []string{"scenery contract lift <module-dir> [--type <Name>] [--write] [--app-root <path>] [-o human|json]"}, Flags: []string{"--type <Name>", "--write", "--app-root <path>", "-o human|json"}, JSON: true, Stability: "stable"},

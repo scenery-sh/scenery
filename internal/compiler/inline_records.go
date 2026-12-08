@@ -21,6 +21,39 @@ func expandInlineOperationRecords(resources []Resource) ([]Resource, []Diagnosti
 	var generated []Resource
 	for index := range result {
 		op := &result[index]
+		if op.Kind == "scenery.event" {
+			if rawPayload, exists := op.Spec["payload"]; exists {
+				if block, isInline := isInlineRecordBlock(rawPayload); isInline {
+					recordName := op.Name + "_payload"
+					recordAddr := resourceAddress(op.Module, "record", recordName)
+					if occupied[recordAddr] {
+						diagnostics = append(diagnostics, Diagnostic{
+							Code:     "SCN1104",
+							Severity: "error",
+							Message:  "inline event payload record address collides with " + recordAddr,
+							Address:  op.Address,
+							Related:  []Related{{Address: recordAddr}},
+						})
+					} else {
+						occupied[recordAddr] = true
+						recordSpec := map[string]any{}
+						if fields := block["field"]; fields != nil {
+							recordSpec["field"] = cloneSemanticValue(fields)
+						}
+						generated = append(generated, Resource{
+							Address: recordAddr,
+							Module:  op.Module,
+							Kind:    "scenery.record",
+							Name:    recordName,
+							Spec:    recordSpec,
+							Origin:  inlineRecordLineage(op, "record."+recordName, "payload"),
+						})
+						op.Spec["payload"] = map[string]any{"$ref": "record." + recordName}
+					}
+				}
+			}
+			continue
+		}
 		if op.Kind != "scenery.operation" {
 			continue
 		}

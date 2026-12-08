@@ -68,6 +68,12 @@ func ParseLogical(path, relative string) (*Source, []Diagnostic) {
 	if err != nil {
 		return nil, []Diagnostic{{Code: "SCN1001", Severity: "error", Message: err.Error(), Path: rel}}
 	}
+	return ParseBytes(path, rel, b)
+}
+
+// ParseBytes parses in-memory `.scn` source bytes without reading from disk.
+func ParseBytes(path, relative string, b []byte) (*Source, []Diagnostic) {
+	rel := filepath.ToSlash(relative)
 	id := SourceID(rel)
 	positions := NewPositionIndex(b)
 	file, diags := hclsyntax.ParseConfig(b, rel, hcl.Pos{Line: 1, Column: 1})

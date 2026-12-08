@@ -103,6 +103,8 @@ var authoredFieldOverrides = map[authoredFieldKey]authoredFieldOverride{
 	{Revision: "scenery.binding.internal", Name: "visibility"}:                        {Constraints: enumConstraint("application", "package")},
 	{Revision: "scenery.binding.internal", Name: "principal"}:                         {Constraints: enumConstraint("inherit")},
 	{Revision: "scenery.source.schedule", Name: "overlap"}:                            {Constraints: enumConstraint("allow", "queue", "replace", "skip")},
+	{Revision: "scenery.operation.schedule", Name: "overlap"}:                         {Constraints: enumConstraint("allow", "queue", "replace", "skip")},
+	{Revision: "scenery.operation.durable", Name: "dedicated_worker"}:                 {Default: false, DefaultSource: "spec"},
 
 	{Revision: "scenery.source.service", Name: "runtime"}:         {RevisionDomain: "implementation", Constraints: enumConstraint("go", "js", "python", "rust", "ts")},
 	{Revision: "scenery.source.service", Name: "isolation"}:       {RevisionDomain: "implementation", Constraints: enumConstraint("shared", "process")},
