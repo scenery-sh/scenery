@@ -11,7 +11,36 @@ const (
 	watchWakeFiles watchWakeKind = iota
 	watchWakeRebuild
 	watchWakeFramework
+	watchWakeModeChange
 )
+
+// waitForHostOwnedEvent parks the Go watch loop while scenery-kernel owns all
+// source watching and in-place rebuilds. It avoids running a duplicate fsnotify
+// tree watcher or full workspace SHA-256 scan, waking only for explicit host
+// restart requests, framework source handoffs, host state transitions, or a
+// lightweight app.scn source-loss check.
+func waitForHostOwnedEvent(ctx context.Context, root string, current fileSnapshot, wake, frameworkWake, stateCh <-chan struct{}) (fileSnapshot, watchWakeKind, error) {
+	ticker := time.NewTicker(watchBackupPollInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return fileSnapshot{}, watchWakeFiles, ctx.Err()
+		case <-frameworkWake:
+			return current, watchWakeFramework, nil
+		case <-stateCh:
+			return current, watchWakeModeChange, nil
+		case <-wake:
+			next, err := scanWatchAfterTransaction(ctx, root, current)
+			return next, watchWakeRebuild, err
+		case <-ticker.C:
+			if err := requireWatchSource(ctx, root); err != nil {
+				return fileSnapshot{}, watchWakeFiles, err
+			}
+		}
+	}
+}
 
 func waitForStableChangeWithFramework(ctx context.Context, root string, current fileSnapshot, watcher *fileChangeWatcher, wake, frameworkWake <-chan struct{}) (fileSnapshot, watchWakeKind, error) {
 	if watcher != nil {

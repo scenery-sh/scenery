@@ -727,3 +727,71 @@ fn trigger_buckets_sanitizes_paths_without_leaking_filenames() {
         vec!["apps:.tsx", "root", "root:.scn", "solar:.go"]
     );
 }
+
+#[tokio::test]
+async fn revert_from_failed_edit_clears_failure_and_publishes_recovery_timing() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("app");
+    fs::create_dir_all(&root)?;
+    fs::write(root.join("worker.go"), "package main\n")?;
+    let state = temp.path().join("state");
+    fs::create_dir_all(&state)?;
+    fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+
+    let scanner = Scanner::new(root.clone());
+    let initial = scanner.scan(&[])?;
+    let initial_digest = dev_inputs::digest(&initial);
+
+    let config: Development = serde_json::from_value(json!({
+        "root": root,
+        "app": {},
+        "cli": "/bin/true",
+        "cli_environment": [],
+        "environment": "dev",
+        "frontend_pid": 0,
+        "report_fd": -1,
+        "lock_fds": [],
+        "session_id": "s",
+        "wait_schema": "fixture",
+        "rebuild": {
+            "generated": [],
+            "commands": [],
+            "programs": [],
+            "source_digest": initial_digest,
+            "host_config": { "ok": true }
+        }
+    }))?;
+
+    let mut watcher = WatcherLoop::start(config)?;
+    let control = crate::supervisor::Control::bind(
+        &state,
+        "c".into(),
+        None,
+        Default::default(),
+        None,
+    )?;
+    let publication = control.publication().await;
+    let publisher = control.publisher(publication);
+
+    // Simulate a previous failed edit recorded in status.
+    watcher.status.update.send_modify(|status| {
+        status.failure = Some((
+            "bad-digest".into(),
+            json!({"module":"worker","stderr":"exit 19"}),
+        ));
+    });
+
+    // Reverting back to `initial` (`inputs == self.active`) must clear the failure
+    // and publish a recovery timing with positive `edit_to_ready_ms`.
+    let superseded = watcher
+        .process_change(&state, &publisher, "c", initial, Instant::now())
+        .await;
+    assert!(!superseded);
+    let snapshot = watcher.status.update.borrow();
+    assert!(snapshot.failure.is_none());
+    assert_eq!(snapshot.digest, initial_digest);
+    let timing = snapshot.timing.as_ref().expect("recovery timing");
+    assert_eq!(timing["trigger_kind"], "revert");
+    assert!(timing["edit_to_ready_ms"].as_f64().unwrap_or(0.0) > 0.0);
+    Ok(())
+}

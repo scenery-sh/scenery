@@ -93,6 +93,9 @@ type devSupervisor struct {
 	host               *devHostGeneration
 	hostRestart        bool
 	restartPending     bool
+	hostCrashStreak    int
+	hostStartedAt      time.Time
+	hostRestartTimer   *time.Timer
 	frontendCSP        *workerplan.FrontendCSP
 	frontendCSPSet     bool
 	status             devdash.AppRecord
@@ -118,6 +121,9 @@ type devSupervisor struct {
 	// last app build failed). Buffered so requests never block; coalescing
 	// duplicate requests into one pending wake is the desired behavior.
 	rebuildRequests chan struct{}
+	// hostStateCh wakes a parked watch loop when the host stops without a
+	// pending automatic restart so Go can resume direct file watching.
+	hostStateCh chan struct{}
 
 	// lifecycle serializes generation changes: source rebuilds and
 	// configuration applications.
@@ -189,6 +195,7 @@ func newDevSupervisor(ctx context.Context, root string, cfg app.Config, env app.
 			UpdatedAt:  time.Now().UTC(),
 		},
 		rebuildRequests: make(chan struct{}, 1),
+		hostStateCh:     make(chan struct{}, 1),
 	}
 	assistantStateRoot := filepath.Join(root, ".scenery", "assistants")
 	if agentSession != nil && strings.TrimSpace(agentSession.StateRoot) != "" {
@@ -253,6 +260,7 @@ func (s *devSupervisor) eventSink() *devEventSink {
 func (s *devSupervisor) Close() error {
 	var closeErr error
 	s.closeOnce.Do(func() {
+		s.cancelHostRestartTimer()
 		if s.cancel != nil {
 			s.cancel()
 		}
@@ -584,6 +592,7 @@ func (s *devSupervisor) handleExit(ctx context.Context, app *runningApp) {
 	if app == nil {
 		return
 	}
+	var exitedGeneration *devHostGeneration
 	s.mu.Lock()
 	if s.current == nil || s.current.pid != app.pid {
 		s.mu.Unlock()
@@ -591,6 +600,7 @@ func (s *devSupervisor) handleExit(ctx context.Context, app *runningApp) {
 	}
 	s.current = nil
 	if s.host != nil && s.host.app == app {
+		exitedGeneration = s.host
 		s.host = nil
 	}
 	s.status.Running = false
@@ -599,6 +609,10 @@ func (s *devSupervisor) handleExit(ctx context.Context, app *runningApp) {
 	s.status.UpdatedAt = time.Now().UTC()
 	s.mu.Unlock()
 
+	if exitedGeneration != nil {
+		exitedGeneration.release()
+	}
+
 	_ = s.persistStatus(ctx)
 	if s.console != nil {
 		s.console.Event("process.stop", map[string]any{
@@ -606,6 +620,13 @@ func (s *devSupervisor) handleExit(ctx context.Context, app *runningApp) {
 		})
 	}
 	s.updateAgentSession(ctx, "stopped", "")
+	if ctx.Err() == nil && (s.ctx == nil || s.ctx.Err() == nil) {
+		var exitErr error
+		if app.process != nil {
+			exitErr = app.process.WaitError()
+		}
+		s.scheduleHostRecovery("unexpected_exit", exitErr)
+	}
 }
 
 func (a *runningApp) interrupt() error {

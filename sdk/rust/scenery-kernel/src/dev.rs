@@ -390,7 +390,49 @@ impl WatcherLoop {
                 eprintln!("application mirror recovery failed: {error:#}");
                 return false;
             }
-            self.publish(digest, None);
+            let had_failure = self.status.update.borrow().failure.is_some();
+            if had_failure {
+                let generation = publisher.generation();
+                let skipped = self
+                    .config
+                    .rebuild
+                    .commands
+                    .iter()
+                    .map(|build| &build.module)
+                    .collect::<BTreeSet<_>>();
+                let elapsed = ms(detected.elapsed()).max(0.1);
+                let mut timing = json!({
+                    "generation": generation, "declarations": false, "go": false,
+                    "rebuilt": [], "go_links": [], "cargo": [], "js": [], "python": [],
+                    "rebuilt_modules": [], "skipped_modules": skipped, "skipped": skipped.len(),
+                    "detect_ms": elapsed, "compile_ms": 0.0, "link_ms": 0.0, "ready_ms": 0.0,
+                    "contract_ms": 0.0, "go_ms": 0.0, "js_ms": 0.0, "cargo_ms": 0.0,
+                    "total_ms": elapsed, "edit_to_ready_ms": elapsed,
+                    "trigger_kind": "revert", "trigger_buckets": [],
+                });
+                self.publish(digest, Some(timing.clone()));
+                eprintln!("worker rebuild {timing}");
+                if let Some(path) = self
+                    .config
+                    .telemetry_path
+                    .as_deref()
+                    .filter(|path| !path.as_os_str().is_empty())
+                {
+                    timing["ok"] = json!(true);
+                    let event = json!({
+                        "at": stamp(time::OffsetDateTime::now_utc()),
+                        "app": self.config.app,
+                        "kind": "rebuild",
+                        "generation": generation,
+                        "rebuild": timing,
+                    });
+                    if let Err(error) = journal(path, &event).await {
+                        eprintln!("could not record rebuild telemetry: {error:#}");
+                    }
+                }
+            } else {
+                self.publish(digest, None);
+            }
             return false;
         }
         let paths: Vec<Change> = dev_inputs::changed(&self.active, &inputs)

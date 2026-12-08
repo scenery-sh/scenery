@@ -210,6 +210,22 @@ func isProductionFrontendOutputDir(root, rel string) bool {
 	return false
 }
 
+// hasGoOwnedFileWatch reports whether Go still watches production-mode frontend
+// directories or assistant implementation files outside scenery-kernel's scope.
+func hasGoOwnedFileWatch(root string) bool {
+	cleaned := filepath.Clean(root)
+	productionFrontendWatch.RLock()
+	hasProdFrontend := len(productionFrontendWatch.dirs) > 0 && productionFrontendWatch.root == cleaned
+	productionFrontendWatch.RUnlock()
+	if hasProdFrontend {
+		return true
+	}
+	assistantImplementationWatch.RLock()
+	hasAssistants := len(assistantImplementationWatch.roots) > 0 && assistantImplementationWatch.root == cleaned
+	assistantImplementationWatch.RUnlock()
+	return hasAssistants
+}
+
 // splitProductionFrontendPaths partitions changed paths into production
 // frontends to rebuild and app paths for the ordinary Go rebuild. Paths the
 // core watcher already owns (Go, .scn, config) stay app paths even inside a
@@ -525,15 +541,14 @@ func runWithWatch(listen devListenRequest, verbose, jsonMode, desktop bool, appR
 		reportReady()
 	}
 
-	watcher, err := newFileChangeWatcher(root, snapshot)
-	if err != nil {
-		if verbose {
-			supervisor.console.printf(supervisor.console.err, "  %s\n\n", err.Error())
+	var watcher *fileChangeWatcher
+	closeWatcher := func() {
+		if watcher != nil {
+			_ = watcher.Close()
+			watcher = nil
 		}
 	}
-	if watcher != nil {
-		defer func() { _ = watcher.Close() }()
-	}
+	defer closeWatcher()
 
 	frameworkWatcher := newFrameworkSourceWatcher(ctx, root)
 	defer frameworkWatcher.Close()
@@ -541,7 +556,23 @@ func runWithWatch(listen devListenRequest, verbose, jsonMode, desktop bool, appR
 	go supervisor.watchConfiguration(ctx)
 	var failedHandoff build.DesiredFramework
 	for {
-		nextSnapshot, wakeKind, err := waitForStableChangeWithFramework(ctx, root, snapshot, watcher, supervisor.rebuildRequestChan(), frameworkWatcher.Events())
+		var (
+			nextSnapshot fileSnapshot
+			wakeKind     watchWakeKind
+			err          error
+		)
+		if supervisor.canParkFileWatcher(root) {
+			closeWatcher()
+			nextSnapshot, wakeKind, err = waitForHostOwnedEvent(ctx, root, snapshot, supervisor.rebuildRequestChan(), frameworkWatcher.Events(), supervisor.hostStateChan())
+		} else {
+			if watcher == nil {
+				watcher, err = newFileChangeWatcher(root, snapshot)
+				if err != nil && verbose {
+					supervisor.console.printf(supervisor.console.err, "  %s\n\n", err.Error())
+				}
+			}
+			nextSnapshot, wakeKind, err = waitForStableChangeWithFramework(ctx, root, snapshot, watcher, supervisor.rebuildRequestChan(), frameworkWatcher.Events())
+		}
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
 				return nil
@@ -552,6 +583,9 @@ func runWithWatch(listen devListenRequest, verbose, jsonMode, desktop bool, appR
 			}
 			return err
 		}
+		if wakeKind == watchWakeModeChange {
+			continue
+		}
 		if wakeKind == watchWakeFramework {
 			if handoff := supervisor.frameworkHandoffBeforeBuild(ctx, &failedHandoff); handoff != nil {
 				return handoff
@@ -559,6 +593,9 @@ func runWithWatch(listen devListenRequest, verbose, jsonMode, desktop bool, appR
 			continue
 		}
 		forced := wakeKind == watchWakeRebuild
+		if !forced {
+			supervisor.resetHostCrashRecovery()
+		}
 		paths := changedPaths(snapshot, nextSnapshot)
 		snapshot = nextSnapshot
 		frontendNames, appPaths := splitProductionFrontendPaths(root, paths)

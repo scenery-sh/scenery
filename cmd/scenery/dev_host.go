@@ -36,6 +36,13 @@ const (
 	hostStopTimeout = 20 * time.Second
 )
 
+var (
+	hostCrashBackoffBase = 250 * time.Millisecond
+	hostCrashBackoffMax  = 5 * time.Second
+	hostCrashMaxAttempts = 5
+	hostHealthyWindow    = 10 * time.Second
+)
+
 func configureHostCommand(command *exec.Cmd, files []*os.File) {
 	command.ExtraFiles = files
 	devprocess.ConfigureCancellation(command, hostStopTimeout)
@@ -115,7 +122,12 @@ func (s *devSupervisor) RebuildAndRestart(ctx context.Context, initial bool, sna
 	s.eventSink().Emit(ctx, devdash.DevSource{ID: "build", Kind: "build", Name: "build", Status: "running"}, "info", "build started", map[string]any{"initial": initial})
 	s.console.Event("process.compile-start", map[string]any{"initial": initial})
 	// The running host keeps serving until a complete candidate replaces it.
-	generation, metadata, apiEncoding, err := s.startHost(ctx, initial, &captured, s.stopHost)
+	replaced := false
+	replace := func() {
+		replaced = true
+		s.stopHost()
+	}
+	generation, metadata, apiEncoding, err := s.startHost(ctx, initial, &captured, replace)
 	if err != nil {
 		s.cfg, s.env = previousConfig, previousEnvironment
 		s.setAppIdentity(previousConfig)
@@ -123,16 +135,30 @@ func (s *devSupervisor) RebuildAndRestart(ctx context.Context, initial bool, sna
 		// A predecessor still serving keeps the restart pending, so the next
 		// change retries it instead of reaching the host.
 		s.restartPending = s.host != nil
+		if replaced && s.host == nil {
+			s.status.Running = false
+			s.status.Offline = true
+			s.status.PID = ""
+			s.status.UpdatedAt = time.Now().UTC()
+		}
 		s.mu.Unlock()
+		if replaced {
+			s.updateAgentSession(ctx, "stopped", "")
+			if !initial && ctx.Err() == nil && (s.ctx == nil || s.ctx.Err() == nil) {
+				s.scheduleHostRecovery("replacement_start_failed", err)
+			}
+		}
 		return s.handleCompileError(ctx, metadata, apiEncoding, err)
 	}
 	monitor, stopMonitor := context.WithCancel(context.WithoutCancel(ctx))
 	generation.monitor, generation.watched = stopMonitor, make(chan struct{})
+	s.cancelHostRestartTimer()
 	s.mu.Lock()
 	s.buildFailed = false
 	s.restartPending = false
 	s.current = generation.app
 	s.host = generation
+	s.hostStartedAt = time.Now()
 	s.frontendCSP = generation.frontendCSP
 	s.frontendCSPSet = true
 	s.mu.Unlock()
@@ -506,6 +532,113 @@ func (s *devSupervisor) requestHostRestart() {
 	case s.rebuildRequests <- struct{}{}:
 	default:
 	}
+}
+
+// scheduleHostRecovery restarts a dead host with bounded exponential backoff
+// after an unexpected exit or a failed post-replace start. Once consecutive
+// rapid failures exceed hostCrashMaxAttempts, automatic retries pause until a
+// source edit or explicit rebuild resets the streak.
+func (s *devSupervisor) scheduleHostRecovery(reason string, cause error) {
+	if s == nil || (s.ctx != nil && s.ctx.Err() != nil) {
+		return
+	}
+	s.mu.Lock()
+	if s.host != nil {
+		s.mu.Unlock()
+		return
+	}
+	if !s.hostStartedAt.IsZero() && time.Since(s.hostStartedAt) >= hostHealthyWindow {
+		s.hostCrashStreak = 0
+	}
+	s.hostCrashStreak++
+	attempt := s.hostCrashStreak
+	if s.hostRestartTimer != nil {
+		s.hostRestartTimer.Stop()
+		s.hostRestartTimer = nil
+	}
+	if attempt > hostCrashMaxAttempts {
+		s.mu.Unlock()
+		fields := map[string]any{"reason": reason, "attempts": attempt - 1}
+		if cause != nil {
+			fields["error"] = cause.Error()
+		}
+		if s.console != nil {
+			s.console.Event("host.crash_loop", fields)
+		}
+		s.notifyHostStateChange()
+		return
+	}
+	delay := hostCrashBackoffBase
+	for i := 1; i < attempt && delay < hostCrashBackoffMax; i++ {
+		delay = min(delay*2, hostCrashBackoffMax)
+	}
+	s.hostRestartTimer = time.AfterFunc(delay, func() {
+		if s.ctx != nil && s.ctx.Err() != nil {
+			return
+		}
+		s.requestHostRestart()
+	})
+	s.mu.Unlock()
+	fields := map[string]any{"reason": reason, "attempt": attempt, "delay_ms": delay.Milliseconds()}
+	if cause != nil {
+		fields["error"] = cause.Error()
+	}
+	if s.console != nil {
+		s.console.Event("process.restart_scheduled", fields)
+	}
+}
+
+func (s *devSupervisor) cancelHostRestartTimer() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.hostRestartTimer != nil {
+		s.hostRestartTimer.Stop()
+		s.hostRestartTimer = nil
+	}
+	s.mu.Unlock()
+}
+
+func (s *devSupervisor) resetHostCrashRecovery() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.hostCrashStreak = 0
+	if s.hostRestartTimer != nil {
+		s.hostRestartTimer.Stop()
+		s.hostRestartTimer = nil
+	}
+	s.mu.Unlock()
+}
+
+func (s *devSupervisor) notifyHostStateChange() {
+	if s == nil || s.hostStateCh == nil {
+		return
+	}
+	select {
+	case s.hostStateCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *devSupervisor) hostStateChan() <-chan struct{} {
+	if s == nil {
+		return nil
+	}
+	return s.hostStateCh
+}
+
+// canParkFileWatcher reports whether scenery-kernel owns all source watching
+// and Go does not need a duplicate fsnotify tree watcher or full repo scan.
+func (s *devSupervisor) canParkFileWatcher(root string) bool {
+	if s == nil || hasGoOwnedFileWatch(root) {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.host != nil && !s.restartPending && !s.hostRestart
 }
 
 // hostOwnsChanges reports whether a running host rebuilds source edits
