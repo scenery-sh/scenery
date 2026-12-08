@@ -22,7 +22,7 @@ func buildVerificationCoverage(root string, current harnessSelfResponse) *harnes
 	context := measurementContext(root, "", "", "", "", 1, 1)
 	result.CI = context.CI
 	required := []struct{ id, name string }{
-		{"go", "go tests"}, {"client", "Scenery TypeScript client conformance"}, {"table", "Scenery table behavior guards"}, {"identity", "Scenery runtime identity checks"},
+		{"go", "go tests"}, {"client", "Scenery TypeScript client conformance"}, {"identity", "Scenery runtime identity checks"},
 		{"client-typecheck", "Scenery TypeScript client typecheck"}, {"catalog-typecheck", "Scenery UI catalog typecheck"},
 		{"assistant-helper", harnessAssistantHelperProbeName}, {"native-contract", harnessNativeContractApplicationProbeName},
 	}

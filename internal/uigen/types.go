@@ -1,19 +1,15 @@
-// Package uigen renders the optional UI projection of the canonical graph.
-// Its caller owns verification, generated-file ownership and publication.
+// Package uigen renders the optional React client adapter projection of the
+// canonical graph. Its caller owns verification, generated-file ownership, and
+// publication.
 package uigen
 
-import (
-	"regexp"
-
-	"scenery.sh/internal/graph"
-)
+import "scenery.sh/internal/graph"
 
 type Resource = graph.Resource
 type Manifest = graph.Manifest
-type Origin = graph.Origin
 
-// Input is the validated graph and workspace location needed by UI rendering.
-// Rendering does not compile declarations or mutate the graph.
+// Input is the validated graph and workspace location needed by React adapter
+// rendering. Rendering does not compile declarations or mutate the graph.
 type Input struct {
 	Root     string
 	Manifest *graph.Manifest
@@ -24,15 +20,4 @@ type Input struct {
 type File struct {
 	Path  string
 	Bytes []byte
-}
-
-var httpPathParameterPattern = regexp.MustCompile(`\{([a-z][a-z0-9_]*)\}`)
-
-func cloneProjection(files []File) []File {
-	cloned := make([]File, len(files))
-	for i, file := range files {
-		cloned[i] = file
-		cloned[i].Bytes = append([]byte(nil), file.Bytes...)
-	}
-	return cloned
 }

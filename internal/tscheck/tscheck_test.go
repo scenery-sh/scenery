@@ -5,7 +5,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
@@ -36,25 +35,5 @@ func TestCheckRequiresNodeModulesBeforeStartingChecker(t *testing.T) {
 	ok := errors.As(err, &classified)
 	if !ok || classified.Code != "SCN6322" {
 		t.Fatalf("readiness diagnostic = %#v", err)
-	}
-}
-
-func TestStagedUIPathsRedirectSceneryAliasesInProcess(t *testing.T) {
-	t.Parallel()
-
-	configPath := filepath.FromSlash("/repo/app/tsconfig.json")
-	stageRoot := filepath.FromSlash("/repo/app/src/generated/.scenery-tscheck-stage")
-	paths, err := stagedUIPaths([]byte(`{"compilerOptions":{"paths":{"@/*":["./src/*"],"@scenery/ui":["./old/index.ts"]}}}`), configPath, stageRoot)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := paths["@scenery/ui"]; len(got) != 1 || got[0] != filepath.ToSlash(filepath.Join(stageRoot, "react", "scenery-ui", "index.ts")) || strings.Contains(got[0], "/old/") {
-		t.Fatalf("@scenery/ui paths = %#v", got)
-	}
-	if got := paths["@scenery/ui/tokens.stylex"]; len(got) != 1 || got[0] != filepath.ToSlash(filepath.Join(stageRoot, "react", "scenery-ui", "tokens.stylex.ts")) {
-		t.Fatalf("@scenery/ui/tokens.stylex paths = %#v", got)
-	}
-	if got := paths["@/*"]; len(got) != 1 || got[0] != filepath.ToSlash(filepath.Join("/repo/app", "src", "*")) {
-		t.Fatalf("@/* paths = %#v", got)
 	}
 }

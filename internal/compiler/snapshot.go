@@ -2,8 +2,6 @@ package compiler
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -62,9 +60,6 @@ func snapshotUnchanged(result *Result, mode workspacetx.ReadMode) (unchanged boo
 		after, err := canonicalDiagnosticSet(current.Diagnostics)
 		return err == nil && bytes.Equal(before, after), err
 	}
-	if unchanged, err := consumedResourceBytesUnchanged(result); err != nil || !unchanged {
-		return false, err
-	}
 	sources := make(map[string][]byte)
 	directories := make(map[string]bool)
 	for _, source := range result.Sources {
@@ -83,7 +78,7 @@ func snapshotUnchanged(result *Result, mode workspacetx.ReadMode) (unchanged boo
 					return false, nil
 				}
 			}
-			return consumedResourceBytesUnchanged(current)
+			return true, nil
 		}
 		sources[source.Path] = source.Bytes
 		directories[filepath.Dir(source.Path)] = true
@@ -139,54 +134,4 @@ func canonicalDiagnosticSet(diagnostics []Diagnostic) ([]byte, error) {
 	}
 	slices.Sort(items)
 	return json.Marshal(items)
-}
-
-// Renderer digests describe bytes consumed before expansion, rather
-// than later bytes present when workspace hashing ran.
-func consumedResourceBytesUnchanged(result *Result) (bool, error) {
-	manifests := []*Manifest{result.Manifest}
-	for _, view := range result.ViewManifests {
-		manifests = append(manifests, view)
-	}
-	digests := map[string]string{}
-	for _, manifest := range manifests {
-		if manifest == nil {
-			continue
-		}
-		resources := resourcesByAddress(manifest)
-		for _, resource := range manifest.Resources {
-			expected := stringValue(resource.Spec["implementation_digest"])
-			if expected == "" {
-				continue
-			}
-			var path string
-			var err error
-			switch resource.Kind {
-			case "scenery.renderer":
-				path, err = rendererModulePath(result.Root, resources, resource)
-			default:
-				continue
-			}
-			if err != nil {
-				return false, err
-			}
-			actual, ok := digests[path]
-			if !ok {
-				contents, err := os.ReadFile(path)
-				if os.IsNotExist(err) {
-					return false, nil
-				}
-				if err != nil {
-					return false, err
-				}
-				sum := sha256.Sum256(contents)
-				actual = "sha256:" + hex.EncodeToString(sum[:])
-				digests[path] = actual
-			}
-			if actual != expected {
-				return false, nil
-			}
-		}
-	}
-	return true, nil
 }

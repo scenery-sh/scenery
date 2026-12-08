@@ -75,18 +75,6 @@ var resourceSchemas = map[string]resourceSchema{
 	"scenery.event":        {"contract", []string{"payload"}, []string{"payload", "external_name", "client_visible", "client_visible_fields", "invalidates", "invalidates_entities"}, nil},
 	"scenery.subscription": {"contract", []string{"event", "invoke"}, []string{"event"}, nil},
 	"scenery.schedule":     {"contract", []string{"trigger", "invoke", "overlap"}, []string{"overlap"}, nil},
-	"scenery.page":         {"contract", []string{"path"}, []string{"path", "load", "application_key", "access_key"}, nil},
-	"scenery.renderer": {"contract", []string{"page", "runtime", "module"}, []string{"page", "runtime", "module", "config"}, map[string]string{
-		"implementation_digest": "implementation",
-	}},
-	"scenery.react-component": {"implementation", []string{"module", "export"}, []string{"module", "export"}, nil},
-	"scenery.status-map":      {"contract", []string{"status"}, nil, nil},
-	"scenery.form-dialog":     {"contract", []string{"source", "title"}, []string{"source", "title", "description", "submit_label"}, nil},
-	"scenery.table-page":      {"contract", []string{"path", "source", "title", "column"}, []string{"path", "source", "items", "metadata", "title", "description", "loading_label", "error_title", "page_size", "row_link", "hide_header", "scroll", "application_key", "access_key", "nav_group", "nav_order", "nav_label", "nav_icon", "nav_active_paths"}, nil},
-	"scenery.split-page":      {"contract", []string{"path", "source", "title", "sidebar", "detail"}, []string{"path", "source", "title", "aria_label", "sidebar_label", "query_parameter", "application_key", "access_key", "nav_group", "nav_order", "nav_label", "nav_icon", "nav_active_paths"}, nil},
-	"scenery.content-page":    {"contract", []string{"path", "title", "content"}, []string{"path", "source", "title", "aria_label", "max_width", "application_key", "access_key", "nav_group", "nav_order", "nav_label", "nav_icon", "nav_active_paths"}, nil},
-	"scenery.workspace-page":  {"contract", []string{"path", "title", "tab"}, []string{"path", "title", "presentation", "application_key", "access_key", "nav_group", "nav_order", "nav_label", "nav_icon", "nav_active_paths"}, nil},
-	"scenery.detail-page":     {"contract", []string{"path", "source", "title", "section"}, []string{"path", "source", "title", "description", "loading_label", "error_title", "presentation", "application_key", "access_key", "nav_group", "nav_order", "nav_label", "nav_icon", "nav_active_paths"}, nil},
 }
 
 var resourceConditionalRequirements = map[string][]resourceConditionalRequirement{

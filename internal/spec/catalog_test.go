@@ -111,7 +111,7 @@ func TestCanonicalSourceSchemaCatalogReusesIdentityAndDetachesExports(t *testing
 	if detached["operation"] == canonical {
 		t.Fatal("exported resource schema catalog aliases canonical storage")
 	}
-	if detached["table_page"].Children["search"].Schema != detached["split_page"].Children["search"].Schema {
+	if detached["operation"].Children["updates"].Schema != detached["event"].Children["updates"].Schema {
 		t.Fatal("detached resource catalog did not preserve shared child identity")
 	}
 	detached["operation"].Revision = "mutated"

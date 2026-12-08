@@ -57,36 +57,6 @@ func TestGenerateGoConstructorInjectsTypedInternalClient(t *testing.T) {
 	}
 }
 
-func TestGenerateApplicationDescriptorCoversPageResources(t *testing.T) {
-	result := nativeApplicationGenerationFixture(t.TempDir())
-	result.Manifest.Resources = append(result.Manifest.Resources,
-		Resource{Address: "house/binding/process_scene_internal", Module: "house", Kind: "scenery.binding", Name: "process_scene_internal", Origin: Origin{Kind: "authored"}, Spec: map[string]any{
-			"operation": map[string]any{"$ref": "operation.process_scene"}, "execution": map[string]any{"$ref": "execution.process_scene_direct"},
-			"protocol": "internal", "delivery": "call", "exposure": "application", "authentication": map[string]any{"$ref": "std.authentication.inherit"}, "authorization": map[string]any{"$ref": "std.authorization.public"}, "pipeline": map[string]any{"$ref": "std.pipeline.empty"},
-			"internal": map[string]any{"visibility": "application", "principal": "inherit"},
-		}},
-		Resource{Address: "house/page/scene_detail", Module: "house", Kind: "scenery.page", Name: "scene_detail", Origin: Origin{Kind: "authored"}, Spec: map[string]any{
-			"path": "/house/scenes/{scene_id}", "load": map[string]any{"$ref": "binding.process_scene_internal"}, "action": map[string]any{"name": "refresh", "invoke": map[string]any{"$ref": "binding.process_scene_internal"}},
-		}},
-		Resource{Address: "house/renderer/scene_detail_web", Module: "house", Kind: "scenery.renderer", Name: "scene_detail_web", Origin: Origin{Kind: "authored"}, Spec: map[string]any{
-			"page": map[string]any{"$ref": "page.scene_detail"}, "runtime": "web", "module": "ui/SceneDetail.tsx", "implementation_digest": "sha256:renderer", "config": map[string]any{"theme": "dark"},
-		}},
-	)
-	files, err := generateApplicationArtifacts(result, newResourceIndex(result.Manifest.Resources), newProjectionInput(result))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var descriptor string
-	for _, file := range files {
-		if strings.HasSuffix(filepath.ToSlash(file.Path), "/scenery.generated.json") {
-			descriptor = string(file.Bytes)
-		}
-	}
-	if !strings.Contains(descriptor, `house/page/scene_detail`) || !strings.Contains(descriptor, `house/renderer/scene_detail_web`) {
-		t.Fatalf("application descriptor does not cover page resources:\n%s", descriptor)
-	}
-}
-
 func TestGenerateGoInternalClientProjectsCrossPackageContract(t *testing.T) {
 	result := nativeApplicationGenerationFixture(t.TempDir())
 	for index := range result.Manifest.Resources {

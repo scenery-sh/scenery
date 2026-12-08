@@ -45,7 +45,6 @@ func TestRunHarnessArchitectureStepValidAndInvalidFixtures(t *testing.T) {
 		writeTestAppFile(t, root, "internal/compiler/bad.go", "package compiler\n\nimport (\n\t_ \"scenery.sh/internal/evolution\"\n\t_ \"github.com/jackc/pgx/v5\"\n)\n")
 		writeTestAppFile(t, root, "auth/bad.go", "package auth\n\nimport _ \"scenery.sh/internal/compiler\"\n")
 		writeTestAppFile(t, root, "runtime/bad.go", "package runtime\n\nimport _ \"scenery.sh/internal/devdash\"\n")
-		writeTestAppFile(t, root, "ui/components/BadControl.tsx", "export function BadControl() { return <button>Bad</button>; }\n")
 		writeTestAppFile(t, root, "testdata/apps/stale/go.mod", "module example.com/stale\n\ngo 1.26.3\n\nrequire scenery.sh v0.0.0\n\nrequire github.com/example/newdep v0.9.0 // indirect\n\nreplace scenery.sh => ../../..\n")
 
 		step := runHarnessArchitectureStep(root)
@@ -63,7 +62,6 @@ func TestRunHarnessArchitectureStepValidAndInvalidFixtures(t *testing.T) {
 			"internal/graph stays below compiler and workflows",
 			"internal/compiler stays pure and below workflows",
 			"application SDK packages stay free of the runtime, compiler, and CLI",
-			"UI catalog component contains raw interactive HTML",
 			"fixture module is older than the root go.mod",
 		} {
 			if !strings.Contains(joined, want) {

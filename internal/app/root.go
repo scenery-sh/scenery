@@ -215,10 +215,6 @@ type EnvConfig struct {
 	PortStart int                          `json:"port_start"`
 	PortEnd   int                          `json:"port_end"`
 	Frontends map[string]EnvFrontendConfig `json:"frontends"`
-	// UICatalog points local development at a live @scenery/ui catalog
-	// source directory instead of the binary-embedded copy. Only the
-	// default local environment may set it.
-	UICatalog string `json:"ui_catalog,omitempty"`
 	// DevBootstrap enables POST /users/dev-bootstrap on the development
 	// Host for this environment. Disabled by default so environments that
 	// do not opt in never expose development sign-in.
@@ -236,7 +232,6 @@ type ResolvedEnv struct {
 	PortStart    int
 	PortEnd      int
 	Frontends    map[string]FrontendConfig
-	UICatalog    string
 	DevBootstrap bool
 }
 
@@ -273,43 +268,8 @@ func (c Config) ResolveEnv(name string) (ResolvedEnv, error) {
 		Name: name, Default: env.Default,
 		Port: env.Port, PortStart: env.PortStart, PortEnd: env.PortEnd,
 		Frontends:    frontends,
-		UICatalog:    strings.TrimSpace(env.UICatalog),
 		DevBootstrap: env.DevBootstrap,
 	}, nil
-}
-
-// UICatalogDir resolves the environment's ui_catalog development override
-// against the app root. missing is true when the override is set but the
-// directory does not exist — callers fall back to the embedded catalog so a
-// committed relative path never breaks machines without the source checkout.
-// A directory that exists without index.ts and package.json is a
-// misconfiguration and returns an error.
-func (e ResolvedEnv) UICatalogDir(appRoot string) (dir string, missing bool, err error) {
-	configured := strings.TrimSpace(e.UICatalog)
-	if configured == "" {
-		return "", false, nil
-	}
-	dir = configured
-	if !filepath.IsAbs(dir) {
-		dir = filepath.Join(appRoot, dir)
-	}
-	dir = filepath.Clean(dir)
-	info, err := os.Stat(dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return "", true, nil
-	}
-	if err != nil {
-		return "", false, err
-	}
-	if !info.IsDir() {
-		return "", false, fmt.Errorf("envs.%s.ui_catalog %q is not a directory", e.Name, configured)
-	}
-	for _, marker := range []string{"index.ts", "package.json"} {
-		if _, err := os.Stat(filepath.Join(dir, marker)); err != nil {
-			return "", false, fmt.Errorf("envs.%s.ui_catalog %q is not a UI catalog root: missing %s", e.Name, configured, marker)
-		}
-	}
-	return dir, false, nil
 }
 
 type StorageConfig struct {
@@ -678,9 +638,6 @@ func (c Config) validateEnvs() error {
 		}
 		if name == "local" && !env.Default {
 			return errors.New("envs.local must be the default environment")
-		}
-		if strings.TrimSpace(env.UICatalog) != "" && name != "local" {
-			return fmt.Errorf("envs.%s.ui_catalog is a local development override; only envs.local may set it", name)
 		}
 		for frontendName, override := range env.Frontends {
 			if _, ok := c.Frontends[frontendName]; !ok {

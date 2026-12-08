@@ -44,7 +44,7 @@ func TestBrowserClientSourcesUseNeutralNames(t *testing.T) {
 	t.Parallel()
 	result := nativeApplicationGenerationFixture(t.TempDir())
 	target := Resource{Address: "app/typescript_client/public_api", Name: "public_api", Spec: map[string]any{}}
-	files, err := renderTypeScriptTargetWithCatalog(result, target, t.TempDir(), nil)
+	files, err := renderTypeScriptTargetFiles(result, target, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}

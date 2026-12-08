@@ -108,19 +108,6 @@ func TestProfileValidationEnforcesDurableEngineAndKeySemantics(t *testing.T) {
 	}
 }
 
-func TestProfileValidationRejectsIncompleteUIResources(t *testing.T) {
-	resources := []Resource{
-		{Address: "house/page/detail", Module: "house", Kind: "scenery.page", Spec: map[string]any{}},
-		{Address: "house/renderer/detail", Module: "house", Kind: "scenery.renderer", Spec: map[string]any{}},
-	}
-	diagnostics := validateResourceSemantics(resources)
-	for _, code := range []string{"SCN2601", "SCN2602"} {
-		if !hasDiagnostic(diagnostics, code) {
-			t.Errorf("missing %s in %#v", code, diagnostics)
-		}
-	}
-}
-
 func TestDurableRetryOnTimeoutAndOnFailureValidation(t *testing.T) {
 	t.Parallel()
 

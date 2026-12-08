@@ -207,68 +207,6 @@ var (
 	scheduleInvokeSourceSchema  = sourceSchema("scenery.schedule.invoke", 0,
 		[]string{"operation", "execution", "identity", "authorization", "pipeline", "input"}, []string{"operation", "execution", "identity", "authorization", "pipeline", "input"}, nil)
 	scheduleCatchupSourceSchema = sourceSchema("scenery.schedule.catchup", 0, []string{"maximum_age"}, []string{"maximum_age"}, nil)
-
-	pageActionSourceSchema      = sourceSchema("scenery.page.action", 1, []string{"invoke"}, []string{"invoke"}, nil)
-	pageParamSourceSchema       = sourceSchema("scenery.page.param", 1, []string{"input"}, []string{"input"}, nil)
-	statusMapStatusSourceSchema = sourceSchema("scenery.status-map.status", 1,
-		[]string{"label", "variant"}, []string{"label", "variant"}, nil)
-	formDialogFieldSourceSchema = sourceSchema("scenery.form-dialog.field", 1,
-		[]string{"label", "control", "placeholder", "status_map"}, nil, nil)
-	tablePageColumnSourceSchema = sourceSchema("scenery.table-page.column", 1,
-		[]string{"label", "appearance", "component", "status_map", "hidden", "export", "export_header", "export_format", "export_empty", "export_zero_empty"}, nil, nil)
-	tablePageFilterPresetSourceSchema = sourceSchema("scenery.table-page.filter.preset", 1,
-		[]string{"label", "range"}, []string{"label", "range"}, nil)
-	tablePageFilterSourceSchema = sourceSchema("scenery.table-page.filter", 1,
-		[]string{"label", "component", "status_map", "pinned", "hidden", "input"}, nil,
-		map[string]authoredChildSchema{"preset": repeated(tablePageFilterPresetSourceSchema)})
-	tablePageSortSourceSchema = sourceSchema("scenery.table-page.sort", 1,
-		[]string{"label", "default"}, nil, nil)
-	tablePageGroupSourceSchema = sourceSchema("scenery.table-page.group", 1,
-		[]string{"label", "order", "default"}, nil, nil)
-	tablePagePaginationSourceSchema = sourceSchema("scenery.table-page.pagination", 0,
-		[]string{"page", "page_size", "total"}, []string{"page", "page_size", "total"}, nil)
-	tablePagePredicateSourceSchema = sourceSchema("scenery.table-page.predicate", 1,
-		[]string{"value"}, []string{"value"}, nil)
-	tablePageQuerySourceSchema = sourceSchema("scenery.table-page.query", 0,
-		[]string{"search", "search_hidden", "sort", "direction"}, nil, nil)
-	tablePageSlotSourceSchema = sourceSchema("scenery.table-page.slot", 0,
-		[]string{"component"}, []string{"component"}, nil)
-	tablePageRowActionSourceSchema = sourceSchema("scenery.table-page.row-action", 0,
-		[]string{"component", "prefetch_export"}, []string{"component"}, nil)
-	tablePageToolbarSourceSchema = sourceSchema("scenery.table-page.toolbar", 0,
-		[]string{"component", "placement"}, []string{"component"}, nil)
-	tablePageRowDetailSourceSchema = sourceSchema("scenery.table-page.row-detail", 0,
-		[]string{"component", "dialog", "presentation", "panel_width", "prefetch_export"}, []string{"component"}, nil)
-	tablePageStatsSourceSchema = sourceSchema("scenery.table-page.stats", 0,
-		[]string{"source"}, []string{"source"}, map[string]authoredChildSchema{
-			"tile": repeated(sourceSchema("scenery.table-page.stats.tile", 1,
-				[]string{"label", "appearance", "sub", "sub_appearance", "sub_label", "icon", "filter", "value", "clear"}, []string{"label"}, nil)),
-		})
-	tablePageActionSourceSchema = sourceSchema("scenery.table-page.action", 1,
-		[]string{"label", "icon", "dialog", "primary"}, []string{"label", "dialog"}, nil)
-	tablePageExportSourceSchema = sourceSchema("scenery.table-page.export", 0,
-		[]string{"label", "icon", "file_name"}, nil, nil)
-	contentPageSlotSourceSchema = sourceSchema("scenery.content-page.slot", 0,
-		[]string{"component"}, []string{"component"}, nil)
-	workspacePageTabSourceSchema = sourceSchema("scenery.workspace-page.tab", 1,
-		[]string{"page", "destination", "label", "description", "group", "count", "available", "unavailable_reason", "application_key", "access_key"}, []string{"label"}, nil)
-	workspacePageStatsSourceSchema = sourceSchema("scenery.workspace-page.stats", 0,
-		[]string{"source"}, []string{"source"}, map[string]authoredChildSchema{
-			"tile": repeated(sourceSchema("scenery.workspace-page.stats.tile", 1,
-				[]string{"label", "appearance", "sub", "sub_appearance", "sub_label", "icon"}, []string{"label"}, nil)),
-		})
-	detailPageParamSourceSchema = sourceSchema("scenery.detail-page.param", 1,
-		[]string{"input"}, []string{"input"}, nil)
-	detailPageFieldSourceSchema = sourceSchema("scenery.detail-page.field", 1,
-		[]string{"label", "appearance", "status_map", "hide_empty"}, nil, nil)
-	detailPageSectionSourceSchema = sourceSchema("scenery.detail-page.section", 1,
-		[]string{"label", "description"}, []string{"label"}, map[string]authoredChildSchema{"field": ordered(detailPageFieldSourceSchema)})
-	detailPageActionSourceSchema = sourceSchema("scenery.detail-page.action", 1,
-		[]string{"label", "icon", "dialog", "primary"}, []string{"label", "dialog"}, nil)
-	detailPageTableSourceSchema = sourceSchema("scenery.detail-page.table", 1,
-		[]string{"label", "page", "param", "input"}, []string{"label", "page", "param", "input"}, nil)
-	pageSearchSourceSchema = sourceSchema("scenery.page.search", 1,
-		[]string{"type"}, []string{"type"}, nil)
 )
 
 func serviceConfigSchema() *authoredBlockSchema {
@@ -297,14 +235,6 @@ var authoredResourceChildren = map[string]map[string]authoredChildSchema{
 	"event":             {"idempotency": singleton(eventIdempotencySourceSchema), "updates": repeated(cacheUpdatesSourceSchema)},
 	"subscription":      {"invoke": singleton(subscriptionInvokeSourceSchema)},
 	"schedule":          {"trigger": singleton(scheduleTriggerSourceSchema), "invoke": singleton(scheduleInvokeSourceSchema), "catchup": singleton(scheduleCatchupSourceSchema)},
-	"page":              {"action": repeated(pageActionSourceSchema), "param": repeated(pageParamSourceSchema)},
-	"status_map":        {"status": repeated(statusMapStatusSourceSchema)},
-	"form_dialog":       {"field": repeated(formDialogFieldSourceSchema)},
-	"table_page":        {"column": repeated(tablePageColumnSourceSchema), "filter": repeated(tablePageFilterSourceSchema), "sort": repeated(tablePageSortSourceSchema), "group": repeated(tablePageGroupSourceSchema), "pagination": singleton(tablePagePaginationSourceSchema), "predicate": repeated(tablePagePredicateSourceSchema), "query": singleton(tablePageQuerySourceSchema), "action": repeated(tablePageActionSourceSchema), "stats": singleton(tablePageStatsSourceSchema), "row_detail": singleton(tablePageRowDetailSourceSchema), "row_action": singleton(tablePageRowActionSourceSchema), "export": singleton(tablePageExportSourceSchema), "toolbar": singleton(tablePageToolbarSourceSchema), "footer": singleton(tablePageSlotSourceSchema), "empty": singleton(tablePageSlotSourceSchema), "search": repeated(pageSearchSourceSchema)},
-	"split_page":        {"sidebar": singleton(tablePageSlotSourceSchema), "detail": singleton(tablePageSlotSourceSchema), "sidebar_actions": singleton(tablePageSlotSourceSchema), "detail_header": singleton(tablePageSlotSourceSchema), "search": repeated(pageSearchSourceSchema)},
-	"content_page":      {"content": singleton(contentPageSlotSourceSchema), "actions": singleton(contentPageSlotSourceSchema), "search": repeated(pageSearchSourceSchema)},
-	"workspace_page":    {"tab": ordered(workspacePageTabSourceSchema), "stats": singleton(workspacePageStatsSourceSchema), "actions": singleton(contentPageSlotSourceSchema), "search": repeated(pageSearchSourceSchema)},
-	"detail_page":       {"param": repeated(detailPageParamSourceSchema), "section": ordered(detailPageSectionSourceSchema), "action": ordered(detailPageActionSourceSchema), "actions": singleton(contentPageSlotSourceSchema), "table": ordered(detailPageTableSourceSchema), "search": repeated(pageSearchSourceSchema)},
 	"mcp_server":        {"capability": repeated(mcpServerCapabilitySourceSchema)},
 	"assistant":         {"implementation": singleton(assistantImplementationSourceSchema), "surface": singleton(assistantSurfaceSourceSchema)},
 }

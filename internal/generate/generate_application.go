@@ -278,7 +278,6 @@ func planApplicationAdapter(result *Result, byAddress map[string]Resource, modul
 	covered = append(covered, resourceAddresses(mcpResources)...)
 	allBindings := append(append(append([]Resource(nil), bindings...), internalBindings...), mcpResources...)
 	covered = append(covered, resourceAddresses(schedulesForOperations(resources, operations))...)
-	covered = append(covered, pageOwnedResourceAddresses(resources, byAddress, operations)...)
 	covered = append(covered, referencedExecutions(byAddress, allBindings)...)
 	dirName := semanticPathName(moduleInstancePath(module) + "_" + service.Name + "_adapter")
 	return applicationAdapterPlan{

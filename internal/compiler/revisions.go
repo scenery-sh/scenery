@@ -392,8 +392,6 @@ func implementationBindings(resources []Resource) []map[string]any {
 			spec = map[string]any{"handler": resource.Spec["handler"]}
 		case "scenery.provider":
 			spec = resource.Spec
-		case "scenery.renderer":
-			spec = map[string]any{"runtime": resource.Spec["runtime"], "module": resource.Spec["module"], "config": resource.Spec["config"], "implementation_digest": resource.Spec["implementation_digest"]}
 		default:
 			continue
 		}

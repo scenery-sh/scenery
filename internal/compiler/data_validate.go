@@ -2,9 +2,7 @@ package compiler
 
 import (
 	"maps"
-	"slices"
 	"sort"
-	"strings"
 )
 
 func validateDataSemantics(resources []Resource) []Diagnostic {
@@ -33,25 +31,6 @@ func validateDataSemantics(resources []Resource) []Diagnostic {
 		return diagnostics[i].Message < diagnostics[j].Message
 	})
 	return diagnostics
-}
-
-func unwrapCRUDListType(value string) string {
-	for {
-		unwrapped := false
-		for _, wrapper := range []string{"optional", "nullable"} {
-			if inner, ok := wrappedFixtureType(value, wrapper); ok {
-				value, unwrapped = inner, true
-				break
-			}
-		}
-		if !unwrapped {
-			return strings.TrimSpace(value)
-		}
-	}
-}
-
-func containsDataString(values []string, target string) bool {
-	return slices.Contains(values, target)
 }
 
 func dataLifecycleAllowed(value string) bool {

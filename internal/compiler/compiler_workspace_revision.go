@@ -453,84 +453,8 @@ func forbiddenWorkspacePath(path string) bool {
 	return false
 }
 
-func declaredResourceFileInputs(root string, sources []*Source) ([]workspaceRevisionInputPath, error) {
-	paths := map[string]workspaceRevisionInputPath{}
-	add := func(path string, present bool) {
-		paths[path] = workspaceRevisionInputPath{relative: path, present: present}
-	}
-	for _, source := range sources {
-		for _, block := range source.Blocks {
-			var declarations []string
-			switch block.Type {
-			case "renderer":
-				if module, ok := literalString(block, "module"); ok {
-					declarations = append(declarations, module)
-				}
-			}
-			for _, declared := range declarations {
-				if filepath.IsAbs(declared) || strings.HasPrefix(filepath.Clean(declared), "..") {
-					return nil, fmt.Errorf("declared resource file must be workspace-relative: %s", declared)
-				}
-				path := filepath.Clean(filepath.Join(filepath.Dir(source.Path), filepath.FromSlash(declared)))
-				if !pathWithin(root, path) {
-					return nil, fmt.Errorf("declared resource file escapes workspace: %s", declared)
-				}
-				readPaths := []string{path}
-				if block.Type == "renderer" {
-					readPaths = nil
-					resolved := false
-					for _, candidate := range declaredModuleCandidates(path) {
-						info, statErr := os.Stat(candidate)
-						if statErr != nil || !info.Mode().IsRegular() {
-							readPaths = append(readPaths, candidate)
-							continue
-						}
-						readPaths = append(readPaths, candidate)
-						resolved = true
-						break
-					}
-					if !resolved {
-						return nil, fmt.Errorf("read declared resource file %s: file is unavailable", declared)
-					}
-				} else {
-					if err := rejectPathSymlinks(root, path); err != nil {
-						return nil, fmt.Errorf("read declared resource file %s: %w", declared, err)
-					}
-					if info, statErr := os.Stat(path); statErr != nil || !info.Mode().IsRegular() {
-						if statErr != nil {
-							return nil, fmt.Errorf("read declared resource file %s: %w", declared, statErr)
-						}
-						return nil, fmt.Errorf("read declared resource file %s: file is unavailable", declared)
-					}
-				}
-				selected := false
-				for _, readPath := range readPaths {
-					info, statErr := os.Stat(readPath)
-					present := statErr == nil && info.Mode().IsRegular()
-					if present {
-						if err := rejectPathSymlinks(root, readPath); err != nil {
-							return nil, fmt.Errorf("read declared resource file %s: %w", declared, err)
-						}
-						selected = true
-					}
-					relative, err := filepath.Rel(root, readPath)
-					if err != nil {
-						return nil, err
-					}
-					add(filepath.ToSlash(relative), present)
-					if selected {
-						break
-					}
-				}
-			}
-		}
-	}
-	result := make([]workspaceRevisionInputPath, 0, len(paths))
-	for _, input := range paths {
-		result = append(result, input)
-	}
-	sort.Slice(result, func(i, j int) bool { return result[i].relative < result[j].relative })
-	return result, nil
+func declaredResourceFileInputs(_ string, _ []*Source) ([]workspaceRevisionInputPath, error) {
+	return []workspaceRevisionInputPath{}, nil
 }
 
 // walkRevisionTree walks root in the order and with the callback semantics of

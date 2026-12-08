@@ -2,7 +2,6 @@ package clientprojection
 
 import (
 	"fmt"
-	"maps"
 	"sort"
 	"strconv"
 	"strings"
@@ -47,14 +46,6 @@ func StringValues(value any) []string {
 		}
 	}
 	return values
-}
-
-func CloneMapValue(value any) map[string]any {
-	result := map[string]any{}
-	if source, ok := value.(map[string]any); ok {
-		maps.Copy(result, source)
-	}
-	return result
 }
 
 func IntegerValue(value any) (int, bool) {

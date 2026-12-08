@@ -12,10 +12,6 @@ func namedChildren(spec map[string]any, name string) []map[string]any {
 	return clientprojection.NamedChildren(spec, name)
 }
 
-func orderedChildren(spec map[string]any, name string) []map[string]any {
-	return clientprojection.OrderedChildren(spec, name)
-}
-
 func tsType(value any) string { return clientprojection.TSType(value) }
 
 func tsName(value string) string { return clientprojection.TSName(value) }

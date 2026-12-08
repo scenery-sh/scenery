@@ -100,7 +100,7 @@ func runHarnessCoreSeparation(parent context.Context, repoRoot string) (summary 
 		return summary, err
 	}
 	for _, dependency := range append(sdkPackages, strings.Fields(string(backendDeps))...) {
-		if dependency == "scenery.sh/internal/uigen" || dependency == "scenery.sh/ui" {
+		if dependency == "scenery.sh/internal/uigen" {
 			return summary, fmt.Errorf("backend dependency closure retains optional UI dependency %s", dependency)
 		}
 	}

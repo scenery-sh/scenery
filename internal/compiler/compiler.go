@@ -42,7 +42,6 @@ var packageResourceKinds = map[string]bool{
 	"service": true, "record": true, "enum": true, "union": true,
 	"operation": true, "execution": true, "binding": true,
 	"schedule": true, "event": true, "subscription": true,
-	"page": true, "renderer": true, "react_component": true, "status_map": true, "form_dialog": true, "table_page": true, "split_page": true, "content_page": true, "workspace_page": true, "detail_page": true,
 }
 
 func Compile(root string) (*Result, error) {
@@ -455,24 +454,9 @@ func compileSources(root string, sources []*Source, lockfile *Lockfile) (*Manife
 	applyAuthoredEffectiveDefaults(resources)
 	applyGoTargetContractPackageDefaults(resources)
 	diagnostics = append(diagnostics, applyHTTPDirectoryGroups(resources)...)
-	resources, resourceDiagnostics = enrichUIImplementationDigests(root, resources)
-	diagnostics = append(diagnostics, resourceDiagnostics...)
 	completeFieldProvenance(sourceNative, "source")
 	completeFieldProvenance(resources, "effective")
 	effectiveNative := cloneResourceView(resources)
-	resources, resourceDiagnostics = expandTablePageResources(resources)
-	diagnostics = append(diagnostics, resourceDiagnostics...)
-	resources, resourceDiagnostics = expandSplitPageResources(resources)
-	diagnostics = append(diagnostics, resourceDiagnostics...)
-	resources, resourceDiagnostics = expandContentPageResources(resources)
-	diagnostics = append(diagnostics, resourceDiagnostics...)
-	resources, resourceDiagnostics = expandWorkspacePageResources(resources)
-	diagnostics = append(diagnostics, resourceDiagnostics...)
-	resources, resourceDiagnostics = expandDetailPageResources(resources)
-	diagnostics = append(diagnostics, resourceDiagnostics...)
-	resources, resourceDiagnostics = enrichUIImplementationDigests(root, resources)
-	diagnostics = append(diagnostics, resourceDiagnostics...)
-	applyHTTPEffectiveDefaults(resources)
 	completeFieldProvenance(resources, "expanded")
 	diagnostics = append(diagnostics, validateResources(root, resources)...)
 	sort.Slice(resources, func(i, j int) bool { return resources[i].Address < resources[j].Address })
@@ -783,7 +767,6 @@ func validateResources(root string, resources []Resource) []Diagnostic {
 	diagnostics = append(diagnostics, validateReferences(resources)...)
 	diagnostics = append(diagnostics, validateResourceSemantics(resources)...)
 	diagnostics = append(diagnostics, validateDataSemantics(resources)...)
-	diagnostics = append(diagnostics, validateUISemantics(root, resources)...)
 	diagnostics = append(diagnostics, validateMCPAssistantPaths(root, resources)...)
 	byAddress := make(map[string]Resource, len(resources))
 	for _, resource := range resources {

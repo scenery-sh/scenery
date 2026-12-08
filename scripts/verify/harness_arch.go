@@ -54,12 +54,6 @@ var removedAgentTransportTerms = []string{
 	"sse" + "?appid",
 }
 
-var rawUICatalogInteractiveElement = regexp.MustCompile(`<\s*(button|input|select|textarea|table)\b`)
-
-var rawUICatalogInteractiveAllowlist = map[string]string{
-	"ui/components/FilterPills.tsx": "bespoke faceted-filter pills have no matching Astryx component",
-}
-
 type currentSurfaceResidueRule struct {
 	Name    string
 	Pattern *regexp.Regexp
@@ -269,17 +263,13 @@ func checkArchitectureSource(repoRoot string, summary *architectureSummary) ([]c
 		ext := filepath.Ext(rel)
 		checked := slices.Contains([]string{".go", ".ts", ".tsx", ".md", ".json"}, ext)
 		residue := currentSurfaceResidueCandidate(rel)
-		catalog := strings.HasPrefix(rel, "ui/components/") && ext == ".tsx"
-		if !checked && !residue && !catalog {
+		if !checked && !residue {
 			return nil
 		}
 		// Each check scans the same bytes; read the file once.
 		data, err := os.ReadFile(path)
 		if err != nil {
 			return err
-		}
-		if catalog {
-			diagnostics = append(diagnostics, checkUICatalogAstryxComposition(rel, data)...)
 		}
 		if residue {
 			diagnostics = append(diagnostics, checkCurrentSurfaceResidue(rel, data)...)
@@ -321,27 +311,6 @@ func checkArchitectureSource(repoRoot string, summary *architectureSummary) ([]c
 		return nil
 	})
 	return diagnostics, err
-}
-
-func checkUICatalogAstryxComposition(rel string, data []byte) []checkDiagnostic {
-	rel = filepath.ToSlash(rel)
-	if _, allowed := rawUICatalogInteractiveAllowlist[rel]; allowed {
-		return nil
-	}
-	var diagnostics []checkDiagnostic
-	for index, line := range strings.Split(string(data), "\n") {
-		for _, match := range rawUICatalogInteractiveElement.FindAllString(line, -1) {
-			diagnostics = append(diagnostics, checkDiagnostic{
-				Stage:           "architecture checks",
-				Severity:        "error",
-				File:            rel,
-				Line:            index + 1,
-				Message:         "UI catalog component contains raw interactive HTML: " + strings.TrimSpace(match),
-				SuggestedAction: "Compose the matching Astryx primitive from @astryxdesign/core; hand-rolled equivalents are catalog defects.",
-			})
-		}
-	}
-	return diagnostics
 }
 
 func checkCurrentSurfaceResidue(rel string, data []byte) []checkDiagnostic {

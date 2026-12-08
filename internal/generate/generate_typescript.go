@@ -193,10 +193,6 @@ func renderTypeScriptClientFilesByMode(result *Result, selector string, sourceOn
 		}
 	}
 	files = append(files, cached...)
-	files, err = includeStaleUICatalogFiles(result, targets, files)
-	if err != nil {
-		return nil, err
-	}
 	return files, nil
 }
 
@@ -244,19 +240,12 @@ func renderTypeScriptTarget(result *Result, target Resource) ([]generatedFile, e
 	if err != nil {
 		return nil, err
 	}
-	var catalog []generatedFile
-	if _, ok := target.Spec["react"].(map[string]any); ok {
-		catalog, err = renderUICatalog(result.Root, filepath.Join(root, "react", "scenery-ui"))
-		if err != nil {
-			return nil, err
-		}
-	}
-	return cachedProjection(newProjectionInput(result), "typescript", []any{target, catalog}, func() ([]generatedFile, error) {
-		return renderTypeScriptTargetWithCatalog(result, target, root, catalog)
+	return cachedProjection(newProjectionInput(result), "typescript", []any{target}, func() ([]generatedFile, error) {
+		return renderTypeScriptTargetFiles(result, target, root)
 	})
 }
 
-func renderTypeScriptTargetWithCatalog(result *Result, target Resource, root string, catalog []generatedFile) ([]generatedFile, error) {
+func renderTypeScriptTargetFiles(result *Result, target Resource, root string) ([]generatedFile, error) {
 	resources := append([]Resource(nil), result.Manifest.Resources...)
 	resources = append(resources, result.FrameworkResources...)
 	bindings := publicHTTPBindings(resources, target)
@@ -292,15 +281,13 @@ func renderTypeScriptTargetWithCatalog(result *Result, target Resource, root str
 	if typeScriptDevRuntimeEnabled(target) {
 		files = append(files, renderTypeScriptDevRuntimeFile(root))
 	}
-	uiCatalog := make([]uigen.File, len(catalog))
-	for i, file := range catalog {
-		uiCatalog[i] = uigen.File{Path: file.Path, Bytes: file.Bytes}
-	}
-	reactFiles, catalogRoots, err := uigen.Render(&uigen.Input{Root: result.Root, Manifest: result.Manifest}, target, root, bindings, assistants, uiCatalog)
+	reactFiles, err := uigen.Render(&uigen.Input{Root: result.Root, Manifest: result.Manifest}, target, root, assistants)
 	if err != nil {
 		return nil, err
 	}
-	files = append(files, uiProjectionFiles(reactFiles)...)
+	for _, f := range reactFiles {
+		files = append(files, generatedFile{Path: f.Path, Bytes: f.Bytes})
+	}
 	descriptor := addGeneratedArtifactIdentity(map[string]any{
 		"target": target.Address, "package": target.Spec["package"],
 		"contract_revision": result.Manifest.ContractRevision, "typescript_client_revision": revision, "content_digest": artifactDigest(root, files),
@@ -310,7 +297,7 @@ func renderTypeScriptTargetWithCatalog(result *Result, target Resource, root str
 		"http_surface_revisions": projectionRevisionsForGateways(result, literalReferenceList(target.Spec["gateways"]), result.HTTPSurfaceRevisions),
 		"openapi_revisions":      projectionRevisionsForGateways(result, literalReferenceList(target.Spec["gateways"]), result.OpenAPIRevisions),
 		"typescript_version":     target.Spec["typescript_version"], "javascript_target": target.Spec["javascript_target"],
-		"ui_catalog_roots": catalogRoots,
+		"ui_catalog_roots": []string{},
 		"generator":        "scenery.generate.typescript", "files": generatedFilePaths(root, files),
 	}, typeScriptDescriptorKind, typeScriptSchemaDescriptor, result.Manifest.SpecRevision)
 	b, _ := json.MarshalIndent(descriptor, "", "  ")
@@ -406,7 +393,6 @@ func publicHTTPBindings(resources []Resource, target Resource) []Resource {
 	var out []Resource
 	operations := map[string]Resource{}
 	exported, exportDeclared := exportedOperations(resources)
-	reactPageBindings := declaredReactPageBindings(resources, target)
 	gateways := map[string]bool{}
 	for _, gateway := range anyList(target.Spec["gateways"]) {
 		gateways[refOrString(gateway)] = true
@@ -427,7 +413,7 @@ func publicHTTPBindings(resources []Resource, target Resource) []Resource {
 		if r.Kind != "scenery.binding" {
 			continue
 		}
-		if r.Origin.Kind != "authored" && r.Origin.Kind != "framework" && !compiler.IsOperationExpandedHTTPBinding(r) && !reactPageBindings[r.Address] {
+		if r.Origin.Kind != "authored" && r.Origin.Kind != "framework" && !compiler.IsOperationExpandedHTTPBinding(r) {
 			continue
 		}
 		opRef := refString(r.Spec["operation"])
@@ -438,7 +424,7 @@ func publicHTTPBindings(resources []Resource, target Resource) []Resource {
 		if protocol, _ := r.Spec["protocol"].(string); protocol != "http" {
 			continue
 		}
-		if exportDeclared[r.Module] && !exported[op.Address] && !reactPageBindings[r.Address] {
+		if exportDeclared[r.Module] && !exported[op.Address] {
 			continue
 		}
 		gateway := refOrString(r.Spec["gateway"])
@@ -459,69 +445,6 @@ func publicHTTPBindings(resources []Resource, target Resource) []Resource {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Address < out[j].Address })
 	return out
-}
-
-func declaredReactPageBindings(resources []Resource, target Resource) map[string]bool {
-	result := map[string]bool{}
-	if _, ok := target.Spec["react"].(map[string]any); !ok {
-		return result
-	}
-	byAddress := resourcesByAddress(&Manifest{Resources: resources})
-	for _, table := range resources {
-		if table.Kind != "scenery.table-page" || table.Origin.Kind == "expanded" {
-			continue
-		}
-		source := byAddress[resolveResourceRef(table, refString(table.Spec["source"]), "binding")]
-		if source.Kind == "scenery.binding" {
-			result[source.Address] = true
-		}
-		for _, stats := range orderedChildren(table.Spec, "stats") {
-			result[resolveResourceRef(table, refString(stats["source"]), "binding")] = true
-		}
-		for _, action := range orderedChildren(table.Spec, "action") {
-			dialog := byAddress[resolveResourceRef(table, refString(action["dialog"]), "form_dialog")]
-			if dialog.Kind == "scenery.form-dialog" {
-				result[resolveResourceRef(dialog, refString(dialog.Spec["source"]), "binding")] = true
-			}
-		}
-	}
-	for _, split := range resources {
-		if split.Kind == "scenery.split-page" && split.Origin.Kind != "expanded" {
-			result[resolveResourceRef(split, refString(split.Spec["source"]), "binding")] = true
-		}
-	}
-	for _, content := range resources {
-		if content.Kind == "scenery.content-page" && content.Origin.Kind != "expanded" {
-			result[resolveResourceRef(content, refString(content.Spec["source"]), "binding")] = true
-		}
-	}
-	for _, workspace := range resources {
-		if workspace.Kind != "scenery.workspace-page" || workspace.Origin.Kind == "expanded" {
-			continue
-		}
-		for _, stats := range orderedChildren(workspace.Spec, "stats") {
-			result[resolveResourceRef(workspace, refString(stats["source"]), "binding")] = true
-		}
-	}
-	for _, detail := range resources {
-		if detail.Kind != "scenery.detail-page" || detail.Origin.Kind == "expanded" {
-			continue
-		}
-		result[resolveResourceRef(detail, refString(detail.Spec["source"]), "binding")] = true
-		for _, action := range orderedChildren(detail.Spec, "action") {
-			dialog := byAddress[resolveResourceRef(detail, refString(action["dialog"]), "form_dialog")]
-			if dialog.Kind == "scenery.form-dialog" {
-				result[resolveResourceRef(dialog, refString(dialog.Spec["source"]), "binding")] = true
-			}
-		}
-		for _, related := range orderedChildren(detail.Spec, "table") {
-			table := byAddress[resolveResourceRef(detail, refString(related["page"]), "table_page")]
-			if table.Kind == "scenery.table-page" {
-				result[resolveResourceRef(table, refString(table.Spec["source"]), "binding")] = true
-			}
-		}
-	}
-	return result
 }
 
 func exportedOperations(resources []Resource) (map[string]bool, map[string]bool) {

@@ -80,16 +80,9 @@ func runHarnessTypeScriptCheckerProbeCheck(ctx context.Context, _ string) (map[s
 		return nil, nil, err
 	}
 
-	if err := os.WriteFile(filepath.Join(root, "tsconfig.json"), []byte(`{"compilerOptions":{"paths":{"@/*":["./src/*"],"@scenery/ui":["./old/index.ts"]}}}`), 0o644); err != nil {
-		return nil, nil, err
-	}
-	capturePath := filepath.Join(root, "staged-alias-config.json")
-	aliasBinary := filepath.Join(root, "tsc-alias")
-	aliasScript := `#!/bin/sh
-if [ "$1" = "--showConfig" ]; then
-  printf '%s\n' '{"compilerOptions":{"paths":{"@/*":["./src/*"],"@scenery/ui":["./old/index.ts"]}}}'
-  exit 0
-fi
+	capturePath := filepath.Join(root, "staged-config.json")
+	stageBinary := filepath.Join(root, "tsc-stage")
+	stageScript := `#!/bin/sh
 while [ "$#" -gt 0 ]; do
   if [ "$1" = "--project" ]; then
     cp "$2" ` + shellQuote(capturePath) + `
@@ -99,14 +92,10 @@ while [ "$#" -gt 0 ]; do
 done
 exit 1
 `
-	if err := os.WriteFile(aliasBinary, []byte(aliasScript), 0o755); err != nil {
+	if err := os.WriteFile(stageBinary, []byte(stageScript), 0o755); err != nil {
 		return nil, nil, err
 	}
-	aliasFiles := []tscheck.File{
-		{Path: filepath.Join(outputRoot, "react", "scenery-ui", "index.ts"), Bytes: []byte("export {}\n")},
-		{Path: filepath.Join(outputRoot, "react", "scenery-ui", "tokens.stylex.ts"), Bytes: []byte("export {}\n")},
-	}
-	if err := tscheck.Check(ctx, aliasBinary, root, outputRoot, "tsconfig.json", aliasFiles); err != nil {
+	if err := tscheck.Check(ctx, stageBinary, root, outputRoot, "tsconfig.json", files); err != nil {
 		return nil, nil, err
 	}
 	encoded, err := os.ReadFile(capturePath)
@@ -114,27 +103,24 @@ exit 1
 		return nil, nil, err
 	}
 	var staged struct {
-		CompilerOptions struct {
-			Paths map[string][]string `json:"paths"`
-		} `json:"compilerOptions"`
+		Extends string   `json:"extends"`
+		Include []string `json:"include"`
 	}
 	if err := json.Unmarshal(encoded, &staged); err != nil {
 		return nil, nil, err
 	}
-	uiPath := staged.CompilerOptions.Paths["@scenery/ui"]
-	if len(uiPath) != 1 || !strings.Contains(uiPath[0], ".scenery-tscheck-") || strings.Contains(uiPath[0], "/old/") {
-		return nil, nil, fmt.Errorf("staged @scenery/ui path = %v", uiPath)
+	if staged.Extends != filepath.ToSlash(filepath.Join(root, "tsconfig.json")) {
+		return nil, nil, fmt.Errorf("staged extends = %q", staged.Extends)
 	}
-	appPath := staged.CompilerOptions.Paths["@/*"]
-	if len(appPath) != 1 || appPath[0] != filepath.ToSlash(filepath.Join(root, "src", "*")) {
-		return nil, nil, fmt.Errorf("preserved application alias = %v", appPath)
+	if len(staged.Include) != 2 || !strings.Contains(staged.Include[0], ".scenery-tscheck-") {
+		return nil, nil, fmt.Errorf("staged include = %v", staged.Include)
 	}
 
 	return map[string]any{
-		"proof":                  "typescript_checker_failures_classified_and_staged_ui_alias_verified",
+		"proof":                  "typescript_checker_failures_classified_and_staged_config_verified",
 		"generated_error_code":   "SCN6320",
 		"application_error_code": "SCN6321",
-		"staged_ui_alias":        true,
+		"staged_config":          true,
 	}, nil, nil
 }
 

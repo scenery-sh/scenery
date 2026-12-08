@@ -352,7 +352,6 @@ const typescriptToolingRootRel = "tools/typescript"
 // harnessTypeScriptLaneNames are the self-harness lanes that need bun and the
 // installed tools/typescript dependency tree.
 var harnessTypeScriptLaneNames = []string{
-	"Scenery table behavior guards",
 	"Scenery runtime identity checks",
 	"Scenery TypeScript client conformance",
 	"Scenery TypeScript client typecheck",

@@ -9,16 +9,11 @@
     "skipLibCheck": true,
     "strict": true,
     "paths": {
-      "@astryxdesign/core/*": [
-        "../../../tools/typescript/node_modules/@astryxdesign/core/dist/*/index.d.ts",
-        "../../../tools/typescript/node_modules/@astryxdesign/core/dist/*.d.ts"
-      ],
-      "@stylexjs/stylex": ["../../../tools/typescript/node_modules/@stylexjs/stylex/lib/es/stylex.d.ts"],
       "@tanstack/react-query": ["../../../tools/typescript/node_modules/@tanstack/react-query/build/modern/index.d.ts"],
       "react": ["../../../tools/typescript/node_modules/@types/react/index.d.ts"],
       "react-dom": ["../../../tools/typescript/node_modules/@types/react-dom/index.d.ts"],
       "react/jsx-runtime": ["../../../tools/typescript/node_modules/@types/react/jsx-runtime.d.ts"]
     }
   },
-  "include": ["../../../ui/**/*.ts", "../../../ui/**/*.tsx", "catalog_contract_test.tsx", "../../uigen/testdata/assistant/react/assistants.generated.tsx"]
+  "include": ["../../uigen/testdata/assistant/react/assistants.generated.tsx"]
 }

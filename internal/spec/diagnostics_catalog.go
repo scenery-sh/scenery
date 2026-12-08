@@ -244,41 +244,6 @@ SCN2426|assistant_package_lock|An assistant package lock is missing or not exact
 SCN2427|assistant_adapter|An assistant implementation adapter is unsupported
 SCN2430|mcp_reference_cycle|MCP servers and assistants contain a cyclic reference
 SCN2505|data_source_contract|A data source has invalid provider lifecycle or capability requirements
-SCN2601|page_contract|A page lacks a path or typed load binding
-SCN2602|renderer_contract|A renderer lacks a page runtime or module
-SCN2603|page_semantics|Page path load actions or renderer references are invalid
-SCN2604|renderer_semantics|Renderer module exports or configuration are invalid
-SCN2605|page_route_identity|A page route is duplicated
-SCN2606|renderer_runtime_identity|A renderer runtime identity is duplicated
-SCN2607|react_component|A declared React component module or export is invalid
-SCN2608|table_page_contract|A table page source or required declaration is invalid
-SCN2609|table_page_column|A table page column field appearance export formatting or identity is invalid
-SCN2610|table_page_query|A table page filter sort or default ordering is invalid
-SCN2611|table_page_slot|A table page slot does not resolve to a declared React component
-SCN2612|table_page_row_link|A table page row link references an unavailable field
-SCN2613|table_page_page_size|A table page page size is invalid for its source
-SCN2614|table_page_expansion_identity|A table-page-derived resource address collides
-SCN2615|split_page_contract|A split page source or slot contract is invalid
-SCN2616|split_page_expansion_identity|A split-page-derived resource address collides
-SCN2617|content_page_contract|A content page source or slot contract is invalid
-SCN2618|content_page_expansion_identity|A content-page-derived resource address collides
-SCN2619|page_route_contract|A generated page search or navigation contract is invalid
-SCN2620|status_map_contract|A status map declaration is invalid
-SCN2621|form_dialog_contract|A form dialog declaration or mutation binding is invalid
-SCN2622|table_page_workbench|A table page workbench declaration is invalid
-SCN2623|table_page_grouping_and_detail|A table page grouping row detail presentation or row-intent hook is invalid
-SCN2624|table_page_pagination|A table page pagination mapping is invalid
-SCN2625|table_page_input_mapping|A table page predicate or query mapping is invalid
-SCN2626|workspace_page_contract|A workspace page declaration tab or presentation is invalid
-SCN2627|workspace_page_stats|A workspace page stats count or availability field is invalid
-SCN2628|workspace_page_expansion_identity|A workspace-page-derived resource address collides
-SCN2629|detail_page_contract|A detail page source path parameter or presentation contract is invalid
-SCN2630|detail_page_section|A detail page section or result field declaration is invalid
-SCN2631|detail_page_action|A detail page action dialog or seed contract is invalid
-SCN2632|detail_page_table|A detail page related table or parameter mapping is invalid
-SCN2633|detail_page_expansion_identity|A detail-page-derived resource address collides
-SCN2634|table_page_stats_tile|A table page statistics tile format sub-field or filter action is invalid
-SCN2635|table_page_filter_preset|A table page date or datetime filter preset is invalid
 SCN3001|module_labels|A module declaration has invalid labels
 SCN3002|module_source|A module source path is invalid or unsafe
 SCN3004|module_package_access|A module package source cannot be read

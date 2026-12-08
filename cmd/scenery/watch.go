@@ -352,13 +352,6 @@ func runWithWatch(listen devListenRequest, verbose, jsonMode, desktop bool, appR
 		}
 	}
 	setProductionFrontendWatch(root, cfg)
-	uiCatalogDir, uiCatalogMissing, err := resolvedEnv.UICatalogDir(root)
-	if err != nil {
-		return err
-	}
-	if uiCatalogMissing {
-		fmt.Fprintf(os.Stderr, "scenery: envs.%s.ui_catalog %q not found; using the embedded UI catalog\n", resolvedEnv.Name, resolvedEnv.UICatalog)
-	}
 
 	sigCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -512,12 +505,6 @@ func runWithWatch(listen devListenRequest, verbose, jsonMode, desktop bool, appR
 		case <-ctx.Done():
 		}
 	}()
-	if uiCatalogDir != "" {
-		if !console.json {
-			console.printSetupDone("ui catalog dev mode: " + uiCatalogDir)
-		}
-		startUICatalogDevSync(ctx, console, supervisor, root, uiCatalogDir, resolvedEnv)
-	}
 
 	ctx = context.WithValue(ctx, watchSourceOwnerKey{}, true)
 	if err := rebuildAfterTransaction(ctx, supervisor, true, &snapshot); err != nil {

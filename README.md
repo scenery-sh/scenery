@@ -164,7 +164,7 @@ curl --json '{"amount":"42"}' http://localhost:4624/api/quote
   supervised assistants.
 - **Same-origin frontends & TypeScript clients** — Vite dev proxy with HMR,
   static production asset serving from `scenery-kernel`, exact TypeScript `fetch`
-  clients, and optional React pages (`@scenery/ui`).
+  clients, and optional React client adapters.
 - **First-class telemetry** — Local logs, traces, and metrics queryable as JSON
   via `scenery logs`, `traces`, and `metrics`, plus production OTLP/HTTP export.
 - **Per-worker live rebuilds** — Edits rebuild and hot-swap only touched

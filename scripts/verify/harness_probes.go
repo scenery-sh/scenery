@@ -153,7 +153,6 @@ func runHarnessUIProbe(ctx context.Context, repoRoot string, resp *harnessSelfRe
 	tsc := filepath.Join(toolingRoot, "node_modules", ".bin", "tsc")
 	resp.Steps = append(resp.Steps,
 		runHarnessBunStep(ctx, repoRoot, "Scenery TypeScript client conformance", javascriptStageFiles("client"), nil, artifactCtx),
-		runHarnessBunStep(ctx, repoRoot, "Scenery table behavior guards", javascriptStageFiles("table"), nil, artifactCtx),
 		runHarnessBunStep(ctx, repoRoot, "Scenery runtime identity checks", javascriptStageFiles("identity"), nil, artifactCtx),
 		runHarnessExecStep(ctx, repoRoot, "Scenery TypeScript client typecheck", []string{tsc, "--extendedDiagnostics", "-p", "internal/generate/testdata/tsconfig.generated-clients.json"}, artifactCtx),
 		runHarnessExecStep(ctx, repoRoot, "Scenery UI catalog typecheck", []string{tsc, "--extendedDiagnostics", "-p", "internal/generate/testdata/tsconfig.catalog.json"}, artifactCtx),

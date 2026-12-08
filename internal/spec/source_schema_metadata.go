@@ -39,11 +39,6 @@ type authoredFieldOverride struct {
 type AuthoredFieldKey = authoredFieldKey
 type AuthoredFieldOverride = authoredFieldOverride
 
-var statusBadgeVariants = []string{
-	"blue", "cyan", "error", "green", "info", "neutral", "orange",
-	"pink", "purple", "red", "success", "teal", "warning", "yellow",
-}
-
 var authoredFieldOverrides = map[authoredFieldKey]authoredFieldOverride{
 	{Name: "config"}: {SensitivitySource: "provider_schema"},
 
@@ -108,61 +103,21 @@ var authoredFieldOverrides = map[authoredFieldKey]authoredFieldOverride{
 	{Revision: "scenery.binding.internal", Name: "visibility"}:                        {Constraints: enumConstraint("application", "package")},
 	{Revision: "scenery.binding.internal", Name: "principal"}:                         {Constraints: enumConstraint("inherit")},
 	{Revision: "scenery.source.schedule", Name: "overlap"}:                            {Constraints: enumConstraint("allow", "queue", "replace", "skip")},
-	{Revision: "scenery.source.table_page", Name: "page_size"}:                        {Default: 50, DefaultSource: "spec", Constraints: map[string]any{"minimum": 1}},
-	{Revision: "scenery.source.table_page", Name: "metadata"}:                         {Constraints: map[string]any{"min_items": 1, "unique_items": true}},
-	{Revision: "scenery.source.table_page", Name: "nav_order"}:                        {Constraints: map[string]any{"minimum": 0}},
-	{Revision: "scenery.source.table_page", Name: "scroll"}:                           {Default: "table", DefaultSource: "spec", Constraints: enumConstraint("page", "table")},
-	{Revision: "scenery.source.split_page", Name: "nav_order"}:                        {Constraints: map[string]any{"minimum": 0}},
-	{Revision: "scenery.source.content_page", Name: "nav_order"}:                      {Constraints: map[string]any{"minimum": 0}},
-	{Revision: "scenery.source.workspace_page", Name: "nav_order"}:                    {Constraints: map[string]any{"minimum": 0}},
-	{Revision: "scenery.source.workspace_page", Name: "presentation"}:                 {Default: "tabs", DefaultSource: "spec", Constraints: enumConstraint("tabs", "sidebar")},
-	{Revision: "scenery.source.detail_page", Name: "nav_order"}:                       {Constraints: map[string]any{"minimum": 0}},
-	{Revision: "scenery.source.detail_page", Name: "presentation"}:                    {Default: "page", DefaultSource: "spec", Constraints: enumConstraint("both", "dialog", "page")},
-	{Revision: "scenery.detail-page.field", Name: "appearance"}:                       {Default: "auto", DefaultSource: "spec", Constraints: enumConstraint("auto", "badge", "datetime", "number", "text")},
-	{Revision: "scenery.detail-page.field", Name: "hide_empty"}:                       {Default: false, DefaultSource: "spec"},
-	{Revision: "scenery.table-page.column", Name: "appearance"}:                       {Default: "auto", DefaultSource: "spec", Constraints: enumConstraint("auto", "badge", "datetime", "number", "text")},
-	{Revision: "scenery.table-page.column", Name: "hidden"}:                           {Default: false, DefaultSource: "spec"},
-	{Revision: "scenery.table-page.column", Name: "export"}:                           {Default: true, DefaultSource: "spec"},
-	{Revision: "scenery.table-page.column", Name: "export_format"}:                    {Default: "display", DefaultSource: "spec", Constraints: enumConstraint("display", "raw", "date")},
-	{Revision: "scenery.table-page.column", Name: "export_zero_empty"}:                {Default: false, DefaultSource: "spec"},
-	{Revision: "scenery.table-page.sort", Name: "default"}:                            {Constraints: enumConstraint("asc", "desc")},
-	{Revision: "scenery.table-page.group", Name: "default"}:                           {Default: false, DefaultSource: "spec"},
-	{Revision: "scenery.table-page.filter", Name: "hidden"}:                           {Default: false, DefaultSource: "spec"},
-	{Revision: "scenery.table-page.filter.preset", Name: "range"}:                     {Constraints: enumConstraint("today", "last_7_days", "month_to_date")},
-	{Revision: "scenery.table-page.stats.tile", Name: "appearance"}:                   {Default: "plain", DefaultSource: "spec", Constraints: enumConstraint("plain", "money", "count", "percent")},
-	{Revision: "scenery.table-page.stats.tile", Name: "sub_appearance"}:               {Default: "plain", DefaultSource: "spec", Constraints: enumConstraint("plain", "money", "count", "percent")},
-	{Revision: "scenery.table-page.stats.tile", Name: "icon"}:                         {Constraints: semanticIconConstraint()},
-	{Revision: "scenery.table-page.stats.tile", Name: "clear"}:                        {Default: false, DefaultSource: "spec"},
-	{Revision: "scenery.workspace-page.stats.tile", Name: "appearance"}:               {Default: "plain", DefaultSource: "spec", Constraints: enumConstraint("plain", "money", "count", "percent")},
-	{Revision: "scenery.workspace-page.stats.tile", Name: "sub_appearance"}:           {Default: "plain", DefaultSource: "spec", Constraints: enumConstraint("plain", "money", "count", "percent")},
-	{Revision: "scenery.workspace-page.stats.tile", Name: "icon"}:                     {Constraints: semanticIconConstraint()},
-	{Revision: "scenery.table-page.toolbar", Name: "placement"}:                       {Default: "header", DefaultSource: "spec", Constraints: enumConstraint("header", "content")},
-	{Revision: "scenery.table-page.row-detail", Name: "presentation"}:                 {Default: "inline", DefaultSource: "spec", Constraints: enumConstraint("inline", "panel")},
-	{Revision: "scenery.table-page.row-detail", Name: "panel_width"}:                  {Constraints: map[string]any{"minimum": 280, "maximum": 560}},
-	{Revision: "scenery.status-map.status", Name: "variant"}:                          {Constraints: enumConstraint(statusBadgeVariants...)},
-	{Revision: "scenery.form-dialog.field", Name: "control"}:                          {Default: "auto", DefaultSource: "spec", Constraints: enumConstraint("auto", "select", "textarea", "text")},
-	{Revision: "scenery.table-page.action", Name: "primary"}:                          {Default: false, DefaultSource: "spec"},
-	{Revision: "scenery.table-page.action", Name: "icon"}:                             {Constraints: semanticIconConstraint()},
-	{Revision: "scenery.table-page.export", Name: "label"}:                            {Default: "Export", DefaultSource: "spec"},
-	{Revision: "scenery.table-page.export", Name: "icon"}:                             {Constraints: semanticIconConstraint()},
 
-	{Revision: "scenery.source.service", Name: "runtime"}:                {RevisionDomain: "implementation", Constraints: enumConstraint("go", "js", "python", "rust", "ts")},
-	{Revision: "scenery.source.package", Name: "js_contract"}:            {RevisionDomain: "implementation"},
-	{Revision: "scenery.source.package", Name: "python_contract"}:        {RevisionDomain: "implementation"},
-	{Revision: "scenery.source.package", Name: "rust_contract"}:          {RevisionDomain: "implementation"},
-	{Revision: "scenery.source.service", Name: "implementation"}:         {RevisionDomain: "implementation"},
-	{Revision: "scenery.source.service", Name: "lifecycle"}:              {RevisionDomain: "implementation"},
-	{Revision: "scenery.source.service", Name: "config"}:                 {RevisionDomain: "implementation"},
-	{Revision: "scenery.source.service", Name: "config_schema"}:          {RevisionDomain: "implementation"},
-	{Revision: "scenery.source.operation", Name: "handler"}:              {RevisionDomain: "implementation"},
-	{Revision: "scenery.source.provider", Name: "source"}:                {RevisionDomain: "implementation"},
-	{Revision: "scenery.source.provider", Name: "config"}:                {RevisionDomain: "implementation"},
-	{Revision: "scenery.source.data_source", Name: "config"}:             {RevisionDomain: "implementation"},
-	{Revision: "scenery.source.execution_engine", Name: "config"}:        {RevisionDomain: "implementation"},
-	{Revision: "scenery.source.secret_store", Name: "config"}:            {RevisionDomain: "implementation"},
-	{Revision: "scenery.source.renderer", Name: "module"}:                {RevisionDomain: "implementation"},
-	{Revision: "scenery.source.renderer", Name: "config"}:                {RevisionDomain: "implementation"},
-	{Revision: "scenery.source.renderer", Name: "implementation_digest"}: {RevisionDomain: "implementation"},
+	{Revision: "scenery.source.service", Name: "runtime"}:         {RevisionDomain: "implementation", Constraints: enumConstraint("go", "js", "python", "rust", "ts")},
+	{Revision: "scenery.source.package", Name: "js_contract"}:     {RevisionDomain: "implementation"},
+	{Revision: "scenery.source.package", Name: "python_contract"}: {RevisionDomain: "implementation"},
+	{Revision: "scenery.source.package", Name: "rust_contract"}:   {RevisionDomain: "implementation"},
+	{Revision: "scenery.source.service", Name: "implementation"}:  {RevisionDomain: "implementation"},
+	{Revision: "scenery.source.service", Name: "lifecycle"}:       {RevisionDomain: "implementation"},
+	{Revision: "scenery.source.service", Name: "config"}:          {RevisionDomain: "implementation"},
+	{Revision: "scenery.source.service", Name: "config_schema"}:   {RevisionDomain: "implementation"},
+	{Revision: "scenery.source.operation", Name: "handler"}:       {RevisionDomain: "implementation"},
+	{Revision: "scenery.source.provider", Name: "source"}:         {RevisionDomain: "implementation"},
+	{Revision: "scenery.source.provider", Name: "config"}:         {RevisionDomain: "implementation"},
+	{Revision: "scenery.source.data_source", Name: "config"}:      {RevisionDomain: "implementation"},
+	{Revision: "scenery.source.execution_engine", Name: "config"}: {RevisionDomain: "implementation"},
+	{Revision: "scenery.source.secret_store", Name: "config"}:     {RevisionDomain: "implementation"},
 }
 
 func authoredAttributeDefinition(revision, name string) authoredAttributeSchema {
@@ -186,24 +141,8 @@ func AuthoredFieldOverrides() map[AuthoredFieldKey]AuthoredFieldOverride {
 	return result
 }
 
-func StatusBadgeVariants() []string {
-	return append([]string(nil), statusBadgeVariants...)
-}
-
 func enumConstraint(values ...string) map[string]any {
 	return map[string]any{"enum": values}
-}
-
-// semanticIconConstraint mirrors Astryx's IconName vocabulary. Generated
-// clients pass these names directly to the catalog Icon component.
-func semanticIconConstraint() map[string]any {
-	return enumConstraint(
-		"arrowDown", "arrowUp", "arrowsUpDown", "calendar", "check",
-		"checkDouble", "chevronDown", "chevronLeft", "chevronRight", "clock",
-		"close", "copy", "error", "externalLink", "eyeSlash", "funnel",
-		"info", "menu", "microphone", "moreHorizontal", "search", "stop",
-		"success", "viewColumns", "warning", "wrench",
-	)
 }
 
 func authoredPrimitiveConstraints(typeDefinition map[string]any) map[string]any {

@@ -18,7 +18,6 @@ var packageLayerRules = []packageLayerRule{
 		ForbiddenImports: []string{
 			"scenery.sh/runtime",
 			"scenery.sh/internal/uigen",
-			"scenery.sh/ui",
 			"scenery.sh/cmd/scenery",
 			"scenery.sh/internal/compiler",
 			"scenery.sh/internal/parse",
@@ -48,7 +47,7 @@ var packageLayerRules = []packageLayerRule{
 	{
 		Name:             "backend compilation and runtime stay free of optional UI rendering and assets",
 		PathPrefixes:     []string{"internal/compiler/", "internal/graph/", "runtime/"},
-		ForbiddenImports: []string{"scenery.sh/internal/uigen", "scenery.sh/ui"},
+		ForbiddenImports: []string{"scenery.sh/internal/uigen"},
 	},
 	{
 		// Compiler-side packages need only the contract value types, so they

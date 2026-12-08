@@ -3,7 +3,6 @@ package generate
 import (
 	"crypto/sha256"
 	"encoding/json"
-	"sort"
 	"sync"
 
 	"scenery.sh/internal/machine"
@@ -60,14 +59,6 @@ func fastProjectionInputDigest(result *Result) ([32]byte, error) {
 			BytesSHA256: sha256.Sum256(s.Bytes),
 		}
 	}
-	var renderers []string
-	for _, r := range result.Manifest.Resources {
-		if r.Kind == "scenery.renderer" {
-			digest, _ := r.Spec["implementation_digest"].(string)
-			renderers = append(renderers, r.Address+"\x00"+digest)
-		}
-	}
-	sort.Strings(renderers)
 	input, err := json.Marshal([]any{
 		result.Root,
 		machine.RuntimeProducer(),
@@ -81,7 +72,6 @@ func fastProjectionInputDigest(result *Result) ([32]byte, error) {
 		result.OpenAPIRevisions,
 		result.ImplementationRevisions,
 		sources,
-		renderers,
 	})
 	return sha256.Sum256(input), err
 }

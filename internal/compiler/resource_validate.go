@@ -28,14 +28,6 @@ func validateResourceSemantics(resources []Resource) []Diagnostic {
 			if missingAny(resource.Spec, "provider", "lifecycle") {
 				diagnostics = append(diagnostics, resourceDiagnostic("SCN2505", "data source requires provider and lifecycle", resource))
 			}
-		case "scenery.page":
-			if missingAny(resource.Spec, "path") {
-				diagnostics = append(diagnostics, resourceDiagnostic("SCN2601", "page requires path", resource))
-			}
-		case "scenery.renderer":
-			if missingAny(resource.Spec, "page", "runtime", "module") {
-				diagnostics = append(diagnostics, resourceDiagnostic("SCN2602", "renderer requires page, runtime, and module", resource))
-			}
 		}
 	}
 	diagnostics = append(diagnostics, validateExecutionBindings(resources, byAddress)...)
