@@ -30,7 +30,7 @@
       "const": "scenery.context"
     },
     "schema_revision": {
-      "const": "sha256:3d375758f8db4da8f492ad607a5fe0ef2a64c1916a1ed6402c2891903c188d26"
+      "const": "sha256:34e5cad8245b17b3c78fd003f14e470c1d96d19619077cc9cd8e9b18b770035a"
     },
     "module": {
       "type": "string"
@@ -219,6 +219,42 @@
       "type": "array",
       "items": {
         "type": "object"
+      }
+    },
+    "focus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "target",
+        "address",
+        "kind",
+        "used_by"
+      ],
+      "properties": {
+        "target": {
+          "type": "string"
+        },
+        "address": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "declaration": {
+          "type": "object"
+        },
+        "handler": {
+          "type": "object"
+        },
+        "effective": {
+          "type": "object"
+        },
+        "used_by": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
       }
     }
   }

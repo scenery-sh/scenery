@@ -586,9 +586,9 @@ var helpCommands = []helpCommandEntry{
 		OutputSchemas: []helpOutputSchema{{Mode: "replay", Kind: replayResultKind}}, JSON: true, Stability: "beta",
 	},
 	{
-		Command: "context", Group: "App resources", Summary: "Read the module behind a module, service, route, or source file.",
-		Usage:              []string{"scenery context --for <module|service|route|file> [--app-root <path>] [-o human|json]"},
-		Flags:              []string{"--for <module|service|route|file>", "--app-root <path>", "-o human|json"},
+		Command: "context", Group: "App resources", Summary: "Read static module context, handler signatures, effective operations, and blast radius.",
+		Usage:              []string{"scenery context --for <module|service|operation|type|event|route|file[:line]> [--app-root <path>] [-o human|json]"},
+		Flags:              []string{"--for <module|service|operation|type|event|route|file[:line]>", "--app-root <path>", "-o human|json"},
 		AppRootRequirement: "required", SideEffectClass: "read_only",
 		OutputSchemas: []helpOutputSchema{{Mode: "inspect", Kind: "scenery.context"}}, JSON: true, Stability: "beta",
 	},

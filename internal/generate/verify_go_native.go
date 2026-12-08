@@ -1,13 +1,16 @@
 package generate
 
 import (
+	"fmt"
 	"go/token"
 	"go/types"
 	"path/filepath"
 	"strings"
 
 	"scenery.sh/internal/compiler"
+	"scenery.sh/internal/graph"
 	"scenery.sh/internal/model"
+	"scenery.sh/internal/scn"
 )
 
 func nativeGoPackage(appModel *model.App, resources []Resource, module string) *model.Package {
@@ -63,6 +66,50 @@ func objectTypeSignature(object types.Object) (*types.Signature, bool) {
 	return signature, ok
 }
 
+func goObjectLocation(appModel *model.App, pkg *model.Package, pos token.Pos) (string, *scn.Range, int) {
+	if pkg == nil || pkg.Analysis == nil || pkg.Analysis.Fset == nil || !pos.IsValid() {
+		fallback := ""
+		if pkg != nil && pkg.RelDir != "" && pkg.RelDir != "." {
+			fallback = filepath.ToSlash(filepath.Join(pkg.RelDir, "service.go"))
+		} else if pkg != nil {
+			fallback = "service.go"
+		}
+		return fallback, nil, 0
+	}
+	position := pkg.Analysis.Fset.Position(pos)
+	rel := position.Filename
+	if appModel != nil && appModel.Root != "" && filepath.IsAbs(rel) {
+		if resolvedRoot, err := filepath.EvalSymlinks(appModel.Root); err == nil {
+			if resolvedFile, ferr := filepath.EvalSymlinks(rel); ferr == nil {
+				if r, rerr := filepath.Rel(resolvedRoot, resolvedFile); rerr == nil && r != ".." && !strings.HasPrefix(r, ".."+string(filepath.Separator)) {
+					rel = r
+				}
+			}
+		}
+		if filepath.IsAbs(rel) {
+			if r, rerr := filepath.Rel(appModel.Root, rel); rerr == nil && r != ".." && !strings.HasPrefix(r, ".."+string(filepath.Separator)) {
+				rel = r
+			}
+		}
+	}
+	rel = filepath.ToSlash(rel)
+	rng := &scn.Range{
+		Start: scn.Position{Line: position.Line, Column: max(1, position.Column)},
+		End:   scn.Position{Line: position.Line, Column: max(1, position.Column)},
+	}
+	return rel, rng, position.Line
+}
+
+func formatFileLine(file string, line int) string {
+	if file == "" {
+		return ""
+	}
+	if line > 0 {
+		return fmt.Sprintf("%s:%d", file, line)
+	}
+	return file
+}
+
 func validateNativeGoServices(appModel *model.App, resources []Resource) []Diagnostic {
 	return validateNativeGoServicesForModules(appModel, resources, nil)
 }
@@ -93,9 +140,23 @@ func validateNativeGoServicesForModules(appModel *model.App, resources []Resourc
 		if named != nil {
 			receiver = named.Obj().Name()
 		}
-		expected := expectedSignature(goConstructorSignature(constructor, resource.Name, receiver))
+		sig := goConstructorSignature(constructor, resource.Name, receiver)
+		expected := expectedSignature(sig)
 		if object == nil {
-			diagnostics = append(diagnostics, Diagnostic{Code: "SCN6112", Severity: "error", Message: "native constructor " + constructor + " not found", Address: resource.Address, Suggestions: []string{expected}})
+			file, _, _ := goObjectLocation(appModel, pkg, token.NoPos)
+			diagnostics = append(diagnostics, Diagnostic{
+				Code:        "SCN6112",
+				Severity:    "error",
+				Message:     "native constructor " + constructor + " not found",
+				Address:     resource.Address,
+				Path:        file,
+				Suggestions: []string{expected},
+				Details: map[string]any{
+					"file":      file,
+					"location":  file,
+					"signature": sig,
+				},
+			})
 			continue
 		}
 		signature, ok := object.Type().(*types.Signature)
@@ -103,15 +164,30 @@ func validateNativeGoServicesForModules(appModel *model.App, resources []Resourc
 		if !ok || signature.Params().Len() != 2 || signature.Results().Len() != 2 ||
 			!isContextParameter(signature) || !contractTypeMatches(signature.Params().At(1).Type(), want) ||
 			types.TypeString(signature.Results().At(1).Type(), packageQualifier) != "error" || named == nil {
-			diagnostics = append(diagnostics, Diagnostic{Code: "SCN6113", Severity: "error", Message: "native constructor " + constructor + " has type " + types.TypeString(object.Type(), packageQualifier), Address: resource.Address, Suggestions: []string{expected}})
+			file, rng, line := goObjectLocation(appModel, pkg, object.Pos())
+			diagnostics = append(diagnostics, Diagnostic{
+				Code:        "SCN6113",
+				Severity:    "error",
+				Message:     "native constructor " + constructor + " has type " + types.TypeString(object.Type(), packageQualifier),
+				Address:     resource.Address,
+				Path:        file,
+				Range:       rng,
+				Suggestions: []string{expected},
+				Details: map[string]any{
+					"file":      file,
+					"line":      line,
+					"location":  formatFileLine(file, line),
+					"signature": sig,
+				},
+			})
 			continue
 		}
-		diagnostics = append(diagnostics, validateLifecycleMethods(resource, named)...)
+		diagnostics = append(diagnostics, validateLifecycleMethods(appModel, pkg, resource, named)...)
 	}
 	return diagnostics
 }
 
-func validateLifecycleMethods(resource Resource, named *types.Named) []Diagnostic {
+func validateLifecycleMethods(appModel *model.App, pkg *model.Package, resource Resource, named *types.Named) []Diagnostic {
 	lifecycle, _ := resource.Spec["lifecycle"].(map[string]any)
 	if lifecycle == nil || named == nil {
 		return nil
@@ -122,14 +198,45 @@ func validateLifecycleMethods(resource Resource, named *types.Named) []Diagnosti
 		if method == "" {
 			continue
 		}
+		expectedSig := fmt.Sprintf("func (service *%s) %s(ctx context.Context) error", named.Obj().Name(), method)
 		selection := types.NewMethodSet(types.NewPointer(named)).Lookup(nil, method)
 		if selection == nil {
-			diagnostics = append(diagnostics, Diagnostic{Code: "SCN6114", Severity: "error", Message: "lifecycle method " + method + " not found", Address: resource.Address})
+			file, rng, line := goObjectLocation(appModel, pkg, named.Obj().Pos())
+			diagnostics = append(diagnostics, Diagnostic{
+				Code:        "SCN6114",
+				Severity:    "error",
+				Message:     "lifecycle method " + method + " not found",
+				Address:     resource.Address,
+				Path:        file,
+				Range:       rng,
+				Suggestions: []string{expectedSignature(expectedSig)},
+				Details: map[string]any{
+					"file":      file,
+					"line":      line,
+					"location":  formatFileLine(file, line),
+					"signature": expectedSig,
+				},
+			})
 			continue
 		}
 		signature, ok := selection.Obj().Type().(*types.Signature)
 		if !ok || signature.Params().Len() != 1 || signature.Results().Len() != 1 || types.TypeString(signature.Results().At(0).Type(), packageQualifier) != "error" {
-			diagnostics = append(diagnostics, Diagnostic{Code: "SCN6115", Severity: "error", Message: "lifecycle method " + method + " must accept context and return error", Address: resource.Address})
+			file, rng, line := goObjectLocation(appModel, pkg, selection.Obj().Pos())
+			diagnostics = append(diagnostics, Diagnostic{
+				Code:        "SCN6115",
+				Severity:    "error",
+				Message:     "lifecycle method " + method + " must accept context and return error",
+				Address:     resource.Address,
+				Path:        file,
+				Range:       rng,
+				Suggestions: []string{expectedSignature(expectedSig)},
+				Details: map[string]any{
+					"file":      file,
+					"line":      line,
+					"location":  formatFileLine(file, line),
+					"signature": expectedSig,
+				},
+			})
 		}
 	}
 	return diagnostics
@@ -168,22 +275,61 @@ func validateNativeGoHandlersForModules(appModel *model.App, resources []Resourc
 			diagnostics = append(diagnostics, Diagnostic{Code: "SCN6101", Severity: "error", Message: "native operation " + operation.Address + " has no Go service type", Address: operation.Address})
 			continue
 		}
-		streaming := operationUsesHTTPStream(operation, resources)
-		streamOut := operationUsesHTTPStreamOut(operation, resources)
-		expected := expectedSignature(goHandlerSignature(methodName, operation.Name, named.Obj().Name(), streaming, streamOut))
+		contract := DescribeOperationContract(resources, serviceResource, operation, named.Obj().Name())
+		expected := expectedSignature(contract.Signature)
+		suggestions := []string{expected, contract.FormatText()}
+		related := []graph.Related{{Address: operation.Address}}
+
 		selection := types.NewMethodSet(types.NewPointer(named)).Lookup(nil, methodName)
 		if selection == nil {
-			diagnostics = append(diagnostics, Diagnostic{Code: "SCN6103", Severity: "error", Message: "native handler method " + methodName + " not found", Address: operation.Address, Suggestions: []string{expected}})
+			file, rng, line := goObjectLocation(appModel, pkg, named.Obj().Pos())
+			diagnostics = append(diagnostics, Diagnostic{
+				Code:        "SCN6103",
+				Severity:    "error",
+				Message:     "native handler method " + methodName + " not found",
+				Address:     operation.Address,
+				Path:        file,
+				Range:       rng,
+				Related:     related,
+				Suggestions: suggestions,
+				Details: map[string]any{
+					"file":           file,
+					"line":           line,
+					"location":       formatFileLine(file, line),
+					"signature":      contract.Signature,
+					"contract_types": contract,
+				},
+			})
 			continue
 		}
+		file, rng, line := goObjectLocation(appModel, pkg, selection.Obj().Pos())
+		details := map[string]any{
+			"file":           file,
+			"line":           line,
+			"location":       formatFileLine(file, line),
+			"signature":      contract.Signature,
+			"contract_types": contract,
+		}
 		wantResults := 2
+		streaming := operationUsesHTTPStream(operation, resources)
+		streamOut := operationUsesHTTPStreamOut(operation, resources)
 		if streaming || streamOut {
 			wantResults = 3
 		}
 		signature, ok := selection.Obj().Type().(*types.Signature)
 		observed := "native handler " + methodName + " has type " + types.TypeString(selection.Obj().Type(), packageQualifier)
 		if !ok || signature.Params().Len() != 2 || signature.Results().Len() != wantResults || !isContextParameter(signature) {
-			diagnostics = append(diagnostics, Diagnostic{Code: "SCN6104", Severity: "error", Message: observed, Address: operation.Address, Suggestions: []string{expected}})
+			diagnostics = append(diagnostics, Diagnostic{
+				Code:        "SCN6104",
+				Severity:    "error",
+				Message:     observed,
+				Address:     operation.Address,
+				Path:        file,
+				Range:       rng,
+				Related:     related,
+				Suggestions: suggestions,
+				Details:     details,
+			})
 			continue
 		}
 		name := goName(operation.Name)
@@ -197,7 +343,17 @@ func validateNativeGoHandlersForModules(appModel *model.App, resources []Resourc
 			valid = valid && contractStreamTypeMatches(signature.Results().At(0).Type(), signature.Results().At(1).Type(), name+"Stream")
 		}
 		if !valid {
-			diagnostics = append(diagnostics, Diagnostic{Code: "SCN6105", Severity: "error", Message: observed, Address: operation.Address, Suggestions: []string{expected}})
+			diagnostics = append(diagnostics, Diagnostic{
+				Code:        "SCN6105",
+				Severity:    "error",
+				Message:     observed,
+				Address:     operation.Address,
+				Path:        file,
+				Range:       rng,
+				Related:     related,
+				Suggestions: suggestions,
+				Details:     details,
+			})
 		}
 	}
 	return diagnostics

@@ -304,7 +304,7 @@ func loadAnalysisPackages(cfg *packages.Config, root string, patterns []string) 
 		}
 		slices.Sort(imports)
 		loaded = append(loaded, &retainedPackage{
-			model:   &model.Package{Analysis: &model.PackageAnalysis{Types: pkg.Types}, ImportPath: pkg.PkgPath, RelDir: relDir},
+			model:   &model.Package{Analysis: &model.PackageAnalysis{Types: pkg.Types, Fset: pkg.Fset}, ImportPath: pkg.PkgPath, RelDir: relDir},
 			dir:     filepath.ToSlash(moduleDir),
 			imports: imports,
 			api:     packageAPIDigest(pkg.Types),

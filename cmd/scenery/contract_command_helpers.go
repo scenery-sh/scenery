@@ -63,6 +63,7 @@ func writeSourceResult(stdout io.Writer, output string, quiet bool, result *comp
 	if !unchanged {
 		return fmt.Errorf("revision_conflict: application changed before returning the source result; retry the command")
 	}
+	enrichCheckDiagnosticsWithStaticContext(result.Root, result)
 	return writeContractResult(stdout, output, quiet, result, data)
 }
 

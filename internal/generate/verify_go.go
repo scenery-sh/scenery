@@ -3,6 +3,7 @@ package generate
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -63,6 +64,10 @@ func verifyGoTargets(ctx context.Context, result *compiler.Result, root string, 
 				diagnostics = append(diagnostics, hermeticModuleCacheDiagnostic(target.Address, missing))
 				continue
 			}
+			if abiDiags := diagnoseNativeGoMismatchWithoutAdapters(ctx, result, root, overlay, target); len(abiDiags) > 0 {
+				diagnostics = append(diagnostics, abiDiags...)
+				continue
+			}
 			diagnostics = append(diagnostics, Diagnostic{Code: "SCN6202", Severity: "error", Message: fmt.Sprintf("staged Go implementation verification failed for %s: %v", target.Address, appModelErr), Address: target.Address})
 			continue
 		}
@@ -100,6 +105,36 @@ func hermeticModuleCacheDiagnostic(address string, missing []string) Diagnostic 
 		},
 		Details: map[string]any{"missing_packages": slices.Clone(missing)},
 	}
+}
+
+func diagnoseNativeGoMismatchWithoutAdapters(ctx context.Context, result *compiler.Result, root string, overlay map[string][]byte, target compiler.GoBuildTarget) []Diagnostic {
+	if target.Role == "contract" || len(overlay) == 0 {
+		return nil
+	}
+	contractsOnly := make(map[string][]byte, len(overlay))
+	scenerygenPrefix := filepath.ToSlash(filepath.Join(root, "internal", "scenerygen")) + "/"
+	filtered := false
+	for path, data := range overlay {
+		slash := filepath.ToSlash(path)
+		if strings.HasPrefix(slash, scenerygenPrefix) || strings.Contains(slash, "/internal/scenerygen/") {
+			filtered = true
+			continue
+		}
+		contractsOnly[path] = data
+	}
+	if !filtered {
+		return nil
+	}
+	verificationContext := target.Context
+	verificationContext.Patterns = slices.Clone(target.Context.Patterns)
+	appModel, err := parse.AnalyzeTargetContext(ctx, root, result.Manifest.Application.Name, contractsOnly, verificationContext)
+	if err != nil || appModel == nil {
+		return nil
+	}
+	var diagnostics []Diagnostic
+	diagnostics = append(diagnostics, validateNativeGoServices(appModel, result.Manifest.Resources)...)
+	diagnostics = append(diagnostics, validateNativeGoHandlers(appModel, result.Manifest.Resources)...)
+	return diagnostics
 }
 
 func usesGoImplementation(resources []Resource) bool {

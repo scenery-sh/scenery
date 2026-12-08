@@ -1,6 +1,9 @@
 package model
 
-import "go/types"
+import (
+	"go/token"
+	"go/types"
+)
 
 // App is the Go analysis snapshot used to verify and build a Scenery app.
 // Application resources come exclusively from .scn source.
@@ -19,4 +22,5 @@ type Package struct {
 
 type PackageAnalysis struct {
 	Types *types.Package
+	Fset  *token.FileSet
 }

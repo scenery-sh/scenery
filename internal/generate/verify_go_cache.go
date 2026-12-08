@@ -137,6 +137,9 @@ func verifySingleGoTargetIncremental(
 		if missing, mErr := parse.MissingHermeticModulePackages(sourceContext); mErr == nil && len(missing) > 0 {
 			return nil, []Diagnostic{hermeticModuleCacheDiagnostic(target.Address, missing)}
 		}
+		if abiDiags := diagnoseNativeGoMismatchWithoutAdapters(ctx, result, root, overlay, target); len(abiDiags) > 0 {
+			return nil, abiDiags
+		}
 		return nil, []Diagnostic{{Code: "SCN6202", Severity: "error", Message: fmt.Sprintf("staged Go implementation verification failed for %s: %v", target.Address, err), Address: target.Address}}
 	}
 	var diagnostics []Diagnostic
