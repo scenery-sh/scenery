@@ -66,6 +66,169 @@ struct Constraints {
 pub(crate) use crate::json::{encode, encode_exact, parse};
 use crate::json::{exact_decimal, expansion_budget};
 
+/// Projects a declared Scenery type expression into a compact JSON schema
+/// description for development introspection tools.
+pub(crate) fn describe_type(types: &Types, expression: &str) -> Value {
+    let mut visiting = BTreeSet::new();
+    describe_type_inner(types, expression, 0, &mut visiting)
+}
+
+/// Projects a named `Shape` declaration into a structured JSON description.
+pub(crate) fn describe_shape(shape: &Shape) -> Value {
+    let mut out = Map::new();
+    out.insert("kind".into(), Value::String(shape.kind.clone()));
+    match shape.kind.as_str() {
+        "record" => {
+            let mut fields = Map::new();
+            let mut required = Vec::new();
+            for field in &shape.fields {
+                let mut desc = Map::new();
+                desc.insert("type".into(), Value::String(field.ty.clone()));
+                let is_optional =
+                    type_parts(&field.ty).is_ok_and(|(name, _)| name == "optional");
+                if !is_optional && field.default.is_none() {
+                    required.push(Value::String(field.name.clone()));
+                }
+                if let Some(default) = &field.default
+                    && let Ok(parsed) = parse(default.get().as_bytes())
+                {
+                    desc.insert("default".into(), parsed);
+                }
+                fields.insert(field.name.clone(), Value::Object(desc));
+            }
+            out.insert("fields".into(), Value::Object(fields));
+            out.insert("required".into(), Value::Array(required));
+            if !shape.unknown_fields.is_empty() {
+                out.insert(
+                    "unknown_fields".into(),
+                    Value::String(shape.unknown_fields.clone()),
+                );
+            }
+        }
+        "enum" => {
+            out.insert(
+                "values".into(),
+                Value::Array(shape.values.iter().cloned().map(Value::String).collect()),
+            );
+            out.insert("open".into(), Value::Bool(shape.open));
+        }
+        "union" => {
+            out.insert(
+                "discriminator".into(),
+                Value::String(shape.discriminator.clone()),
+            );
+            let variants = shape
+                .variants
+                .iter()
+                .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                .collect();
+            out.insert("variants".into(), Value::Object(variants));
+        }
+        _ => {}
+    }
+    Value::Object(out)
+}
+
+fn describe_type_inner(
+    types: &Types,
+    expression: &str,
+    depth: usize,
+    visiting: &mut BTreeSet<String>,
+) -> Value {
+    let trimmed = expression.trim();
+    if trimmed.is_empty() || depth > 8 {
+        return Value::String(trimmed.to_owned());
+    }
+    let Ok((name, args)) = type_parts(trimmed) else {
+        return Value::String(trimmed.to_owned());
+    };
+    match name {
+        "optional" | "nullable" => {
+            let mut inner = args
+                .first()
+                .map(|arg| describe_type_inner(types, arg, depth + 1, visiting))
+                .unwrap_or_else(|| Value::String(trimmed.to_owned()));
+            if let Value::Object(ref mut map) = inner {
+                map.insert(name.into(), Value::Bool(true));
+                return inner;
+            }
+            serde_json::json!({ "type": inner, name: true })
+        }
+        "list" | "set" => {
+            let item = args
+                .first()
+                .map(|arg| describe_type_inner(types, arg, depth + 1, visiting))
+                .unwrap_or(Value::Null);
+            serde_json::json!({ "type": name, "items": item })
+        }
+        "map" => {
+            let value = args
+                .first()
+                .map(|arg| describe_type_inner(types, arg, depth + 1, visiting))
+                .unwrap_or(Value::Null);
+            serde_json::json!({ "type": "map", "values": value })
+        }
+        "tuple" => {
+            let items: Vec<Value> = args
+                .iter()
+                .map(|arg| describe_type_inner(types, arg, depth + 1, visiting))
+                .collect();
+            serde_json::json!({ "type": "tuple", "items": items })
+        }
+        _ => match types.get(name) {
+            Some(shape) if visiting.insert(name.to_owned()) => {
+                let mut desc = Map::new();
+                desc.insert("ref".into(), Value::String(name.to_owned()));
+                desc.insert("kind".into(), Value::String(shape.kind.clone()));
+                match shape.kind.as_str() {
+                    "record" => {
+                        let mut fields = Map::new();
+                        let mut required = Vec::new();
+                        for field in &shape.fields {
+                            let is_optional = type_parts(&field.ty)
+                                .is_ok_and(|(part, _)| part == "optional");
+                            if !is_optional && field.default.is_none() {
+                                required.push(Value::String(field.name.clone()));
+                            }
+                            fields.insert(
+                                field.name.clone(),
+                                describe_type_inner(types, &field.ty, depth + 1, visiting),
+                            );
+                        }
+                        desc.insert("fields".into(), Value::Object(fields));
+                        desc.insert("required".into(), Value::Array(required));
+                    }
+                    "enum" => {
+                        desc.insert(
+                            "values".into(),
+                            Value::Array(shape.values.iter().cloned().map(Value::String).collect()),
+                        );
+                        desc.insert("open".into(), Value::Bool(shape.open));
+                    }
+                    "union" => {
+                        desc.insert(
+                            "discriminator".into(),
+                            Value::String(shape.discriminator.clone()),
+                        );
+                        let variants = shape
+                            .variants
+                            .iter()
+                            .map(|(k, v)| {
+                                (k.clone(), describe_type_inner(types, v, depth + 1, visiting))
+                            })
+                            .collect();
+                        desc.insert("variants".into(), Value::Object(variants));
+                    }
+                    _ => {}
+                }
+                visiting.remove(name);
+                Value::Object(desc)
+            }
+            _ => Value::String(trimmed.to_owned()),
+        },
+    }
+}
+
 /// Normalizes `value` to the canonical wire form of `expression`. Free-form
 /// JSON inside it shares one growth budget sized from the whole input, so
 /// exponent-form numbers cannot amplify a request.

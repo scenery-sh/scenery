@@ -704,7 +704,25 @@ impl Engine {
     }
 
     pub(crate) async fn dev_run(&self, host: &Arc<Host>, request: Request<Incoming>) -> Reply {
-        self.run_development(host, request)
+        let headers = request.headers().clone();
+        let command = match transport::read(request.into_body(), scenery_wire::MAX_METADATA)
+            .await
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<DevRequest>(&raw).ok())
+        {
+            Some(command) => command,
+            None => return Fault::invalid().reply(host, None),
+        };
+        self.dev_run_command(host, &headers, command).await
+    }
+
+    pub(crate) async fn dev_run_command(
+        &self,
+        host: &Arc<Host>,
+        headers: &HeaderMap,
+        command: DevRequest,
+    ) -> Reply {
+        self.run_development(host, headers, command)
             .await
             .unwrap_or_else(|fault| fault.reply(host, None))
     }
@@ -712,13 +730,9 @@ impl Engine {
     async fn run_development(
         &self,
         host: &Arc<Host>,
-        request: Request<Incoming>,
+        headers: &HeaderMap,
+        command: DevRequest,
     ) -> Result<Reply, Fault> {
-        let headers = request.headers().clone();
-        let raw = transport::read(request.into_body(), scenery_wire::MAX_METADATA)
-            .await
-            .map_err(|_| Fault::invalid())?;
-        let command: DevRequest = serde_json::from_slice(&raw).map_err(|_| Fault::invalid())?;
         if !(1..=3_600_000_000_000).contains(&command.timeout_ns) {
             return Err(Fault::invalid());
         }
@@ -766,7 +780,13 @@ impl Engine {
         )
         .map_err(Fault::internal)?;
         if schedule.is_none() && headers.contains_key("authorization") {
-            host.authenticate(&mut call, &headers, true).await?;
+            host.authenticate(&mut call, headers, true).await?;
+        }
+        if host.development
+            && let Some(branch_id) = crate::test_branch::extract_branch_id(headers)
+            && let Some(branch_url) = host.test_branches.resolve_url(&branch_id)
+        {
+            call.test_branch_db_url = Some(branch_url);
         }
         let operation = schedule
             .map(|schedule| &schedule.operation)
@@ -1009,13 +1029,13 @@ async fn fetch_queue_depth_isolated(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct DevRequest {
-    target: String,
-    input: Option<Value>,
-    wait: bool,
+pub(crate) struct DevRequest {
+    pub(crate) target: String,
+    pub(crate) input: Option<Value>,
+    pub(crate) wait: bool,
     #[serde(default)]
-    replay: bool,
-    timeout_ns: u64,
+    pub(crate) replay: bool,
+    pub(crate) timeout_ns: u64,
 }
 
 pub(crate) struct Job {

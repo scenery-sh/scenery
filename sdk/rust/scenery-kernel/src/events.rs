@@ -92,26 +92,26 @@ impl TxClient {
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub(crate) struct Event {
-    address: String,
-    external_name: String,
-    payload_type: String,
+    pub(crate) address: String,
+    pub(crate) external_name: String,
+    pub(crate) payload_type: String,
     #[serde(default)]
-    client_visible: bool,
+    pub(crate) client_visible: bool,
     #[serde(default, deserialize_with = "nullable")]
-    client_visible_fields: Vec<String>,
+    pub(crate) client_visible_fields: Vec<String>,
     #[serde(deserialize_with = "nullable")]
     dedupe: Vec<Key>,
     #[serde(deserialize_with = "nullable")]
-    subscriptions: Vec<Subscription>,
+    pub(crate) subscriptions: Vec<Subscription>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct Subscription {
-    address: String,
-    service: String,
-    operation: String,
-    execution: String,
+pub(crate) struct Subscription {
+    pub(crate) address: String,
+    pub(crate) service: String,
+    pub(crate) operation: String,
+    pub(crate) execution: String,
     policy: Policy,
 }
 

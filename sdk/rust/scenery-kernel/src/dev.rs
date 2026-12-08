@@ -992,7 +992,12 @@ fn ms(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1000.0
 }
 
-pub(crate) fn write_endpoint(config: &Development, control: &Path, token: &str) -> Result<PathBuf> {
+pub(crate) fn write_endpoint(
+    config: &Development,
+    control: &Path,
+    token: &str,
+    dev_mcp_url: Option<&str>,
+) -> Result<PathBuf> {
     use std::io::Write as _;
     let parent = config.root.join(".scenery");
     ensure!(
@@ -1001,12 +1006,13 @@ pub(crate) fn write_endpoint(config: &Development, control: &Path, token: &str) 
     );
     let file = parent.join("worker-dev.json");
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(
-        &mut temporary,
-        &json!({
-            "root":config.root, "socket":control, "control":control, "token":token, "session_id":config.session_id,
-        }),
-    )?;
+    let mut payload = json!({
+        "root":config.root, "socket":control, "control":control, "token":token, "session_id":config.session_id,
+    });
+    if let Some(url) = dev_mcp_url {
+        payload["dev_mcp_url"] = json!(url);
+    }
+    serde_json::to_writer(&mut temporary, &payload)?;
     temporary.flush()?;
     temporary.persist(&file)?;
     Ok(file)

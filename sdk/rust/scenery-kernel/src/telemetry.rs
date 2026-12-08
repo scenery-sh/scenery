@@ -292,6 +292,72 @@ impl Sink {
         json!({"logs": logs, "spans": spans, "metrics": metrics})
     }
 
+    pub(crate) fn app_id(&self) -> &str {
+        &self.app
+    }
+
+    pub(crate) fn report_sequence(&self) -> u64 {
+        self.recent
+            .as_ref()
+            .map(|recent| recent.lock().expect("telemetry mutex").sequence)
+            .unwrap_or(0)
+    }
+
+    /// Reads one failure report by validated token from the local report directory.
+    pub(crate) fn read_failure_report(&self, token: &str) -> Result<Option<Value>> {
+        let token = token.trim();
+        ensure!(is_valid_report_token(token), "invalid report token");
+        let path = self.report_dir.join(format!("{token}.json"));
+        match std::fs::read(&path) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Lists recent runtime failure reports for this application, newest first.
+    pub(crate) fn list_failure_reports(&self, limit: usize) -> Vec<Value> {
+        let Ok(entries) = std::fs::read_dir(&self.report_dir) else {
+            return Vec::new();
+        };
+        let mut records = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let Ok(record) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            if record["origin"].as_str() != Some("runtime") {
+                continue;
+            }
+            if !self.app.is_empty()
+                && let Some(app_id) = record["app_id"].as_str()
+                && !app_id.is_empty()
+                && app_id != self.app
+            {
+                continue;
+            }
+            records.push(record);
+        }
+        records.sort_by(|a, b| {
+            let a_ts = a["recorded_at"].as_str().unwrap_or_default();
+            let b_ts = b["recorded_at"].as_str().unwrap_or_default();
+            b_ts.cmp(a_ts)
+        });
+        records.truncate(limit);
+        records
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_report_dir_for_test(&mut self, dir: PathBuf) {
+        self.report_dir = dir;
+    }
+
     pub(crate) fn failure(&self, cause: &str) -> Option<String> {
         self.failure_with_context(cause, None)
     }
@@ -348,15 +414,7 @@ impl Sink {
     fn save_failure(&self, failure: &Value, pid: u64) -> Result<()> {
         use std::io::Write;
         let token = failure["report_token"].as_str().unwrap_or_default();
-        ensure!(
-            token
-                .strip_prefix("rpt_")
-                .is_some_and(|tail| (16..=80).contains(&tail.len())
-                    && tail
-                        .bytes()
-                        .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit())),
-            "invalid report token"
-        );
+        ensure!(is_valid_report_token(token), "invalid report token");
         let raw = failure["cause"].as_str().unwrap_or_default();
         let cause = URLS.replace_all(raw, "[redacted URL]");
         // The CLI reads this record as `scenery.failure.report`, so it
@@ -739,6 +797,17 @@ impl Sink {
         }
         Ok(count)
     }
+}
+
+fn is_valid_report_token(token: &str) -> bool {
+    token
+        .strip_prefix("rpt_")
+        .is_some_and(|tail| {
+            (16..=80).contains(&tail.len())
+                && tail
+                    .bytes()
+                    .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit())
+        })
 }
 
 fn default_span_kind(call: &Call) -> &'static str {

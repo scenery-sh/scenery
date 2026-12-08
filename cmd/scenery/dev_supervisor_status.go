@@ -251,9 +251,19 @@ func frontendURLsFromAgentRoutes(routes map[string]string, frontends map[string]
 	return urls
 }
 
+func (s *devSupervisor) devMCPURL() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.host == nil {
+		return ""
+	}
+	return s.host.endpoint.DevMCPURL
+}
+
 func (s *devSupervisor) runURLs() runURLs {
 	return runURLs{
 		API:       s.apiURL(),
+		DevMCP:    s.devMCPURL(),
 		Frontends: s.frontendURLs(),
 		Victoria:  s.victoria.URLs(),
 	}

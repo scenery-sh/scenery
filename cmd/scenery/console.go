@@ -32,6 +32,7 @@ type runURLs struct {
 	// and the local edge is serving it; empty otherwise.
 	App       string
 	API       string
+	DevMCP    string
 	Frontends map[string]string
 	Victoria  map[string]string
 }
@@ -278,6 +279,9 @@ func (c *runConsole) printURLRows(urls runURLs) {
 		rows = append(rows, bannerRow{label: "App:", url: urls.App})
 	}
 	rows = append(rows, bannerRow{label: "API:", url: urls.API})
+	if urls.DevMCP != "" {
+		rows = append(rows, bannerRow{label: "Dev MCP:", url: urls.DevMCP})
+	}
 	for _, name := range sortedKeys(urls.Frontends) {
 		rows = append(rows, bannerRow{label: frontendLabel(name), url: urls.Frontends[name]})
 	}
@@ -380,6 +384,9 @@ func runURLData(urls runURLs, verbose bool) map[string]any {
 	}
 	if urls.App != "" {
 		data["app_url"] = urls.App
+	}
+	if urls.DevMCP != "" {
+		data["dev_mcp_url"] = urls.DevMCP
 	}
 	if verbose {
 		data["victoria_urls"] = urls.Victoria

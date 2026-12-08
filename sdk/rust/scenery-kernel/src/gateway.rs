@@ -1164,6 +1164,43 @@ pub(crate) async fn dev_binding(
     address: &str,
     allow_all_bindings: bool,
 ) -> Reply {
+    if host
+        .binding(address)
+        .filter(|(_, binding)| allow_all_bindings || (binding.http.is_none() && !binding.mcp))
+        .is_none()
+    {
+        return empty(StatusCode::NOT_FOUND);
+    }
+    let (parts, body) = request.into_parts();
+    let input = match read(body, scenery_wire::MAX_METADATA)
+        .await
+        .ok()
+        .and_then(|bytes| values::parse(&bytes).ok())
+    {
+        Some(value) => value,
+        None => return Fault::invalid().reply(host, None),
+    };
+    dev_binding_value(
+        host,
+        generation,
+        &parts.headers,
+        parts.uri.path(),
+        address,
+        input,
+        allow_all_bindings,
+    )
+    .await
+}
+
+pub(crate) async fn dev_binding_value(
+    host: &Host,
+    generation: Arc<Generation>,
+    headers: &HeaderMap,
+    path: &str,
+    address: &str,
+    input: Value,
+    allow_all_bindings: bool,
+) -> Reply {
     let Some((service, binding)) = host
         .binding(address)
         .filter(|(_, binding)| allow_all_bindings || (binding.http.is_none() && !binding.mcp))
@@ -1171,22 +1208,22 @@ pub(crate) async fn dev_binding(
         return empty(StatusCode::NOT_FOUND);
     };
     let policy = &binding.policy;
-    let mut call = match Call::new(
-        generation.clone(),
-        request.headers(),
-        "POST",
-        request.uri().path(),
-        timeout(policy),
-    ) {
+    let mut call = match Call::new(generation.clone(), headers, "POST", path, timeout(policy)) {
         Ok(call) => call,
         Err(err) => return Fault::internal(err).reply(host, Some(policy)),
     };
     if binding.http.is_some() {
         call.origin = crate::host::CallOrigin::PublicHttp;
     }
+    if host.development
+        && let Some(branch_id) = crate::test_branch::extract_branch_id(headers)
+        && let Some(branch_url) = host.test_branches.resolve_url(&branch_id)
+    {
+        call.test_branch_db_url = Some(branch_url);
+    }
     let started = Instant::now();
     host.telemetry.started(&call, service, &binding.address);
-    let result = call_binding(host, &mut call, service, binding, request).await;
+    let result = call_binding_value(host, &mut call, service, binding, headers, input).await;
     let (mut reply, worker, error) = match result {
         Ok(outcome) if !outcome.is_streamed() => {
             let value = if binding.delivery == "enqueue" {
@@ -1217,15 +1254,16 @@ pub(crate) async fn dev_binding(
     attest(reply, &generation, worker)
 }
 
-async fn call_binding(
+async fn call_binding_value(
     host: &Host,
     call: &mut Call,
     service: &Service,
     binding: &Binding,
-    request: Request<Incoming>,
+    headers: &HeaderMap,
+    input: Value,
 ) -> Result<Outcome, Fault> {
-    if request.headers().contains_key("authorization")
-        && let Err(fault) = host.authenticate(call, request.headers(), true).await
+    if headers.contains_key("authorization")
+        && let Err(fault) = host.authenticate(call, headers, true).await
     {
         if service
             .operations
@@ -1251,10 +1289,6 @@ async fn call_binding(
         }
         return Err(fault);
     }
-    let input = read(request.into_body(), scenery_wire::MAX_METADATA)
-        .await
-        .map_err(|_| Fault::invalid())?;
-    let input = values::parse(&input).map_err(|_| Fault::invalid())?;
     host.dispatch(call, service, binding, input).await
 }
 

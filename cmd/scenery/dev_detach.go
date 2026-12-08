@@ -437,8 +437,15 @@ func writeDetachedDevResult(w io.Writer, jsonMode bool, result detachedDevResult
 }
 
 func detachedDevRunURLs(session localagent.Session) runURLs {
+	var devMCP string
+	if root := strings.TrimSpace(session.AppRoot); root != "" {
+		if endpoint, ok, err := readWorkerDevEndpoint(root); err == nil && ok {
+			devMCP = endpoint.DevMCPURL
+		}
+	}
 	return runURLs{
 		API:       session.RouteManifest.Routes[localagent.RouteAPI].URL,
+		DevMCP:    devMCP,
 		Frontends: frontendURLsFromAgentRoutes(session.RouteManifest.URLs(), nil),
 	}
 }

@@ -8,6 +8,9 @@ impl Host {
         if !self.development {
             return empty(StatusCode::NOT_FOUND);
         }
+        if request.uri().path() == "/__scenery/process/v1/dev-mcp" {
+            return self.dev_mcp.serve(self, request, false).await;
+        }
         let query = values::query_pairs(request.uri().query());
         if request.method() == Method::GET
             && request.uri().path() == "/__scenery/process/v1/telemetry"

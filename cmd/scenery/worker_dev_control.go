@@ -27,6 +27,7 @@ type workerDevEndpoint struct {
 	Control   string `json:"control"`
 	Token     string `json:"token"`
 	SessionID string `json:"session_id"`
+	DevMCPURL string `json:"dev_mcp_url,omitempty"`
 }
 
 func workerDevEndpointPath(root string) string {

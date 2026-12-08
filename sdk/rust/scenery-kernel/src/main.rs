@@ -26,6 +26,7 @@ mod database;
 mod dev;
 mod dev_build;
 mod dev_inputs;
+mod dev_mcp;
 mod dev_router;
 mod dev_runtime;
 mod durable;
@@ -331,6 +332,7 @@ async fn run(mut input: Input) -> Result<()> {
     // A development host exports to its worktree's Victoria; a production
     // host to the collector the standard OTLP variables name, if any.
     let mut export = None;
+    let mut dev_mcp_listener = None;
     let mut dev_router = None;
     let mut watcher = if let Some((mut config, owned)) = input.dev.take() {
         resources = Some(owned);
@@ -358,10 +360,16 @@ async fn run(mut input: Input) -> Result<()> {
             }
             dev_router = Some(Arc::new(dev_router::DevRouter::new(router_config)?));
         }
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .context("bind development MCP listener")?;
+        let mcp_url = format!("http://{}/mcp", listener.local_addr()?);
+        dev_mcp_listener = Some(listener);
         let endpoint = dev::write_endpoint(
             &config,
             &directory.join("control.sock"),
             control.token().trim_start_matches("Bearer "),
+            Some(&mcp_url),
         )?;
         resources.as_mut().expect("development resources").endpoint = Some(endpoint);
         startup = config.startup.take().zip(config.telemetry_path.clone());
@@ -433,6 +441,13 @@ async fn run(mut input: Input) -> Result<()> {
         private_stop.clone(),
         true,
     ));
+    if let Some(listener) = dev_mcp_listener.take() {
+        servers.spawn(dev_mcp::serve_listener(
+            listener,
+            host.clone(),
+            private_stop.clone(),
+        ));
+    }
     if let Some(resources) = &mut resources
         && let Some(listener) = resources.reports.take()
     {

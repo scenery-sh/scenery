@@ -599,6 +599,7 @@ pub(crate) struct Host {
     pub active_services: BTreeSet<String>,
     pub auth: Authentication,
     pub assistants: crate::assistant::Gateway,
+    pub dev_mcp: crate::dev_mcp::Gateway,
     pub dev_router: Option<Arc<crate::dev_router::DevRouter>>,
     pub development: bool,
     pub configuration: Value,
@@ -676,6 +677,7 @@ impl Host {
             development,
             auth,
             assistants,
+            dev_mcp: crate::dev_mcp::Gateway::default(),
             dev_router: None,
             generation,
             telemetry,
@@ -805,6 +807,10 @@ impl Host {
         } else {
             "runtime_error"
         }
+    }
+
+    pub(crate) fn control_token(&self) -> &str {
+        &self.control_token
     }
 
     pub(crate) fn dev_status(&self) -> Option<&Arc<crate::dev::Status>> {
