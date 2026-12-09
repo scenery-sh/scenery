@@ -114,12 +114,23 @@ func tracedConnectionConfig(rawURL string) (*pgx.ConnConfig, error) {
 	return config, nil
 }
 
+type suppressQueryTraceKey struct{}
+
+// withSuppressedQueryTrace returns a context that skips queryTracer spans for
+// internal pool housekeeping (such as search_path switching or DEALLOCATE ALL).
+func withSuppressedQueryTrace(ctx context.Context) context.Context {
+	return context.WithValue(ctx, suppressQueryTraceKey{}, true)
+}
+
 // pgx invokes these hooks for database/sql Exec, Query and prepared statements,
 // including transaction queries. QueryEnd runs when rows close or are exhausted.
 // The lightweight host bridge is a no-op outside a Scenery runtime.
 type queryTracer struct{}
 
 func (queryTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if suppressed, _ := ctx.Value(suppressQueryTraceKey{}).(bool); suppressed {
+		return ctx
+	}
 	if host := appsdk.CurrentHost(); host != nil {
 		return host.TraceDBQueryStart(ctx, data.SQL, len(data.Args))
 	}
@@ -127,6 +138,9 @@ func (queryTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.Tr
 }
 
 func (queryTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryEndData) {
+	if suppressed, _ := ctx.Value(suppressQueryTraceKey{}).(bool); suppressed {
+		return
+	}
 	if host := appsdk.CurrentHost(); host != nil {
 		rows := int64(-1)
 		if data.CommandTag.String() != "" {

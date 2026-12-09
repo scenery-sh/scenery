@@ -54,7 +54,7 @@ export SCENERY_APP_DATABASE_URL="$DATABASE_URL"
 export SCENERY_TEST_DATABASE_URL="$DATABASE_URL"
 
 cargo test --locked --manifest-path sdk/rust/scenery-kernel/Cargo.toml -- --ignored --test-threads=1 "$@"
-GO_OUT="$(go test -count=1 -v ./internal/durable/store/... && go test -count=1 -v -run '^TestWorkerDurableJobs$' ./cmd/scenery)"
+GO_OUT="$(go test -count=1 -v -run '^TestSharedPoolMultiplexesSchemasOnSingleConnection$' ./internal/postgresdb && go test -count=1 -v ./internal/durable/store/... && go test -count=1 -v -run '^TestWorkerDurableJobs$' ./cmd/scenery)"
 echo "$GO_OUT"
 if grep -q '^--- SKIP:' <<<"$GO_OUT"; then
   echo "error: live Go PostgreSQL tests were unexpectedly skipped" >&2

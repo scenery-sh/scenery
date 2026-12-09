@@ -1013,7 +1013,17 @@ pub(crate) fn compute_db_pool_budget_with_replicas(
     total_pools: usize,
     replicas: usize,
 ) -> Result<DbPoolBudget> {
+    compute_db_pool_budget_capped(max_connections, total_pools, replicas, 10)
+}
+
+fn compute_db_pool_budget_capped(
+    max_connections: usize,
+    total_pools: usize,
+    replicas: usize,
+    max_per_pool: usize,
+) -> Result<DbPoolBudget> {
     let replicas = replicas.max(1);
+    let max_per_pool = max_per_pool.max(1);
     let explicit = max_connections > 0;
     let total_budget = if explicit { max_connections } else { 80 };
     let replica_budget = total_budget / replicas;
@@ -1056,8 +1066,9 @@ pub(crate) fn compute_db_pool_budget_with_replicas(
     let (worker_max_open, worker_max_idle) = match worker_budget.checked_div(total_pools) {
         None => (10, 2),
         Some(per_pool) => {
-            let max_open = per_pool.clamp(1, 10);
-            let max_idle = (max_open / 2).min(2).clamp(0, max_open);
+            let max_open = per_pool.clamp(1, max_per_pool);
+            let idle_cap = if max_per_pool > 10 { 8 } else { 2 };
+            let max_idle = (max_open / 2).min(idle_cap).clamp(0, max_open);
             (max_open, max_idle)
         }
     };
@@ -1110,20 +1121,37 @@ impl Bundle {
         max_connections: usize,
         replicas: usize,
     ) -> Result<DbPoolBudget> {
+        self.db_pool_budget_with_env(max_connections, replicas, |key| std::env::var(key).ok())
+    }
+
+    pub(crate) fn db_pool_budget_with_env(
+        &self,
+        max_connections: usize,
+        replicas: usize,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<DbPoolBudget> {
         let standard_auth_pool = usize::from(self.auth.is_some());
+        let mut max_hosted_services = 1usize;
         let go_pools = self
             .programs
             .iter()
             .filter(|p| p.runtime == "go")
             .map(|p| {
-                // Inside one Go process, db.Get shares one pool per unique schema/URL,
-                // and standard auth (auth/standard.go) opens its own dedicated pool.
-                let unique: std::collections::BTreeSet<&str> =
-                    p.databases.values().map(String::as_str).collect();
-                unique.len() + standard_auth_pool
+                max_hosted_services = max_hosted_services.max(p.services.len().max(1));
+                // Inside one Go process, db.OpenSQL / db.Get multiplex all
+                // schemas sharing one base DSN (search_path stripped) onto one
+                // physical pgxpool.Pool. Separate per-service DB URL overrides
+                // still count as distinct physical pools, plus standard auth.
+                let app_pools = count_go_program_physical_pools(p, &lookup);
+                app_pools + standard_auth_pool
             })
             .sum::<usize>();
-        compute_db_pool_budget_with_replicas(max_connections, go_pools, replicas)
+        let max_per_pool = if max_hosted_services > 1 {
+            (10 * max_hosted_services).min(32)
+        } else {
+            10
+        };
+        compute_db_pool_budget_capped(max_connections, go_pools, replicas, max_per_pool)
     }
 
     /// Resolves both `claimed_services` (which ingress routes or durable/schedule
@@ -1540,6 +1568,89 @@ fn resolve_service_database_url_from(
     Ok(url.into())
 }
 
+fn count_go_program_physical_pools(
+    program: &Artifact,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> usize {
+    if program.databases.is_empty() {
+        return 0;
+    }
+    let mut base_urls = BTreeSet::new();
+    let mut uses_default_base = false;
+    for schema in program.databases.values() {
+        if let Ok(resolved) = resolve_service_database_url_from(schema, lookup) {
+            base_urls.insert(canonical_base_database_url(&resolved));
+        } else {
+            // When DATABASE_URL is absent (for example in offline unit tests),
+            // schemas without explicit overrides all share the app's base DSN.
+            uses_default_base = true;
+        }
+    }
+    base_urls.len() + usize::from(uses_default_base)
+}
+
+fn canonical_base_database_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Ok(mut url) = url::Url::parse(trimmed) else {
+        return format!("raw:{trimmed}");
+    };
+    if !matches!(url.scheme(), "postgres" | "postgresql") {
+        return format!("raw:{trimmed}");
+    }
+    if let Some(raw_query) = url.query()
+        && raw_query.contains(';')
+    {
+        return format!("raw:{trimmed}");
+    }
+    if let Some((_, first_search_path)) = url.query_pairs().find(|(key, _)| key == "search_path") {
+        let search_path = first_search_path.trim();
+        if !search_path.is_empty() && !valid_multiplexed_search_path(search_path) {
+            return format!("raw:{trimmed}");
+        }
+    }
+    let mut query: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(key, _)| key != "search_path")
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    query.sort();
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.clear();
+        pairs.extend_pairs(query);
+    }
+    if url.query() == Some("") {
+        url.set_query(None);
+    }
+    format!("shared:{url}")
+}
+
+/// Mirrors Go's `internal/postgresdb.validMultiplexedSearchPath` so physical
+/// pool accounting matches Go's shared-pool multiplexing and fallback behavior.
+fn valid_multiplexed_search_path(path: &str) -> bool {
+    if path
+        .bytes()
+        .any(|b| matches!(b, b';' | b'\'' | b'"' | 0 | b'\r' | b'\n'))
+    {
+        return false;
+    }
+    let mut count = 0usize;
+    for part in path.split(',') {
+        let ident = part.trim();
+        if ident.is_empty() {
+            return false;
+        }
+        if !ident
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+        {
+            return false;
+        }
+        count += 1;
+    }
+    count > 0
+}
+
 /// Applies the verified per-pool Go database limits to a child worker's
 /// environment. Any inherited `SCENERY_DB_MAX_OPEN_CONNS` (validated `>= 1`) or
 /// `SCENERY_DB_MAX_IDLE_CONNS` override can only tighten the budget, never
@@ -1744,6 +1855,95 @@ mod tests {
         assert!(split_budget.worker_max_open <= all_budget.worker_max_open);
         assert_eq!(split_budget.worker_limits(), (1, 0));
         assert!(2 * (split_budget.host_max_conns() + 10 * split_budget.worker_max_open) <= 80);
+    }
+
+    #[test]
+    fn packed_go_program_shares_one_physical_pool_across_schemas() {
+        let mut databases = BTreeMap::new();
+        let mut services = Vec::new();
+        for i in 0..20 {
+            databases.insert(format!("db_{i}"), format!("schema_{i}"));
+            services.push(format!("app/service/s{i}"));
+        }
+        let bundle: Bundle = serde_json::from_value(json!({
+            "version": 1,
+            "contract_revision": "c1",
+            "types": {},
+            "reports": {"schema_revision": "sha256:r", "producer_version": "test"},
+            "programs": [{
+                "service": "group/packed",
+                "services": services,
+                "process": "group-packed",
+                "binary": "services/group-packed",
+                "digest": "sha256:packed",
+                "runtime": "go",
+                "databases": databases,
+                "identity": {"contract_revision": "c1", "implementation_revision": "i1", "build_input_digest": "b1", "go_target": "production"}
+            }],
+            "host": {"Name": "app", "Workers": [], "DatabaseMaxConnections": 80}
+        }))
+        .unwrap();
+        // 20 schemas sharing DATABASE_URL count as 1 physical shared pool, not 20!
+        // With 80 total - 22 host = 58 worker connections -> capped at 32 for packed process.
+        let shared_env = HashMap::from([(
+            "DATABASE_URL",
+            "postgres://user:pass@127.0.0.1:5432/app?sslmode=disable".to_owned(),
+        )]);
+        let budget = bundle
+            .db_pool_budget_with_env(80, 1, |key| shared_env.get(key).cloned())
+            .unwrap();
+        assert_eq!(budget.worker_limits(), (32, 8));
+        assert!(budget.host_max_conns() + budget.worker_max_open <= 80);
+
+        // If one schema overrides to a distinct database host/name, that counts as a 2nd pool.
+        let split_env = HashMap::from([
+            (
+                "DATABASE_URL",
+                "postgres://user:pass@127.0.0.1:5432/app?sslmode=disable".to_owned(),
+            ),
+            (
+                "SCHEMA_0_DATABASE_URL",
+                "postgres://user:pass@127.0.0.1:5432/other_db?search_path=schema_0,scenery&sslmode=disable".to_owned(),
+            ),
+        ]);
+        let split_budget = bundle
+            .db_pool_budget_with_env(80, 1, |key| split_env.get(key).cloned())
+            .unwrap();
+        // 58 / 2 = 29 connections per physical pool, still <= 80 total.
+        assert_eq!(split_budget.worker_limits(), (29, 8));
+        assert!(split_budget.host_max_conns() + 2 * split_budget.worker_max_open <= 80);
+
+        // Non-multiplexable search_path values (such as quoted identifiers where Go
+        // SplitSearchPath falls back to opening a dedicated pool per URL) must each
+        // count as a separate physical pool so max_connections is never exceeded.
+        let unmultiplexable_env = HashMap::from([
+            (
+                "DATABASE_URL",
+                "postgres://user:pass@127.0.0.1:5432/app?sslmode=disable".to_owned(),
+            ),
+            (
+                "SCHEMA_0_DATABASE_URL",
+                "postgres://user:pass@127.0.0.1:5432/app?search_path=%22schema_0%22,scenery&sslmode=disable".to_owned(),
+            ),
+            (
+                "SCHEMA_1_DATABASE_URL",
+                "postgres://user:pass@127.0.0.1:5432/app?search_path=%22schema_1%22,scenery&sslmode=disable".to_owned(),
+            ),
+            (
+                "SCHEMA_2_DATABASE_URL",
+                "postgres://user:pass@127.0.0.1:5432/app?search_path=%22schema_2%22,scenery&sslmode=disable".to_owned(),
+            ),
+        ]);
+        let unmultiplexable_budget = bundle
+            .db_pool_budget_with_env(80, 1, |key| unmultiplexable_env.get(key).cloned())
+            .unwrap();
+        // 1 shared pool (remaining schemas) + 3 unmultiplexable dedicated pools = 4 pools.
+        // 58 / 4 = 14 connections per pool -> 22 + 4*14 = 78 <= 80.
+        assert_eq!(unmultiplexable_budget.worker_limits(), (14, 7));
+        assert!(
+            unmultiplexable_budget.host_max_conns() + 4 * unmultiplexable_budget.worker_max_open
+                <= 80
+        );
     }
 
     #[test]

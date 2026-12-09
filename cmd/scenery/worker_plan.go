@@ -22,7 +22,7 @@ type workerPlanProjection struct {
 }
 
 func projectWorkerServices(manifest *graph.Manifest) ([]workerplan.WorkerServicePlan, error) {
-	return projectWorkerServicesForRole(manifest, false)
+	return projectWorkerServicesForMode(manifest, "packed")
 }
 
 func countGoRuntimeServices(manifest *graph.Manifest) int {
@@ -38,15 +38,52 @@ func countGoRuntimeServices(manifest *graph.Manifest) int {
 	return count
 }
 
-func effectiveGoWorkerGroup(spec map[string]any, collapseToDevMonolith bool) string {
-	if collapseToDevMonolith {
-		return "dev-monolith"
+func countPackableGoServices(manifest *graph.Manifest) int {
+	if manifest == nil {
+		return 0
 	}
-	return strings.TrimSpace(cp.StringValue(spec["worker_group"]))
+	count := 0
+	for _, service := range compiler.RuntimeServices(manifest.Resources) {
+		if firstNonEmpty(cp.StringValue(service.Spec["runtime"]), "go") != "go" {
+			continue
+		}
+		if strings.TrimSpace(cp.StringValue(service.Spec["worker_group"])) != "" {
+			continue
+		}
+		if strings.TrimSpace(cp.StringValue(service.Spec["isolation"])) == "process" {
+			continue
+		}
+		count++
+	}
+	return count
 }
 
-func projectWorkerServicesForRole(manifest *graph.Manifest, devMonolith bool) ([]workerplan.WorkerServicePlan, error) {
-	collapseGo := devMonolith && countGoRuntimeServices(manifest) > 1
+func effectiveGoWorkerGroup(spec map[string]any, mode string, totalGo, packableGo int) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "monolith":
+		if totalGo > 1 {
+			return "dev-monolith"
+		}
+		return strings.TrimSpace(cp.StringValue(spec["worker_group"]))
+	case "isolated":
+		return strings.TrimSpace(cp.StringValue(spec["worker_group"]))
+	default:
+		if explicit := strings.TrimSpace(cp.StringValue(spec["worker_group"])); explicit != "" {
+			return explicit
+		}
+		if strings.TrimSpace(cp.StringValue(spec["isolation"])) == "process" {
+			return ""
+		}
+		if packableGo > 1 {
+			return "packed"
+		}
+		return ""
+	}
+}
+
+func projectWorkerServicesForMode(manifest *graph.Manifest, goWorkerMode string) ([]workerplan.WorkerServicePlan, error) {
+	totalGo := countGoRuntimeServices(manifest)
+	packableGo := countPackableGoServices(manifest)
 	projection := workerPlanProjection{
 		resources: cp.ResourcesByAddress(manifest), services: make(map[string]workerplan.WorkerServicePlan),
 	}
@@ -66,10 +103,13 @@ func projectWorkerServicesForRole(manifest *graph.Manifest, devMonolith bool) ([
 		moduleOwners[resource.Module] = resource.Address
 		serviceRuntime := firstNonEmpty(cp.StringValue(resource.Spec["runtime"]), "go")
 		processID := ""
-		if group := effectiveGoWorkerGroup(resource.Spec, collapseGo && serviceRuntime == "go"); group != "" && serviceRuntime == "go" {
-			groupDigest := sha256.Sum256([]byte("group/" + group))
-			processID = fmt.Sprintf("group-%x", groupDigest[:8])
-		} else {
+		if serviceRuntime == "go" {
+			if group := effectiveGoWorkerGroup(resource.Spec, goWorkerMode, totalGo, packableGo); group != "" {
+				groupDigest := sha256.Sum256([]byte("group/" + group))
+				processID = fmt.Sprintf("group-%x", groupDigest[:8])
+			}
+		}
+		if processID == "" {
 			digest := sha256.Sum256([]byte(resource.Address))
 			processID = fmt.Sprintf("worker-%x", digest[:8])
 		}

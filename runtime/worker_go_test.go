@@ -191,3 +191,27 @@ func TestGoWorkerEventProducerPreservesInvocationContextAndState(t *testing.T) {
 		t.Fatalf("workerCapabilities scope inside producer = %q, want scope-sse", seenScope)
 	}
 }
+
+func TestMatchWorkerLaunchIdentitySupportsDedicatedComputeInPackedGroup(t *testing.T) {
+	hosted := map[string]bool{
+		"group/packed":            true,
+		"designs/service/designs": true,
+		"billing/service/billing": true,
+	}
+	allowed, ok := matchWorkerLaunchIdentity("group/packed", "group/packed", hosted)
+	if !ok || len(allowed) != 3 {
+		t.Fatalf("expected group launch match, got ok=%v allowed=%v", ok, allowed)
+	}
+
+	computeAllowed, ok := matchWorkerLaunchIdentity("designs/service/designs#compute", "group/packed", hosted)
+	if !ok {
+		t.Fatal("expected dedicated compute launch for hosted service to match")
+	}
+	if !computeAllowed["designs/service/designs"] || computeAllowed["billing/service/billing"] {
+		t.Fatalf("expected compute launch allowlist narrowed to designs only, got %v", computeAllowed)
+	}
+
+	if _, ok := matchWorkerLaunchIdentity("other/service/other#compute", "group/packed", hosted); ok {
+		t.Fatal("expected unhosted compute service to be rejected")
+	}
+}

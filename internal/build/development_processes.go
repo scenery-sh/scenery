@@ -84,8 +84,8 @@ func BuildDevelopmentWorkersContext(ctx context.Context, result *Result, retaine
 		defer close(planned)
 		planStarted := time.Now()
 		plan, planErr = generateHooks.RuntimeIntegrationPlan(contract)
-		if planErr == nil && result.DevMonolith {
-			plan = generateapi.CollapseIntoWorkerGroup(plan, generateapi.DevMonolithWorkerGroup)
+		if planErr == nil {
+			plan = generateapi.ApplyGoWorkerMode(plan, result.GoWorkerMode)
 		}
 		RecordStep(ctx, Step{Name: "process.plan", StartedAt: planStarted, Duration: time.Since(planStarted), Cache: "not_applicable", Reason: "runtime_integration_plan", OK: planErr == nil, Actions: len(plan.Services)})
 	}()
@@ -463,9 +463,7 @@ func DevelopmentWorkerCommand(result *Result, service, revision string) ([]strin
 		if err != nil {
 			return nil, nil, err
 		}
-		if result.DevMonolith {
-			plan = generateapi.CollapseIntoWorkerGroup(plan, generateapi.DevMonolithWorkerGroup)
-		}
+		plan = generateapi.ApplyGoWorkerMode(plan, result.GoWorkerMode)
 		planCopy := plan
 		result.runtimePlan = &planCopy
 	}

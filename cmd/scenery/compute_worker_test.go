@@ -63,9 +63,9 @@ func TestDedicatedComputeWorkerAndRoundRobinFairnessProjection(t *testing.T) {
 		},
 	}
 
-	services, err := projectWorkerServicesForRole(manifest, false)
+	services, err := projectWorkerServicesForMode(manifest, "packed")
 	if err != nil {
-		t.Fatalf("projectWorkerServicesForRole failed: %v", err)
+		t.Fatalf("projectWorkerServicesForMode failed: %v", err)
 	}
 	if len(services) != 1 {
 		t.Fatalf("expected 1 service, got %d", len(services))

@@ -14,8 +14,11 @@ import (
 )
 
 var (
-	poolsMu sync.Mutex
-	pools   = map[string]*sql.DB{}
+	poolsMu      sync.Mutex
+	pools        = map[string]*sql.DB{}
+	poolBaseKeys = map[string]string{}
+	basePools    = map[string]*postgresdb.SharedPool{}
+	basePoolRefs = map[string]int{}
 
 	getEnv = envpolicy.Get
 )
@@ -51,6 +54,22 @@ func getPoolForURL(ctx context.Context, rawURL, service, schema, source string) 
 	}
 	if _, err := postgresdb.ParseURL(rawURL); err != nil {
 		return nil, fmt.Errorf("scenery db: service %q schema %q must use a postgres:// or postgresql:// URL from %s or DATABASE_URL: %w", service, schema, source, err)
+	}
+	if baseURL, searchPath, ok := postgresdb.SplitSearchPath(rawURL); ok {
+		shared := basePools[baseURL]
+		if shared == nil {
+			var err error
+			shared, err = postgresdb.OpenSharedPool(ctx, baseURL)
+			if err != nil {
+				return nil, fmt.Errorf("scenery db: open Postgres database for service %q schema %q from %s: %w", service, schema, source, err)
+			}
+			basePools[baseURL] = shared
+		}
+		pool := shared.OpenSchemaDB(searchPath)
+		pools[rawURL] = pool
+		poolBaseKeys[rawURL] = baseURL
+		basePoolRefs[baseURL]++
+		return pool, nil
 	}
 	pool, err := postgresdb.Open(ctx, rawURL)
 	if err != nil {
@@ -140,10 +159,22 @@ func Close(service ...string) error {
 	defer poolsMu.Unlock()
 	pool := pools[resolved.URL]
 	delete(pools, resolved.URL)
-	if pool == nil {
-		return nil
+	var closeErr error
+	if pool != nil {
+		closeErr = pool.Close()
 	}
-	return pool.Close()
+	if baseURL, ok := poolBaseKeys[resolved.URL]; ok {
+		delete(poolBaseKeys, resolved.URL)
+		basePoolRefs[baseURL]--
+		if basePoolRefs[baseURL] <= 0 {
+			if shared := basePools[baseURL]; shared != nil {
+				shared.Close()
+			}
+			delete(basePools, baseURL)
+			delete(basePoolRefs, baseURL)
+		}
+	}
+	return closeErr
 }
 
 type resolvedDatabaseURL struct {

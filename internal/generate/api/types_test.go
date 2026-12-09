@@ -44,3 +44,74 @@ func TestCollapseIntoWorkerGroupMergesStandaloneAndGroupedServices(t *testing.T)
 		t.Fatalf("expected 3 required addresses, got %v", only.RequiredAddresses)
 	}
 }
+
+func TestPackUngroupedIntoWorkerGroupPreservesExplicitGroupsAndIsolatedServices(t *testing.T) {
+	plan := RuntimeIntegrationPlan{
+		ContractRevision: "sha256:abc",
+		Services: []ServiceProcessPlan{
+			{
+				Address:           "orders/service/orders",
+				Name:              "orders",
+				ContractRevision:  "sha256:orders",
+				AdapterImport:     "example.com/app/gen/orders_adapter",
+				RequiredAddresses: []string{"orders/service/orders"},
+			},
+			{
+				Address:           "billing/service/billing",
+				Name:              "billing",
+				ContractRevision:  "sha256:billing",
+				AdapterImport:     "example.com/app/gen/billing_adapter",
+				RequiredAddresses: []string{"billing/service/billing"},
+			},
+			{
+				Address:           "ml/service/ml",
+				Name:              "ml",
+				ContractRevision:  "sha256:ml",
+				AdapterImport:     "example.com/app/gen/ml_adapter",
+				RequiredAddresses: []string{"ml/service/ml"},
+				Isolated:          true,
+			},
+			{
+				Address:           "group/core",
+				Name:              "group_core_1234",
+				ContractRevision:  "sha256:abc",
+				AdapterImport:     "example.com/app/gen/core_adapter",
+				RequiredAddresses: []string{"core/service/core"},
+				WorkerGroup:       "core",
+				HostedServices:    []string{"core/service/core"},
+				Adapters: []ServiceAdapterPlan{
+					{Address: "core/service/core", ContractRevision: "sha256:c", AdapterImport: "example.com/app/gen/core_adapter", RequiredAddresses: []string{"core/service/core"}},
+				},
+			},
+		},
+	}
+
+	packed := ApplyGoWorkerMode(plan, "packed")
+	if len(packed.Services) != 3 {
+		t.Fatalf("expected 3 processes (isolated ml, explicit group/core, default group/packed), got %d: %+v", len(packed.Services), packed.Services)
+	}
+	byAddr := map[string]ServiceProcessPlan{}
+	for _, svc := range packed.Services {
+		byAddr[svc.Address] = svc
+	}
+	if !byAddr["ml/service/ml"].Isolated {
+		t.Fatalf("expected ml service to stay isolated: %+v", byAddr["ml/service/ml"])
+	}
+	if byAddr["group/core"].WorkerGroup != "core" {
+		t.Fatalf("expected explicit group/core to stay intact: %+v", byAddr["group/core"])
+	}
+	defaultPacked := byAddr["group/packed"]
+	if defaultPacked.WorkerGroup != DefaultPackedWorkerGroup || len(defaultPacked.HostedServices) != 2 {
+		t.Fatalf("expected orders+billing in group/packed, got %+v", defaultPacked)
+	}
+
+	isolated := ApplyGoWorkerMode(plan, "isolated")
+	if len(isolated.Services) != 4 {
+		t.Fatalf("expected isolated mode to keep all 4 processes, got %d", len(isolated.Services))
+	}
+
+	monolith := ApplyGoWorkerMode(plan, "monolith")
+	if len(monolith.Services) != 1 || monolith.Services[0].Address != "group/dev-monolith" || len(monolith.Services[0].HostedServices) != 4 {
+		t.Fatalf("expected monolith mode to collapse all 4 services, got %+v", monolith.Services)
+	}
+}

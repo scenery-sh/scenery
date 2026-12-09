@@ -55,8 +55,10 @@ type Config struct {
 // without affecting production `scenery build` bundles.
 type DevelopmentConfig struct {
 	// WorkerMode selects how native Go services are packaged during local
-	// development: "isolated" (default, respects per-service worker_group) or
-	// "monolith" (co-locates all Go services into one dev-monolith worker).
+	// development: "packed" (default, packs ungrouped Go services into one
+	// process while honoring explicit worker_group and isolation = "process"),
+	// "monolith" (co-locates every Go service into one dev-monolith worker), or
+	// "isolated" (runs each ungrouped Go service in its own process).
 	WorkerMode string `json:"worker_mode,omitempty"`
 	// WorkerIdleTimeout evicts idle lazy workers back to cold state after this
 	// duration (e.g. "5m", "10m") so unused workers release memory in dev.
@@ -69,6 +71,21 @@ func (d DevelopmentConfig) IsZero() bool {
 
 func (d DevelopmentConfig) DevMonolith() bool {
 	return strings.EqualFold(strings.TrimSpace(d.WorkerMode), "monolith")
+}
+
+// EffectiveGoWorkerMode returns the resolved Go worker packaging mode ("packed",
+// "isolated", or "monolith") for the given build target role ("development" or
+// "artifact"). Defaults to "packed" across both development and production.
+func (c Config) EffectiveGoWorkerMode(role string) string {
+	if role == "development" {
+		if mode := strings.ToLower(strings.TrimSpace(c.Development.WorkerMode)); mode != "" {
+			return mode
+		}
+	}
+	if mode := strings.ToLower(strings.TrimSpace(c.Build.WorkerMode)); mode != "" {
+		return mode
+	}
+	return "packed"
 }
 
 func (d DevelopmentConfig) WorkerIdleTimeoutDuration() time.Duration {
@@ -186,6 +203,10 @@ func IsConfigFilename(name string) bool {
 
 type BuildConfig struct {
 	GoFlags []string `json:"go_flags"`
+	// WorkerMode selects how native Go services are packaged in production
+	// builds (and as the fallback default for local development): "packed"
+	// (default) or "isolated".
+	WorkerMode string `json:"worker_mode,omitempty"`
 }
 
 type WatchConfig struct {
@@ -480,6 +501,9 @@ func (c Config) Validate() error {
 	if err := validateWorktreesConfig(c.Worktrees); err != nil {
 		return err
 	}
+	if err := validateBuildConfig(c.Build); err != nil {
+		return err
+	}
 	if err := validateDevelopmentConfig(c.Development); err != nil {
 		return err
 	}
@@ -532,10 +556,18 @@ func validateWorktreesConfig(cfg WorktreesConfig) error {
 	return nil
 }
 
+func validateBuildConfig(cfg BuildConfig) error {
+	mode := strings.TrimSpace(cfg.WorkerMode)
+	if mode != "" && mode != "packed" && mode != "isolated" {
+		return fmt.Errorf("build.worker_mode %q must be \"packed\" or \"isolated\"", cfg.WorkerMode)
+	}
+	return nil
+}
+
 func validateDevelopmentConfig(cfg DevelopmentConfig) error {
 	mode := strings.TrimSpace(cfg.WorkerMode)
-	if mode != "" && mode != "isolated" && mode != "monolith" {
-		return fmt.Errorf("development.worker_mode %q must be \"isolated\" or \"monolith\"", cfg.WorkerMode)
+	if mode != "" && mode != "packed" && mode != "isolated" && mode != "monolith" {
+		return fmt.Errorf("development.worker_mode %q must be \"packed\", \"isolated\", or \"monolith\"", cfg.WorkerMode)
 	}
 	if raw := strings.TrimSpace(cfg.WorkerIdleTimeout); raw != "" {
 		d, err := time.ParseDuration(raw)

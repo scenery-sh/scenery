@@ -14,6 +14,64 @@ import (
 // development.worker_mode is "monolith".
 const DevMonolithWorkerGroup = "dev-monolith"
 
+// DefaultPackedWorkerGroup is the synthetic worker_group name used when
+// Go worker packing is active ("packed" mode, the default for dev and prod).
+const DefaultPackedWorkerGroup = "packed"
+
+// ApplyGoWorkerMode transforms plan according to the resolved Go worker mode:
+//   - "monolith": collapses all Go services into one dev-monolith process.
+//   - "isolated": keeps every ungrouped Go service in its own standalone process.
+//   - "packed" (or ""): packs ungrouped, non-isolated Go services into one shared
+//     process while preserving explicit worker_group and isolation = "process".
+func ApplyGoWorkerMode(plan RuntimeIntegrationPlan, mode string) RuntimeIntegrationPlan {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "monolith":
+		return CollapseIntoWorkerGroup(plan, DevMonolithWorkerGroup)
+	case "isolated":
+		return plan
+	default:
+		return PackUngroupedIntoWorkerGroup(plan, DefaultPackedWorkerGroup)
+	}
+}
+
+// PackUngroupedIntoWorkerGroup merges standalone Go services that neither
+// declare an explicit worker_group nor opt into isolation = "process" into one
+// co-located worker group when at least two such services exist. Explicit
+// worker_group processes and process-isolated services remain separate.
+func PackUngroupedIntoWorkerGroup(plan RuntimeIntegrationPlan, group string) RuntimeIntegrationPlan {
+	group = strings.TrimSpace(group)
+	if len(plan.Services) <= 1 || group == "" {
+		return plan
+	}
+	packableCount := 0
+	for _, svc := range plan.Services {
+		if svc.WorkerGroup == "" && !svc.Isolated {
+			packableCount++
+		}
+	}
+	if packableCount <= 1 {
+		return plan
+	}
+	var kept []ServiceProcessPlan
+	var toPack []ServiceProcessPlan
+	for _, svc := range plan.Services {
+		if (svc.WorkerGroup == "" && !svc.Isolated) || svc.WorkerGroup == group {
+			toPack = append(toPack, svc)
+			continue
+		}
+		kept = append(kept, svc)
+	}
+	merged := CollapseIntoWorkerGroup(RuntimeIntegrationPlan{
+		ContractRevision: plan.ContractRevision,
+		Services:         toPack,
+	}, group)
+	kept = append(kept, merged.Services...)
+	return RuntimeIntegrationPlan{
+		ContractRevision: plan.ContractRevision,
+		Services:         kept,
+	}
+}
+
 // CollapseIntoWorkerGroup merges every Go service process in plan into a single
 // co-located worker group process. Production plans remain untouched; dev
 // monolith mode uses this to link one Go binary instead of N.
@@ -112,6 +170,7 @@ type ServiceProcessPlan struct {
 	AdapterImport     string
 	RequiredAddresses []string
 	WorkerGroup       string               `json:",omitempty"`
+	Isolated          bool                 `json:",omitempty"`
 	HostedServices    []string             `json:",omitempty"`
 	Adapters          []ServiceAdapterPlan `json:",omitempty"`
 }
