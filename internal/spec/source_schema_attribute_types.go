@@ -224,8 +224,51 @@ func authoredAttributeType(revision, name string) (map[string]any, string) {
 			return list("string")
 		case "invalidates":
 			return map[string]any{"collection": "list", "items": map[string]any{"resource_ref": "scenery.operation"}}, "exact"
-		case "audit":
+		case "audit", "internal":
 			return primitive("bool")
+		}
+	case "scenery.operation.durable":
+		switch name {
+		case "engine":
+			return resourceRef("execution_engine")
+		case "revision", "attempts":
+			return primitive("positive_int")
+		case "timeout", "lease":
+			return primitive("duration")
+		case "dedicated_worker":
+			return primitive("bool")
+		default:
+			return primitive("string")
+		}
+	case "scenery.operation.on":
+		switch name {
+		case "event":
+			return resourceRef("event")
+		case "execution":
+			return resourceRef("execution")
+		case "authorization":
+			return resourceRef("authorization")
+		case "pipeline":
+			return resourceRef("pipeline")
+		default:
+			return primitive("string")
+		}
+	case "scenery.operation.schedule":
+		switch name {
+		case "every", "timeout":
+			return primitive("duration")
+		case "execution":
+			return resourceRef("execution")
+		case "identity":
+			return map[string]any{"resource_ref": "std.workload_identity"}, "exact"
+		case "authorization":
+			return resourceRef("authorization")
+		case "pipeline":
+			return resourceRef("pipeline")
+		case "input":
+			return map[string]any{"value_type_source": "operation_input"}, "exact"
+		default:
+			return primitive("string")
 		}
 	case "scenery.operation.http":
 		switch name {

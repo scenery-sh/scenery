@@ -23,10 +23,12 @@ func expandHTTPDefaultsAndShorthands(resources []Resource) ([]Resource, []Diagno
 	var diagnostics []Diagnostic
 
 	occupied := make(map[string]bool, len(result))
+	byAddress := make(map[string]Resource, len(result))
 	moduleServices := map[string][]Resource{}
 	servicesByAddress := map[string]Resource{}
 	for _, resource := range result {
 		occupied[resource.Address] = true
+		byAddress[resource.Address] = resource
 		if resource.Kind == "scenery.service" {
 			moduleServices[resource.Module] = append(moduleServices[resource.Module], resource)
 			servicesByAddress[resource.Address] = resource
@@ -67,7 +69,7 @@ func expandHTTPDefaultsAndShorthands(resources []Resource) ([]Resource, []Diagno
 			continue
 		}
 		delete(operation.Spec, "http")
-		generated, opDiagnostics := expandOperationHTTP(operation, rawHTTP, servicesByAddress, occupied)
+		generated, opDiagnostics := expandOperationHTTP(operation, rawHTTP, servicesByAddress, byAddress, occupied)
 		diagnostics = append(diagnostics, opDiagnostics...)
 		expanded = append(expanded, generated...)
 		operationsByAddress[operation.Address] = *operation
@@ -274,7 +276,7 @@ func appendOperationError(operation *Resource, entry map[string]any) {
 	})
 }
 
-func expandOperationHTTP(operation *Resource, rawHTTP map[string]any, servicesByAddress map[string]Resource, occupied map[string]bool) ([]Resource, []Diagnostic) {
+func expandOperationHTTP(operation *Resource, rawHTTP map[string]any, servicesByAddress, byAddress map[string]Resource, occupied map[string]bool) ([]Resource, []Diagnostic) {
 	var diagnostics []Diagnostic
 
 	bindingName := operation.Name + "_http"
@@ -346,7 +348,9 @@ func expandOperationHTTP(operation *Resource, rawHTTP map[string]any, servicesBy
 			execName = bindingName + "_direct"
 		}
 		execAddress := resourceAddress(operation.Module, "execution", execName)
-		if occupied[execAddress] {
+		if existing, exists := byAddress[execAddress]; exists && existing.Kind == "scenery.execution" && existing.Origin.Kind == "expanded" && stringValue(existing.Spec["mode"]) == "direct" && resolveResourceRef(existing, refString(existing.Spec["operation"]), "operation") == operation.Address {
+			bindingSpec["execution"] = map[string]any{"$ref": "execution." + execName}
+		} else if occupied[execAddress] {
 			diagnostics = append(diagnostics, Diagnostic{
 				Code:     "SCN1104",
 				Severity: "error",

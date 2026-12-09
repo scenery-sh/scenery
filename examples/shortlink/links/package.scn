@@ -1,4 +1,6 @@
-package "links" {}
+package "links" {
+  go_contract { import_path = "example.com/shortlink/links" }
+}
 
 event "link_created" {
   payload               = record.link_created_event
@@ -131,7 +133,7 @@ operation "create_link" {
 }
 
 operation "list_links" {
-  input    = std.type.unit
+  internal = true
   entities = ["links"]
 
   result "ok" {
@@ -145,22 +147,7 @@ operation "list_links" {
   }
 }
 
-binding "snapshot_internal" {
-  operation      = operation.list_links
-  execution      = execution.list_links_direct
-  protocol       = "internal"
-  exposure       = "application"
-  delivery       = "call"
-  authentication = std.authentication.inherit
-  authorization  = std.authorization.public
-  pipeline       = std.pipeline.empty
-  internal {
-    visibility = "application"
-    principal  = "inherit"
-  }
-}
-
-export "snapshot_internal" { value = binding.snapshot_internal }
+export "snapshot_internal" { value = binding.list_links_internal }
 
 record "slug_input" {
   field "slug" { type = string }

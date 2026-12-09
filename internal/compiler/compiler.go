@@ -438,6 +438,8 @@ func compileSources(root string, sources []*Source, lockfile *Lockfile) (*Manife
 	}
 	resources, inlineDiagnostics := expandInlineOperationRecords(resources)
 	diagnostics = append(diagnostics, inlineDiagnostics...)
+	resources, ergonomicDiagnostics := expandErgonomicServiceAndOperationShorthands(resources)
+	diagnostics = append(diagnostics, ergonomicDiagnostics...)
 	canonicalizeSharedTypeReferences(resources)
 
 	sourceNative := cloneResourceView(sourceResources)

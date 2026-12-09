@@ -299,7 +299,7 @@ func enrichProviderInstances(resources []Resource) ([]Resource, []Diagnostic) {
 		providerSource := stringValue(provider.Spec["source"])
 		lifecycle := stringValue(instance.Spec["lifecycle"])
 		if lifecycle == "" {
-			if kindName == "data_source" && containsExactString(stringValues(kind["lifecycles"]), "managed") {
+			if (kindName == "data_source" || kindName == "execution_engine") && containsExactString(stringValues(kind["lifecycles"]), "managed") {
 				lifecycle = "managed"
 			} else {
 				lifecycle = "external"
@@ -315,6 +315,14 @@ func enrichProviderInstances(resources []Resource) ([]Resource, []Diagnostic) {
 		}
 		if kindName == "data_source" {
 			applyBuiltinDataSourceShorthand(instance, provider, providerSource)
+		} else if kindName == "execution_engine" && providerSource == "registry.scenery.dev/core/durable" {
+			if len(stringValues(instance.Spec["require_capabilities"])) == 0 {
+				instance.Spec["require_capabilities"] = stringsToAny([]string{"execution.durable/v1"})
+				instance.Origin.FieldProvenance["/spec/require_capabilities"] = FieldProvenance{
+					Kind: "default", ProvidedBy: provider.Address, SourceAddress: provider.Address,
+					Transformations: []string{"provider_instance_default"},
+				}
+			}
 		}
 		capabilities := canonicalStrings(append(stringValues(provider.Spec["capabilities"]), stringValues(kind["capabilities"])...))
 		available := stringSliceSet(capabilities)

@@ -3,7 +3,7 @@ import { freezeMetadata } from "./runtime.js";
 export const clientMetadata = /* @__PURE__ */ freezeMetadata({
   "bindings": [],
   "compatibilityCatalog": "compatibility-core",
-  "contractRevision": "sha256:ed6d7ba7a809cf23cbdde23e9695757fff277985200419d0212a3e676afa982f",
+  "contractRevision": "sha256:36df5f536922c558220096b536de847966315bec8093d879896f862e86118020",
   "gateways": [
     "http_gateway.public_api"
   ],
