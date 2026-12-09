@@ -1,9 +1,13 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
+
+	"scenery.sh/docs"
 )
 
 // -h and --help on any advertised command path ask for that command's help,
@@ -100,5 +104,55 @@ func TestUnknownSubcommandNeedsACompleteList(t *testing.T) {
 	}
 	if distance := editDistance("statsu", "status"); distance != 1 {
 		t.Fatalf("transposition distance = %d", distance)
+	}
+}
+
+func TestHelpAgentGuideAndNotes(t *testing.T) {
+	t.Parallel()
+
+	var rootBuf bytes.Buffer
+	if err := writeHelp(&rootBuf, nil); err != nil {
+		t.Fatalf("writeHelp root: %v", err)
+	}
+	if !strings.Contains(rootBuf.String(), "scenery help --agent") {
+		t.Fatalf("root help missing scenery help --agent:\n%s", rootBuf.String())
+	}
+
+	var mdBuf bytes.Buffer
+	if err := writeHelp(&mdBuf, []string{"--agent"}); err != nil {
+		t.Fatalf("writeHelp --agent: %v", err)
+	}
+	if mdBuf.String() != docs.AgentGuide || !strings.Contains(mdBuf.String(), "scenery context --for") || !strings.Contains(mdBuf.String(), "module.<sibling>.<export>") {
+		t.Fatalf("unexpected --agent guide output: %q", mdBuf.String())
+	}
+
+	var jsonBuf bytes.Buffer
+	if err := writeHelp(&jsonBuf, []string{"--agent", "-o", "json"}); err != nil {
+		t.Fatalf("writeHelp --agent -o json: %v", err)
+	}
+	var envelope struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			Format string `json:"format"`
+			Source string `json:"source"`
+			Guide  string `json:"guide"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(jsonBuf.Bytes(), &envelope); err != nil {
+		t.Fatalf("decode --agent json: %v\n%s", err, jsonBuf.String())
+	}
+	if !envelope.OK || envelope.Data.Format != "markdown" || envelope.Data.Source != "docs/agent-guide.md" || envelope.Data.Guide != docs.AgentGuide {
+		t.Fatalf("unexpected --agent json envelope: %+v", envelope)
+	}
+
+	if err := writeHelp(&bytes.Buffer{}, []string{"--agent", "context"}); err == nil || cliExitCode(err) != 2 {
+		t.Fatalf("expected usage error for --agent with topic, got %v", err)
+	}
+
+	for _, cmd := range []string{"context", "check"} {
+		entry, ok := findHelpCommand([]string{cmd})
+		if !ok || len(entry.Notes) == 0 {
+			t.Fatalf("expected non-empty Notes for help %s, got %+v", cmd, entry)
+		}
 	}
 }

@@ -1,0 +1,140 @@
+# Scenery Agent Guide
+
+Concise reference for AI coding agents working on Scenery applications.
+Retrieve this guide offline in any app workspace with `scenery help --agent`.
+
+## 1. Agent Workflow (Static First, Live When Running)
+
+Do **not** read generated `scenerycontract/` directories or grep blindly for callers.
+Ask Scenery for structured JSON context first:
+
+### Static inspection (works offline, no running host required)
+
+```sh
+# Inspect a module, service, operation, record/enum/union, event, route, or file[:line]
+scenery context --for <module|service|operation|type|event|route|file[:line]> -o json
+
+# Validate .scn contracts and native handlers (returns file:line, signature, contract_types, used_by)
+scenery check -o json
+
+# Inspect exact resource schemas and command grammar
+scenery schema <kind> -o json
+scenery help <command> -o json
+```
+
+What `scenery context --for ... -o json` gives you in one call:
+- **Exact handler `file:line` + target `signature`** and resolved **`contract_types`** (input fields and outcome variant constructors for Go, Rust, TS/JS, and Python).
+- **Effective operation view (`effective`)** after applying `service.http_defaults`, `http_gateway` limits/timeouts/`base_path`, `operation.http` shorthands, `auto_bind`, inline records, `problems`, implicit direct executions, and `subscription`/`schedule` triggers.
+- **Blast radius (`used_by`)** across sibling `.scn` modules (`service.client`, `subscription`, `schedule`, `invalidates`/`updates`, `authorization.check`, `mcp_server`, `assistant`, type refs), `typescript_client` targets, and authored frontend `.ts`/`.tsx`/`.js`/`.jsx` files with exact `file:line`.
+
+### Live dev runtime (when `scenery up` is running)
+
+Check `scenery ps -o json`:
+- If `dev_mcp_url` is present, prefer the live `scenery-dev` MCP server tools:
+  `scenery_graph`, `scenery_db_schema`, `scenery_call`, `scenery_replay`, `scenery_trace`, `scenery_status`.
+- Or use the equivalent JSON CLI commands:
+
+```sh
+scenery call <target> -o json
+scenery durable run <target> -o json
+scenery db query --service <module> '<sql>' -o json
+scenery replay <report-token> --emit-test -o json
+scenery test --changed -o json
+scenery add module <name> --runtime go|rust|ts|js|python -o json
+```
+
+## 2. Concise `.scn` Conventions
+
+### Always explicit (fail-closed)
+- `http_gateway.exposure` (`"internet"`, `"private_network"`, `"application"`, `"local"`).
+- `service.runtime` (`"go"`, `"rust"`, `"ts"`, `"js"`, `"python"`).
+- `export "<name>" { value = ... }` to expose a module's public operations, bindings, events, or types.
+- `input` / `var` for deployment-phase configuration (`phase = "deployment"`), capability `requires`, and external/registry packages.
+- `auto_bind = true` (opt-in on `service.http_defaults` or `http`).
+
+### Automatically inferred or synthesized (omit unless overriding)
+- **Built-in providers:** referencing `provider.postgres`, `provider.storage`, or `provider.durable` synthesizes `app/provider/<name>` automatically. Run `scenery provider lock -o json` to pin `app.lock.scn`.
+- **Workspaces, toolchains, and targets:**
+  - Go: inferred from `go.mod` (`toolchain` line or exact `go X.Y.Z`; non-exact `go X.Y` fails closed with `SCN6132`).
+  - Rust (`1.99.1`), JS/TS Bun (`1.3.14`), and Python (`3.14.6`): workspaces, toolchains, and `development`/`artifact` targets synthesize automatically when services use those runtimes.
+- **Managed generated roots:** `<module>/scenerycontract`, `internal/scenerygen` (when Go is used), and source-materialized `typescript_client.output_root` (`materialization != "cache"`) are managed automatically without a `workspace` block.
+- **Gateway and TypeScript client defaults:**
+  - `http_gateway` defaults `base_path = "/"`, `cors = std.cors.none`, `trusted_proxies = std.trusted_proxies.none`, `forwarded = std.forwarded_headers.reject`.
+  - `typescript_client` defaults `module = "esm"`, `runtime = "fetch"`, and `gateways` when the app declares exactly one `http_gateway`.
+- **Module contract coordinates, constructors, and handlers:**
+  - Local modules infer `go_contract.import_path` (`<go_module>/<dir>`), `rust_contract.crate` (from `<module>/Cargo.toml`), `js_contract.entry` (`service.ts`/`service.js`), and `python_contract.entry` (`service.py`).
+  - Omitted `service.implementation` defaults constructor to `NewService` (Go), `newService` (TS/JS), or `new_service` (Rust/Python).
+  - Omitted `operation.handler` defaults method to `PascalCase` (Go), `camelCase` (TS/JS), or `lower_snake_case` (Rust/Python).
+- **Direct root and sibling module references:**
+  - Local modules reference root resources directly (`http_gateway.public_api`, `data_source.main`, `authentication.session`) and sibling module exports directly (`module.<sibling>.<export>`).
+  - External/locked packages cannot reference ambient root resources, root types, or sibling modules; they must declare explicit `input` blocks.
+- **Operation shorthands:** single-service `operation.service` default, `service.http_defaults`, inline `operation.http`, inline `input {}` / `result` / `error` fields, `problems = ["not_found", ...]`, and default HTTP `200`/`204`/`problem_json` responses.
+
+## 3. Minimal Example
+
+```hcl
+# app.scn
+application "shop" {}
+
+http_gateway "public_api" {
+  exposure = "internet"
+}
+
+data_source "main" {
+  provider = provider.postgres
+}
+
+module "pricing" { source = "./pricing" }
+module "orders"  { source = "./orders" }
+
+typescript_client "public_api" {
+  package     = "@example/shop-client"
+  output_root = "web/generated"
+}
+```
+
+```hcl
+# orders/package.scn
+package "orders" {}
+
+service "orders" {
+  runtime = "go"
+  dependency "database" { instance = data_source.main }
+  client "pricing"      { binding = module.pricing.quote_internal }
+
+  http_defaults {
+    gateway        = http_gateway.public_api
+    authentication = std.authentication.none
+    authorization  = std.authorization.public
+    pipeline       = std.pipeline.empty
+    auto_bind      = true
+  }
+}
+
+operation "create_order" {
+  problems = ["not_found"]
+
+  input {
+    field "sku" { type = string }
+  }
+
+  result "ok" {
+    field "id" { type = string }
+  }
+
+  http {
+    method = "POST"
+    path   = "/orders"
+  }
+}
+
+export "create_order" { value = operation.create_order }
+```
+
+## 4. Pointing App Repos at This Guide
+
+Add one line to an application repository's `AGENTS.md`:
+
+```md
+Before editing `.scn` files or worker handlers, run `scenery help --agent` and use `scenery context --for <target> -o json` / `scenery check -o json`.
+```

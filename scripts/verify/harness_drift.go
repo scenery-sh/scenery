@@ -545,7 +545,7 @@ func harnessBinaryFreshnessCoversRel(rel string) bool {
 			return true
 		}
 	}
-	return rel == "go.mod" || rel == "go.sum"
+	return rel == "go.mod" || rel == "go.sum" || rel == "docs/agent-guide.md" || rel == "docs/agent_guide.go"
 }
 
 func runHarnessFixtureMatrixStep(ctx context.Context, repoRoot string) (harnessStep, *harnessFixtureMatrixReport) {

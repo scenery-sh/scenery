@@ -5,6 +5,8 @@ import (
 	"io"
 	"os"
 	"strings"
+
+	"scenery.sh/docs"
 )
 
 const (
@@ -590,7 +592,12 @@ var helpCommands = []helpCommandEntry{
 		Usage:              []string{"scenery context --for <module|service|operation|type|event|route|file[:line]> [--app-root <path>] [-o human|json]"},
 		Flags:              []string{"--for <module|service|operation|type|event|route|file[:line]>", "--app-root <path>", "-o human|json"},
 		AppRootRequirement: "required", SideEffectClass: "read_only",
-		OutputSchemas: []helpOutputSchema{{Mode: "inspect", Kind: "scenery.context"}}, JSON: true, Stability: "beta",
+		OutputSchemas: []helpOutputSchema{{Mode: "inspect", Kind: "scenery.context"}},
+		Notes: []string{
+			"Use --for with a module, service, operation, record/enum/union type, event, HTTP route, or file[:line] without reading generated scenerycontract/ files.",
+			"Returns exact file:line locations, target handler signatures, resolved contract_types, effective operation specs (after http_defaults, shorthands, and auto_bind), and cross-module + frontend used_by blast radius.",
+		},
+		JSON: true, Stability: "beta",
 	},
 	{
 		Command: "test", Group: "Build and checks", Summary: "Refresh application contracts and run native module tests.",
@@ -614,6 +621,7 @@ var helpCommands = []helpCommandEntry{
 			"scenery check --against <ref> [--app-root <path>] [-o human|json]",
 		},
 		Flags:     []string{"--against <ref>", "--app-root <path>", "-o human|json"},
+		Notes:     []string{"With -o json, handler and contract diagnostics include exact file:line locations, expected signatures, resolved contract_types, and used_by blast radius."},
 		JSON:      true,
 		Stability: "stable",
 	},
@@ -762,22 +770,37 @@ var helpCommands = []helpCommandEntry{
 }
 
 func helpCommand(args []string) error {
-	topics, jsonOutput, err := parseHelpCommandArgs(withoutHelpFlags(args))
+	return writeHelp(os.Stdout, args)
+}
+
+func writeHelp(w io.Writer, args []string) error {
+	topics, jsonOutput, agentGuide, err := parseHelpCommandArgs(withoutHelpFlags(args))
 	if err != nil {
+		return err
+	}
+	if agentGuide {
+		if jsonOutput {
+			return writeCLIJSON(w, map[string]any{
+				"format": "markdown",
+				"source": "docs/agent-guide.md",
+				"guide":  docs.AgentGuide,
+			})
+		}
+		_, err := io.WriteString(w, docs.AgentGuide)
 		return err
 	}
 	if len(topics) == 0 {
 		if jsonOutput {
-			return writeHelpJSON(os.Stdout)
+			return writeHelpJSON(w)
 		}
-		writeRootHelp(os.Stdout)
+		writeRootHelp(w)
 		return nil
 	}
 	if len(topics) == 1 && topics[0] == "all" {
 		if jsonOutput {
-			return writeHelpJSON(os.Stdout)
+			return writeHelpJSON(w)
 		}
-		writeHelpAll(os.Stdout)
+		writeHelpAll(w)
 		return nil
 	}
 	entry, ok := findHelpCommand(topics)
@@ -785,21 +808,26 @@ func helpCommand(args []string) error {
 		return fmt.Errorf("invalid_request: unknown help topic %q; %s", strings.Join(topics, " "), unknownWordHint(topics[0], builtinCommandNames(), "scenery help"))
 	}
 	if jsonOutput {
-		return writeScopedHelpJSON(os.Stdout, entry)
+		return writeScopedHelpJSON(w, entry)
 	}
-	writeCommandHelp(os.Stdout, entry)
+	writeCommandHelp(w, entry)
 	return nil
 }
 
-func parseHelpCommandArgs(args []string) ([]string, bool, error) {
+func parseHelpCommandArgs(args []string) ([]string, bool, bool, error) {
 	jsonOutput := false
+	agentGuide := false
 	flags := newCLIFlagSet("help")
 	registerJSONOutput(flags, &jsonOutput)
+	flags.BoolVar(&agentGuide, "agent", false, "")
 	topics, err := parseCLIFlags(flags, args)
 	if err != nil {
-		return nil, false, fmt.Errorf("invalid_request: %w", err)
+		return nil, false, false, fmt.Errorf("invalid_request: %w", err)
 	}
-	return topics, jsonOutput, nil
+	if agentGuide && len(topics) > 0 {
+		return nil, false, false, usageErrorf("help --agent does not accept a topic")
+	}
+	return topics, jsonOutput, agentGuide, nil
 }
 
 func helpCommandDescriptor(entry helpCommandEntry) helpCommandEntry {
@@ -865,6 +893,7 @@ func writeRootHelp(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "  scenery help <command> [-o human|json]")
 	_, _ = fmt.Fprintln(w, "  scenery <command> -h|--help")
 	_, _ = fmt.Fprintln(w, "  scenery help all")
+	_, _ = fmt.Fprintln(w, "  scenery help --agent [-o json]")
 	_, _ = fmt.Fprintln(w, "  scenery help -o json")
 	for _, group := range rootHelpGroups {
 		_, _ = fmt.Fprintln(w)
@@ -875,6 +904,7 @@ func writeRootHelp(w io.Writer) {
 	}
 	_, _ = fmt.Fprintln(w)
 	_, _ = fmt.Fprintln(w, `Use "scenery help <command>" for flags and subcommands.`)
+	_, _ = fmt.Fprintln(w, `Use "scenery help --agent" for the concise AI-agent guide (.scn conventions & CLI/MCP workflow).`)
 }
 
 func writeHelpAll(w io.Writer) {
@@ -893,6 +923,7 @@ func writeHelpAll(w io.Writer) {
 	_, _ = fmt.Fprintln(w)
 	_, _ = fmt.Fprintln(w, `Use "scenery help <command>" for exact human-readable flags.`)
 	_, _ = fmt.Fprintln(w, `Use "scenery help <command> -o json" for one machine-readable command descriptor.`)
+	_, _ = fmt.Fprintln(w, `Use "scenery help --agent" for the concise AI-agent guide (.scn conventions & CLI/MCP workflow).`)
 	_, _ = fmt.Fprintln(w, `Use "scenery help -o json" for the machine-readable command manifest.`)
 }
 

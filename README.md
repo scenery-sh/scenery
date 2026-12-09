@@ -82,25 +82,32 @@ runtime. It is an **application host** with a strict capability boundary:
 </p>
 
 **1. Declare what exists** in `package.scn` (one canonical graph for every language;
-abridged—see [`testdata/apps/polyglot/pricing/package.scn`](testdata/apps/polyglot/pricing/package.scn)
-for the complete declaration):
+see [`examples/shortlink`](examples/shortlink) for a complete Go + Rust + TypeScript + Python + React app):
 
 ```hcl
+package "pricing" {}
+
 service "pricing" {
   runtime = "rust" # or "go", "ts", "js", "python"
-  implementation { constructor = "NewService" }
+
+  http_defaults {
+    gateway        = http_gateway.public_api
+    authentication = std.authentication.none
+    authorization  = std.authorization.public
+    pipeline       = std.pipeline.empty
+    auto_bind      = true
+  }
 }
 
 operation "quote" {
-  service = service.pricing
-  input   = record.quote_input
-  handler { method = "Quote" }
-  result "ok" { type = record.quote_result }
-}
+  input {
+    field "amount" { type = string }
+  }
 
-binding "quote_http" {
-  operation = operation.quote
-  protocol  = "http"
+  result "ok" {
+    field "amount" { type = string }
+  }
+
   http {
     method = "POST"
     path   = "/quote"
@@ -181,7 +188,7 @@ curl --json '{"amount":"42"}' http://localhost:4624/api/quote
 |---|---|
 | `scenery up` | Build, start, and watch `scenery-kernel`, workers, Postgres, and frontends |
 | `scenery ps` | List running apps and URLs (`--wait -o json` waits for the current source revision) |
-| `scenery context --for <target> -o json` | Read a structured briefing by module, service, route, or source file |
+| `scenery context --for <target> -o json` | Read static handler `file:line` & signatures, `contract_types`, `effective` operations, and cross-module + frontend `used_by` blast radius |
 | `scenery test [<module>...] [--branch-db] [--with-host] -o json` | Refresh contracts and run native module tests (add `--branch-db` or `--with-host` for PostgreSQL template branching) |
 | `scenery call <target> -o json` | Invoke the current local runtime and return its result, logs, and spans |
 | `scenery replay <token> [--emit-test] -o json` | Deterministically replay an `SCN9xxx` failure report and optionally emit a regression test |
@@ -191,12 +198,12 @@ curl --json '{"amount":"42"}' http://localhost:4624/api/quote
 | `scenery build [--oci <image>]` | Build a self-contained Host bundle or a distroless Linux OCI container image |
 | `scenery openapi` | Emit a brand-neutral OpenAPI 3.1.1 document for declared HTTP gateways |
 | `scenery logs --follow` | Stream application logs |
-| `scenery check` | Validate `.scn` declarations and worker contracts across runtimes |
+| `scenery check -o json` | Validate `.scn` declarations and worker contracts across runtimes with `file:line`, expected signatures, and `used_by` blast radius |
 | `scenery generate` | Regenerate worker contracts, TypeScript clients, OpenAPI, and SQLC outputs |
 | `scenery down` | Stop the app |
 | `scenery doctor` | Verify host and app prerequisites |
 
-Discover exact command grammar with `scenery help <command> -o json`.
+Discover exact command grammar with `scenery help <command> -o json`, or print the offline AI-agent guide with `scenery help --agent` ([`docs/agent-guide.md`](docs/agent-guide.md)).
 
 ## Deploy
 
@@ -224,18 +231,23 @@ slot runs once.
 ## Built for AI agents
 
 Every command supports `-o json` (or `-o jsonl` for streams) with exact schema
-revisions, producer identity, and stable `SCNxxxx` diagnostics. Agents can read
-module context, call live endpoints or durable jobs with inline traces, query
-module schemas, and verify changes without scraping unstructured logs:
+revisions, producer identity, and stable `SCNxxxx` diagnostics. Agents can load
+the embedded guide (`scenery help --agent`, sourced from
+[`docs/agent-guide.md`](docs/agent-guide.md)), inspect exact handler signatures,
+resolved `contract_types`, `effective` operations, and cross-module + frontend
+`used_by` blast radius statically without reading generated `scenerycontract/`
+files, or talk to the live `scenery-dev` MCP server (`dev_mcp_url` in
+`scenery ps -o json`) when `scenery up` is running:
 
 ```sh
-scenery context --for <module> -o json
+scenery help --agent
+scenery context --for <module|service|operation|type|event|route|file[:line]> -o json
 scenery inspect routes -o json
 scenery check -o json
 scenery call <target> -o json
 scenery replay <report-token> --emit-test -o json
 scenery durable run <target> -o json
-scenery test -o json
+scenery test --changed -o json
 scenery traces list --status error -o json
 scenery validate changed --base main -o json
 scenery harness -o json --write

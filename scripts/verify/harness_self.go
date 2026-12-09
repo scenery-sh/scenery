@@ -571,6 +571,8 @@ func latestHarnessSourceModTime(repoRoot string) (time.Time, bool, error) {
 		"cmd",
 		"cron",
 		"data",
+		"docs/agent-guide.md",
+		"docs/agent_guide.go",
 		"errs",
 		"internal",
 		"middleware",
@@ -672,6 +674,7 @@ func buildHarnessSelfKnowledge(repoRoot string) harnessKnowledge {
 	entrypoints := []string{
 		"README.md",
 		"AGENTS.md",
+		"docs/agent-guide.md",
 		"docs/environment.registry.json",
 	}
 	schemas := []string{
