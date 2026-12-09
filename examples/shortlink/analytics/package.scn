@@ -18,10 +18,7 @@ service "analytics" {
 
 operation "record_click" {
   result "ok" { type = string }
-  idempotency {
-    mode = "keyed"
-    key  = [input.click_id]
-  }
+  idempotency_key = input.click_id
 
   durable {
     external_name = "shortlink.record_click"

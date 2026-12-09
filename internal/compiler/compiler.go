@@ -724,7 +724,10 @@ func blockSpec(block *Block) map[string]any {
 }
 
 func runtimeKeyExpressionField(blockType, attribute string) bool {
-	return (blockType == "idempotency" || blockType == "concurrency") && attribute == "key"
+	if (blockType == "idempotency" || blockType == "concurrency") && attribute == "key" {
+		return true
+	}
+	return (blockType == "event" || blockType == "operation") && attribute == "idempotency_key"
 }
 
 func runtimeKeyExpressionValue(expression Expression) any {

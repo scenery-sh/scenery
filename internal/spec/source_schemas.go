@@ -140,7 +140,7 @@ var (
 		nil, nil, map[string]authoredChildSchema{"field": repeated(recordFieldSourceSchema)})
 	operationDurableSourceSchema = sourceSchema("scenery.operation.durable", 0,
 		[]string{"name", "engine", "external_name", "revision", "timeout", "lease", "attempts", "dedicated_worker"},
-		nil,
+		[]string{"external_name"},
 		map[string]authoredChildSchema{
 			"retry":         singleton(executionRetrySourceSchema),
 			"concurrency":   singleton(executionConcurrencySourceSchema),

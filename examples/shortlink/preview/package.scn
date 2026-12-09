@@ -22,10 +22,7 @@ operation "enrich_link" {
     field "title" { type = string }
   }
 
-  idempotency {
-    mode = "keyed"
-    key  = [input.slug]
-  }
+  idempotency_key = input.slug
 
   durable {
     name          = "enrich_durable"

@@ -74,13 +74,24 @@ func expandErgonomicServiceAndOperationShorthands(resources []Resource) ([]Resou
 		if hasDurable {
 			delete(op.Spec, "durable")
 		}
-		rawOn := extractBlockList(op.Spec["on"])
-		if len(rawOn) > 0 {
-			delete(op.Spec, "on")
-		}
+		rawOn := extractOnShorthands(op.Spec["on"])
+		delete(op.Spec, "on")
 		rawSchedules := extractBlockList(op.Spec["schedule"])
 		if len(rawSchedules) > 0 {
 			delete(op.Spec, "schedule")
+		}
+		rawEvery, hasEvery := op.Spec["every"]
+		if hasEvery {
+			delete(op.Spec, "every")
+			if len(rawSchedules) > 0 {
+				diagnostics = append(diagnostics, resourceDiagnostic(
+					"SCN2304",
+					fmt.Sprintf("operation %s cannot specify both every shorthand and schedule block", op.Name),
+					*op,
+				))
+			} else {
+				rawSchedules = []map[string]any{{"every": rawEvery}}
+			}
 		}
 		internalFlag, _ := op.Spec["internal"].(bool)
 		delete(op.Spec, "internal")
@@ -355,7 +366,11 @@ func expandOperationDurable(op *Resource, raw map[string]any, engines []Resource
 
 	engineVal := raw["engine"]
 	if engineVal == nil && len(engines) == 1 {
-		engineVal = map[string]any{"$ref": engines[0].Address}
+		engineRef := engines[0].Address
+		if engines[0].Module == "app" || engines[0].Module == op.Module {
+			engineRef = "execution_engine." + engines[0].Name
+		}
+		engineVal = map[string]any{"$ref": engineRef}
 	}
 	if engineVal == nil {
 		return nil, "", []Diagnostic{resourceDiagnostic("SCN2201", "inline durable execution requires engine when application does not declare exactly one execution_engine", *op)}
@@ -371,18 +386,18 @@ func expandOperationDurable(op *Resource, raw map[string]any, engines []Resource
 	}
 	attemptsVal := raw["attempts"]
 	if attemptsVal == nil {
-		attemptsVal = int64(3)
+		attemptsVal = exactNumericScalar("3")
 	}
 	revisionVal := raw["revision"]
 	if revisionVal == nil {
-		revisionVal = int64(1)
+		revisionVal = exactNumericScalar("1")
 	}
 	retryVal := raw["retry"]
 	if retryVal == nil {
 		retryVal = map[string]any{
 			"strategy": "exponential",
 			"initial":  "1s",
-			"factor":   int64(2),
+			"factor":   exactNumericScalar("2"),
 			"maximum":  "30s",
 		}
 	}
@@ -475,6 +490,18 @@ func inferInputFromSubscriptions(op *Resource, rawOn []map[string]any, events, b
 		return cloneSemanticValue(ev.Spec["payload"])
 	}
 	return nil
+}
+
+func extractOnShorthands(raw any) []map[string]any {
+	if raw == nil {
+		return nil
+	}
+	if m, ok := raw.(map[string]any); ok {
+		if _, hasRef := m["$ref"]; hasRef {
+			return []map[string]any{{"event": m}}
+		}
+	}
+	return extractBlockList(raw)
 }
 
 func extractBlockList(raw any) []map[string]any {

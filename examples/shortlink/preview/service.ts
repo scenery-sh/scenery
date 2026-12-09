@@ -10,7 +10,7 @@ export const newService: Constructor = ({ databases }) => {
       await database.close();
     },
 
-    async EnrichLink(_context, input) {
+    async enrichLink(_context, input) {
       const title = deriveTitle(input.targetUrl);
       const enrichedAt = new Date().toISOString();
       await database.updateEnrichment(input.slug, title, enrichedAt);
@@ -21,7 +21,7 @@ export const newService: Constructor = ({ databases }) => {
       };
     },
 
-    LiveClicks(context) {
+    liveClicks(context) {
       return eventStream(
         { kind: "result" as const, name: "event" as const },
         streamClicks(database, context.signal),

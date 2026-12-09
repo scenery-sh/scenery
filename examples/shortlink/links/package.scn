@@ -9,10 +9,7 @@ event "link_created" {
   client_visible_fields = ["slug", "target_url"]
   invalidates           = [operation.list_links]
   invalidates_entities  = ["stats"]
-  idempotency {
-    mode = "keyed"
-    key  = [payload.slug]
-  }
+  idempotency_key       = payload.slug
 }
 
 event "link_clicked" {
@@ -22,10 +19,7 @@ event "link_clicked" {
   client_visible_fields = ["click_id", "slug", "target_url", "clicked_at"]
   invalidates           = [operation.list_links]
   invalidates_entities  = ["stats"]
-  idempotency {
-    mode = "keyed"
-    key  = [payload.click_id]
-  }
+  idempotency_key       = payload.click_id
 }
 
 record "link_deleted_event" {

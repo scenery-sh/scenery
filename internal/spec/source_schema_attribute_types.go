@@ -222,8 +222,14 @@ func authoredAttributeType(revision, name string) (map[string]any, string) {
 			return typeExpression()
 		case "problems", "entities", "invalidates_entities":
 			return list("string")
+		case "idempotency_key":
+			return map[string]any{"collection": "list", "items": map[string]any{"typed_reference": "schema_path"}}, "exact"
 		case "invalidates":
 			return map[string]any{"collection": "list", "items": map[string]any{"resource_ref": "scenery.operation"}}, "exact"
+		case "on":
+			return resourceRef("event")
+		case "every":
+			return primitive("duration")
 		case "audit", "internal":
 			return primitive("bool")
 		}
@@ -322,6 +328,8 @@ func authoredAttributeType(revision, name string) (map[string]any, string) {
 		switch name {
 		case "payload":
 			return typeExpression()
+		case "idempotency_key":
+			return map[string]any{"collection": "list", "items": map[string]any{"typed_reference": "schema_path"}}, "exact"
 		case "client_visible":
 			return primitive("bool")
 		case "client_visible_fields", "invalidates_entities":

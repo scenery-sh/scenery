@@ -22,6 +22,10 @@ func expandInlineOperationRecords(resources []Resource) ([]Resource, []Diagnosti
 	for index := range result {
 		op := &result[index]
 		if op.Kind == "scenery.event" {
+			if rawKey, exists := op.Spec["idempotency_key"]; exists {
+				delete(op.Spec, "idempotency_key")
+				diagnostics = append(diagnostics, expandIdempotencyKeyShorthand(op, rawKey, "SCN2312")...)
+			}
 			if rawPayload, exists := op.Spec["payload"]; exists {
 				if block, isInline := isInlineRecordBlock(rawPayload); isInline {
 					recordName := op.Name + "_payload"
@@ -56,6 +60,11 @@ func expandInlineOperationRecords(resources []Resource) ([]Resource, []Diagnosti
 		}
 		if op.Kind != "scenery.operation" {
 			continue
+		}
+
+		if rawKey, exists := op.Spec["idempotency_key"]; exists {
+			delete(op.Spec, "idempotency_key")
+			diagnostics = append(diagnostics, expandIdempotencyKeyShorthand(op, rawKey, "SCN2003")...)
 		}
 
 		// 1. Inline operation input block: `input { field ... }`
@@ -188,11 +197,36 @@ func inlineRecordLineage(operation *Resource, output, key string) Origin {
 		ModuleChain:      append([]string(nil), operation.Origin.ModuleChain...),
 		ExpansionLineage: []ExpansionStep{{
 			Generator:               operation.Address,
-			GeneratorSchemaRevision: "scenery.operation",
+			GeneratorSchemaRevision: operation.Kind,
 			Key:                     key,
 			SourceRange:             operation.Origin.DeclarationRange,
 			ParentAddress:           operation.Address,
 			Output:                  output,
 		}},
 	}
+}
+
+func expandIdempotencyKeyShorthand(resource *Resource, rawKey any, conflictCode string) []Diagnostic {
+	if resource.Spec["idempotency"] != nil {
+		return []Diagnostic{resourceDiagnostic(
+			conflictCode,
+			fmt.Sprintf("%s %s cannot specify both idempotency block and idempotency_key shorthand", resource.Kind, resource.Name),
+			*resource,
+		)}
+	}
+	var keys []any
+	switch v := rawKey.(type) {
+	case []any:
+		keys = make([]any, len(v))
+		for i, item := range v {
+			keys[i] = cloneSemanticValue(item)
+		}
+	default:
+		keys = []any{cloneSemanticValue(v)}
+	}
+	resource.Spec["idempotency"] = map[string]any{
+		"mode": "keyed",
+		"key":  keys,
+	}
+	return nil
 }

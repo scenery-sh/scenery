@@ -46,6 +46,8 @@ var authoredFieldOverrides = map[authoredFieldKey]authoredFieldOverride{
 	{Revision: "scenery.authorization.rule", Name: "deny"}:                            {Phase: "runtime"},
 	{Revision: "scenery.event.idempotency", Name: "key"}:                              {Phase: "runtime", Ordered: true, Constraints: map[string]any{"min_items": 1, "reference_root": "payload", "reference_shape": "direct_payload_field"}},
 	{Revision: "scenery.operation.idempotency", Name: "key"}:                          {Phase: "runtime", Ordered: true, Constraints: map[string]any{"min_items": 1, "reference_root": "input", "reference_shape": "direct_input_field"}},
+	{Revision: "scenery.source.event", Name: "idempotency_key"}:                       {Phase: "runtime", Ordered: true, Constraints: map[string]any{"min_items": 1, "reference_root": "payload", "reference_shape": "direct_payload_field"}},
+	{Revision: "scenery.source.operation", Name: "idempotency_key"}:                   {Phase: "runtime", Ordered: true, Constraints: map[string]any{"min_items": 1, "reference_root": "input", "reference_shape": "direct_input_field"}},
 	{Revision: "scenery.execution.concurrency", Name: "key"}:                          {Phase: "runtime"},
 	{Revision: "scenery.binding.http.context", Name: "from"}:                          {Phase: "runtime"},
 	{Revision: "scenery.binding.http.response", Name: "when"}:                         {Phase: "runtime"},

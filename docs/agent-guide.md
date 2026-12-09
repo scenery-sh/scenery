@@ -20,6 +20,9 @@ scenery check -o json
 # Inspect exact resource schemas and command grammar
 scenery schema <kind> -o json
 scenery help <command> -o json
+
+# Start the stdio Language Server for editors (diagnostics, hover, completion, go-to-definition)
+scenery lsp
 ```
 
 What `scenery context --for ... -o json` gives you in one call:
@@ -50,6 +53,7 @@ scenery add module <name> --runtime go|rust|ts|js|python -o json
 - `service.runtime` (`"go"`, `"rust"`, `"ts"`, `"js"`, `"python"`).
 - `export "<name>" { value = ... }` to expose a module's public operations, bindings, events, or types.
 - `input` / `var` for deployment-phase configuration (`phase = "deployment"`), capability `requires`, and external/registry packages.
+- **Persisted identities:** `durable.external_name` (and `execution.external_name`) and database `storage_name` stay explicit so renaming operations/modules never silently alters persisted job or database identities.
 - `auto_bind = true` (opt-in on `service.http_defaults` or `http`).
 
 ### Automatically inferred or synthesized (omit unless overriding)
@@ -68,7 +72,12 @@ scenery add module <name> --runtime go|rust|ts|js|python -o json
 - **Direct root and sibling module references:**
   - Local modules reference root resources directly (`http_gateway.public_api`, `data_source.main`, `authentication.session`) and sibling module exports directly (`module.<sibling>.<export>`).
   - External/locked packages cannot reference ambient root resources, root types, or sibling modules; they must declare explicit `input` blocks.
-- **Operation shorthands:** single-service `operation.service` default, `service.http_defaults`, inline `operation.http`, inline `input {}` / `result` / `error` fields, `problems = ["not_found", ...]`, and default HTTP `200`/`204`/`problem_json` responses.
+- **Operation & event shorthands:**
+  - Single-service `operation.service` default, `service.http_defaults`, inline `operation.http`, inline `input {}` / `result` / `error` fields, `problems = ["not_found", ...]`, and default HTTP `200`/`204`/`problem_json` responses.
+  - Inline `event.payload { field ... }` (expands to `<event>_payload` record) and `idempotency_key = payload.<field>` (or `[payload.a, payload.b]`; also supported on `operation` with `input.<field>`).
+  - `operation.internal = true` expands to a canonical internal `binding` (`<op>_internal`, `protocol = "internal"`, `principal = "inherit"`); still requires explicit `export` to expose across modules.
+  - `operation.durable { external_name = "..." ... }` expands to a canonical durable `execution` (auto-selects sole `execution_engine`, defaults `revision = 1`, `timeout`/`lease`/`attempts`/`retry`/`retention`, and `deduplication` for keyed idempotency; `external_name` is always required).
+  - `operation.on = <event>` (or `on { event = ..., name = ... }`) expands to a canonical `subscription` and inherits the event's payload as `operation.input` when omitted; `operation.every = "<duration>"` (or `schedule { every = "...", name = "...", overlap = "..." }`) expands to a canonical `schedule` (defaulting `input = std.type.unit` when omitted).
 
 ## 3. Minimal Example
 
