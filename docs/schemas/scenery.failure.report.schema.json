@@ -21,7 +21,7 @@
       "const": "scenery.failure.report"
     },
     "schema_revision": {
-      "const": "sha256:c0e2c863f67c3a3a5ff199f90bfb33c3bf294612dd463ab4e9c0110d0595dab7"
+      "const": "sha256:16c04e3afc0c93a5e43b9215fe9f7dc263880542adc4de4d051d5dba01afd3a7"
     },
     "report_token": {
       "type": "string",
@@ -142,6 +142,60 @@
         },
         "input": {},
         "input_truncated": {
+          "type": "boolean"
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "kind",
+              "target",
+              "duration_ms"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string"
+              },
+              "target": {
+                "type": "string"
+              },
+              "method": {
+                "type": "string"
+              },
+              "status": {
+                "type": "integer"
+              },
+              "error_code": {
+                "type": "string"
+              },
+              "duration_ms": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "vcr_key": {
+                "type": "string"
+              },
+              "response_headers": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "response_body_base64": {
+                "type": "string"
+              },
+              "response_truncated": {
+                "type": "boolean"
+              }
+            }
+          }
+        },
+        "capabilities_truncated": {
           "type": "boolean"
         }
       }

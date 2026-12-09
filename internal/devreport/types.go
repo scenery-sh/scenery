@@ -111,25 +111,43 @@ type MetricEvent struct {
 	Timestamp    time.Time `json:"timestamp"`
 }
 
+// RecordedCapability is a redacted, bounded record of one host capability call
+// (egress fetch, storage operation, or internal binding call) captured during a
+// failing invocation.
+type RecordedCapability struct {
+	Kind               string              `json:"kind"`
+	Target             string              `json:"target"`
+	Method             string              `json:"method,omitempty"`
+	Status             *int                `json:"status,omitempty"`
+	ErrorCode          string              `json:"error_code,omitempty"`
+	DurationMS         uint64              `json:"duration_ms"`
+	VCRKey             string              `json:"vcr_key,omitempty"`
+	ResponseHeaders    map[string][]string `json:"response_headers,omitempty"`
+	ResponseBodyBase64 string              `json:"response_body_base64,omitempty"`
+	ResponseTruncated  bool                `json:"response_truncated,omitempty"`
+}
+
 type ReplayInvocation struct {
-	Module           string              `json:"module"`
-	Runtime          string              `json:"runtime"`
-	Service          string              `json:"service"`
-	Operation        string              `json:"operation"`
-	Binding          string              `json:"binding,omitempty"`
-	Target           string              `json:"target,omitempty"`
-	Mode             string              `json:"mode"`
-	HTTPMethod       string              `json:"http_method,omitempty"`
-	HTTPPath         string              `json:"http_path,omitempty"`
-	HTTPBody         json.RawMessage     `json:"http_body,omitempty"`
-	Headers          map[string][]string `json:"headers,omitempty"`
-	Principal        string              `json:"principal,omitempty"`
-	TenantID         string              `json:"tenant_id,omitempty"`
-	ContractRevision string              `json:"contract_revision"`
-	Generation       uint64              `json:"generation"`
-	TraceID          string              `json:"trace_id"`
-	Input            json.RawMessage     `json:"input,omitempty"`
-	InputTruncated   bool                `json:"input_truncated,omitempty"`
+	Module                string               `json:"module"`
+	Runtime               string               `json:"runtime"`
+	Service               string               `json:"service"`
+	Operation             string               `json:"operation"`
+	Binding               string               `json:"binding,omitempty"`
+	Target                string               `json:"target,omitempty"`
+	Mode                  string               `json:"mode"`
+	HTTPMethod            string               `json:"http_method,omitempty"`
+	HTTPPath              string               `json:"http_path,omitempty"`
+	HTTPBody              json.RawMessage      `json:"http_body,omitempty"`
+	Headers               map[string][]string  `json:"headers,omitempty"`
+	Principal             string               `json:"principal,omitempty"`
+	TenantID              string               `json:"tenant_id,omitempty"`
+	ContractRevision      string               `json:"contract_revision"`
+	Generation            uint64               `json:"generation"`
+	TraceID               string               `json:"trace_id"`
+	Input                 json.RawMessage      `json:"input,omitempty"`
+	InputTruncated        bool                 `json:"input_truncated,omitempty"`
+	Capabilities          []RecordedCapability `json:"capabilities,omitempty"`
+	CapabilitiesTruncated bool                 `json:"capabilities_truncated,omitempty"`
 }
 
 // InternalFailure is the cause behind a report token an application process

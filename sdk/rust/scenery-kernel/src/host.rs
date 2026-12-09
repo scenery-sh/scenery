@@ -271,6 +271,7 @@ pub(crate) struct Call {
     pub raw_uri: Option<String>,
     pub raw_body: Option<String>,
     pub has_http_body: bool,
+    pub transcript: Arc<Mutex<crate::replay::CapabilityTranscript>>,
 }
 
 impl Call {
@@ -317,6 +318,7 @@ impl Call {
             raw_uri: None,
             raw_body: None,
             has_http_body: false,
+            transcript: Arc::new(Mutex::new(crate::replay::CapabilityTranscript::default())),
         })
     }
 
@@ -688,7 +690,7 @@ impl Host {
             live_hub: crate::live_hub::LiveHub::new(),
             authz_cache: crate::authz_cache::AuthzCache::new(),
             test_branches: crate::test_branch::TestBranches::new(),
-            egress: crate::egress::EgressEngine::from_env()?,
+            egress: crate::egress::EgressEngine::from_env_for_mode(development)?,
             sessions: crate::database::Pool::new(),
             db_readiness: crate::gateway::ReadinessProbe::new(),
             rate_limiter: crate::rate_limit::RateLimiter::default(),
@@ -2351,6 +2353,12 @@ impl Host {
             (Method::GET, "/host/v1/telemetry/summary") => {
                 crate::telemetry_summary::serve_summary(self, scope, request.uri().query()).await
             }
+            (Method::GET, path)
+                if path == "/host/v1/flight-recorder"
+                    || path.starts_with("/host/v1/flight-recorder/") =>
+            {
+                crate::flight_recorder::serve_host_capability(self, scope, path).await
+            }
             (Method::POST, "/host/v1/binding/invoke" | "/host/v1/durable/enqueue") => {
                 let enqueue = path.ends_with("/enqueue");
                 let input = read(request.into_body(), MAX_METADATA)
@@ -2372,8 +2380,15 @@ impl Host {
                     values::parse(decoded.input.get().as_bytes()).map_err(|_| Fault::invalid())?;
                 let mut call = scope.call.clone();
                 call.cancel = scope.cancel.child_token();
+                let started = Instant::now();
                 match self.dispatch(&call, owner, binding, input).await {
                     Ok(outcome) if !outcome.is_streamed() => {
+                        scope
+                            .call
+                            .transcript
+                            .lock()
+                            .expect("capability transcript mutex")
+                            .record_binding(&client.binding, enqueue, None, started.elapsed());
                         let output = if enqueue {
                             outcome.payload
                         } else {
@@ -2381,13 +2396,39 @@ impl Host {
                         };
                         Ok(json_reply(StatusCode::OK, &json!({"output": output})))
                     }
-                    Ok(_) => Err(Fault::internal("internal binding returned a stream")),
-                    Err(fault) => Ok(json_reply(
-                        StatusCode::OK,
-                        &json!({"error": {
-                            "kind": "error", "message": fault.message, "code": fault.code, "meta": fault.details,
-                        }}),
-                    )),
+                    Ok(_) => {
+                        scope
+                            .call
+                            .transcript
+                            .lock()
+                            .expect("capability transcript mutex")
+                            .record_binding(
+                                &client.binding,
+                                enqueue,
+                                Some("streamed_internal_binding"),
+                                started.elapsed(),
+                            );
+                        Err(Fault::internal("internal binding returned a stream"))
+                    }
+                    Err(fault) => {
+                        scope
+                            .call
+                            .transcript
+                            .lock()
+                            .expect("capability transcript mutex")
+                            .record_binding(
+                                &client.binding,
+                                enqueue,
+                                Some(fault.code),
+                                started.elapsed(),
+                            );
+                        Ok(json_reply(
+                            StatusCode::OK,
+                            &json!({"error": {
+                                "kind": "error", "message": fault.message, "code": fault.code, "meta": fault.details,
+                            }}),
+                        ))
+                    }
                 }
             }
             (Method::GET, "/host/v1/config/snapshot") => {
@@ -2417,7 +2458,42 @@ impl Host {
                 Ok(json_reply(StatusCode::OK, &json!({"accepted": accepted})))
             }
             (_, path) if path.starts_with("/host/v1/storage/") => {
-                crate::storage::serve(self, request, scope, service).await
+                let method = request.method().as_str().to_owned();
+                let storage_target = path.to_owned();
+                let started = Instant::now();
+                let res = crate::storage::serve(self, request, scope, service).await;
+                let duration = started.elapsed();
+                match &res {
+                    Ok(reply) => {
+                        scope
+                            .call
+                            .transcript
+                            .lock()
+                            .expect("capability transcript mutex")
+                            .record_storage(
+                                &method,
+                                &storage_target,
+                                Some(reply.status().as_u16()),
+                                None,
+                                duration,
+                            );
+                    }
+                    Err(fault) => {
+                        scope
+                            .call
+                            .transcript
+                            .lock()
+                            .expect("capability transcript mutex")
+                            .record_storage(
+                                &method,
+                                &storage_target,
+                                Some(fault.status.as_u16()),
+                                Some(fault.code),
+                                duration,
+                            );
+                    }
+                }
+                res
             }
             (Method::POST, "/host/v1/connections/token") => {
                 let bad_request =

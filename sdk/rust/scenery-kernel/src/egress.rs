@@ -306,6 +306,7 @@ pub(crate) struct EgressEngine {
     permits: Arc<Semaphore>,
     dns_permits: Arc<Semaphore>,
     extra_blocked_cidrs: Arc<[IpCidr]>,
+    vcr: Option<crate::egress_vcr::VcrConfig>,
     #[cfg(test)]
     allow_test_ips: Vec<IpAddr>,
 }
@@ -321,7 +322,7 @@ impl EgressEngine {
         Self::with_blocked_cidrs(Vec::new())
     }
 
-    pub(crate) fn from_env() -> anyhow::Result<Self> {
+    pub(crate) fn from_env_for_mode(development: bool) -> anyhow::Result<Self> {
         let extra = match std::env::var(BLOCKED_CIDRS_ENV) {
             Ok(raw) => parse_blocked_cidrs(&raw)?,
             Err(std::env::VarError::NotPresent) => Vec::new(),
@@ -329,7 +330,10 @@ impl EgressEngine {
                 anyhow::bail!("{BLOCKED_CIDRS_ENV} must be valid UTF-8");
             }
         };
-        Ok(Self::with_blocked_cidrs(extra))
+        let vcr = crate::egress_vcr::VcrConfig::from_env(development)?;
+        let mut engine = Self::with_blocked_cidrs(extra);
+        engine.vcr = vcr;
+        Ok(engine)
     }
 
     pub(crate) fn with_blocked_cidrs(extra_blocked_cidrs: Vec<IpCidr>) -> Self {
@@ -340,6 +344,7 @@ impl EgressEngine {
             permits: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
             dns_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_DNS_LOOKUPS)),
             extra_blocked_cidrs: Arc::from(extra_blocked_cidrs),
+            vcr: None,
             #[cfg(test)]
             allow_test_ips: Vec::new(),
         }
@@ -358,8 +363,41 @@ impl EgressEngine {
             permits: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
             dns_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_DNS_LOOKUPS)),
             extra_blocked_cidrs: Arc::from(Vec::new()),
+            vcr: None,
             allow_test_ips,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_vcr(mut self, vcr: Option<crate::egress_vcr::VcrConfig>) -> Self {
+        self.vcr = vcr;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn execute_for_service(
+        &self,
+        service_addr: &str,
+        policy: &EgressPolicy,
+        req: FetchRequest,
+        call_deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<(FetchResponse, String), Box<(Fault, String)>> {
+        let permit = self
+            .try_acquire_permit()
+            .map_err(|f| Box::new((f, String::new())))?;
+        let (resp, host, _, _) = self
+            .execute_with_permit_for_service(
+                service_addr,
+                true,
+                &permit,
+                policy,
+                req,
+                call_deadline,
+                cancel,
+            )
+            .await?;
+        Ok((resp, host))
     }
 
     #[cfg(test)]
@@ -437,14 +475,35 @@ impl EgressEngine {
     /// Executes an outbound HTTP request while reusing a caller-owned
     /// concurrency permit that also spans envelope decoding and response
     /// serialization.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn execute_with_permit(
         &self,
-        _permit: &OwnedSemaphorePermit,
+        permit: &OwnedSemaphorePermit,
         policy: &EgressPolicy,
         req: FetchRequest,
         call_deadline: Instant,
         cancel: CancellationToken,
     ) -> Result<(FetchResponse, String), Box<(Fault, String)>> {
+        let (resp, host, _, _) = self
+            .execute_with_permit_for_service("", false, permit, policy, req, call_deadline, cancel)
+            .await?;
+        Ok((resp, host))
+    }
+
+    /// Executes an outbound HTTP request for `service_addr`, applying optional
+    /// dev/test VCR record/replay after full policy validation and returning
+    /// `(response, final_host, vcr_key, redacted_url)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn execute_with_permit_for_service(
+        &self,
+        service_addr: &str,
+        allow_vcr: bool,
+        _permit: &OwnedSemaphorePermit,
+        policy: &EgressPolicy,
+        req: FetchRequest,
+        call_deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<(FetchResponse, String, String, String), Box<(Fault, String)>> {
         let method = parse_method(&req.method).map_err(|f| Box::new((f, String::new())))?;
         let mut body =
             decode_request_body(req.body.as_deref()).map_err(|f| Box::new((f, String::new())))?;
@@ -466,6 +525,68 @@ impl EgressEngine {
 
         let mut current_url = parse_and_validate_url(&req.url, policy, self)?;
         let mut last_host = normalized_url_host(&current_url);
+        let (vcr_key, vcr_meta) = crate::egress_vcr::build_request_key(
+            service_addr,
+            method.as_str(),
+            &current_url,
+            &req.headers,
+            &body,
+        );
+        let redacted_url = vcr_meta.url.clone();
+        let active_vcr = if allow_vcr { self.vcr.as_ref() } else { None };
+
+        if let Some(vcr) = active_vcr
+            && matches!(
+                vcr.mode,
+                crate::egress_vcr::VcrMode::Replay | crate::egress_vcr::VcrMode::Auto
+            )
+        {
+            let dir = vcr.dir.clone();
+            let key = vcr_key.clone();
+            let loaded = tokio::task::spawn_blocking(move || {
+                crate::egress_vcr::load_cassette(&dir, &key)
+            })
+            .await
+            .map_err(|err| Box::new((Fault::internal(err), last_host.clone())))?
+            .map_err(|err| Box::new((Fault::internal(err), last_host.clone())))?;
+            if let Some(cassette) = loaded {
+                let validated_final =
+                    parse_and_validate_url(&cassette.response.final_url, policy, self)?;
+                let decoded_len = STANDARD
+                    .decode(&cassette.response.body)
+                    .map_err(|_| {
+                        Box::new((
+                            Fault::new(502, "unavailable", "recorded egress cassette body is invalid"),
+                            last_host.clone(),
+                        ))
+                    })?
+                    .len() as u64;
+                if decoded_len > effective_max_response_bytes {
+                    return Err(Box::new((
+                        fault_with_reason(
+                            502,
+                            "unavailable",
+                            "egress response exceeded maximum allowed size",
+                            "response_too_large",
+                        ),
+                        last_host,
+                    )));
+                }
+                let final_host = normalized_url_host(&validated_final);
+                return Ok((cassette.response, final_host, vcr_key, redacted_url));
+            }
+            if vcr.mode == crate::egress_vcr::VcrMode::Replay {
+                return Err(Box::new((
+                    crate::egress_vcr::vcr_miss_fault(
+                        service_addr,
+                        method.as_str(),
+                        &last_host,
+                        &vcr_key,
+                    ),
+                    last_host,
+                )));
+            }
+        }
 
         let client = self
             .client()
@@ -514,7 +635,25 @@ impl EgressEngine {
                     )
                     .await
                     .map_err(|f| Box::new((f, last_host.clone())))?;
-                    return Ok((resp, last_host));
+                    if let Some(vcr) = active_vcr
+                        && matches!(
+                            vcr.mode,
+                            crate::egress_vcr::VcrMode::Record | crate::egress_vcr::VcrMode::Auto
+                        )
+                    {
+                        let dir = vcr.dir.clone();
+                        let svc = service_addr.to_owned();
+                        let key = vcr_key.clone();
+                        let meta = vcr_meta.clone();
+                        let resp_clone = resp.clone();
+                        tokio::task::spawn_blocking(move || {
+                            crate::egress_vcr::save_cassette(&dir, &svc, &key, meta, &resp_clone)
+                        })
+                        .await
+                        .map_err(|err| Box::new((Fault::internal(err), last_host.clone())))?
+                        .map_err(|err| Box::new((Fault::internal(err), last_host.clone())))?;
+                    }
+                    return Ok((resp, last_host, vcr_key, redacted_url));
                 }
                 if hops >= effective_max_redirects {
                     return Err(Box::new((
@@ -601,7 +740,25 @@ impl EgressEngine {
             )
             .await
             .map_err(|f| Box::new((f, last_host.clone())))?;
-            return Ok((resp, last_host));
+            if let Some(vcr) = active_vcr
+                && matches!(
+                    vcr.mode,
+                    crate::egress_vcr::VcrMode::Record | crate::egress_vcr::VcrMode::Auto
+                )
+            {
+                let dir = vcr.dir.clone();
+                let svc = service_addr.to_owned();
+                let key = vcr_key.clone();
+                let meta = vcr_meta.clone();
+                let resp_clone = resp.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::egress_vcr::save_cassette(&dir, &svc, &key, meta, &resp_clone)
+                })
+                .await
+                .map_err(|err| Box::new((Fault::internal(err), last_host.clone())))?
+                .map_err(|err| Box::new((Fault::internal(err), last_host.clone())))?;
+            }
+            return Ok((resp, last_host, vcr_key, redacted_url));
         }
     }
 }
@@ -624,7 +781,7 @@ pub(crate) struct FetchRequest {
     pub max_response_bytes: Option<u64>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct FetchResponse {
     pub status: u16,
     pub headers: BTreeMap<String, Vec<String>>,
@@ -696,12 +853,35 @@ pub(crate) async fn serve_fetch(
     let started = Instant::now();
     let result = host
         .egress
-        .execute_with_permit(&permit, policy, req, scope.call.deadline, scope.cancel.clone())
+        .execute_with_permit_for_service(
+            &service.address,
+            host.development,
+            &permit,
+            policy,
+            req,
+            scope.call.deadline,
+            scope.cancel.clone(),
+        )
         .await;
     let duration = started.elapsed();
 
     match result {
-        Ok((resp, target_host)) => {
+        Ok((resp, target_host, vcr_key, redacted_url)) => {
+            scope
+                .call
+                .transcript
+                .lock()
+                .expect("capability transcript mutex")
+                .record_egress(
+                    redacted_url,
+                    &method_label,
+                    Some(vcr_key),
+                    Some(resp.status),
+                    Some(&resp.headers),
+                    Some(&resp.body),
+                    None,
+                    duration,
+                );
             if let Ok(span) = scope.call.child_span() {
                 host.telemetry.egress_span(
                     &span,
@@ -721,6 +901,26 @@ pub(crate) async fn serve_fetch(
         }
         Err(boxed) => {
             let (fault, target_host) = *boxed;
+            let fallback_target = if target_host.is_empty() {
+                "unknown".to_owned()
+            } else {
+                format!("host://{target_host}")
+            };
+            scope
+                .call
+                .transcript
+                .lock()
+                .expect("capability transcript mutex")
+                .record_egress(
+                    fallback_target,
+                    &method_label,
+                    None,
+                    Some(fault.status.as_u16()),
+                    None,
+                    None,
+                    Some(fault.code),
+                    duration,
+                );
             if let Ok(span) = scope.call.child_span() {
                 host.telemetry.egress_span(
                     &span,

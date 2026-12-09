@@ -73,6 +73,14 @@ func emitReplayRegressionTest(ctx context.Context, out io.Writer, root string, r
 	if err := os.WriteFile(destPath, []byte(content), 0o644); err != nil {
 		return err
 	}
+	vcrDir := replayTestVCRDir(destPath, targetMod.Runtime, shortToken)
+	if written, vcrErr := writeReplayVCRCassettes(vcrDir, report); vcrErr != nil {
+		return vcrErr
+	} else if written > 0 {
+		// Cassettes are written right beside the emitted regression test so the
+		// test (and `SCENERY_EGRESS_VCR_MODE=replay`) stays hermetic offline.
+		_ = written
+	}
 
 	displayPath := destPath
 	if rel, relErr := filepath.Rel(root, destPath); relErr == nil && filepath.IsLocal(rel) {
@@ -124,6 +132,8 @@ func renderReplayTestFile(
 
 	sqlDeps := serviceSQLDependencies(g, service)
 	hasPublishers := len(cp.NamedChildren(service.Spec, "publisher")) > 0
+	hasVCRCassettes := reportHasReplayableEgressVCR(report)
+	capComment := renderCapabilityTranscriptComment(report, mod.Runtime)
 
 	switch mod.Runtime {
 	case "python":
@@ -148,12 +158,16 @@ func renderReplayTestFile(
 			bindingPy = strconv.Quote(inv.Binding)
 		}
 		osImport := ""
-		if len(sqlDeps) > 0 {
+		if len(sqlDeps) > 0 || hasVCRCassettes {
 			osImport = "import os\n"
+		}
+		vcrSetupPy := ""
+		if hasVCRCassettes {
+			vcrSetupPy = fmt.Sprintf("        os.environ[\"SCENERY_EGRESS_VCR_MODE\"] = \"replay\"\n        os.environ[\"SCENERY_EGRESS_VCR_DIR\"] = os.path.join(os.path.dirname(__file__), %q)\n", "replay_"+shortToken+"_vcr")
 		}
 		rel := filepath.ToSlash(filepath.Join(mod.Directory, "test_replay_"+shortToken+".py"))
 		src := fmt.Sprintf(`# Regression test generated from %s (%s).
-from __future__ import annotations
+%sfrom __future__ import annotations
 
 %simport unittest
 
@@ -165,7 +179,7 @@ from %s import %s
 
 class Replay%sTests(unittest.IsolatedAsyncioTestCase):
     async def test_replay_%s(self) -> None:
-        raw_input = parse_exact_json(%s)
+%s        raw_input = parse_exact_json(%s)
         service = await maybe_await(%s(ConstructorInput(clients=clients, config=None, databases=%s)))
         ctx = Context.standalone(principal=%s, tenant_id=%s, invocation_id=%q, mode=%q, binding=%s)
         outcome_json, _ = await dispatch(service, %q, raw_input, ctx)
@@ -174,8 +188,8 @@ class Replay%sTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
-`, report.ReportToken, inv.Operation, osImport, entryMod, constructor, strings.ToUpper(shortToken), shortToken,
-			strconv.Quote(rawInput), constructor, renderPythonTestDatabases(sqlDeps), principalPy, tenantPy, report.ReportToken, modePy, bindingPy, operation.Address)
+`, report.ReportToken, inv.Operation, capComment, osImport, entryMod, constructor, strings.ToUpper(shortToken), shortToken,
+			vcrSetupPy, strconv.Quote(rawInput), constructor, renderPythonTestDatabases(sqlDeps), principalPy, tenantPy, report.ReportToken, modePy, bindingPy, operation.Address)
 		return rel, src, nil
 
 	case "ts", "js":
@@ -193,15 +207,19 @@ if __name__ == "__main__":
 		if inv.Mode == "durable" {
 			modeJS = "durable"
 		}
+		vcrSetupJS := ""
+		if hasVCRCassettes {
+			vcrSetupJS = fmt.Sprintf("  process.env.SCENERY_EGRESS_VCR_MODE = \"replay\";\n  process.env.SCENERY_EGRESS_VCR_DIR = new URL(%q, import.meta.url).pathname;\n", "./replay_"+shortToken+"_vcr")
+		}
 		rel := filepath.ToSlash(filepath.Join(mod.Directory, "replay_"+shortToken+".test."+mod.Runtime))
 		src := fmt.Sprintf(`// Regression test generated from %s (%s).
-import { expect, test } from "bun:test";
+%simport { expect, test } from "bun:test";
 import { %s } from "./scenerycontract/index.js";
 import { parseExactJSON } from "./scenerycontract/codec.js";
 import { %s } from %q;
 
 test("replay %s (%s)", async () => {
-  const rawInput = parseExactJSON(%s);
+%s  const rawInput = parseExactJSON(%s);
   const service = await %s({ %s });
   const ctx = standaloneContext({
     invocationId: %q,
@@ -213,8 +231,8 @@ test("replay %s (%s)", async () => {
   const result = await dispatch(service, %q, rawInput, ctx);
   expect(result.outcome).toBeDefined();
 });
-`, report.ReportToken, inv.Operation, contractImports, constructor, entryImport, report.ReportToken, inv.Operation,
-			strconv.Quote(rawInput), constructor, ctorFields, report.ReportToken,
+`, report.ReportToken, inv.Operation, capComment, contractImports, constructor, entryImport, report.ReportToken, inv.Operation,
+			vcrSetupJS, strconv.Quote(rawInput), constructor, ctorFields, report.ReportToken,
 			jsOptionalLiteral(inv.Principal), jsOptionalLiteral(inv.TenantID), modeJS, jsOptionalLiteral(inv.Binding), operation.Address)
 		return rel, src, nil
 
@@ -237,7 +255,7 @@ test("replay %s (%s)", async () => {
 		}
 		rel := filepath.ToSlash(filepath.Join(mod.Directory, "tests", "replay_"+shortToken+".rs"))
 		src := fmt.Sprintf(`// Regression test generated from %s (%s).
-use scenerycontract::{%sConstructorInput, %sService, %sInput, sdk};
+%suse scenerycontract::{%sConstructorInput, %sService, %sInput, sdk};
 
 #[test]
 fn replay_%s() -> sdk::Result<()> {
@@ -249,7 +267,7 @@ fn replay_%s() -> sdk::Result<()> {
         Ok(())
     })
 }
-`, report.ReportToken, inv.Operation, svcGoName, svcGoName, opGoName,
+`, report.ReportToken, inv.Operation, capComment, svcGoName, svcGoName, opGoName,
 			shortToken, crateName, ctorRust, svcGoName, opGoName, strconv.Quote(rawInput),
 			ctxExpr, svcGoName, methodRust)
 		return rel, src, nil
@@ -266,20 +284,29 @@ fn replay_%s() -> sdk::Result<()> {
 		if inv.Mode == "durable" {
 			execID = report.ReportToken
 		}
+		vcrImportGo := ""
+		vcrSetupGo := ""
+		vcrAttachGo := ""
+		if hasVCRCassettes {
+			vcrRelDir := filepath.ToSlash(filepath.Join("testdata", "replay_"+shortToken+"_vcr"))
+			vcrImportGo = "\t\"scenery.sh/egress\"\n"
+			vcrSetupGo = fmt.Sprintf("\tt.Setenv(\"SCENERY_EGRESS_VCR_MODE\", \"replay\")\n\tt.Setenv(\"SCENERY_EGRESS_VCR_DIR\", %q)\n", vcrRelDir)
+			vcrAttachGo = fmt.Sprintf("\tvar vcrErr error\n\tctx, vcrErr = egress.WithVCRCassettes(ctx, %q)\n\tif vcrErr != nil {\n\t\tt.Fatalf(\"load egress VCR cassettes: %%v\", vcrErr)\n\t}\n", vcrRelDir)
+		}
 		rel := filepath.ToSlash(filepath.Join(mod.Directory, "replay_"+shortToken+"_test.go"))
 		src := fmt.Sprintf(`// Regression test generated from %s (%s).
-package %s
+%spackage %s
 
 import (
 	"encoding/json"
 	"testing"
 
 	"scenery.sh"
-	contract %q
+%s	contract %q
 )
 
 func TestReplay_%s(t *testing.T) {
-	var input contract.%sInput
+%s	var input contract.%sInput
 	if err := json.Unmarshal([]byte(%s), &input); err != nil {
 		t.Fatalf("decode captured replay input: %%v", err)
 	}
@@ -290,7 +317,7 @@ func TestReplay_%s(t *testing.T) {
 		ExecutionID: %q,
 		Binding:     %q,
 	})
-	service, err := %s(ctx, contract.%sConstructorInput{})
+%s	service, err := %s(ctx, contract.%sConstructorInput{})
 	if err != nil {
 		t.Fatalf("construct service: %%v", err)
 	}
@@ -300,10 +327,10 @@ func TestReplay_%s(t *testing.T) {
 	}
 	%s
 }
-`, report.ReportToken, inv.Operation, pkgName, importPath+"/scenerycontract",
-			strings.ToUpper(shortToken), opGoName, strconv.Quote(rawInput),
+`, report.ReportToken, inv.Operation, capComment, pkgName, vcrImportGo, importPath+"/scenerycontract",
+			strings.ToUpper(shortToken), vcrSetupGo, opGoName, strconv.Quote(rawInput),
 			report.ReportToken, inv.Principal, inv.TenantID, execID, inv.Binding,
-			constructor, svcGoName, callAssign, method, checkOutcome)
+			vcrAttachGo, constructor, svcGoName, callAssign, method, checkOutcome)
 		return rel, src, nil
 
 	default:
@@ -427,6 +454,54 @@ func jsOptionalLiteral(value string) string {
 		return "undefined"
 	}
 	return strconv.Quote(value)
+}
+
+func replayTestVCRDir(destPath, runtimeName, shortToken string) string {
+	dir := filepath.Dir(destPath)
+	if runtimeName == "go" {
+		return filepath.Join(dir, "testdata", "replay_"+shortToken+"_vcr")
+	}
+	return filepath.Join(dir, "replay_"+shortToken+"_vcr")
+}
+
+func reportHasReplayableEgressVCR(report failureReport) bool {
+	if report.Invocation == nil {
+		return false
+	}
+	for _, cap := range report.Invocation.Capabilities {
+		if cap.Kind == "egress.fetch" && isValidVCRKeyHex(cap.VCRKey) && cap.Status != nil && !cap.ResponseTruncated {
+			return true
+		}
+	}
+	return false
+}
+
+func renderCapabilityTranscriptComment(report failureReport, runtimeName string) string {
+	if report.Invocation == nil || len(report.Invocation.Capabilities) == 0 {
+		return ""
+	}
+	prefix := "//"
+	if runtimeName == "python" {
+		prefix = "#"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s Captured flight-recorder capability transcript (%d call(s)):\n", prefix, len(report.Invocation.Capabilities))
+	for i, cap := range report.Invocation.Capabilities {
+		statusPart := ""
+		if cap.Status != nil {
+			statusPart = fmt.Sprintf(" status=%d", *cap.Status)
+		}
+		errPart := ""
+		if cap.ErrorCode != "" {
+			errPart = " error=" + cap.ErrorCode
+		}
+		methodPart := ""
+		if cap.Method != "" {
+			methodPart = " " + cap.Method
+		}
+		fmt.Fprintf(&b, "%s   %d. [%s]%s %s%s%s (%dms)\n", prefix, i+1, cap.Kind, methodPart, cap.Target, statusPart, errPart, cap.DurationMS)
+	}
+	return b.String()
 }
 
 func rustSnakeName(name string) string {

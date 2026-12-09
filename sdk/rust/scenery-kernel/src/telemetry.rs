@@ -46,6 +46,7 @@ pub(crate) struct Sink {
     working_directory: String,
     recent: Option<Mutex<Recent>>,
     window: crate::telemetry_summary::WindowAggregator,
+    pub flight_recorder: crate::flight_recorder::FlightRecorder,
 }
 
 #[derive(Default)]
@@ -117,6 +118,7 @@ impl Sink {
                 .unwrap_or_default(),
             recent: development.then(|| Mutex::new(Recent::default())),
             window: crate::telemetry_summary::WindowAggregator::new(),
+            flight_recorder: crate::flight_recorder::FlightRecorder::from_env(),
         })
     }
 
@@ -381,6 +383,8 @@ impl Sink {
         {
             failure["invocation"] = val;
         }
+        let full_record = self.build_failure_record(&failure, std::process::id().into());
+        self.flight_recorder.record(&token, full_record);
         if self.development {
             let _ = self.save_failure(&failure, std::process::id().into());
         } else if let Some(sender) = &self.sender {
@@ -411,10 +415,8 @@ impl Sink {
         Some(token)
     }
 
-    fn save_failure(&self, failure: &Value, pid: u64) -> Result<()> {
-        use std::io::Write;
+    fn build_failure_record(&self, failure: &Value, pid: u64) -> Value {
         let token = failure["report_token"].as_str().unwrap_or_default();
-        ensure!(is_valid_report_token(token), "invalid report token");
         let raw = failure["cause"].as_str().unwrap_or_default();
         let cause = URLS.replace_all(raw, "[redacted URL]");
         // The CLI reads this record as `scenery.failure.report`, so it
@@ -430,6 +432,14 @@ impl Sink {
         if failure["invocation"].is_object() {
             record["invocation"] = failure["invocation"].clone();
         }
+        record
+    }
+
+    fn save_failure(&self, failure: &Value, pid: u64) -> Result<()> {
+        use std::io::Write;
+        let token = failure["report_token"].as_str().unwrap_or_default();
+        ensure!(is_valid_report_token(token), "invalid report token");
+        let record = self.build_failure_record(failure, pid);
         std::fs::DirBuilder::new()
             .mode(0o700)
             .recursive(true)
@@ -1014,6 +1024,7 @@ mod tests {
             working_directory: "/srv/app".into(),
             recent: None,
             window: crate::telemetry_summary::WindowAggregator::new(),
+            flight_recorder: crate::flight_recorder::FlightRecorder::new(None, None),
         }
     }
 

@@ -52,7 +52,7 @@ var payloadSchemaRevisions = map[string]string{
 	"scenery.assistant.status":          "sha256:feed0da108c200c5c6af881b2f32b43a1341cd84818ac020f054a84414e686db",
 	"scenery.logs.query":                "sha256:56c91a3d7193c11445dfd09cfc6e98ed3fa4a9c1ac1f4f5042b3ee73d811c9b1",
 	"scenery.metrics.query":             "sha256:a4583fb699388059b33c0f15cc24b547b698a8454521c27cc922ee182383dfae",
-	"scenery.failure.report":            "sha256:c0e2c863f67c3a3a5ff199f90bfb33c3bf294612dd463ab4e9c0110d0595dab7",
+	"scenery.failure.report":            "sha256:16c04e3afc0c93a5e43b9215fe9f7dc263880542adc4de4d051d5dba01afd3a7",
 	"scenery.replay.result":             "sha256:1d359b3b37c014841cfa0cb2778ce2cbb58e176d2c6242d1e91b731e80a57989",
 	"scenery.telemetry":                 "sha256:5d51974a16c8e87d2baf682902e8ac75f6e239f49631ab2817d6311650579137",
 	"scenery.telemetry.report":          "sha256:d95d8bf338ad20eb8c24036b10f6322b074467f984c864417a94fccfce2387b8",

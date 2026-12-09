@@ -23,6 +23,7 @@ const replayResultKind = "scenery.replay.result"
 
 type agentReplayOptions struct {
 	root       string
+	from       string
 	outputPath string
 	emitTest   bool
 	wait       bool
@@ -56,6 +57,7 @@ func runAgentReplay(ctx context.Context, out io.Writer, args []string) error {
 	flags := newCLIFlagSet("replay")
 	var opts agentReplayOptions
 	flags.StringVar(&opts.root, "app-root", "", "")
+	flags.StringVar(&opts.from, "from", "", "")
 	flags.BoolVar(&opts.emitTest, "emit-test", false, "")
 	flags.StringVar(&opts.outputPath, "output", "", "")
 	flags.BoolVar(&opts.wait, "wait", false, "")
@@ -65,26 +67,26 @@ func runAgentReplay(ctx context.Context, out io.Writer, args []string) error {
 		return usageErrorf("%v", err)
 	}
 	if len(positionals) != 1 {
-		return usageErrorf("usage: scenery replay <report-token> [--emit-test] [--output <path>] [--wait] [--app-root <path>] [-o human|json]")
+		return usageErrorf("usage: scenery replay <report-token|prod://[host/]<report-token>> [--from <url-or-path>] [--emit-test] [--output <path>] [--wait] [--app-root <path>] [-o human|json]")
 	}
 	if opts.outputPath != "" && !opts.emitTest {
 		return usageErrorf("--output requires --emit-test")
 	}
 
 	token := strings.TrimSpace(positionals[0])
-	report, err := readFailureReport(token)
+	report, fromProd, err := resolveReplayReport(ctx, token, opts.from)
 	if err != nil {
 		return err
 	}
 	if report.Origin != "runtime" || report.Invocation == nil {
-		return preconditionErrorf("report %s does not contain a replayable runtime invocation", token)
+		return preconditionErrorf("report %s does not contain a replayable runtime invocation", report.ReportToken)
 	}
 	if report.Invocation.InputTruncated {
-		return preconditionErrorf("report %s omitted its input because it exceeded the 256 KiB replay bound", token)
+		return preconditionErrorf("report %s omitted its input because it exceeded the 256 KiB replay bound", report.ReportToken)
 	}
 
 	startRoot := opts.root
-	if startRoot == "" && report.WorkingDirectory != "" {
+	if startRoot == "" && !fromProd && report.WorkingDirectory != "" {
 		startRoot = report.WorkingDirectory
 	}
 	root, err := findContractRoot(startRoot)
@@ -98,6 +100,7 @@ func runAgentReplay(ctx context.Context, out io.Writer, args []string) error {
 	if opts.emitTest {
 		return emitReplayRegressionTest(ctx, out, root, report, opts)
 	}
+	_, _ = writeReplayVCRCassettes(filepath.Join(root, ".scenery", "vcr", report.ReportToken), report)
 	return executeLiveReplay(ctx, out, root, report, opts)
 }
 

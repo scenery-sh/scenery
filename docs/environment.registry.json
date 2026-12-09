@@ -2169,6 +2169,106 @@
       "replacement": "",
       "sunset": "",
       "docs": []
+    },
+    {
+      "name": "SCENERY_EGRESS_VCR_MODE",
+      "match": "exact",
+      "scope": "runtime",
+      "direction": "developer_override",
+      "category": "egress",
+      "stability": "beta",
+      "secret": false,
+      "allowed_in": [
+        "code",
+        "docs",
+        "tests"
+      ],
+      "owner": "scenery kernel / egress",
+      "rationale": "Development and test VCR mode (off, record, replay, auto) for deterministic offline outbound HTTP egress replay; refused in production hosts.",
+      "preferred_surface": "scenery replay --emit-test",
+      "replacement": "",
+      "sunset": "",
+      "docs": []
+    },
+    {
+      "name": "SCENERY_EGRESS_VCR_DIR",
+      "match": "exact",
+      "scope": "runtime",
+      "direction": "developer_override",
+      "category": "egress",
+      "stability": "beta",
+      "secret": false,
+      "allowed_in": [
+        "code",
+        "docs",
+        "tests"
+      ],
+      "owner": "scenery kernel / egress",
+      "rationale": "Directory containing recorded outbound HTTP egress VCR cassette files for development and test replay.",
+      "preferred_surface": "scenery replay --emit-test",
+      "replacement": "",
+      "sunset": "",
+      "docs": []
+    },
+    {
+      "name": "SCENERY_FLIGHT_RECORDER_DIR",
+      "match": "exact",
+      "scope": "runtime",
+      "direction": "operator_override",
+      "category": "telemetry",
+      "stability": "beta",
+      "secret": false,
+      "allowed_in": [
+        "code",
+        "docs",
+        "tests"
+      ],
+      "owner": "scenery kernel / flight_recorder",
+      "rationale": "Optional opt-in directory where redacted SCN9000 flight-recorder reports are exported (in-memory ring buffer only when unset).",
+      "preferred_surface": "scenery replay prod://<report-token>",
+      "replacement": "",
+      "sunset": "",
+      "docs": []
+    },
+    {
+      "name": "SCENERY_OPERATOR_TOKEN",
+      "match": "exact",
+      "scope": "runtime",
+      "direction": "operator_override",
+      "category": "telemetry",
+      "stability": "beta",
+      "secret": true,
+      "allowed_in": [
+        "code",
+        "docs",
+        "tests"
+      ],
+      "owner": "scenery kernel / flight_recorder",
+      "rationale": "Operator bearer credential authorizing retrieval of redacted flight-recorder reports from /__scenery/operator/flight-records.",
+      "preferred_surface": "operator deployment secret",
+      "replacement": "",
+      "sunset": "",
+      "docs": []
+    },
+    {
+      "name": "SCENERY_PROD_URL",
+      "match": "exact",
+      "scope": "runtime",
+      "direction": "developer_override",
+      "category": "telemetry",
+      "stability": "beta",
+      "secret": false,
+      "allowed_in": [
+        "code",
+        "docs",
+        "tests"
+      ],
+      "owner": "scenery cli / replay",
+      "rationale": "Default HTTPS base URL used by `scenery replay prod://<report-token>` when `--from` and `prod://<host>/<token>` are omitted.",
+      "preferred_surface": "scenery replay prod://<token> --from <url>",
+      "replacement": "",
+      "sunset": "",
+      "docs": []
     }
   ]
 }
