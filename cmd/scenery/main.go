@@ -254,8 +254,6 @@ func runWithCLITelemetry(args []string, telemetry *cliTelemetryInvocation) error
 		return verifyCommand(args[1:])
 	case "fmt":
 		return runContractFmt(os.Stdout, args[1:])
-	case "lsp":
-		return lspCommand(args[1:])
 	case "compile":
 		return runContractCompile(os.Stdout, args[1:])
 	case "contract":

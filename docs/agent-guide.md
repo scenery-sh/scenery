@@ -20,9 +20,6 @@ scenery check -o json
 # Inspect exact resource schemas and command grammar
 scenery schema <kind> -o json
 scenery help <command> -o json
-
-# Start the stdio Language Server for editors (diagnostics, hover, completion, go-to-definition)
-scenery lsp
 ```
 
 What `scenery context --for ... -o json` gives you in one call:
