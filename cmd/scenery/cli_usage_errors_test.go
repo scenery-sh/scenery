@@ -62,7 +62,7 @@ func TestMalformedInvocationsAreInvalidRequestsThatNameTheMistake(t *testing.T) 
 		{"--version", "unknown command \"--version\"; did you mean `scenery version`?"},
 		{"-v", "unknown command \"-v\"; did you mean `scenery version`?"},
 		{"ps --version", "unknown flag \"--version\"; did you mean `scenery version`?"},
-		{"status", "unknown command \"status\"; use `scenery ps`"},
+		{"status -o json extra", `unexpected argument "extra"`},
 		{"deploy", "unknown command \"deploy\"; Scenery has no deploy command; run `scenery build`"},
 		{"frontends", "unknown command \"frontends\"; frontends run inside `scenery up`"},
 		{"changes", "unknown command \"changes\"; did you mean `scenery validate changed`?"},

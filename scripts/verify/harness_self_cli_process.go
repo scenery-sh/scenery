@@ -56,7 +56,7 @@ func runHarnessCLIProcessProbeCheck(ctx context.Context, repoRoot string) (map[s
 		{name: "invalid_usage", args: []string{"not-a-command"}, wantExit: 2, wantCommand: "unknown"},
 		{name: "private_operand", args: []string{"task", "private-task-token"}, wantExit: 2, wantCommand: "task"},
 		{name: "missing_app", missingApp: true, wantExit: 2, wantCommand: "compile"},
-		{name: "semantic_status", args: []string{"status", "-o", "json"}, wantExit: 2, wantCommand: "unknown"},
+		{name: "semantic_deploy", args: []string{"deploy", "-o", "json"}, wantExit: 2, wantCommand: "unknown"},
 	}
 	verified := make([]string, 0, len(cases))
 	for _, test := range cases {
@@ -115,8 +115,8 @@ func runHarnessCLIProcessProbeCheck(ctx context.Context, repoRoot string) (map[s
 		if test.missingApp && (record.DiagnosticCode != "SCN8001" || bytes.Contains(output, []byte("report_token"))) {
 			return nil, nil, fmt.Errorf("missing app created an internal report: %s", output)
 		}
-		if test.name == "semantic_status" && !bytes.Contains(output, []byte("scenery ps")) {
-			return nil, nil, fmt.Errorf("status misuse omitted the current inspection command: %s", output)
+		if test.name == "semantic_deploy" && !bytes.Contains(output, []byte("scenery build")) {
+			return nil, nil, fmt.Errorf("deploy misuse omitted the build command hint: %s", output)
 		}
 		verified = append(verified, test.name)
 	}

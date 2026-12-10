@@ -36,7 +36,7 @@ func helpRequestTopics(args []string) ([]string, bool) {
 	if isHelpFlag(args[0]) {
 		return withoutHelpFlags(args[1:]), true
 	}
-	if !slices.Contains(builtinCommandNames(), args[0]) {
+	if !slices.Contains(builtinCommandNames(), canonicalCommandName(args[0])) {
 		return nil, false
 	}
 	var words []string
@@ -45,6 +45,9 @@ func helpRequestTopics(args []string) ([]string, bool) {
 			break
 		}
 		words = append(words, argument)
+	}
+	if len(words) > 0 {
+		words[0] = canonicalCommandName(words[0])
 	}
 	// Operands such as a key or an SSH target are not part of the path: the
 	// longest prefix that names a known command is.
@@ -118,13 +121,20 @@ func helpSubcommandsComplete(entry helpCommandEntry) bool {
 	return true
 }
 
+// canonicalCommandName resolves supported top-level command aliases.
+func canonicalCommandName(name string) string {
+	if name == "status" {
+		return "ps"
+	}
+	return name
+}
+
 // commandMistakeHints answers the top-level words agents most often try that
 // Scenery does not have with the command they meant. Edit distance cannot
 // find these: the intended command is spelled differently.
 var commandMistakeHints = map[string]string{
 	"--version": "did you mean `scenery version`? Run `scenery help` for all commands.",
 	"-v":        "did you mean `scenery version`? Run `scenery help` for all commands.",
-	"status":    "use `scenery ps` to inspect runtime status",
 	"deploy":    "Scenery has no deploy command; run `scenery build` to build the application, or `scenery help` for all commands",
 	"frontends": "frontends run inside `scenery up`; run `scenery ps -o json` for the running runtime and its URLs, or `scenery help up`",
 	"changes":   "did you mean `scenery validate changed`? Run `scenery help validate` for its grammar.",

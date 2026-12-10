@@ -186,7 +186,7 @@ func runWithCLITelemetry(args []string, telemetry *cliTelemetryInvocation) error
 		return helpCommand(args[1:])
 	case "up":
 		return upCommandWithTelemetry(args[1:], telemetry)
-	case "ps":
+	case "ps", "status":
 		return statusCommand(args[1:])
 	case "down":
 		return downCommand(args[1:])

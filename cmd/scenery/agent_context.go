@@ -179,7 +179,7 @@ func runAgentContext(ctx context.Context, out io.Writer, args []string) error {
 	if err != nil {
 		return err
 	}
-	g, err := loadAgentGraph(ctx, root)
+	g, err := loadAgentGraphDeclarations(ctx, root)
 	if err != nil {
 		return err
 	}
@@ -508,7 +508,57 @@ func (g agentGraph) contextData(module agentModule, rawTarget, focusedAddr strin
 		return nil, err
 	}
 
-	blast := g.buildBlastRadius(cfg)
+	// Collect the resource addresses belonging to or referenced by this module
+	// so blast-radius and frontend scans stay scoped to the requested module.
+	targetAddrs := map[string]bool{}
+	for _, resource := range g.Manifest.Resources {
+		if resource.Module != module.Name {
+			continue
+		}
+		targetAddrs[resource.Address] = true
+		switch resource.Kind {
+		case "scenery.service":
+			for _, publisher := range cp.NamedChildren(resource.Spec, "publisher") {
+				if ev := workerReference(resource, publisher["event"], "event"); ev != "" {
+					targetAddrs[ev] = true
+				}
+			}
+		case "scenery.operation":
+			for _, addr := range g.referencedNamedTypes(resource.Module, resource.Spec["input"]) {
+				targetAddrs[addr] = true
+			}
+			for _, k := range []string{"result", "error"} {
+				for _, v := range cp.NamedChildren(resource.Spec, k) {
+					for _, addr := range g.referencedNamedTypes(resource.Module, v["type"]) {
+						targetAddrs[addr] = true
+					}
+				}
+			}
+		case "scenery.event":
+			for _, addr := range g.referencedNamedTypes(resource.Module, resource.Spec["payload"]) {
+				targetAddrs[addr] = true
+			}
+		case "scenery.subscription":
+			if ev := workerReference(resource, resource.Spec["event"], "event"); ev != "" {
+				targetAddrs[ev] = true
+			}
+		}
+	}
+	for addr := range slices.Values(slices.Collect(func(yield func(string) bool) {
+		for k := range targetAddrs {
+			if !yield(k) {
+				return
+			}
+		}
+	})) {
+		if ev, ok := g.resources[addr]; ok && ev.Kind == "scenery.event" {
+			for _, typeAddr := range g.referencedNamedTypes(ev.Module, ev.Spec["payload"]) {
+				targetAddrs[typeAddr] = true
+			}
+		}
+	}
+
+	blast := g.buildBlastRadiusFor(cfg, targetAddrs)
 	symbols := g.buildModuleSymbolIndex(module.Directory, module.Name, module.Runtime)
 	edgesFor := func(addr string) []agentUsageEdge {
 		if list := blast[addr]; len(list) > 0 {

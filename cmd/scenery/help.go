@@ -265,7 +265,7 @@ var helpCommands = []helpCommandEntry{
 			{When: "--wait", ConflictsWith: []string{"--watch"}},
 		},
 		OutputSchemas: []helpOutputSchema{{Mode: "wait", Kind: "scenery.dev-runtime.wait"}},
-		Notes:         []string{"Human table output is the default and shows console URLs.", "`-o json` emits the current scenery.agent.status payload for agents and automation.", "`--wait` waits until the app root's source as it is now is served (default 30s, at most 2m) and exits 3 unless the outcome is served."},
+		Notes:         []string{"Human table output is the default and shows console URLs.", "`-o json` emits the current scenery.agent.status payload for agents and automation.", "`--wait` waits until the app root's source as it is now is served (default 30s, at most 2m) and exits 3 unless the outcome is served.", "Alias: `scenery status`."},
 		JSON:          true,
 		Stability:     "stable",
 	},
@@ -876,6 +876,10 @@ func helpEntryAcceptsTail(entry helpCommandEntry, topic string) bool {
 }
 
 func findHelpCommand(parts []string) (helpCommandEntry, bool) {
+	if len(parts) > 0 {
+		parts = append([]string(nil), parts...)
+		parts[0] = canonicalCommandName(parts[0])
+	}
 	topic := strings.TrimSpace(strings.Join(parts, " "))
 	var selected helpCommandEntry
 	found := false

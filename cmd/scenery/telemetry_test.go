@@ -59,6 +59,8 @@ func TestTelemetryClassification(t *testing.T) {
 		{[]string{"system", "agent", "uninstall"}, "system agent", "oneshot"},
 		{[]string{"system", "agent", "--unknown-flag"}, "system agent", "oneshot"},
 		{[]string{"system", "toolchain"}, "system toolchain", "oneshot"},
+		{[]string{"status", "-o", "json"}, "ps", "oneshot"},
+		{[]string{"status", "--help"}, "help", "oneshot"},
 	}
 	for _, test := range tests {
 		if got := telemetryCommand(test.args); got != test.wantCommand {

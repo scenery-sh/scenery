@@ -488,16 +488,17 @@ func telemetryCommand(args []string) string {
 	if _, help := helpRequestTopics(args); len(args) == 0 || help {
 		return "help"
 	}
-	subcommands, known := telemetryReportCommandFamilies()[args[0]]
+	root := canonicalCommandName(args[0])
+	subcommands, known := telemetryReportCommandFamilies()[root]
 	if !known {
 		return "unknown"
 	}
 	if len(args) > 1 && slices.Contains(subcommands, args[1]) {
-		return args[0] + " " + args[1]
+		return root + " " + args[1]
 	}
 	// These parsers accept interspersed flags before the subcommand.
 	var action string
-	switch args[0] {
+	switch root {
 	case "framework":
 		if opts, err := parseFrameworkArgs(args[1:]); err == nil {
 			action = opts.Command
@@ -512,9 +513,9 @@ func telemetryCommand(args []string) string {
 		}
 	}
 	if slices.Contains(subcommands, action) {
-		return args[0] + " " + action
+		return root + " " + action
 	}
-	return args[0]
+	return root
 }
 
 func telemetryMode(args []string) string {

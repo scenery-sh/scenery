@@ -4,9 +4,12 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	appcfg "scenery.sh/internal/app"
 	cp "scenery.sh/internal/clientprojection"
@@ -25,11 +28,17 @@ type agentUsageEdge struct {
 	Location string `json:"location,omitempty"`
 }
 
-func (g agentGraph) buildBlastRadius(cfg appcfg.Config) map[string][]agentUsageEdge {
+func (g agentGraph) buildBlastRadiusFor(cfg appcfg.Config, targetAddrs map[string]bool) map[string][]agentUsageEdge {
 	edges := map[string][]agentUsageEdge{}
+	if targetAddrs != nil && len(targetAddrs) == 0 {
+		return edges
+	}
 	seen := map[string]bool{}
 	add := func(target string, edge agentUsageEdge) {
 		if target == "" || edge.Consumer == "" {
+			return
+		}
+		if targetAddrs != nil && !targetAddrs[target] {
 			return
 		}
 		if edge.Location == "" && edge.File != "" {
@@ -267,7 +276,7 @@ func (g agentGraph) buildBlastRadius(cfg appcfg.Config) map[string][]agentUsageE
 				}
 			}
 		case "scenery.typescript-client":
-			g.collectTypeScriptClientUsages(res, add, withDecl, tsMethodToOps, tsTypeToAddrs, tsEventLitToAddrs, addMapItem)
+			g.collectTypeScriptClientUsages(res, targetAddrs, add, withDecl, tsMethodToOps, tsTypeToAddrs, tsEventLitToAddrs, addMapItem)
 		}
 	}
 
@@ -307,6 +316,7 @@ func resolveExportTargetAddress(modInstance string, val any) string {
 
 func (g agentGraph) collectTypeScriptClientUsages(
 	target graph.Resource,
+	targetAddrs map[string]bool,
 	add func(string, agentUsageEdge),
 	withDecl func(graph.Resource, agentUsageEdge) agentUsageEdge,
 	tsMethodToOps, tsTypeToAddrs, tsEventLitToAddrs map[string][]string,
@@ -361,7 +371,9 @@ func (g agentGraph) collectTypeScriptClientUsages(
 			Via:      b.Address,
 			Symbol:   method,
 		}))
-		addMapItem(tsMethodToOps, method, op.Address)
+		if targetAddrs == nil || targetAddrs[op.Address] {
+			addMapItem(tsMethodToOps, method, op.Address)
+		}
 
 		queueTypeRefs(op.Module, op.Spec["input"])
 		for _, kind := range []string{"result", "error"} {
@@ -382,8 +394,10 @@ func (g agentGraph) collectTypeScriptClientUsages(
 			Module:   target.Module,
 			Symbol:   ext,
 		}))
-		addMapItem(tsEventLitToAddrs, ext, ev.Address)
-		addMapItem(tsEventLitToAddrs, ev.Name, ev.Address)
+		if targetAddrs == nil || targetAddrs[ev.Address] {
+			addMapItem(tsEventLitToAddrs, ext, ev.Address)
+			addMapItem(tsEventLitToAddrs, ev.Name, ev.Address)
+		}
 		queueTypeRefs(ev.Module, ev.Spec["payload"])
 	}
 
@@ -423,7 +437,9 @@ func (g agentGraph) collectTypeScriptClientUsages(
 			Module:   target.Module,
 			Symbol:   tsTypeName,
 		}))
-		addMapItem(tsTypeToAddrs, tsTypeName, addr)
+		if targetAddrs == nil || targetAddrs[addr] {
+			addMapItem(tsTypeToAddrs, tsTypeName, addr)
+		}
 	}
 }
 
@@ -532,6 +548,12 @@ func (g agentGraph) scanFrontendConsumers(
 	}
 	sort.Strings(feNames)
 
+	type frontendFile struct {
+		feName string
+		path   string
+		rel    string
+	}
+	var candidates []frontendFile
 	for _, feName := range feNames {
 		absRoot := filepath.Join(g.Root, roots[feName])
 		info, err := os.Stat(absRoot)
@@ -544,8 +566,12 @@ func (g agentGraph) scanFrontendConsumers(
 			}
 			if entry.IsDir() {
 				base := entry.Name()
+				if path != absRoot && strings.HasPrefix(base, ".") {
+					return filepath.SkipDir
+				}
 				switch base {
-				case "node_modules", "dist", "build", "coverage", "__tests__", ".git", ".scenery", "generated":
+				case "node_modules", "dist", "build", "out", "coverage", "__tests__", "generated",
+					"test-results", "playwright-report", "target", "src-tauri", "public", "storybook-static", "vendor":
 					return filepath.SkipDir
 				}
 				if scope.skip(path) {
@@ -565,18 +591,57 @@ func (g agentGraph) scanFrontendConsumers(
 			default:
 				return nil
 			}
-			data, readErr := os.ReadFile(path)
-			if readErr != nil {
+			if info, infoErr := entry.Info(); infoErr == nil && info.Size() > 512*1024 {
 				return nil
 			}
 			rel, relErr := filepath.Rel(g.Root, path)
 			if relErr != nil {
 				return nil
 			}
-			rel = filepath.ToSlash(rel)
-			scanFrontendFileLines(feName, rel, string(data), tsMethodToOps, tsTypeToAddrs, tsEventLitToAddrs, add)
+			candidates = append(candidates, frontendFile{
+				feName: feName,
+				path:   path,
+				rel:    filepath.ToSlash(rel),
+			})
 			return nil
 		})
+	}
+	if len(candidates) == 0 {
+		return
+	}
+	type foundEdge struct {
+		target string
+		edge   agentUsageEdge
+	}
+	perFile := make([][]foundEdge, len(candidates))
+	workers := min(16, max(4, runtime.GOMAXPROCS(0)), len(candidates))
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for {
+				i := int(next.Add(1)) - 1
+				if i >= len(candidates) {
+					return
+				}
+				file := candidates[i]
+				data, readErr := os.ReadFile(file.path)
+				if readErr != nil {
+					continue
+				}
+				var local []foundEdge
+				scanFrontendFileLines(file.feName, file.rel, string(data), tsMethodToOps, tsTypeToAddrs, tsEventLitToAddrs, func(target string, edge agentUsageEdge) {
+					local = append(local, foundEdge{target: target, edge: edge})
+				})
+				perFile[i] = local
+			}
+		})
+	}
+	wg.Wait()
+	for _, list := range perFile {
+		for _, item := range list {
+			add(item.target, item.edge)
+		}
 	}
 }
 
@@ -682,11 +747,31 @@ func enrichCheckDiagnosticsWithStaticContext(root string, result *compiler.Resul
 	if !ok {
 		return
 	}
+	diagAddrs := map[string]bool{}
+	for i := range result.Diagnostics {
+		addr := result.Diagnostics[i].Address
+		if addr == "" {
+			continue
+		}
+		res, exists := g.resources[addr]
+		if !exists {
+			continue
+		}
+		diagAddrs[addr] = true
+		if res.Kind == "scenery.binding" || res.Kind == "scenery.execution" {
+			if op := g.ref(res, "operation", "operation"); op.Address != "" {
+				diagAddrs[op.Address] = true
+			}
+		}
+	}
+	if len(diagAddrs) == 0 {
+		return
+	}
 	var cfg appcfg.Config
 	if _, loadedCfg, err := appcfg.DiscoverRoot(root); err == nil {
 		cfg = loadedCfg
 	}
-	blast := g.buildBlastRadius(cfg)
+	blast := g.buildBlastRadiusFor(cfg, diagAddrs)
 	modules, _ := g.modules()
 	moduleByName := map[string]agentModule{}
 	for _, m := range modules {

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	appcfg "scenery.sh/internal/app"
 	"scenery.sh/internal/compiler"
 )
 
@@ -527,5 +528,37 @@ func (s *Service) CreateItem(ctx context.Context) error {
 	}
 	if !foundDiag {
 		t.Fatalf("expected SCN6104 in diagnostics:\n%s", out.String())
+	}
+}
+
+func TestScanFrontendConsumersSkipsArtifactsAndHiddenDirectories(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	write := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("web/src/App.tsx", `export const run = () => client.createItem();`+"\n")
+	write("web/test-results/trace.ts", `export const a = () => client.createItem();`+"\n")
+	write("web/playwright-report/index.js", `export const b = () => client.createItem();`+"\n")
+	write("web/src-tauri/target/gen.ts", `export const c = () => client.createItem();`+"\n")
+	write("web/.debug/preview.tsx", `export const d = () => client.createItem();`+"\n")
+	write("web/public/bundle.js", `export const e = () => client.createItem();`+"\n")
+	write("web/src/huge.js", strings.Repeat("// filler\n", 60*1024)+`client.createItem();`+"\n")
+
+	g := agentGraph{Result: &compiler.Result{Root: root}}
+	cfg := appcfg.Config{Frontends: map[string]appcfg.FrontendConfig{"web": {Root: "web"}}}
+	var files []string
+	g.scanFrontendConsumers(cfg, map[string][]string{"createItem": {"items/operation/create_item"}}, nil, nil, func(_ string, edge agentUsageEdge) {
+		files = append(files, edge.File)
+	})
+	if len(files) != 1 || files[0] != "web/src/App.tsx" {
+		t.Fatalf("scanned frontend files = %v, want [web/src/App.tsx]", files)
 	}
 }
