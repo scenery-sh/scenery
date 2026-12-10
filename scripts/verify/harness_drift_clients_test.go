@@ -3,8 +3,11 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	"scenery.sh/internal/generate"
 )
 
 func TestDiscoverCommittedTypeScriptClientTargets(t *testing.T) {
@@ -47,6 +50,55 @@ func TestAppendCommittedTypeScriptClientDiagnosticsDetectsStaleFile(t *testing.T
 	}
 	if !strings.Contains(diags[0].SuggestedAction, "typescript_client.public_api") {
 		t.Fatalf("unexpected suggested action: %q", diags[0].SuggestedAction)
+	}
+	if !strings.Contains(diags[0].SuggestedAction, "--fix-fixtures") {
+		t.Fatalf("suggested action missing --fix-fixtures: %q", diags[0].SuggestedAction)
+	}
+}
+
+func TestFixCommittedTypeScriptClientFixturesRegeneratesContractDrift(t *testing.T) {
+	tmpRoot := t.TempDir()
+	for rel, content := range map[string]string{
+		"fixtures/b/app.scn": `application "b" {}`,
+		"fixtures/b/web/gen/" + tsClientDescriptorFileName: `{"target":"app/typescript_client/admin_api"}`,
+		"fixtures/a/app.scn": `application "a" {}`,
+		"fixtures/a/clients/generated/public/" + tsClientDescriptorFileName: `{"target":"app/typescript_client/public_api"}`,
+	} {
+		abs := filepath.Join(tmpRoot, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(abs, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var calls []string
+	original := regenerateCommittedTSClient
+	t.Cleanup(func() { regenerateCommittedTSClient = original })
+	regenerateCommittedTSClient = func(appRoot, selector string, check bool) (generate.GenerateResult, error) {
+		if check {
+			t.Fatalf("expected check=false for %s %s", appRoot, selector)
+		}
+		rel, err := filepath.Rel(tmpRoot, appRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		calls = append(calls, filepath.ToSlash(rel)+"::"+selector)
+		return generate.GenerateResult{Changed: []string{"client.ts"}}, nil
+	}
+
+	changed, err := fixCommittedTypeScriptClientFixtures(tmpRoot)
+	if err != nil {
+		t.Fatalf("fixCommittedTypeScriptClientFixtures: %v", err)
+	}
+	wantCalls := []string{"fixtures/a::typescript_client.public_api", "fixtures/b::typescript_client.admin_api"}
+	if !slices.Equal(calls, wantCalls) {
+		t.Fatalf("calls = %v, want %v", calls, wantCalls)
+	}
+	wantChanged := []string{"fixtures/a/client.ts", "fixtures/b/client.ts"}
+	if !slices.Equal(changed, wantChanged) {
+		t.Fatalf("changed = %v, want %v", changed, wantChanged)
 	}
 }
 

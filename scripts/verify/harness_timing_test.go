@@ -400,6 +400,36 @@ func TestColdPrepareSecondsBudgetAppliesOnlyOnFullColdPrepare(t *testing.T) {
 		t.Fatalf("full cold under budget still warned: %+v", held.Diagnostics)
 	}
 }
+
+func TestCachedBudgetWarningSkipsUncachedRunsAndWarnsOnFullyCachedRuns(t *testing.T) {
+	t.Parallel()
+	budgets := harnessTestTimingBudgetsForMode(harnessSelfModeDefault, false)
+
+	uncached := strings.Join([]string{
+		`{"Action":"start","Package":"example.com/a"}`,
+		`{"Action":"output","Package":"example.com/a","Output":"ok  \texample.com/a\t(cached)\n"}`,
+		`{"Action":"pass","Package":"example.com/a","Elapsed":0.0}`,
+		`{"Action":"start","Package":"example.com/b"}`,
+		`{"Action":"pass","Package":"example.com/b","Elapsed":2.0}`,
+	}, "\n")
+	uncachedReport := parseHarnessGoTestTimingWithBudgets([]byte(uncached), harnessSelfGoTestCommandWithCacheMode(false), 12*time.Second, budgets)
+	if hasDiagnosticContaining(uncachedReport.Diagnostics, "cached budget") {
+		t.Fatalf("uncached run triggered cached budget warning: %+v", uncachedReport.Diagnostics)
+	}
+
+	fullyCached := strings.Join([]string{
+		`{"Action":"start","Package":"example.com/a"}`,
+		`{"Action":"output","Package":"example.com/a","Output":"ok  \texample.com/a\t(cached)\n"}`,
+		`{"Action":"pass","Package":"example.com/a","Elapsed":0.0}`,
+		`{"Action":"start","Package":"example.com/notests"}`,
+		`{"Action":"skip","Package":"example.com/notests","Elapsed":0.0}`,
+	}, "\n")
+	cachedReport := parseHarnessGoTestTimingWithBudgets([]byte(fullyCached), harnessSelfGoTestCommandWithCacheMode(false), 6*time.Second, budgets)
+	if !hasDiagnosticContaining(cachedReport.Diagnostics, "over 5.000s cached budget") {
+		t.Fatalf("fully cached slow run missed cached budget warning: %+v", cachedReport.Diagnostics)
+	}
+}
+
 func hasDiagnosticContaining(diagnostics []checkDiagnostic, substring string) bool {
 	for _, diagnostic := range diagnostics {
 		if strings.Contains(diagnostic.Message, substring) {

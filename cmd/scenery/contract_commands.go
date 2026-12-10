@@ -191,17 +191,22 @@ func runContractCheck(stdout io.Writer, args []string) error {
 func runContractCheckContext(ctx context.Context, stdout io.Writer, args []string) error {
 	opts := contractOptions{Output: "human", View: "expanded"}
 	var against string
+	var fix bool
 	flags := newCLIFlagSet("check")
 	flags.StringVar(&opts.AppRoot, "app-root", "", "")
 	flags.StringVar(&opts.Output, "o", opts.Output, "")
 	flags.StringVar(&opts.View, "view", opts.View, "")
 	flags.BoolVar(&opts.Check, "check", false, "")
+	flags.BoolVar(&fix, "fix", false, "")
 	flags.BoolVar(&opts.NonInteractive, "non-interactive", false, "")
 	flags.BoolVar(&opts.Quiet, "quiet", false, "")
 	flags.StringVar(&against, "against", "", "")
 	positionals, err := parseCLIFlags(flags, args)
 	if err != nil {
 		return err
+	}
+	if fix && opts.Check {
+		return usageErrorf("--fix and --check cannot be combined")
 	}
 	if err := validateContractOutput(opts.Output); err != nil {
 		return err
@@ -238,6 +243,25 @@ func runContractCheckContext(ctx context.Context, stdout io.Writer, args []strin
 	if err != nil {
 		return err
 	}
+	var fixedFiles []string
+	if fix && result.Valid() {
+		genResult, genErr := generate.GenerateWithContext(ctx, root, "", false)
+		if genErr != nil {
+			code := "SCN6207"
+			if strings.HasPrefix(genErr.Error(), "revision_conflict:") {
+				code = "SCN8002"
+			}
+			result.ImplementationStatus = "invalid"
+			result.Diagnostics = append(result.Diagnostics, graph.Diagnostic{Code: code, Severity: "error", Message: genErr.Error()})
+		} else if len(genResult.Changed) > 0 {
+			fixedFiles = append([]string(nil), genResult.Changed...)
+			sort.Strings(fixedFiles)
+			result, err = compileForContractCheck(ctx, root)
+			if err != nil {
+				return err
+			}
+		}
+	}
 	if result.Valid() {
 		generate.ApplyImplementationCheck(result)
 	}
@@ -267,8 +291,14 @@ func runContractCheckContext(ctx context.Context, stdout io.Writer, args []strin
 	if rollingReport != nil {
 		data["rolling_upgrade"] = rollingReport
 	}
+	if len(fixedFiles) > 0 {
+		data["fixed_files"] = fixedFiles
+	}
 	if err := writeSourceResult(stdout, opts.Output, opts.Quiet, result, data); err != nil {
 		return err
+	}
+	if len(fixedFiles) > 0 && opts.Output == "human" && !opts.Quiet {
+		_, _ = fmt.Fprintf(stdout, "scenery: regenerated %d stale file(s)\n", len(fixedFiles))
 	}
 	if rollingReport != nil && opts.Output == "human" && !opts.Quiet {
 		_, _ = fmt.Fprintf(stdout, "scenery: rolling-upgrade ok against %s (%d durable, %d gateways/%d ops, %d migrations, %d warnings)\n",

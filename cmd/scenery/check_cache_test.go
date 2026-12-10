@@ -139,3 +139,87 @@ record "ping_out" {
 		}
 	}
 }
+
+func TestCheckFixRegeneratesStaleArtifactsAndCachesResult(t *testing.T) {
+	root := t.TempDir()
+	files := map[string]string{
+		"go.mod": "module example.test/fixcheck\n\ngo 1.27.0\n",
+		"app.scn": `application "fixcheck" {}
+go_module "application" {
+  import_path = "example.test/fixcheck"
+  root        = "."
+}
+module "alpha" {
+  source = "./alpha"
+}
+`,
+		"alpha/package.scn": `package "alpha" {
+  go_contract { import_path = "example.test/fixcheck/alpha" }
+}
+record "ping_out" {
+  field "ok" {
+    type = bool
+  }
+}
+`,
+	}
+	for rel, content := range files {
+		abs := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(abs, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Combining --fix and --check must fail with a usage error.
+	var conflictOut bytes.Buffer
+	if err := runContractCheck(&conflictOut, []string{"--app-root", root, "--fix", "--check", "-o", "json"}); err == nil {
+		t.Fatal("expected --fix --check to fail")
+	}
+
+	// Plain check detects stale TypeScript client (SCN6204) without writing files.
+	var staleOut bytes.Buffer
+	if err := runContractCheck(&staleOut, []string{"--app-root", root, "-o", "json"}); err == nil {
+		t.Fatalf("expected stale check failure, got nil:\n%s", staleOut.String())
+	}
+	var staleEnv struct {
+		OK          bool `json:"ok"`
+		Diagnostics []struct {
+			Code        string   `json:"code"`
+			Suggestions []string `json:"suggestions"`
+		} `json:"diagnostics"`
+	}
+	if err := json.Unmarshal(staleOut.Bytes(), &staleEnv); err != nil {
+		t.Fatalf("unmarshal stale check: %v\n%s", err, staleOut.String())
+	}
+	if staleEnv.OK || len(staleEnv.Diagnostics) == 0 || staleEnv.Diagnostics[0].Code != "SCN6204" {
+		t.Fatalf("expected SCN6204 diagnostic, got %+v", staleEnv)
+	}
+
+	// check --fix regenerates the stale client and succeeds in one pass.
+	var fixOut bytes.Buffer
+	if err := runContractCheck(&fixOut, []string{"--app-root", root, "--fix", "-o", "json"}); err != nil {
+		t.Fatalf("check --fix failed: %v\n%s", err, fixOut.String())
+	}
+	var fixEnv struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			ContractStatus string   `json:"contract_status"`
+			FixedFiles     []string `json:"fixed_files"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(fixOut.Bytes(), &fixEnv); err != nil {
+		t.Fatalf("unmarshal fix check: %v\n%s", err, fixOut.String())
+	}
+	if !fixEnv.OK || fixEnv.Data.ContractStatus != "valid" || len(fixEnv.Data.FixedFiles) == 0 {
+		t.Fatalf("unexpected check --fix payload: %+v", fixEnv)
+	}
+
+	// Subsequent check hits the clean check cache without modifying files.
+	var cleanOut bytes.Buffer
+	if err := runContractCheck(&cleanOut, []string{"--app-root", root, "-o", "json"}); err != nil {
+		t.Fatalf("post-fix check failed: %v\n%s", err, cleanOut.String())
+	}
+}

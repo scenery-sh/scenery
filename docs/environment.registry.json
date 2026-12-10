@@ -61,6 +61,63 @@
       "docs": []
     },
     {
+      "name": "ANTIGRAVITY_AGENT",
+      "match": "exact",
+      "scope": "internal",
+      "direction": "internal",
+      "category": "telemetry",
+      "stability": "internal",
+      "secret": false,
+      "allowed_in": [
+        "code",
+        "tests"
+      ],
+      "owner": "scenery telemetry",
+      "rationale": "Identifies Antigravity caller sessions directly in CLI telemetry without reading third-party transcripts.",
+      "preferred_surface": "Automatic caller attribution for local CLI telemetry",
+      "replacement": "",
+      "sunset": "",
+      "docs": []
+    },
+    {
+      "name": "T3CODE_THREAD_ID",
+      "match": "exact",
+      "scope": "internal",
+      "direction": "internal",
+      "category": "telemetry",
+      "stability": "internal",
+      "secret": false,
+      "allowed_in": [
+        "code",
+        "tests"
+      ],
+      "owner": "scenery telemetry",
+      "rationale": "Identifies T3 Code caller sessions directly in CLI telemetry without reading third-party transcripts.",
+      "preferred_surface": "Automatic caller attribution for local CLI telemetry",
+      "replacement": "",
+      "sunset": "",
+      "docs": []
+    },
+    {
+      "name": "SCENERY_TELEMETRY_SUPPRESS",
+      "match": "exact",
+      "scope": "internal",
+      "direction": "injected",
+      "category": "telemetry",
+      "stability": "internal",
+      "secret": false,
+      "allowed_in": [
+        "code",
+        "tests"
+      ],
+      "owner": "scenery telemetry",
+      "rationale": "Suppresses duplicate CLI telemetry emission in delegated child commands such as framework use handoffs where the outer process already records the end-to-end invocation.",
+      "preferred_surface": "Internal child handoff deduplication",
+      "replacement": "",
+      "sunset": "",
+      "docs": []
+    },
+    {
       "name": "CODEX_SANDBOX",
       "match": "exact",
       "scope": "internal",

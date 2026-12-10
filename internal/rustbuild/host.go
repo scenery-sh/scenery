@@ -104,6 +104,9 @@ func Host(ctx context.Context) (string, error) {
 		"--manifest-path", filepath.Join(sources, "scenery-kernel", "Cargo.toml"), "--target-dir", target)
 	command.Dir = filepath.Join(sources, "scenery-kernel")
 	if output, err := command.CombinedOutput(); err != nil {
+		if strings.Contains(string(output), "is not installed") {
+			return "", fmt.Errorf("failed_precondition: Rust toolchain %s is not installed; run `rustup toolchain install %s --profile minimal`: %w", HostToolchain, HostToolchain, err)
+		}
 		return "", fmt.Errorf("build worker Host: %w\n%s", err, output)
 	}
 	binary, err := os.Open(filepath.Join(target, "release", "scenery-kernel"))

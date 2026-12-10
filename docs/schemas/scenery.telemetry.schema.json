@@ -21,7 +21,7 @@
       "const": "scenery.telemetry"
     },
     "schema_revision": {
-      "const": "sha256:5d51974a16c8e87d2baf682902e8ac75f6e239f49631ab2817d6311650579137"
+      "const": "sha256:e981089fc3702354fd1927c1b2120ee43064bd5a78dc9c979dc157c2c6be37c4"
     },
     "query": {
       "type": "object",
@@ -197,12 +197,13 @@
           }
         },
         "error_category": {"type": "string", "minLength": 1},
+        "error_subreason": {"type": "string", "minLength": 1},
         "diagnostic_code": {
           "type": "string",
           "pattern": "^SCN[0-9]{4}$"
         },
         "rejected_token": {"type": "string", "minLength": 1},
-        "caller": {"enum": ["human", "claude", "codex", "ci", "automated"]},
+        "caller": {"enum": ["human", "claude", "codex", "antigravity", "t3", "ci", "automated"]},
         "purpose": {"enum": ["unknown", "development", "verification", "release"]},
         "dirty": {"type": "boolean"},
         "at": {"type": "string", "format": "date-time"},

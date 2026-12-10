@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strconv"
@@ -62,6 +63,7 @@ func executeCLIWith(args []string, stdout, stderr io.Writer, started time.Time, 
 	}
 	if err != nil {
 		telemetry.errorCategory = cliTelemetryErrorCategory(err)
+		telemetry.errorSubreason = telemetryErrorSubreason(telemetry.diagnosticCode, err)
 		telemetry.rejectedToken = telemetryRejectedToken(telemetry.diagnosticCode, err)
 	}
 	err = renderMachineError(stdout, args, err)
@@ -335,12 +337,8 @@ func cliExitCode(err error) int {
 	if err == nil {
 		return 0
 	}
-	type exitCoder interface {
-		error
-		ExitCode() int
-	}
-	if coded, ok := errors.AsType[exitCoder](err); ok {
-		return coded.ExitCode()
+	if code, ok := findCLIExitCode(err); ok {
+		return code
 	}
 	if failure, ok := storagefs.DescribeError(err); ok {
 		return failure.ExitCode
@@ -370,6 +368,33 @@ func cliExitCode(err error) int {
 		return 2
 	}
 	return 10
+}
+
+// findCLIExitCode resolves Scenery CLI exit codes while ignoring raw child
+// process *exec.ExitError codes (such as cargo's 101) so arbitrary subprocess
+// exits cannot leak as invalid CLI exit codes across detached startup pipes.
+func findCLIExitCode(err error) (int, bool) {
+	type exitCoder interface {
+		error
+		ExitCode() int
+	}
+	for current := err; current != nil; {
+		if _, isExec := current.(*exec.ExitError); !isExec { //nolint:errorlint // Inspect each unwrapped node directly so *exec.ExitError does not shadow or leak as a CLI exit code.
+			if coded, ok := current.(exitCoder); ok { //nolint:errorlint // Deliberately checks only the current non-exec error node during explicit unwrap traversal.
+				return coded.ExitCode(), true
+			}
+		}
+		if multi, ok := current.(interface{ Unwrap() []error }); ok {
+			for _, child := range multi.Unwrap() {
+				if code, ok := findCLIExitCode(child); ok {
+					return code, true
+				}
+			}
+			return 0, false
+		}
+		current = errors.Unwrap(current)
+	}
+	return 0, false
 }
 
 func knownCLINotFound(message string) bool {

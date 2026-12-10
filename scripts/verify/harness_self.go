@@ -22,15 +22,16 @@ import (
 )
 
 type harnessSelfOptions struct {
-	Base       string
-	RepoRoot   string
-	JSON       bool
-	Write      bool
-	Mode       string
-	Output     string
-	FreshTests bool
-	Probes     []string
-	Benchmark  string
+	Base        string
+	RepoRoot    string
+	JSON        bool
+	Write       bool
+	FixFixtures bool
+	Mode        string
+	Output      string
+	FreshTests  bool
+	Probes      []string
+	Benchmark   string
 }
 
 func runSceneryHarnessSelf(ctx context.Context, stdout io.Writer, args []string) error {
@@ -45,6 +46,11 @@ func runSceneryHarnessSelf(ctx context.Context, stdout io.Writer, args []string)
 	repoRoot, err := discoverSceneryRepoRoot(opts.RepoRoot)
 	if err != nil {
 		return err
+	}
+	if opts.FixFixtures {
+		if _, err := fixCommittedTypeScriptClientFixtures(repoRoot); err != nil {
+			return err
+		}
 	}
 
 	if opts.Base != "" {
@@ -291,6 +297,7 @@ func parseHarnessSelfArgs(args []string) (harnessSelfOptions, error) {
 	})
 	flags.BoolFunc("summary", "", func(string) error { opts.Output = harnessSelfOutputSummary; return nil })
 	flags.BoolVar(&opts.Write, "write", false, "")
+	flags.BoolVar(&opts.FixFixtures, "fix-fixtures", false, "regenerate stale committed TypeScript client fixtures before verification")
 	flags.BoolVar(&opts.FreshTests, "fresh-tests", false, "")
 	setMode := func(mode string) func(string) error {
 		return func(string) error {

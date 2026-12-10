@@ -18,7 +18,7 @@
       "const": "scenery.telemetry.report"
     },
     "schema_revision": {
-      "const": "sha256:d95d8bf338ad20eb8c24036b10f6322b074467f984c864417a94fccfce2387b8"
+      "const": "sha256:5caacbe1da2c64a487196e9f24ebaa5da5850feca6189ff648fb99fbeaa3180b"
     },
     "window": {
       "type": "object",
@@ -187,6 +187,7 @@
         "identified_invocations",
         "uptime_records",
         "error_categories",
+        "error_subreasons",
         "events",
         "purposes",
         "callers",
@@ -252,6 +253,7 @@
         },
         "uptime_records": {"type": "integer", "minimum": 0},
         "error_categories": {"type": "array", "items": {"$ref": "#/$defs/count"}},
+        "error_subreasons": {"type": "array", "items": {"$ref": "#/$defs/count"}},
         "events": {"type": "array", "maxItems": 100, "items": {"$ref": "scenery.telemetry.event.schema.json"}},
         "identified_invocations": {
           "type": "integer",

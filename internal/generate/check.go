@@ -36,7 +36,10 @@ func checkGeneratedArtifacts(result *compiler.Result) CheckResult {
 	defer beginArtifactCheckScope(result)()
 	if usesGoImplementation(result.Manifest.Resources) || slices.ContainsFunc(result.Manifest.Resources, func(resource Resource) bool { return resource.Kind == "scenery.go-module" }) {
 		if _, err := GenerateGoContractsFromResult(result, true); err != nil {
-			check.Diagnostics = append(check.Diagnostics, Diagnostic{Code: "SCN6204", Severity: "error", Message: err.Error(), Suggestions: []string{"Run `scenery generate --target contracts -o json` in the app root after resolving any output ownership conflicts."}})
+			check.Diagnostics = append(check.Diagnostics, Diagnostic{Code: "SCN6204", Severity: "error", Message: err.Error(), Suggestions: []string{
+				"Run `scenery check --fix -o json` in the app root to regenerate stale artifacts and re-check in one pass.",
+				"Run `scenery generate --target contracts -o json` in the app root after resolving any output ownership conflicts.",
+			}})
 		}
 	}
 	refresh := typescriptRefreshSuggestions(result)
@@ -67,7 +70,7 @@ func finishImplementationCheck(check *CheckResult, diagnostics []Diagnostic) {
 // declared TypeScript client target so stale-artifact diagnostics are
 // actionable without reading generator internals.
 func typescriptRefreshSuggestions(result *compiler.Result) []string {
-	var suggestions []string
+	suggestions := []string{"Run `scenery check --fix -o json` in the app root to regenerate stale artifacts and re-check in one pass."}
 	for _, target := range typescriptTargets(result.Manifest.Resources, "") {
 		suggestions = append(suggestions, "Run `scenery generate --target typescript_client."+target.Name+" -o json` in the app root to refresh committed generated clients.")
 	}

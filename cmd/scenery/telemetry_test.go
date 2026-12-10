@@ -159,6 +159,9 @@ func TestTelemetryQueryPreservesUnknownDirtyIdentity(t *testing.T) {
 }
 
 func TestNativeTelemetryUsesResolvedIdentityAndExplicitPurpose(t *testing.T) {
+	for _, envName := range []string{"CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SANDBOX", "ANTIGRAVITY_AGENT", "T3CODE_THREAD_ID", "CI", "SCENERY_TELEMETRY_SUPPRESS"} {
+		t.Setenv(envName, "")
+	}
 	t.Setenv("SCENERY_EXECUTION_PURPOSE", "verification")
 	invocation := newCLITelemetryInvocation(time.Now(), []string{"help"})
 	var record cliTelemetryRecord
@@ -173,6 +176,16 @@ func TestNativeTelemetryUsesResolvedIdentityAndExplicitPurpose(t *testing.T) {
 			t.Fatalf("purpose %q = %q", invalid, got)
 		}
 	}
+	t.Setenv("SCENERY_TELEMETRY_SUPPRESS", "1")
+	suppressed := newCLITelemetryInvocation(time.Now(), []string{"help"})
+	called := false
+	suppressed.recorder = func(cliTelemetryRecord) { called = true }
+	suppressed.finish(0)
+	if called {
+		t.Fatal("SCENERY_TELEMETRY_SUPPRESS=1 did not suppress telemetry recording")
+	}
+	t.Setenv("SCENERY_TELEMETRY_SUPPRESS", "")
+
 	t.Setenv("CLAUDECODE", "1")
 	if got := telemetryCaller(); got != "claude" {
 		t.Fatalf("caller = %q, want claude", got)
@@ -182,20 +195,52 @@ func TestNativeTelemetryUsesResolvedIdentityAndExplicitPurpose(t *testing.T) {
 	if got := telemetryCaller(); got != "codex" {
 		t.Fatalf("caller = %q, want codex", got)
 	}
+	t.Setenv("CODEX_THREAD_ID", "")
+	t.Setenv("ANTIGRAVITY_AGENT", "1")
+	if got := telemetryCaller(); got != "antigravity" {
+		t.Fatalf("caller = %q, want antigravity", got)
+	}
+	t.Setenv("ANTIGRAVITY_AGENT", "")
+	t.Setenv("T3CODE_THREAD_ID", "thread-1")
+	if got := telemetryCaller(); got != "t3" {
+		t.Fatalf("caller = %q, want t3", got)
+	}
+	t.Setenv("T3CODE_THREAD_ID", "")
 	for _, tc := range []struct {
 		code string
 		err  error
 		want string
 	}{
 		{"SCN8001", usageErrorf(`unknown command "status"; use scenery help`), "command:status"},
+		{"SCN8001", usageErrorf(`unknown subcommand "bogus"`), "subcommand:bogus"},
+		{"SCN8001", usageErrorf(`unknown framework subcommand "bogus"`), "subcommand:bogus"},
+		{"SCN8001", usageErrorf(`unknown generation target "sqlc"; use contracts or typescript_client.<name>`), "target:sqlc"},
 		{"SCN8001", usageErrorf(`unknown flag "--tail"`), "flag:--tail"},
 		{"SCN8001", usageErrorf(`unsupported output "json"; use human or jsonl`), "output:json"},
 		{"SCN8001", usageErrorf(`unexpected positional argument "foo"`), "positional"},
+		{"SCN8001", usageErrorf(`unexpected argument "foo"`), "positional"},
+		{"SCN8001", usageErrorf(`usage: scenery schema <kind>`), "usage"},
 		{"SCN8001", usageErrorf(`unknown command "/secret/path"`), ""},
 		{"SCN8003", usageErrorf(`unknown command "status"`), ""},
 	} {
 		if got := telemetryRejectedToken(tc.code, tc.err); got != tc.want {
 			t.Fatalf("telemetryRejectedToken(%q, %v) = %q, want %q", tc.code, tc.err, got, tc.want)
+		}
+	}
+	for _, tc := range []struct {
+		code string
+		err  error
+		want string
+	}{
+		{"SCN6207", fmt.Errorf("ownership conflict under /private/app"), "ownership_conflict"},
+		{"SCN6207", fmt.Errorf("acquire workspace lock: busy"), "lock_conflict"},
+		{"SCN6207", fmt.Errorf("commit transaction failed for /private/app"), "transaction_commit"},
+		{"SCN8003", fmt.Errorf("failed_precondition: Rust toolchain 1.99.1 is not installed"), "toolchain_missing"},
+		{"SCN9000", fmt.Errorf("internal: overlay plan failed"), "overlay_plan"},
+		{"SCN6204", fmt.Errorf("ownership conflict"), ""},
+	} {
+		if got := telemetryErrorSubreason(tc.code, tc.err); got != tc.want {
+			t.Fatalf("telemetryErrorSubreason(%q, %v) = %q, want %q", tc.code, tc.err, got, tc.want)
 		}
 	}
 }
@@ -740,7 +785,7 @@ func TestTelemetrySeparatesUptimeAndDevelopmentEvents(t *testing.T) {
 		cliTelemetryRecord{At: at, Command: "system agent", Mode: "oneshot", DurationMS: 3_600_000},
 		cliTelemetryRecord{At: at, Command: "system   agent", Mode: "oneshot", LongRunning: new(false), DurationMS: 20},
 		cliTelemetryRecord{At: at, Command: "up", Mode: "long_running", Measurement: "startup", DurationMS: 50},
-		cliTelemetryRecord{At: at, Command: "db query", Mode: "oneshot", DurationMS: 7, ExitCode: 3, DiagnosticCode: "SCN8003", ErrorCategory: "failed_precondition"},
+		cliTelemetryRecord{At: at, Command: "db query", Mode: "oneshot", DurationMS: 7, ExitCode: 3, DiagnosticCode: "SCN8003", ErrorCategory: "failed_precondition", ErrorSubreason: "toolchain_missing"},
 		devtelemetry.Event{At: at, Kind: "rebuild", Generation: 2, Rebuild: &devtelemetry.Rebuild{
 			EditToReadyMS: new(120.0), TriggerKind: "body_only", OK: true,
 			RebuiltModules: []string{"pricing"}, SkippedModules: []string{"native"},
@@ -768,7 +813,8 @@ func TestTelemetrySeparatesUptimeAndDevelopmentEvents(t *testing.T) {
 	if query.Summary.Count != 4 || query.Summary.UptimeCount != 1 || query.Summary.PercentileSampleCount != 2 ||
 		query.Summary.P95DurationMS != 50 || query.Summary.MaxDurationMS != 50 || len(query.Events) != 2 ||
 		report.CLI.Records != 4 || report.CLI.UptimeRecords != 1 || len(report.CLI.Events) != 2 ||
-		len(report.CLI.ErrorCategories) != 1 || report.CLI.ErrorCategories[0].Name != "failed_precondition" {
+		len(report.CLI.ErrorCategories) != 1 || report.CLI.ErrorCategories[0].Name != "failed_precondition" ||
+		len(report.CLI.ErrorSubreasons) != 1 || report.CLI.ErrorSubreasons[0].Name != "toolchain_missing" {
 		t.Fatalf("query: %+v, report: %+v", query.Summary, report.CLI)
 	}
 	for _, group := range report.CLI.Commands {

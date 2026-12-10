@@ -34,7 +34,7 @@ func appendCommittedTypeScriptClientDiagnostics(repoRoot string, diagnostics []c
 				Severity:        "error",
 				File:            filepath.ToSlash(target.descriptorPath),
 				Message:         fmt.Sprintf("committed TypeScript client %s in %s is stale: %v", target.selector, target.appRel, err),
-				SuggestedAction: fmt.Sprintf("Run `go run ./cmd/scenery generate --target %s --app-root %s -o json`.", target.selector, target.appRel),
+				SuggestedAction: fmt.Sprintf("Run `go run ./scripts/verify --fix-fixtures --summary --write` (or `go run ./cmd/scenery generate --target %s --app-root %s -o json`).", target.selector, target.appRel),
 			})
 			continue
 		}
@@ -44,11 +44,34 @@ func appendCommittedTypeScriptClientDiagnostics(repoRoot string, diagnostics []c
 				Severity:        "error",
 				File:            filepath.ToSlash(target.descriptorPath),
 				Message:         fmt.Sprintf("committed TypeScript client %s in %s has stale files: %s", target.selector, target.appRel, strings.Join(res.Changed, ", ")),
-				SuggestedAction: fmt.Sprintf("Run `go run ./cmd/scenery generate --target %s --app-root %s -o json`.", target.selector, target.appRel),
+				SuggestedAction: fmt.Sprintf("Run `go run ./scripts/verify --fix-fixtures --summary --write` (or `go run ./cmd/scenery generate --target %s --app-root %s -o json`).", target.selector, target.appRel),
 			})
 		}
 	}
 	return diagnostics
+}
+
+var regenerateCommittedTSClient = generate.GenerateTypeScriptClients
+
+// fixCommittedTypeScriptClientFixtures regenerates every committed TypeScript
+// client target discovered in the repository before verification runs.
+func fixCommittedTypeScriptClientFixtures(repoRoot string) ([]string, error) {
+	targets, scanDiags := discoverCommittedTypeScriptClientTargets(repoRoot)
+	if len(scanDiags) > 0 {
+		return nil, fmt.Errorf("discover committed TypeScript client fixtures: %s", scanDiags[0].Message)
+	}
+	var changed []string
+	for _, target := range targets {
+		res, err := regenerateCommittedTSClient(target.appRoot, target.selector, false)
+		if err != nil {
+			return nil, fmt.Errorf("regenerate committed TypeScript client %s in %s: %w", target.selector, target.appRel, err)
+		}
+		for _, rel := range res.Changed {
+			changed = append(changed, filepath.ToSlash(filepath.Join(target.appRel, rel)))
+		}
+	}
+	sort.Strings(changed)
+	return changed, nil
 }
 
 func discoverCommittedTypeScriptClientTargets(repoRoot string) ([]committedTSClientTarget, []checkDiagnostic) {

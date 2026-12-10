@@ -620,10 +620,11 @@ var helpCommands = []helpCommandEntry{
 		Summary: "Check the app model and optional rolling-upgrade compatibility.",
 		Usage: []string{
 			"scenery check [--app-root <path>] [-o json]",
+			"scenery check --fix [--app-root <path>] [-o human|json]",
 			"scenery check --against <ref> [--app-root <path>] [-o human|json]",
 		},
-		Flags:     []string{"--against <ref>", "--app-root <path>", "-o human|json"},
-		Notes:     []string{"With -o json, handler and contract diagnostics include exact file:line locations, expected signatures, resolved contract_types, and used_by blast radius."},
+		Flags:     []string{"--fix", "--against <ref>", "--app-root <path>", "-o human|json"},
+		Notes:     []string{"With --fix, stale Go contracts and committed TypeScript clients are regenerated before verification.", "With -o json, handler and contract diagnostics include exact file:line locations, expected signatures, resolved contract_types, and used_by blast radius."},
 		JSON:      true,
 		Stability: "stable",
 	},

@@ -17,6 +17,9 @@ scenery context --for <module|service|operation|type|event|route|file[:line]> -o
 # Validate .scn contracts and native handlers (returns file:line, signature, contract_types, used_by)
 scenery check -o json
 
+# Regenerate stale Go contracts / TypeScript clients and verify in one pass
+scenery check --fix -o json
+
 # Inspect exact resource schemas and command grammar
 scenery schema <kind> -o json
 scenery help <command> -o json

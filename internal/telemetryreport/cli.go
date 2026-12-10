@@ -29,6 +29,7 @@ type CLIReport struct {
 	Events                []devtelemetry.Event `json:"events"`
 	UptimeRecords         int                  `json:"uptime_records"`
 	ErrorCategories       []Count              `json:"error_categories"`
+	ErrorSubreasons       []Count              `json:"error_subreasons"`
 	Purposes              []Count              `json:"purposes"`
 	Callers               []Count              `json:"callers"`
 	RejectedTokens        []Count              `json:"rejected_tokens"`
@@ -136,6 +137,7 @@ type cliRecord struct {
 	LongRunning    *bool             `json:"long_running"`
 	Mode           string            `json:"mode"`
 	ErrorCategory  string            `json:"error_category"`
+	ErrorSubreason string            `json:"error_subreason"`
 	InvocationID   string            `json:"invocation_id"`
 	Producer       *machine.Producer `json:"producer"`
 	DiagnosticCode string            `json:"diagnostic_code"`
@@ -157,7 +159,7 @@ type cliRecord struct {
 
 func readCLI(opts Options) (CLIReport, error) {
 	report := CLIReport{
-		Events: []devtelemetry.Event{}, ErrorCategories: []Count{}, Purposes: []Count{},
+		Events: []devtelemetry.Event{}, ErrorCategories: []Count{}, ErrorSubreasons: []Count{}, Purposes: []Count{},
 		Callers: []Count{}, RejectedTokens: []Count{}, ProxyFaults: []Count{}, RuntimeFaults: []Count{}, WorkerFaults: []Count{},
 		Daily: []DailySummary{}, ProducerTrends: []ProducerTrend{},
 		Cohorts: []CLICohort{}, Producers: []Count{}, Diagnostics: []Count{}, Commands: []CommandTiming{}, Apps: []AppTiming{}, Bursts: []FailureBurst{}, files: []CLIFileCoverage{},
@@ -176,7 +178,7 @@ func readCLI(opts Options) (CLIReport, error) {
 	cohorts := map[CLICohort]*timingAccumulator{}
 	purposes, callers, rejectedTokens := map[string]int{}, map[string]int{}, map[string]int{}
 	proxyFaults, runtimeFaults, workerFaults := map[string]int{}, map[string]int{}, map[string]int{}
-	producers, diagnostics, categories := map[string]int{}, map[string]int{}, map[string]int{}
+	producers, diagnostics, categories, subreasons := map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}
 	commands := map[string]*timingAccumulator{}
 	apps := map[string]*timingAccumulator{}
 	appNames := map[string]string{}
@@ -386,6 +388,9 @@ func readCLI(opts Options) (CLIReport, error) {
 			if record.ErrorCategory != "" {
 				categories[record.ErrorCategory]++
 			}
+			if record.ErrorSubreason != "" {
+				subreasons[record.ErrorSubreason]++
+			}
 			if record.DiagnosticCode != "" {
 				diagnostics[record.DiagnosticCode]++
 			}
@@ -416,6 +421,7 @@ func readCLI(opts Options) (CLIReport, error) {
 		report.files = append(report.files, coverage)
 	}
 	report.ErrorCategories = sortedCounts(categories, 0)
+	report.ErrorSubreasons = sortedCounts(subreasons, 0)
 	report.Purposes = sortedCounts(purposes, 0)
 	report.Callers = sortedCounts(callers, 0)
 	report.RejectedTokens = sortedCounts(rejectedTokens, 0)

@@ -23,6 +23,7 @@ type cliTelemetryRecord struct {
 	InvocationID   string            `json:"invocation_id,omitempty"`
 	Producer       *machine.Producer `json:"producer,omitempty"`
 	ErrorCategory  string            `json:"error_category,omitempty"`
+	ErrorSubreason string            `json:"error_subreason,omitempty"`
 	DiagnosticCode string            `json:"diagnostic_code,omitempty"`
 	RejectedToken  string            `json:"rejected_token,omitempty"`
 	Caller         string            `json:"caller,omitempty"`
@@ -52,6 +53,7 @@ type cliTelemetryInvocation struct {
 	invocationID    string
 	diagnosticCode  string
 	errorCategory   string
+	errorSubreason  string
 	rejectedToken   string
 	started         time.Time
 	args            []string
@@ -68,6 +70,7 @@ func newCLITelemetryInvocation(started time.Time, args []string) *cliTelemetryIn
 		args:         append([]string(nil), args...),
 		now:          time.Now,
 		recorder:     recordCLITelemetry,
+		suppressed:   envpolicy.Get("SCENERY_TELEMETRY_SUPPRESS") == "1",
 	}
 }
 
@@ -118,6 +121,7 @@ func (i *cliTelemetryInvocation) recordData(measurement string, exitCode int) cl
 		Producer:       &producer,
 		DiagnosticCode: i.diagnosticCode,
 		ErrorCategory:  i.errorCategory,
+		ErrorSubreason: i.errorSubreason,
 		RejectedToken:  i.rejectedToken,
 		Caller:         telemetryCaller(),
 		Purpose:        telemetryExecutionPurpose(),
@@ -142,6 +146,10 @@ func telemetryCaller() string {
 		return "claude"
 	case envpolicy.Get("CODEX_THREAD_ID") != "" || envpolicy.Get("CODEX_SANDBOX") != "":
 		return "codex"
+	case envpolicy.Get("ANTIGRAVITY_AGENT") != "":
+		return "antigravity"
+	case envpolicy.Get("T3CODE_THREAD_ID") != "":
+		return "t3"
 	case envpolicy.Get("CI") != "":
 		return "ci"
 	}
@@ -152,8 +160,8 @@ func telemetryCaller() string {
 }
 
 // telemetryRejectedToken extracts a sanitized CLI vocabulary token (command,
-// flag, output format, or positional marker) from an SCN8001 usage error.
-// It never records flag values, paths, or free-form arguments.
+// flag, output format, target, subcommand, or positional marker) from an
+// SCN8001 usage error. It never records flag values, paths, or free-form arguments.
 func telemetryRejectedToken(diagnosticCode string, err error) string {
 	if diagnosticCode != "SCN8001" || err == nil {
 		return ""
@@ -162,6 +170,21 @@ func telemetryRejectedToken(diagnosticCode string, err error) string {
 	if token, ok := extractQuotedAfter(msg, "unknown command "); ok {
 		if clean := sanitizeTelemetryToken(token); clean != "" {
 			return "command:" + clean
+		}
+	}
+	if token, ok := extractQuotedAfter(msg, "unknown subcommand "); ok {
+		if clean := sanitizeTelemetryToken(token); clean != "" {
+			return "subcommand:" + clean
+		}
+	}
+	if token, ok := extractQuotedAfter(msg, "unknown framework subcommand "); ok {
+		if clean := sanitizeTelemetryToken(token); clean != "" {
+			return "subcommand:" + clean
+		}
+	}
+	if token, ok := extractQuotedAfter(msg, "unknown generation target "); ok {
+		if clean := sanitizeTelemetryToken(token); clean != "" {
+			return "target:" + clean
 		}
 	}
 	if token, ok := extractQuotedAfter(msg, "unknown flag "); ok {
@@ -180,10 +203,56 @@ func telemetryRejectedToken(diagnosticCode string, err error) string {
 			return "output:" + clean
 		}
 	}
-	if strings.Contains(msg, "unexpected positional") {
+	if strings.Contains(msg, "unexpected positional") || strings.Contains(msg, "unexpected argument ") {
 		return "positional"
 	}
+	if strings.HasPrefix(msg, "usage:") {
+		return "usage"
+	}
 	return ""
+}
+
+// telemetryErrorSubreason emits a fixed, allowlisted phase/cause token for
+// operational and internal failures (especially SCN6207/SCN8003/SCN9000) so
+// telemetry exposes which phase failed without leaking paths or user payloads.
+func telemetryErrorSubreason(diagnosticCode string, err error) string {
+	if err == nil {
+		return ""
+	}
+	switch diagnosticCode {
+	case "SCN6207", "SCN8003", "SCN9000":
+	default:
+		return ""
+	}
+	text := err.Error()
+	if reported, ok := errors.AsType[*cliDiagnosticError](err); ok && reported.diagnostic.Message != "" {
+		text += " " + reported.diagnostic.Message
+	}
+	lower := strings.ToLower(text)
+	switch {
+	case strings.Contains(lower, "revision_conflict"):
+		return "revision_conflict"
+	case strings.Contains(lower, "lock") || strings.Contains(lower, "busy"):
+		return "lock_conflict"
+	case strings.Contains(lower, "ownership") || strings.Contains(lower, "unmanaged") || strings.Contains(lower, "not owned"):
+		return "ownership_conflict"
+	case strings.Contains(lower, "is not installed") || strings.Contains(lower, "toolchain"):
+		return "toolchain_missing"
+	case strings.Contains(lower, "sqlc"):
+		return "sqlc_failed"
+	case strings.Contains(lower, "overlay") || strings.Contains(lower, "plan"):
+		return "overlay_plan"
+	case strings.Contains(lower, "transaction") || strings.Contains(lower, "commit") || strings.Contains(lower, "rename") || strings.Contains(lower, "staging"):
+		return "transaction_commit"
+	case strings.Contains(lower, "typescript"):
+		return "typescript_generate"
+	case strings.Contains(lower, "scenerycontract") || strings.Contains(lower, "go contract"):
+		return "go_generate"
+	case strings.Contains(lower, "compile"):
+		return "compile_failed"
+	default:
+		return ""
+	}
 }
 
 func extractQuotedAfter(msg, prefix string) (string, bool) {

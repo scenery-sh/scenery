@@ -227,6 +227,9 @@ func writeTelemetryReportHuman(stdout io.Writer, report telemetryreport.Report) 
 	for _, category := range cli.ErrorCategories {
 		line("  %s: %d", category.Name, category.Count)
 	}
+	for _, subreason := range cli.ErrorSubreasons {
+		line("  subreason %s: %d", subreason.Name, subreason.Count)
+	}
 	for _, diagnostic := range cli.Diagnostics {
 		line("  %s: %d", diagnostic.Name, diagnostic.Count)
 	}

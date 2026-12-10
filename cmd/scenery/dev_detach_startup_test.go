@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -228,6 +229,28 @@ func TestDetachedStartupReportingAfterParentDetachDoesNotReplaceFailure(t *testi
 	got := reporter.Report(want)
 	if !errors.Is(got, want) || cliExitCode(got) != 3 {
 		t.Fatalf("broken startup pipe replaced the original failure: %v", got)
+	}
+}
+
+func TestDetachedStartupIgnoresRawSubprocessExitError(t *testing.T) {
+	t.Parallel()
+	// A wrapped *exec.ExitError carries a subprocess exit code (for example
+	// cargo's 101 or -1) that must never leak as a Scenery CLI exit code.
+	rawSubprocessErr := fmt.Errorf("build worker Host: %w", &exec.ExitError{})
+	if got := cliExitCode(rawSubprocessErr); got != 10 {
+		t.Fatalf("cliExitCode(wrapped exec.ExitError) = %d, want 10", got)
+	}
+	preconditionErr := fmt.Errorf("failed_precondition: Rust toolchain 1.99.1 is not installed: %w", &exec.ExitError{})
+	if got := cliExitCode(preconditionErr); got != 3 {
+		t.Fatalf("cliExitCode(failed_precondition + exec.ExitError) = %d, want 3", got)
+	}
+	writer := &detachedStartupTestWriter{}
+	reporter := &detachedDevStartupReporter{writer: writer}
+	_ = reporter.Report(rawSubprocessErr)
+	decoded := readDetachedDevStartupResult(bytes.NewReader(writer.Bytes()))
+	reported, ok := errors.AsType[*cliDiagnosticError](decoded)
+	if !ok || reported.code != 10 || reported.startupReason != "child_failure" || reported.diagnostic.Code != "SCN9000" {
+		t.Fatalf("decoded startup error = %#v, want SCN9000 child_failure code 10", decoded)
 	}
 }
 

@@ -493,6 +493,7 @@ func parseHarnessGoTestTimingWithBudgets(output []byte, command []string, elapse
 		Budgets:         budgets,
 	}
 	packages := map[string]*harnessPackageTiming{}
+	testedPackages := map[string]bool{}
 	rootClock := newGoTestRootClock()
 	scanner := bufio.NewScanner(bytes.NewReader(output))
 	scanner.Buffer(make([]byte, 64*1024), 10*1024*1024)
@@ -520,8 +521,11 @@ func parseHarnessGoTestTimingWithBudgets(output []byte, command []string, elapse
 			packages[event.Package] = pkg
 		}
 		if event.Test == "" {
-			if (event.Action == "pass" || event.Action == "fail") && event.Elapsed > 0 {
-				pkg.Seconds = roundSeconds(event.Elapsed)
+			if event.Action == "pass" || event.Action == "fail" {
+				testedPackages[event.Package] = true
+				if event.Elapsed > 0 {
+					pkg.Seconds = roundSeconds(event.Elapsed)
+				}
 			}
 			continue
 		}
@@ -580,7 +584,24 @@ func parseHarnessGoTestTimingWithBudgets(output []byte, command []string, elapse
 			SuggestedAction: "Reduce avoidable external-boundary setup or review this exact integration exception and its visibility budget; this warning is not a fast-test gate failure.",
 		})
 	}
-	if report.TotalSeconds >= report.Budgets.TotalSeconds {
+	if err := scanner.Err(); err != nil {
+		discovery.errors = append(discovery.errors, "read event stream: "+err.Error())
+	}
+	report.Discovery = discovery.result()
+	checkTotalBudget := true
+	if report.Budgets.Lane == "cached" {
+		// Compare against the cached-suite budget only when every tested
+		// package actually replayed from Go's test cache.
+		allReplayed := len(testedPackages) > 0
+		for pkg := range testedPackages {
+			if !discovery.replayed[pkg] {
+				allReplayed = false
+				break
+			}
+		}
+		checkTotalBudget = allReplayed
+	}
+	if checkTotalBudget && report.TotalSeconds >= report.Budgets.TotalSeconds {
 		severity := "warning"
 		suggestion := "Review `.scenery/harness/test-timing-latest.json` for regressions; timing is advisory in default self-harness mode."
 		if report.Budgets.Mode == "enforce-total" {
@@ -594,10 +615,6 @@ func parseHarnessGoTestTimingWithBudgets(output []byte, command []string, elapse
 			SuggestedAction: suggestion,
 		})
 	}
-	if err := scanner.Err(); err != nil {
-		discovery.errors = append(discovery.errors, "read event stream: "+err.Error())
-	}
-	report.Discovery = discovery.result()
 	return report
 }
 

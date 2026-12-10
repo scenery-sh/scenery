@@ -2,14 +2,19 @@ package build
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
+	"time"
 
 	"scenery.sh/internal/app"
 	"scenery.sh/internal/atomicfile"
@@ -151,13 +156,10 @@ func PrepareFramework(ctx context.Context, appRoot, sourceRoot, version, revisio
 	binary := filepath.Join(staging, "scenery")
 	// The snapshot directory never names compiled packages: a -trimpath build
 	// shares Go build cache entries for identical source across snapshots and
-	// app roots, so a new digest recompiles only the packages whose inputs
-	// changed. The producer finds its snapshot through the linked root instead.
-	args := []string{"build", "-trimpath", "-buildvcs=false", "-ldflags=" + flags, "-o", binary, "./cmd/scenery"}
-	command := exec.CommandContext(ctx, "go", args...)
-	command.Dir, command.Env = snapshot.Root, frameworkGoEnvironment()
-	if output, err := command.CombinedOutput(); err != nil {
-		return selection, fmt.Errorf("build selected Scenery producer: %w: %s", err, strings.TrimSpace(string(output)))
+	// app roots, and its output binary is byte-identical across worktrees.
+	goEnv := frameworkGoEnvironment()
+	if err := obtainPreparedFrameworkBinary(ctx, snapshot.Root, snapshot.Digest, flags, goEnv, binary); err != nil {
+		return selection, err
 	}
 	after, err := FrameworkSourceManifest(snapshotRoot)
 	if err != nil || after.Digest != source.Digest {
@@ -310,4 +312,215 @@ func frameworkGoEnvironment() []string {
 		}
 	}
 	return values
+}
+
+const (
+	sharedFrameworkBinaryCacheVersion = "v1"
+	sharedFrameworkBinaryMaxEntries   = 12
+)
+
+var compileFrameworkBinary = defaultCompileFrameworkBinary
+
+func defaultCompileFrameworkBinary(ctx context.Context, snapshotRoot, flags string, goEnv []string, outputPath string) error {
+	args := []string{"build", "-trimpath", "-buildvcs=false", "-ldflags=" + flags, "-o", outputPath, "./cmd/scenery"}
+	command := exec.CommandContext(ctx, "go", args...)
+	command.Dir, command.Env = snapshotRoot, goEnv
+	if output, err := command.CombinedOutput(); err != nil {
+		return fmt.Errorf("build selected Scenery producer: %w: %s", err, strings.TrimSpace(string(output)))
+	}
+	return nil
+}
+
+func sharedFrameworkBinaryRoot() (string, error) {
+	root, err := CacheRoot()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(root, "build", "framework-binaries", sharedFrameworkBinaryCacheVersion), nil
+}
+
+func sharedFrameworkBinaryKey(sourceDigest, flags string, goEnv []string) (string, bool) {
+	toolID, ok := gotarget.ToolIdentity(goEnv)
+	if !ok || !validFrameworkDigest(sourceDigest) {
+		return "", false
+	}
+	encoded, err := json.Marshal(struct {
+		Version      string   `json:"version"`
+		SourceDigest string   `json:"source_digest"`
+		GOOS         string   `json:"goos"`
+		GOARCH       string   `json:"goarch"`
+		GoRuntime    string   `json:"go_runtime"`
+		Flags        string   `json:"flags"`
+		ToolIdentity []string `json:"tool_identity"`
+	}{
+		Version:      sharedFrameworkBinaryCacheVersion,
+		SourceDigest: sourceDigest,
+		GOOS:         runtime.GOOS,
+		GOARCH:       runtime.GOARCH,
+		GoRuntime:    runtime.Version(),
+		Flags:        flags,
+		ToolIdentity: toolID,
+	})
+	if err != nil {
+		return "", false
+	}
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:]), true
+}
+
+// obtainPreparedFrameworkBinary reuses a digest-verified producer binary from
+// the cross-worktree cache when one exists for the exact source snapshot,
+// linker flags, and Go toolchain identity; otherwise it compiles and publishes
+// the binary atomically.
+func obtainPreparedFrameworkBinary(ctx context.Context, snapshotRoot, sourceDigest, flags string, goEnv []string, destination string) error {
+	key, hasKey := sharedFrameworkBinaryKey(sourceDigest, flags, goEnv)
+	sharedRoot, cacheErr := sharedFrameworkBinaryRoot()
+	canCache := hasKey && cacheErr == nil && sharedRoot != ""
+	if canCache {
+		if restoreSharedFrameworkBinary(sharedRoot, key, destination) {
+			return nil
+		}
+		if release, lockErr := acquireSharedBinaryLock(ctx, filepath.Join(sharedRoot, "locks", "framework-"+key[:2]+".lock")); lockErr == nil {
+			defer release()
+			if restoreSharedFrameworkBinary(sharedRoot, key, destination) {
+				return nil
+			}
+		} else if ctx.Err() != nil {
+			return lockErr
+		}
+	}
+	if err := compileFrameworkBinary(ctx, snapshotRoot, flags, goEnv, destination); err != nil {
+		return err
+	}
+	if canCache {
+		// Cache publication is an optimization; a freshly built binary stays
+		// authoritative even when the shared cache cannot be updated.
+		_ = publishSharedFrameworkBinary(sharedRoot, key, destination)
+		_ = pruneSharedFrameworkBinaries(sharedRoot, key)
+	}
+	return nil
+}
+
+func restoreSharedFrameworkBinary(sharedRoot, key, destination string) bool {
+	entryDir := filepath.Join(sharedRoot, "artifacts", key)
+	digestPath := filepath.Join(entryDir, "scenery.sha256")
+	binaryPath := filepath.Join(entryDir, "scenery")
+	if ok, err := regularArtifactPath(digestPath); err != nil || !ok {
+		return false
+	}
+	if ok, err := regularArtifactPath(binaryPath); err != nil || !ok {
+		return false
+	}
+	rawDigest, err := os.ReadFile(digestPath)
+	if err != nil {
+		return false
+	}
+	wantDigest := strings.TrimSpace(string(rawDigest))
+	if !validFrameworkDigest(wantDigest) {
+		return false
+	}
+	gotDigest, err := copyVerifiedExecutable(binaryPath, destination)
+	if err != nil || gotDigest != wantDigest {
+		_ = os.Remove(destination)
+		return false
+	}
+	now := time.Now()
+	_ = os.Chtimes(entryDir, now, now)
+	return true
+}
+
+func publishSharedFrameworkBinary(sharedRoot, key, sourcePath string) error {
+	entryDir := filepath.Join(sharedRoot, "artifacts", key)
+	if err := os.MkdirAll(entryDir, 0o755); err != nil {
+		return err
+	}
+	tempFile, err := os.CreateTemp(entryDir, ".scenery-*")
+	if err != nil {
+		return err
+	}
+	tempPath := tempFile.Name()
+	if err := tempFile.Close(); err != nil {
+		_ = os.Remove(tempPath)
+		return err
+	}
+	defer func() { _ = os.Remove(tempPath) }()
+	digest, err := copyVerifiedExecutable(sourcePath, tempPath)
+	if err != nil {
+		return err
+	}
+	finalBinary := filepath.Join(entryDir, "scenery")
+	if err := os.Remove(finalBinary); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := os.Rename(tempPath, finalBinary); err != nil {
+		return err
+	}
+	return atomicfile.Write(filepath.Join(entryDir, "scenery.sha256"), []byte(digest+"\n"), 0o644, atomicfile.Options{})
+}
+
+func copyVerifiedExecutable(srcPath, dstPath string) (string, error) {
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = src.Close() }()
+	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		return "", err
+	}
+	hasher := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(dst, hasher), src); err != nil {
+		_ = dst.Close()
+		return "", err
+	}
+	if err := dst.Chmod(0o755); err != nil {
+		_ = dst.Close()
+		return "", err
+	}
+	if err := dst.Close(); err != nil {
+		return "", err
+	}
+	return "sha256:" + hex.EncodeToString(hasher.Sum(nil)), nil
+}
+
+func pruneSharedFrameworkBinaries(sharedRoot, keep string) error {
+	dir := filepath.Join(sharedRoot, "artifacts")
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	type cachedEntry struct {
+		name    string
+		modTime time.Time
+	}
+	var cached []cachedEntry
+	for _, entry := range entries {
+		if !entry.IsDir() || len(entry.Name()) != 64 {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		cached = append(cached, cachedEntry{name: entry.Name(), modTime: info.ModTime()})
+	}
+	sort.Slice(cached, func(i, j int) bool { return cached[i].modTime.Before(cached[j].modTime) })
+	for len(cached) > sharedFrameworkBinaryMaxEntries {
+		item := cached[0]
+		cached = cached[1:]
+		if item.name == keep {
+			cached = append(cached, item)
+			if len(cached) == 1 {
+				break
+			}
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(dir, item.name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
 }

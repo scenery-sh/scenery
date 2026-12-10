@@ -16,6 +16,7 @@ import (
 	appcfg "scenery.sh/internal/app"
 	"scenery.sh/internal/atomicfile"
 	"scenery.sh/internal/build"
+	"scenery.sh/internal/envpolicy"
 )
 
 type frameworkOptions struct {
@@ -210,6 +211,7 @@ func delegateFrameworkCommand(ctx context.Context, stdout io.Writer, executable 
 	// B must publish and emit B's exact protocol. A must not decode,
 	// restamp or wrap that output with its own specification identity.
 	command := exec.CommandContext(ctx, executable, append([]string{"framework"}, args...)...)
+	command.Env = append(envpolicy.Environ(), "SCENERY_TELEMETRY_SUPPRESS=1")
 	command.Stdout, command.Stderr, command.Stdin = stdout, os.Stderr, os.Stdin
 	if err := command.Run(); err != nil {
 		if exit, ok := errors.AsType[*exec.ExitError](err); ok {
