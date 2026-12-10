@@ -1,0 +1,230 @@
+name: Release
+
+"on":
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Exact semantic version to release (for example v0.4.0)
+        required: true
+        type: string
+      dry_run:
+        description: Build and verify every archive without publishing a release
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}-${{ inputs.version || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: Resolve version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      dry_run: ${{ steps.version.outputs.dry_run }}
+      commit: ${{ steps.commit.outputs.commit }}
+    steps:
+      - name: Validate version
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [ "$EVENT_NAME" = workflow_dispatch ]; then
+            version="$INPUT_VERSION"
+            dry_run="$INPUT_DRY_RUN"
+          else
+            version="$REF_NAME"
+            dry_run=false
+          fi
+          if ! printf '%s\n' "$version" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::release version must be an exact semantic version such as v0.4.0, got '$version'"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "dry_run=${dry_run:-false}" >> "$GITHUB_OUTPUT"
+
+      # Binaries are always built from the commit the release tag names: an
+      # existing tag wins over the dispatched commit, and a new tag is created
+      # at the built commit when the release is published.
+      - name: Resolve release commit
+        id: commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          DRY_RUN: ${{ steps.version.outputs.dry_run }}
+          DISPATCHED_SHA: ${{ github.sha }}
+        run: |
+          commit="$DISPATCHED_SHA"
+          if [ "$DRY_RUN" != true ]; then
+            refs="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$VERSION")"
+            ref="$(printf '%s' "$refs" | jq -c --arg ref "refs/tags/$VERSION" '.[] | select(.ref == $ref) | .object')"
+            if [ -n "$ref" ]; then
+              type="$(printf '%s' "$ref" | jq -r .type)"
+              commit="$(printf '%s' "$ref" | jq -r .sha)"
+              # Dereference annotated (possibly nested) tags to their commit.
+              while [ "$type" = tag ]; do
+                object="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$commit" --jq .object)"
+                type="$(printf '%s' "$object" | jq -r .type)"
+                commit="$(printf '%s' "$object" | jq -r .sha)"
+              done
+              if [ "$type" != commit ]; then
+                echo "::error::tag $VERSION points to a $type, not a commit"
+                exit 1
+              fi
+              if [ "$commit" != "$DISPATCHED_SHA" ]; then
+                echo "::notice::tag $VERSION exists at $commit; building that commit instead of $DISPATCHED_SHA"
+              fi
+            fi
+          fi
+          if ! printf '%s\n' "$commit" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::could not resolve the release commit, got '$commit'"
+            exit 1
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: resolve
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: darwin-arm64
+            runner: macos-15
+          - platform: linux-amd64
+            runner: ubuntu-24.04
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.resolve.outputs.version }}
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - name: Check out release commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install repository Rust toolchain
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install --profile minimal --no-self-update
+
+      - name: Package release archive
+        run: ./scripts/release-artifacts.sh "$VERSION" dist/releases
+
+      - name: Verify archive contents and injected version
+        run: |
+          archive="dist/releases/scenery-${VERSION}-${PLATFORM}.tar.gz"
+          test -f "$archive"
+          entries="$(tar -tzf "$archive" | sed 's#^\./##' | LC_ALL=C sort | tr '\n' ' ')"
+          if [ "$entries" != "scenery scenery-kernel scenery-kernel.digest " ]; then
+            echo "::error::unexpected archive entries: $entries"
+            exit 1
+          fi
+          smoke="$(mktemp -d)"
+          tar -xzf "$archive" -C "$smoke"
+          test -x "$smoke/scenery" && test -x "$smoke/scenery-kernel"
+          grep -Eq '^[0-9a-f]{64}$' "$smoke/scenery-kernel.digest"
+          reported="$("$smoke/scenery" version -o json | python3 -c 'import json, sys; print(json.load(sys.stdin)["data"]["version"])')"
+          if [ "$reported" != "$VERSION" ]; then
+            echo "::error::scenery version reports '$reported', expected '$VERSION'"
+            exit 1
+          fi
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: release-${{ matrix.platform }}
+          path: dist/releases/scenery-${{ needs.resolve.outputs.version }}-${{ matrix.platform }}.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish release
+    needs: [resolve, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.resolve.outputs.version }}
+      DRY_RUN: ${{ needs.resolve.outputs.dry_run }}
+    steps:
+      - name: Check out release commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          persist-credentials: false
+
+      - name: Download release archives
+        uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: release-*
+          path: dist/releases
+          merge-multiple: true
+
+      - name: Generate and verify checksums
+        working-directory: dist/releases
+        run: |
+          for platform in darwin-arm64 linux-amd64 linux-arm64; do
+            test -f "scenery-${VERSION}-${platform}.tar.gz"
+          done
+          LC_ALL=C ls scenery-"${VERSION}"-*.tar.gz | LC_ALL=C sort | xargs sha256sum > checksums.txt
+          test "$(wc -l < checksums.txt)" -eq 3
+          sha256sum -c checksums.txt
+          cat checksums.txt
+
+      - name: Render Homebrew formula
+        run: |
+          ./scripts/render-homebrew-formula.sh "$VERSION" dist/releases/checksums.txt > dist/releases/scenery.rb
+          cat dist/releases/scenery.rb
+
+      - name: Publish GitHub release
+        if: ${{ needs.resolve.outputs.dry_run != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ needs.resolve.outputs.commit }}
+        run: |
+          cd dist/releases
+          assets="checksums.txt scenery.rb scenery-${VERSION}-darwin-arm64.tar.gz scenery-${VERSION}-linux-amd64.tar.gz scenery-${VERSION}-linux-arm64.tar.gz"
+          prerelease=""
+          case "$VERSION" in *-*) prerelease="--prerelease" ;; esac
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            # shellcheck disable=SC2086
+            gh release upload "$VERSION" $assets --clobber
+            # A draft serves no downloads; publish it now that every asset is attached.
+            if [ "$(gh release view "$VERSION" --json isDraft -q .isDraft)" = true ]; then
+              gh release edit "$VERSION" --draft=false --prerelease="$([ -n "$prerelease" ] && echo true || echo false)"
+            fi
+          else
+            # shellcheck disable=SC2086
+            gh release create "$VERSION" $assets --target "$TARGET_SHA" --title "Scenery $VERSION" --generate-notes $prerelease
+          fi
+
+      - name: Summarize dry run
+        if: ${{ needs.resolve.outputs.dry_run == 'true' }}
+        run: |
+          echo "Dry run: built and verified $VERSION for darwin-arm64, linux-amd64, linux-arm64 without publishing." >> "$GITHUB_STEP_SUMMARY"

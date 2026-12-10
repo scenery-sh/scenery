@@ -2208,6 +2208,46 @@
       "docs": []
     },
     {
+      "name": "SCENERY_VERSION",
+      "match": "exact",
+      "scope": "runtime",
+      "direction": "user_input",
+      "category": "toolchain",
+      "stability": "stable",
+      "secret": false,
+      "allowed_in": [
+        "code",
+        "docs",
+        "tests"
+      ],
+      "owner": "scenery cli / installer",
+      "rationale": "Optional target release version for scripts/install.sh when invoked via curl | sh without passing --version.",
+      "preferred_surface": "scripts/install.sh --version <vX.Y.Z>",
+      "replacement": "",
+      "sunset": "",
+      "docs": []
+    },
+    {
+      "name": "SCENERY_INSTALL_DIR",
+      "match": "exact",
+      "scope": "runtime",
+      "direction": "user_input",
+      "category": "toolchain",
+      "stability": "stable",
+      "secret": false,
+      "allowed_in": [
+        "code",
+        "docs",
+        "tests"
+      ],
+      "owner": "scenery cli / installer",
+      "rationale": "Optional installation directory for scripts/install.sh when invoked via curl | sh without passing --dir.",
+      "preferred_surface": "scripts/install.sh --dir <path>",
+      "replacement": "",
+      "sunset": "",
+      "docs": []
+    },
+    {
       "name": "SCENERY_EGRESS_BLOCKED_CIDRS",
       "match": "exact",
       "scope": "runtime",

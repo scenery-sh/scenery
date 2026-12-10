@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -30,6 +31,10 @@ const (
 	maxPrebuiltEntryBytes   = 128 << 20
 	maxChecksumsBytes       = 1 << 20
 )
+
+// prebuiltReleasePlatforms lists the <goos>-<goarch> pairs published by
+// .github/workflows/release.yml and accepted by scripts/install.sh.
+var prebuiltReleasePlatforms = []string{"darwin-arm64", "linux-amd64", "linux-arm64"}
 
 // PrebuiltReleaseOptions configures checksum-verified prebuilt release
 // resolution for a pinned framework_version.
@@ -78,10 +83,8 @@ func EnsurePrebuiltRelease(ctx context.Context, version string, opts PrebuiltRel
 		goarch = runtime.GOARCH
 	}
 	platform := goos + "-" + goarch
-	switch platform {
-	case "darwin-arm64", "linux-amd64", "linux-arm64":
-	default:
-		return PrebuiltRelease{}, fmt.Errorf("prebuilt Scenery releases are supported for darwin-arm64, linux-amd64, and linux-arm64 (got %s)", platform)
+	if !slices.Contains(prebuiltReleasePlatforms, platform) {
+		return PrebuiltRelease{}, fmt.Errorf("prebuilt Scenery releases are supported for %s (got %s)", strings.Join(prebuiltReleasePlatforms, ", "), platform)
 	}
 
 	cacheRoot := strings.TrimSpace(opts.CacheRoot)

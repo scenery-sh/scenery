@@ -26,7 +26,7 @@ func planNewApp(opts newAppOptions, frameworkVersion string) newAppPlan {
 		plan.module = "greeter"
 	}
 	add := func(path, content string) { plan.files = append(plan.files, newAppFile{path, content}) }
-	add(".scenery.json", newAppConfig(opts))
+	add(".scenery.json", newAppConfig(opts, frameworkVersion))
 	add("app.scn", newAppSource(opts, plan.module))
 	add(".gitignore", newAppGitignore(opts, plan.module))
 	add(plan.module+"/package.scn", newAppPackage(opts, plan.module))
@@ -78,7 +78,9 @@ func newAppFrameworkModuleVersion(version string) string {
 }
 
 // newAppConfig renders .scenery.json with fields in a stable, readable order.
-func newAppConfig(opts newAppOptions) string {
+// A canonical release producer pins itself as framework_version so the app runs
+// on the prebuilt executable without preparing a framework source.
+func newAppConfig(opts newAppOptions, frameworkVersion string) string {
 	type auth struct {
 		Enabled               bool `json:"enabled"`
 		AutoBootstrapDatabase bool `json:"auto_bootstrap_database"`
@@ -88,11 +90,15 @@ func newAppConfig(opts newAppOptions) string {
 		DevBootstrap bool `json:"dev_bootstrap,omitempty"`
 	}
 	config := struct {
-		Name      string                       `json:"name"`
-		Auth      *auth                        `json:"auth,omitempty"`
-		Frontends map[string]map[string]string `json:"frontends,omitempty"`
-		Envs      map[string]env               `json:"envs"`
+		Name             string                       `json:"name"`
+		FrameworkVersion string                       `json:"framework_version,omitempty"`
+		Auth             *auth                        `json:"auth,omitempty"`
+		Frontends        map[string]map[string]string `json:"frontends,omitempty"`
+		Envs             map[string]env               `json:"envs"`
 	}{Name: opts.name, Envs: map[string]env{"local": {Default: true, DevBootstrap: opts.auth}}}
+	if version := newAppFrameworkModuleVersion(frameworkVersion); version != "v0.0.0" {
+		config.FrameworkVersion = version
+	}
 	if opts.auth {
 		config.Auth = &auth{Enabled: true, AutoBootstrapDatabase: true}
 	}

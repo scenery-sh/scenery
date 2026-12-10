@@ -261,7 +261,8 @@ func newAppNextSteps(root string, opts newAppOptions, module, frameworkVersion s
 		if newAppFrameworkModuleVersion(frameworkVersion) == "v0.0.0" {
 			next = append(next, "scenery framework use --source <scenery-checkout>", "go mod tidy")
 		} else {
-			next = append(next, "scenery framework use", "go mod tidy")
+			// framework_version already selects this prebuilt executable.
+			next = append(next, "go mod tidy")
 		}
 	case "rust":
 		next = append(next, "cargo +"+rustbuild.HostToolchain+" generate-lockfile")

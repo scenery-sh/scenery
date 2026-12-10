@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"scenery.sh/internal/compiler"
@@ -212,7 +213,7 @@ func TestNewNextStepsByRuntimeAndVersion(t *testing.T) {
 		}
 	}
 	goRelease := newAppNextSteps(root, newAppOptions{runtime: "go", frontend: "none"}, "hello", "v0.4.0")
-	if !slices.Contains(goRelease, "scenery framework use") || slices.Contains(goRelease, "scenery framework use --source <scenery-checkout>") {
+	if !slices.Contains(goRelease, "go mod tidy") || slices.ContainsFunc(goRelease, func(step string) bool { return strings.HasPrefix(step, "scenery framework use") }) {
 		t.Errorf("release Go next steps = %v", goRelease)
 	}
 	rustSteps := newAppNextSteps(root, newAppOptions{runtime: "rust", frontend: "none"}, "hello", "v0.4.0")
@@ -220,5 +221,33 @@ func TestNewNextStepsByRuntimeAndVersion(t *testing.T) {
 	checkIdx := slices.Index(rustSteps, "scenery check")
 	if lockIdx < 0 || checkIdx < 0 || lockIdx >= checkIdx {
 		t.Errorf("rust next steps must generate Cargo.lock before scenery check: %v", rustSteps)
+	}
+}
+
+func TestNewAppConfigPinsReleaseFrameworkVersion(t *testing.T) {
+	t.Parallel()
+	opts := newAppOptions{name: "demo", runtime: "go", frontend: "none"}
+	for version, want := range map[string]string{
+		"v0.4.0":                               "v0.4.0",
+		"dev":                                  "",
+		"v0.3.7-0.20261210194520-a5af1afcbc2d": "",
+		"v0.4.0+dirty":                         "",
+	} {
+		var config struct {
+			FrameworkVersion *string `json:"framework_version"`
+		}
+		if err := json.Unmarshal([]byte(newAppConfig(opts, version)), &config); err != nil {
+			t.Fatal(err)
+		}
+		got := ""
+		if config.FrameworkVersion != nil {
+			got = *config.FrameworkVersion
+			if got == "" {
+				t.Errorf("framework_version for %q must be omitted, not empty", version)
+			}
+		}
+		if got != want {
+			t.Errorf("newAppConfig(%q) framework_version = %q, want %q", version, got, want)
+		}
 	}
 }

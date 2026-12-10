@@ -186,6 +186,7 @@ curl --json '{"amount":"42"}' http://localhost:4624/api/quote
 
 | Command | Purpose |
 |---|---|
+| `scenery new <name> [--runtime <go\|rust\|ts\|js\|python>] [--db] [--auth]` | Scaffold a new app with a starter module |
 | `scenery up` | Build, start, and watch `scenery-kernel`, workers, Postgres, and frontends |
 | `scenery ps` | List running apps and URLs (`--wait -o json` waits for the current source revision) |
 | `scenery context --for <target> -o json` | Read static handler `file:line` & signatures, `contract_types`, `effective` operations, and cross-module + frontend `used_by` blast radius |
@@ -274,10 +275,28 @@ scenery ps
 
 ## Quick start
 
-Building and running Scenery from source requires **Go 1.27+** and **Rust via
-`rustup` with toolchain `1.99.1`** (every app builds the `scenery-kernel` host
-on first run), plus **Docker** for managed PostgreSQL and **Bun** / **`uv`**
-for JS/TS or Python services.
+Install the prebuilt `scenery` CLI and `scenery-kernel` for darwin-arm64,
+linux-amd64, or linux-arm64; no Go or Rust needed to build Scenery itself:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/scenery-sh/scenery/main/scripts/install.sh | sh
+scenery new myapp && cd myapp && go mod tidy && scenery up
+```
+
+`scenery new` pins the installed release as `framework_version` in
+`.scenery.json`, so the app runs on the prebuilt executable; `go mod tidy`
+records the matching `scenery.sh` SDK checksums in `go.sum`.
+
+Pin a release or install directory with
+`sh -s -- --version v0.4.0 --dir ~/.local/bin`. Services need their own
+runtime (**Go** for the default `--runtime go`, **Bun** for JS/TS, **`uv`** for
+Python), and managed PostgreSQL needs **Docker**.
+
+### Building from source
+
+Building Scenery from source requires **Go 1.27+** and **Rust via `rustup`
+with toolchain `1.99.1`** (every app builds the `scenery-kernel` host on first
+run):
 
 ```sh
 git clone https://github.com/scenery-sh/scenery.git
