@@ -207,8 +207,8 @@ func TestPruneWorkspacesHonorsTheOrphanFilterAndAppRootScope(t *testing.T) {
 	existingRoot := t.TempDir()
 	existing := newPruneTestWorkspace(t, existingRoot, "existing-app", old, true)
 
-	_, entries, err := PruneWorkspaces(context.Background(), WorkspacePruneOptions{OrphanFilter: func(appRoot string) bool {
-		return filepath.Dir(filepath.Dir(appRoot)) == filepath.Dir(filepath.Dir(owned))
+	_, entries, err := PruneWorkspaces(context.Background(), WorkspacePruneOptions{OrphanFilter: func(entry WorkspacePruneEntry) bool {
+		return filepath.Dir(filepath.Dir(entry.AppRoot)) == filepath.Dir(filepath.Dir(owned))
 	}})
 	if err != nil {
 		t.Fatal(err)

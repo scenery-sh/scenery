@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"scenery.sh/internal/harnessreport"
 )
@@ -120,5 +121,84 @@ func TestInputRevisionBindsContentsModesDeletionAndInventory(t *testing.T) {
 	}
 	if _, err := hashHarnessInputs(root, []string{"../escape"}); err == nil {
 		t.Fatal("accepted outside path")
+	}
+}
+
+func TestRunArchiveRetentionKeepsNewestReferencedAndForeignEntries(t *testing.T) {
+	t.Parallel()
+	runs := t.TempDir()
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	var ids []string
+	for i := range 25 {
+		id := start.Add(time.Duration(i) * time.Minute).Format(harnessRunIDLayout)
+		ids = append(ids, id)
+		if err := os.Mkdir(filepath.Join(runs, id), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"first", ".pending-1", "2026-not-a-run"} {
+		if err := os.Mkdir(filepath.Join(runs, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(runs, ids[0]+".json"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	baseline, newest := ids[1], ids[24]
+	if err := pruneHarnessRuns(runs, 3, map[string]bool{newest: true, baseline: true}); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(runs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	want := []string{".pending-1", "2026-not-a-run", ids[0] + ".json", baseline, ids[22], ids[23], newest, "first"}
+	if strings.Join(names, ",") != strings.Join(want, ",") {
+		t.Fatalf("retained = %v, want %v", names, want)
+	}
+}
+
+// Twenty newer cached or quick runs never evict the newest qualified fresh
+// timing baseline or the runs test-timing-latest.json names; an older
+// qualified baseline is still pruned.
+func TestRunArchiveRetentionKeepsFreshTimingBaselineAndLatestTimingRuns(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	runs := filepath.Join(root, "runs")
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	timing := func(lane string) harnessSelfResponse {
+		report := &harnessTestTimingReport{PayloadIdentity: newCLIPayloadIdentity(harnessTestTimingKind)}
+		report.Discovery.Complete = true
+		report.Budgets.Lane = lane
+		return harnessSelfResponse{OK: true, Run: &harnessreport.ValidationRun{InputsStable: true}, TestTiming: report}
+	}
+	var ids []string
+	for i := range 25 {
+		id := start.Add(time.Duration(i) * time.Minute).Format(harnessRunIDLayout)
+		ids = append(ids, id)
+		lane := "quick"
+		if i <= 1 {
+			lane = "fresh"
+		}
+		if err := writeHarnessJSONFile(filepath.Join(runs, id, "self.json"), timing(lane)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	latest := harnessTestTimingReport{RunID: ids[2], BaselineRun: ids[3]}
+	if err := writeHarnessJSONFile(filepath.Join(root, "test-timing-latest.json"), latest); err != nil {
+		t.Fatal(err)
+	}
+	if err := pruneHarnessRuns(runs, harnessRunRetention, map[string]bool{}); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range map[int]bool{0: false, 1: true, 2: true, 3: true, 4: false, 5: true, 24: true} {
+		_, err := os.Stat(filepath.Join(runs, ids[i]))
+		if got := err == nil; got != want {
+			t.Fatalf("run %d retained = %v, want %v", i, got, want)
+		}
 	}
 }

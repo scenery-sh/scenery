@@ -27,7 +27,7 @@ func runHarnessBuildCacheSweepStep(ctx context.Context, repoRoot string, probes 
 	}
 	command = append(command, "--summary", "--write")
 	step := harnessStep{Name: harnessBuildCacheSweepName, Command: command}
-	cacheRoot, entries, err := build.PruneWorkspaces(ctx, build.WorkspacePruneOptions{OrphanFilter: harnessTemporaryAppRoot})
+	cacheRoot, entries, err := build.PruneWorkspaces(ctx, build.WorkspacePruneOptions{OrphanFilter: func(entry build.WorkspacePruneEntry) bool { return harnessTemporaryAppRoot(entry.AppRoot) }})
 	removed, bytes := 0, int64(0)
 	for _, entry := range entries {
 		if entry.Removed {

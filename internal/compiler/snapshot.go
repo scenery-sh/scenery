@@ -44,7 +44,7 @@ func snapshotUnchanged(result *Result, mode workspacetx.ReadMode) (unchanged boo
 	if result.ContractStatus != "valid" || result.Manifest == nil {
 		// Invalid graphs may stop before loading every module. Re-run the raw
 		// reader so diagnostic-only results also verify their captured inputs.
-		current, err := compileResult(result.Root)
+		current, err := compileResultWithMode(result.Root, result.declarationsOnly)
 		if err != nil || current.Valid() || current.WorkspaceRevision != result.WorkspaceRevision || len(current.Sources) != len(result.Sources) {
 			return false, err
 		}
@@ -66,7 +66,7 @@ func snapshotUnchanged(result *Result, mode workspacetx.ReadMode) (unchanged boo
 		if source.External {
 			// The gate above already admitted this read. Revalidate registry locks
 			// without recursively invoking this same snapshot verification.
-			current, err := compileResult(result.Root)
+			current, err := compileResultWithMode(result.Root, result.declarationsOnly)
 			if err != nil || !current.Valid() || current.WorkspaceRevision != result.WorkspaceRevision || current.Manifest.ContractRevision != result.Manifest.ContractRevision {
 				return false, err
 			}

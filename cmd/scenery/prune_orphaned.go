@@ -13,6 +13,7 @@ import (
 	"time"
 
 	localagent "scenery.sh/internal/agent"
+	"scenery.sh/internal/build"
 )
 
 const pruneOrphanedKind = "scenery.prune.orphaned"
@@ -38,16 +39,29 @@ type pruneOrphanedRecord struct {
 	Reason    string                 `json:"reason,omitempty"`
 }
 
+// pruneOrphanedWorkspace is one development-cache build workspace whose
+// recorded app root no longer exists.
+type pruneOrphanedWorkspace struct {
+	Path      string `json:"path"`
+	AppRoot   string `json:"app_root"`
+	UpdatedAt string `json:"updated_at"`
+	Bytes     int64  `json:"bytes"`
+	Selected  bool   `json:"selected"`
+	Removed   bool   `json:"removed"`
+	Reason    string `json:"reason,omitempty"`
+}
+
 type pruneOrphanedResponse struct {
 	cliPayloadIdentity
-	Cutoff        string                `json:"cutoff"`
-	Applied       bool                  `json:"applied"`
-	Revision      string                `json:"revision"`
-	Records       []pruneOrphanedRecord `json:"records"`
-	SelectedBytes int64                 `json:"selected_bytes"`
-	Removed       int                   `json:"removed"`
-	Failed        int                   `json:"failed"`
-	Next          string                `json:"next,omitempty"`
+	Cutoff          string                   `json:"cutoff"`
+	Applied         bool                     `json:"applied"`
+	Revision        string                   `json:"revision"`
+	Records         []pruneOrphanedRecord    `json:"records"`
+	BuildWorkspaces []pruneOrphanedWorkspace `json:"build_workspaces"`
+	SelectedBytes   int64                    `json:"selected_bytes"`
+	Removed         int                      `json:"removed"`
+	Failed          int                      `json:"failed"`
+	Next            string                   `json:"next,omitempty"`
 }
 
 // newOrphanedWorktreeDocker is replaced by tests, which never reach Docker.
@@ -70,8 +84,10 @@ type orphanedWorktreeSelection struct {
 // no longer exist: the state directory and the managed database container and
 // volume its record names. Nothing else can reclaim them, because retained
 // metadata is upgraded from its checkout and removal needs compatible
-// metadata. Removal deletes application data, so it applies only to the exact
-// selection a preview reported.
+// metadata. Build-cache workspaces whose recorded app root is proved absent
+// are selected alongside them; shared caches and workspaces of existing or
+// unprovable roots are never considered. Removal deletes application data, so
+// it applies only to the exact selection a preview reported.
 func runPruneOrphaned(ctx context.Context, stdout io.Writer, opts pruneOptions) error {
 	home, err := commandAgentPaths()
 	if err != nil {
@@ -95,7 +111,11 @@ func runPruneOrphaned(ctx context.Context, stdout io.Writer, opts pruneOptions) 
 		}
 		selection = append(selection, item)
 	}
-	response := pruneOrphanedResponse{cliPayloadIdentity: newCLIPayloadIdentity(pruneOrphanedKind), Cutoff: cutoff.Format(time.RFC3339Nano), Applied: opts.Yes, Revision: orphanedSelectionRevision(selection), Records: []pruneOrphanedRecord{}}
+	workspaces, err := discoverOrphanedWorkspaces(ctx, cutoff)
+	if err != nil {
+		return err
+	}
+	response := pruneOrphanedResponse{cliPayloadIdentity: newCLIPayloadIdentity(pruneOrphanedKind), Cutoff: cutoff.Format(time.RFC3339Nano), Applied: opts.Yes, Revision: orphanedSelectionRevision(selection, workspaces), Records: []pruneOrphanedRecord{}, BuildWorkspaces: workspaces}
 	if opts.Yes && opts.ExpectRevision != response.Revision {
 		return preconditionErrorf("the orphaned selection is %s, not %s; preview again with scenery prune --orphaned --older-than <duration> and apply the revision it reports", response.Revision, opts.ExpectRevision)
 	}
@@ -120,7 +140,24 @@ func runPruneOrphaned(ctx context.Context, stdout io.Writer, opts pruneOptions) 
 		}
 		response.Records = append(response.Records, record)
 	}
-	if !opts.Yes && orphanedSelected(response.Records) > 0 {
+	for _, workspace := range response.BuildWorkspaces {
+		if workspace.Selected {
+			response.SelectedBytes += workspace.Bytes
+		}
+	}
+	if opts.Yes {
+		failed, err := removeOrphanedWorkspaces(ctx, response.BuildWorkspaces)
+		if err != nil {
+			return err
+		}
+		response.Failed += failed
+		for _, workspace := range response.BuildWorkspaces {
+			if workspace.Removed {
+				response.Removed++
+			}
+		}
+	}
+	if !opts.Yes && orphanedSelected(response) > 0 {
 		response.Next = fmt.Sprintf("scenery prune --orphaned --older-than %s --yes --expect-revision %s", opts.OlderThan, response.Revision)
 	}
 	if opts.JSON {
@@ -131,19 +168,100 @@ func runPruneOrphaned(ctx context.Context, stdout io.Writer, opts pruneOptions) 
 		writePruneOrphanedText(stdout, response)
 	}
 	if response.Failed > 0 {
-		return preconditionErrorf("%d orphaned worktree record(s) were not removed; each keeps its state and reports why", response.Failed)
+		return preconditionErrorf("%d orphaned record(s) or build workspace(s) were not removed; each keeps its state and reports why", response.Failed)
 	}
 	return nil
 }
 
-func orphanedSelected(records []pruneOrphanedRecord) int {
+func orphanedSelected(response pruneOrphanedResponse) int {
 	count := 0
-	for _, record := range records {
+	for _, record := range response.Records {
 		if record.Selected {
 			count++
 		}
 	}
+	for _, workspace := range response.BuildWorkspaces {
+		if workspace.Selected {
+			count++
+		}
+	}
 	return count
+}
+
+// discoverOrphanedWorkspaces previews the build-cache workspaces whose
+// recorded app root no longer exists. An app root is selected only when every
+// one of its workspaces was last written before cutoff, because removal is
+// scoped by app root.
+func discoverOrphanedWorkspaces(ctx context.Context, cutoff time.Time) ([]pruneOrphanedWorkspace, error) {
+	_, entries, err := build.PruneWorkspaces(ctx, build.WorkspacePruneOptions{Preview: true})
+	if err != nil {
+		return nil, err
+	}
+	workspaces := []pruneOrphanedWorkspace{}
+	for _, entry := range entries {
+		if entry.Reason != build.WorkspacePruneAppRootMissing {
+			continue
+		}
+		workspace := pruneOrphanedWorkspace{Path: entry.Path, AppRoot: entry.AppRoot, UpdatedAt: entry.UpdatedAt, Bytes: entry.Bytes, Selected: true}
+		if updatedAt, err := time.Parse(time.RFC3339Nano, entry.UpdatedAt); err != nil || updatedAt.After(cutoff) {
+			workspace.Selected, workspace.Reason = false, "build state was written after the cutoff"
+		}
+		workspaces = append(workspaces, workspace)
+	}
+	recent := map[string]bool{}
+	for _, workspace := range workspaces {
+		if !workspace.Selected {
+			recent[workspace.AppRoot] = true
+		}
+	}
+	for i := range workspaces {
+		if workspaces[i].Selected && recent[workspaces[i].AppRoot] {
+			workspaces[i].Selected, workspaces[i].Reason = false, "another build workspace of this app root was written after the cutoff"
+		}
+	}
+	return workspaces, nil
+}
+
+// removeOrphanedWorkspaces removes exactly the selected workspaces, re-proving
+// under each workspace lock that its root is still absent and that its path,
+// app root and build-state time are the ones previewed, skipping workspaces
+// another process holds, and reports how many selected workspaces were not
+// removed.
+func removeOrphanedWorkspaces(ctx context.Context, workspaces []pruneOrphanedWorkspace) (int, error) {
+	type observed struct{ path, appRoot, updatedAt string }
+	selected := map[observed]bool{}
+	for _, workspace := range workspaces {
+		if workspace.Selected {
+			selected[observed{workspace.Path, workspace.AppRoot, workspace.UpdatedAt}] = true
+		}
+	}
+	if len(selected) == 0 {
+		return 0, nil
+	}
+	_, entries, err := build.PruneWorkspaces(ctx, build.WorkspacePruneOptions{OrphanFilter: func(entry build.WorkspacePruneEntry) bool {
+		return selected[observed{entry.Path, entry.AppRoot, entry.UpdatedAt}]
+	}})
+	if err != nil {
+		return 0, err
+	}
+	removed := map[string]bool{}
+	for _, entry := range entries {
+		if entry.Removed {
+			removed[entry.Path] = true
+		}
+	}
+	failed := 0
+	for i := range workspaces {
+		if !workspaces[i].Selected {
+			continue
+		}
+		workspaces[i].Removed = removed[workspaces[i].Path]
+		if !workspaces[i].Removed {
+			workspaces[i].Reason = "the workspace was locked, changed or its app root reappeared before removal"
+			failed++
+		}
+	}
+	return failed, nil
 }
 
 func writePruneOrphanedText(stdout io.Writer, response pruneOrphanedResponse) {
@@ -165,23 +283,44 @@ func writePruneOrphanedText(stdout io.Writer, response pruneOrphanedResponse) {
 		}
 		_, _ = fmt.Fprintln(stdout, line)
 	}
+	for _, workspace := range response.BuildWorkspaces {
+		state := "kept"
+		switch {
+		case workspace.Removed:
+			state = "removed"
+		case workspace.Selected && !response.Applied:
+			state = "selected"
+		}
+		line := fmt.Sprintf("%s\t%s\tbuild workspace %s, %d logical bytes", state, workspace.AppRoot, workspace.Path, workspace.Bytes)
+		if workspace.Reason != "" {
+			line += ": " + workspace.Reason
+		}
+		_, _ = fmt.Fprintln(stdout, line)
+	}
+	total := len(response.Records) + len(response.BuildWorkspaces)
 	if response.Applied {
-		_, _ = fmt.Fprintf(stdout, "removed %d orphaned worktree record(s); %d failed\n", response.Removed, response.Failed)
+		_, _ = fmt.Fprintf(stdout, "removed %d of %d orphaned record(s) and build workspace(s); %d failed\n", response.Removed, total, response.Failed)
 		return
 	}
-	_, _ = fmt.Fprintf(stdout, "%d of %d orphaned worktree record(s) selected, %d logical bytes; nothing was removed\n", orphanedSelected(response.Records), len(response.Records), response.SelectedBytes)
+	_, _ = fmt.Fprintf(stdout, "%d of %d orphaned record(s) and build workspace(s) selected, %d logical bytes; nothing was removed\n", orphanedSelected(response), total, response.SelectedBytes)
 	if response.Next != "" {
 		_, _ = fmt.Fprintf(stdout, "apply: %s\n", response.Next)
 	}
 }
 
-// orphanedSelectionRevision names the exact records a removal would delete:
-// each selected key with the digest of its retained record.
-func orphanedSelectionRevision(selection []orphanedWorktreeSelection) string {
+// orphanedSelectionRevision names the exact state a removal would delete:
+// each selected key with the digest of its retained record, and each selected
+// build workspace with its recorded app root and build-state time.
+func orphanedSelectionRevision(selection []orphanedWorktreeSelection, workspaces []pruneOrphanedWorkspace) string {
 	var lines []string
 	for _, item := range selection {
 		if item.reason == "" {
 			lines = append(lines, item.orphan.Key+" "+item.orphan.RecordDigest)
+		}
+	}
+	for _, workspace := range workspaces {
+		if workspace.Selected {
+			lines = append(lines, "build:"+workspace.Path+" "+workspace.AppRoot+" "+workspace.UpdatedAt)
 		}
 	}
 	slices.Sort(lines)

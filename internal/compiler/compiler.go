@@ -136,7 +136,13 @@ func compileResultWithMode(root string, declarationsOnly bool) (*Result, error) 
 	result.Diagnostics = append(result.Diagnostics, validateAuthoredBlockSchemas(result.Sources, false)...)
 	result.Diagnostics = append(result.Diagnostics, validateStaticExpressions(result.Sources)...)
 	if hasErrors(result.Diagnostics) {
-		workspaceRevision, revisionErr := computeWorkspaceRevision(absRoot, result.Sources)
+		// Early failures use the same revision mode as a complete compile, so
+		// snapshot checks compare like with like.
+		revisionFn := computeWorkspaceRevision
+		if declarationsOnly {
+			revisionFn = computeDeclarationWorkspaceRevision
+		}
+		workspaceRevision, revisionErr := revisionFn(absRoot, result.Sources)
 		if revisionErr != nil {
 			return nil, revisionErr
 		}

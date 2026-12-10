@@ -63,6 +63,14 @@ func runPruneOrphanedForTest(t *testing.T, args ...string) (pruneOrphanedRespons
 	err := runWorktreePrune(context.Background(), &stdout, append([]string{"--orphaned", "-o", "json"}, args...))
 	var response pruneOrphanedResponse
 	if stdout.Len() > 0 {
+		// Validate the payload as emitted, before the projection drops fields.
+		var data map[string]any
+		if decodeErr := decodeCLIJSON(stdout.Bytes(), &data); decodeErr != nil {
+			t.Fatalf("decode %q: %v", stdout.String(), decodeErr)
+		}
+		if diagnostics := validateHarnessJSONSchemaFile(filepath.Join(repoRootForTest(t), "docs", "schemas", "scenery.prune.orphaned.schema.json"), data); len(diagnostics) != 0 {
+			t.Fatalf("schema validation failed: %v", diagnostics)
+		}
 		if decodeErr := decodeCLIJSON(stdout.Bytes(), &response); decodeErr != nil {
 			t.Fatalf("decode %q: %v", stdout.String(), decodeErr)
 		}
@@ -73,6 +81,7 @@ func runPruneOrphanedForTest(t *testing.T, args ...string) (pruneOrphanedRespons
 func TestPruneOrphanedRemovesOnlyThePreviewedSelection(t *testing.T) {
 	home := localagent.PathsForHome(filepath.Join(t.TempDir(), ".scenery"))
 	commandAgentPathsOverride = &home
+	isolateCommandCacheRoot(t)
 	t.Cleanup(func() { commandAgentPathsOverride = nil })
 	paths := retainOrphanedWorktree(t, home.Home, filepath.Join(t.TempDir(), "gone"), "owned-daemon")
 	docker := orphanedTestDocker(t, paths)
@@ -108,6 +117,7 @@ func TestPruneOrphanedRemovesOnlyThePreviewedSelection(t *testing.T) {
 func TestPruneOrphanedKeepsUnverifiedDatabaseAndRecentState(t *testing.T) {
 	home := localagent.PathsForHome(filepath.Join(t.TempDir(), ".scenery"))
 	commandAgentPathsOverride = &home
+	isolateCommandCacheRoot(t)
 	t.Cleanup(func() { commandAgentPathsOverride = nil })
 	foreign := retainOrphanedWorktree(t, home.Home, filepath.Join(t.TempDir(), "gone"), "another-daemon")
 	docker := orphanedTestDocker(t, foreign)
@@ -166,6 +176,7 @@ func (f *fakeOrphanedDockerWithList) ListManagedContainers(context.Context) ([]w
 func TestPruneOrphanedDiscoversUnrecordedDockerContainers(t *testing.T) {
 	home := localagent.PathsForHome(filepath.Join(t.TempDir(), ".scenery"))
 	commandAgentPathsOverride = &home
+	isolateCommandCacheRoot(t)
 	t.Cleanup(func() { commandAgentPathsOverride = nil })
 
 	missingRoot := filepath.Join(t.TempDir(), "deleted-worktree")
@@ -204,7 +215,7 @@ func TestPruneOrphanedDiscoversUnrecordedDockerContainers(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Running container and existing-root container are excluded; recent exited container is kept by cutoff; old exited container is selected.
-	if len(preview.Records) != 2 || orphanedSelected(preview.Records) != 1 || !preview.Records[0].Selected || preview.Records[0].Key != "docker:"+orphanedTestInstance || preview.Records[1].Selected {
+	if len(preview.Records) != 2 || orphanedSelected(preview) != 1 || !preview.Records[0].Selected || preview.Records[0].Key != "docker:"+orphanedTestInstance || preview.Records[1].Selected {
 		t.Fatalf("preview = %+v", preview)
 	}
 	applied, err := runPruneOrphanedForTest(t, "--older-than", "1h", "--yes", "--expect-revision", preview.Revision)
@@ -213,5 +224,103 @@ func TestPruneOrphanedDiscoversUnrecordedDockerContainers(t *testing.T) {
 	}
 	if applied.Removed != 1 || applied.Failed != 0 || base.container != nil || base.volume != nil {
 		t.Fatalf("applied = %+v, container=%v volume=%v", applied, base.container, base.volume)
+	}
+}
+
+// Build workspaces of absent app roots are previewed, then removed only with
+// the previewed revision; workspaces of existing or recently built roots and
+// the shared caches beside them stay.
+func TestPruneOrphanedSelectsBuildWorkspacesOfMissingAppRoots(t *testing.T) {
+	home := localagent.PathsForHome(filepath.Join(t.TempDir(), ".scenery"))
+	commandAgentPathsOverride = &home
+	t.Cleanup(func() { commandAgentPathsOverride = nil })
+	cacheRoot := isolateCommandCacheRoot(t)
+	orphanedTestDocker(t, localagent.WorktreePaths{})
+	old := time.Now().Add(-48 * time.Hour)
+	gone := newPruneTestWorkspace(t, cacheRoot, filepath.Join(t.TempDir(), "gone"), "gone-app", old)
+	recent := newPruneTestWorkspace(t, cacheRoot, filepath.Join(t.TempDir(), "recent"), "recent-app", time.Now())
+	live := newPruneTestWorkspace(t, cacheRoot, canonicalTestDir(t), "live-app", old)
+	var shared []string
+	for _, name := range []string{"shared-binaries", "shared-compositions", "framework-binaries"} {
+		path := filepath.Join(cacheRoot, "build", name)
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(path, ".scenery-build-state.json"), []byte("{}"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		shared = append(shared, path)
+	}
+
+	preview, err := runPruneOrphanedForTest(t, "--older-than", "1h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	byPath := map[string]pruneOrphanedWorkspace{}
+	for _, workspace := range preview.BuildWorkspaces {
+		byPath[workspace.Path] = workspace
+	}
+	if len(byPath) != 2 || !byPath[gone].Selected || byPath[recent].Selected || byPath[recent].Reason == "" || preview.SelectedBytes != byPath[gone].Bytes || !strings.Contains(preview.Next, preview.Revision) {
+		t.Fatalf("preview = %+v", preview)
+	}
+	for _, path := range append([]string{gone, recent, live}, shared...) {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("preview removed %s: %v", path, err)
+		}
+	}
+
+	applied, err := runPruneOrphanedForTest(t, "--older-than", "1h", "--yes", "--expect-revision", preview.Revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if applied.Removed != 1 || applied.Failed != 0 {
+		t.Fatalf("applied = %+v", applied)
+	}
+	if _, err := os.Stat(gone); !os.IsNotExist(err) {
+		t.Fatalf("orphaned workspace survived: %v", err)
+	}
+	for _, path := range append([]string{recent, live}, shared...) {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("apply removed %s: %v", path, err)
+		}
+	}
+}
+
+// Removal deletes only the exact previewed workspaces: a workspace of the
+// same absent app root written after the preview, and a previewed workspace
+// whose build state changed since, both stay.
+func TestRemoveOrphanedWorkspacesDeletesOnlyTheObservedState(t *testing.T) {
+	cacheRoot := isolateCommandCacheRoot(t)
+	old := time.Now().Add(-48 * time.Hour)
+	gone := filepath.Join(t.TempDir(), "gone")
+	previewed := newPruneTestWorkspace(t, cacheRoot, gone, "gone-app", old)
+	changed := newPruneTestWorkspace(t, cacheRoot, gone, "gone-changed", old)
+	workspaces, err := discoverOrphanedWorkspaces(context.Background(), time.Now().Add(-time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(workspaces) != 2 || !workspaces[0].Selected || !workspaces[1].Selected {
+		t.Fatalf("preview = %+v", workspaces)
+	}
+	later := newPruneTestWorkspace(t, cacheRoot, gone, "gone-later", old)
+	rewritten := old.Add(time.Minute)
+	if err := os.Chtimes(filepath.Join(changed, ".scenery-build-state.json"), rewritten, rewritten); err != nil {
+		t.Fatal(err)
+	}
+
+	failed, err := removeOrphanedWorkspaces(context.Background(), workspaces)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failed != 1 {
+		t.Fatalf("failed = %d, workspaces = %+v", failed, workspaces)
+	}
+	if _, err := os.Stat(previewed); !os.IsNotExist(err) {
+		t.Fatalf("previewed workspace survived: %v", err)
+	}
+	for _, path := range []string{changed, later} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("removal deleted unpreviewed state %s: %v", path, err)
+		}
 	}
 }

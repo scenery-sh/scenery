@@ -261,6 +261,10 @@ func (p *worktreeRuntimeProbe) run(root, program string, args ...string) ([]byte
 	return p.runWithContext(p.ctx, root, program, args...)
 }
 
+func (p *worktreeRuntimeProbe) runWithEnv(root string, extraEnv []string, program string, args ...string) ([]byte, error) {
+	return p.runInputWithEnv(p.ctx, root, nil, extraEnv, program, args...)
+}
+
 func (p *worktreeRuntimeProbe) runWithContext(ctx context.Context, root, program string, args ...string) ([]byte, error) {
 	return p.runInput(ctx, root, nil, program, args...)
 }
@@ -268,9 +272,17 @@ func (p *worktreeRuntimeProbe) runWithContext(ctx context.Context, root, program
 // runInput is runWithContext with standard input, the only channel for a
 // secret value: never argv, evidence or output.
 func (p *worktreeRuntimeProbe) runInput(ctx context.Context, root string, stdin []byte, program string, args ...string) ([]byte, error) {
+	return p.runInputWithEnv(ctx, root, stdin, nil, program, args...)
+}
+
+func (p *worktreeRuntimeProbe) runInputWithEnv(ctx context.Context, root string, stdin []byte, extraEnv []string, program string, args ...string) ([]byte, error) {
 	started := time.Now()
 	command := exec.CommandContext(ctx, program, args...)
-	command.Dir, command.Env = root, append(append([]string(nil), p.env...), p.rootEnv[root]...)
+	env := make([]string, 0, len(p.env)+len(p.rootEnv[root])+len(extraEnv))
+	env = append(env, p.env...)
+	env = append(env, p.rootEnv[root]...)
+	env = append(env, extraEnv...)
+	command.Dir, command.Env = root, env
 	if stdin != nil {
 		command.Stdin = bytes.NewReader(stdin)
 	}

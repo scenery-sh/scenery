@@ -60,7 +60,6 @@ func readHarnessTimingBaseline(repoRoot string, current *harnessTestTimingReport
 	if err != nil || current == nil || current.Budgets.Lane != "fresh" {
 		return nil
 	}
-	identity := newCLIPayloadIdentity(harnessTestTimingKind)
 	for i := len(entries) - 1; i >= 0; i-- {
 		entry := entries[i]
 		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
@@ -68,11 +67,8 @@ func readHarnessTimingBaseline(repoRoot string, current *harnessTestTimingReport
 		}
 		path := filepath.Join(".scenery", "harness", "runs", entry.Name(), "self.json")
 		run, err := readHarnessJSON[harnessSelfResponse](filepath.Join(repoRoot, path))
-		if err != nil || !run.OK || run.Run == nil || !run.Run.InputsStable || run.TestTiming == nil {
-			continue
-		}
-		prior := run.TestTiming
-		if prior.Kind != identity.Kind || prior.SchemaRevision != identity.SchemaRevision || !prior.Discovery.Complete || prior.Discovery.ReplayedPackages != 0 || prior.Budgets.Lane != "fresh" {
+		prior := qualifiedHarnessTimingBaseline(run)
+		if err != nil || prior == nil {
 			continue
 		}
 		oldContext, context := prior.Context, current.Context
@@ -84,6 +80,21 @@ func readHarnessTimingBaseline(repoRoot string, current *harnessTestTimingReport
 		return prior
 	}
 	return nil
+}
+
+// qualifiedHarnessTimingBaseline returns the timing report of an archived run
+// that may serve as a fresh-lane baseline, or nil. The measurement context is
+// matched separately against the current run.
+func qualifiedHarnessTimingBaseline(run harnessSelfResponse) *harnessTestTimingReport {
+	if !run.OK || run.Run == nil || !run.Run.InputsStable || run.TestTiming == nil {
+		return nil
+	}
+	prior := run.TestTiming
+	identity := newCLIPayloadIdentity(harnessTestTimingKind)
+	if prior.Kind != identity.Kind || prior.SchemaRevision != identity.SchemaRevision || !prior.Discovery.Complete || prior.Discovery.ReplayedPackages != 0 || prior.Budgets.Lane != "fresh" {
+		return nil
+	}
+	return prior
 }
 
 // selectHarnessTimingConfirmations narrows the confirmation pass to candidates

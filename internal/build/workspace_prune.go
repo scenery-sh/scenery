@@ -48,7 +48,7 @@ type WorkspacePruneEntry struct {
 
 // WorkspacePruneOptions selects which private workspaces of the development
 // cache a prune may remove. A workspace whose recorded app root no longer
-// exists is removed unless OrphanFilter rejects that root; a workspace whose
+// exists is removed unless OrphanFilter rejects it; a workspace whose
 // build state is older than Cutoff is removed; every other workspace is kept.
 // A workspace another process holds locked is always kept.
 type WorkspacePruneOptions struct {
@@ -63,9 +63,12 @@ type WorkspacePruneOptions struct {
 	// ProtectedAppRoots names app roots whose workspaces are kept regardless
 	// of age, such as those with a running runtime.
 	ProtectedAppRoots []string
-	// OrphanFilter, when set, limits orphan removal to recorded app roots it
-	// accepts. Nil removes every orphaned workspace.
-	OrphanFilter func(appRoot string) bool
+	// OrphanFilter, when set, limits orphan removal to the workspaces it
+	// accepts. It runs under the workspace lock with the entry's path,
+	// recorded app root and UpdatedAt as observed there, so a caller can
+	// insist on the exact state it previewed. Nil removes every orphaned
+	// workspace.
+	OrphanFilter func(WorkspacePruneEntry) bool
 }
 
 // PruneWorkspaces removes the selected private workspaces beneath the
@@ -135,7 +138,7 @@ func pruneWorkspace(path string, protectedRoot bool, opts WorkspacePruneOptions)
 	switch {
 	case protectedRoot:
 		item.Reason = WorkspacePruneActive
-	case markerErr == nil && workspaceAppRootMissing(marker.AppRoot) && (opts.OrphanFilter == nil || opts.OrphanFilter(marker.AppRoot)):
+	case markerErr == nil && workspaceAppRootMissing(marker.AppRoot) && (opts.OrphanFilter == nil || opts.OrphanFilter(item)):
 		item.Reason = WorkspacePruneAppRootMissing
 		item.Removed = true
 	case !opts.Cutoff.IsZero() && updatedAt.Before(opts.Cutoff):

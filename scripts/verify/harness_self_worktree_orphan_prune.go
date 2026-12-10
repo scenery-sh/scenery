@@ -54,17 +54,25 @@ func (w pruneOrphanedWire) record(root string) *struct {
 
 func (p *worktreeRuntimeProbe) previewOrphaned(source string, apply ...string) (pruneOrphanedWire, error) {
 	var result pruneOrphanedWire
-	output, err := p.run(source, p.binary, append([]string{"prune", "--orphaned", "--older-than", "1ns", "-o", "json"}, apply...)...)
+	orphanCache := filepath.Join(p.root, "orphan-devcache")
+	if err := os.MkdirAll(orphanCache, 0o755); err != nil {
+		return result, err
+	}
+	// Isolate SCENERY_DEV_CACHE_DIR so `--older-than 1ns --yes` never touches
+	// the host developer's shared build cache or races with concurrent builds.
+	output, err := p.runWithEnv(source, []string{"SCENERY_DEV_CACHE_DIR=" + orphanCache}, p.binary, append([]string{"prune", "--orphaned", "--older-than", "1ns", "-o", "json"}, apply...)...)
 	if err != nil {
 		return result, err
 	}
-	if err := decodeCLIJSON(output, &result); err != nil {
+	// Validate the payload as emitted, before the projection drops fields.
+	var data map[string]any
+	if err := decodeCLIJSON(output, &data); err != nil {
 		return result, err
 	}
-	if diagnostics := validateHarnessJSONSchemaFile(filepath.Join(p.repo, "docs", "schemas", "scenery.prune.orphaned.schema.json"), result); len(diagnostics) != 0 {
+	if diagnostics := validateHarnessJSONSchemaFile(filepath.Join(p.repo, "docs", "schemas", "scenery.prune.orphaned.schema.json"), data); len(diagnostics) != 0 {
 		return result, fmt.Errorf("orphan prune schema validation failed: %v", diagnostics)
 	}
-	return result, nil
+	return result, decodeCLIJSON(output, &result)
 }
 
 // pruneOrphaned removes the stopped cluster and retained state of the removed

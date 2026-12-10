@@ -152,3 +152,55 @@ func TestPruneBuildCacheRemovesDisposableBuildStateAndReportsIt(t *testing.T) {
 		t.Fatalf("default prune removed a workspace: %v", err)
 	}
 }
+
+// A build-cache preview of an app root reports its unselected framework state
+// as reclaimable and the snapshot its selection names as kept, changing
+// nothing; an unreadable selection fails the real prune closed.
+func TestPruneBuildCachePreviewKeepsFrameworkStateAndFailsClosed(t *testing.T) {
+	isolateCommandAgentHome(t)
+	isolateCommandCacheRoot(t)
+	root := canonicalTestDir(t)
+	unselected := filepath.Join(root, ".scenery", "framework", "source", strings.Repeat("a", 64))
+	if err := os.MkdirAll(unselected, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unselected, "go.mod"), []byte("module scenery.sh\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var output bytes.Buffer
+	if err := runWorktreePrune(t.Context(), &output, []string{"--older-than", "24h", "--build-cache", "--app-root", root, "--preview", "-o", "json"}); err != nil {
+		t.Fatal(err)
+	}
+	var response pruneResponse
+	if err := decodeCLIJSON(output.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, item := range response.Inventory {
+		if item.Kind == "framework_state" && item.Path == unselected {
+			found = item.Reclaimable && item.Reason == build.FrameworkPruneUnselected
+		}
+	}
+	if !found || !response.Preview {
+		t.Fatalf("preview = %+v", response.Inventory)
+	}
+	if _, err := os.Stat(unselected); err != nil {
+		t.Fatalf("preview removed framework state: %v", err)
+	}
+
+	selection := build.FrameworkSelectionPath(root)
+	if err := os.MkdirAll(filepath.Dir(selection), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(selection, []byte("not a selection"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runWorktreePrune(t.Context(), &bytes.Buffer{}, []string{"--older-than", "24h", "--build-cache", "--app-root", root, "-o", "json"}); err == nil {
+		t.Fatal("prune ignored an unreadable framework selection")
+	}
+	for _, path := range []string{unselected, selection} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("fail-closed prune removed %s: %v", path, err)
+		}
+	}
+}

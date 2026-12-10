@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -163,5 +164,79 @@ func TestOpenAPIInvalidRequestsReturnExitCode2(t *testing.T) {
 				t.Fatalf("err = %v, exit = %d; want exit 2", err, cliExitCode(err))
 			}
 		})
+	}
+}
+
+// The export reads declarations only: editing implementation bytes changes
+// neither the document nor the reported workspace revision, while editing a
+// declaration does.
+func TestOpenAPIExportIgnoresImplementationBytes(t *testing.T) {
+	t.Parallel()
+	root := copyFixtureRoot(t, "native")
+	export := func() (string, string) {
+		t.Helper()
+		var out bytes.Buffer
+		if err := runOpenAPIExport(&out, []string{"--app-root", root, "-o", "json"}); err != nil {
+			t.Fatalf("runOpenAPIExport: %v\n%s", err, out.String())
+		}
+		envelope, err := machine.Decode[graph.Diagnostic](out.Bytes(), currentMachineSpecRevision())
+		if err != nil || !envelope.OK {
+			t.Fatalf("envelope = %+v, err = %v", envelope, err)
+		}
+		revision, _ := envelope.WorkspaceRevision.(string)
+		if revision == "" {
+			t.Fatalf("missing workspace revision: %s", out.String())
+		}
+		digest := envelope.Data.(map[string]any)["gateways"].([]any)[0].(map[string]any)["content_digest"].(string)
+		return revision, digest
+	}
+	revision, digest := export()
+	service := filepath.Join(root, "house", "service.go")
+	data, err := os.ReadFile(service)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(service, append(data, []byte("\n// implementation edit\n")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if gotRevision, gotDigest := export(); gotRevision != revision || gotDigest != digest {
+		t.Fatalf("implementation edit changed export: revision %s -> %s, digest %s -> %s", revision, gotRevision, digest, gotDigest)
+	}
+	app := filepath.Join(root, "app.scn")
+	data, err = os.ReadFile(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(app, append(data, []byte("\n# declaration edit\n")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if gotRevision, _ := export(); gotRevision == revision {
+		t.Fatal("declaration edit kept the workspace revision")
+	}
+}
+
+// An invalid contract in a workspace with implementation roots reports its
+// compiler diagnostics: the snapshot check compares declaration revisions
+// with declaration revisions instead of reporting a false revision conflict.
+func TestOpenAPIExportReportsDiagnosticsForInvalidContractWithImplementationRoots(t *testing.T) {
+	t.Parallel()
+	root := copyFixtureRoot(t, "native")
+	app := filepath.Join(root, "app.scn")
+	data, err := os.ReadFile(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	broken := "\ngo_module \"application\" {\n  root        = \".\"\n  import_path = \"example.test/duplicate\"\n}\n"
+	if err := os.WriteFile(app, append(data, []byte(broken)...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	err = runOpenAPIExport(&out, []string{"--app-root", root, "-o", "json"})
+	if cliExitCode(err) != 2 || strings.Contains(fmt.Sprint(err), "revision_conflict") {
+		t.Fatalf("exit = %d, err = %v\n%s", cliExitCode(err), err, out.String())
+	}
+	envelope, decodeErr := machine.Decode[graph.Diagnostic](out.Bytes(), currentMachineSpecRevision())
+	if decodeErr != nil || envelope.OK || len(envelope.Diagnostics) == 0 {
+		t.Fatalf("envelope = %+v, err = %v", envelope, decodeErr)
 	}
 }

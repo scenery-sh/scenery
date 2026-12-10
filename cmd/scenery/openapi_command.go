@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -122,8 +123,31 @@ func runGenerateOpenAPI(stdout io.Writer, args []string) error {
 	return executeOpenAPIExport(stdout, opts)
 }
 
+// compileOpenAPIContract compiles declarations only: OpenAPI documents are
+// projected from the contract, so implementation trees are never walked or
+// hashed. The workspace revision it reports covers declarations, declared
+// resource inputs and scenery.lock, and is re-verified after compilation.
+func compileOpenAPIContract(value string) (*compiler.Result, error) {
+	root, err := findContractRoot(value)
+	if err != nil {
+		return nil, err
+	}
+	result, err := compiler.CompileDeclarationsUnvalidatedContext(context.Background(), root)
+	if err != nil {
+		return result, err
+	}
+	unchanged, err := compiler.SnapshotUnchanged(result)
+	if err != nil {
+		return result, err
+	}
+	if !unchanged {
+		return result, fmt.Errorf("revision_conflict: application changed while capturing the source result; retry the command")
+	}
+	return result, nil
+}
+
 func executeOpenAPIExport(stdout io.Writer, opts openAPIExportOptions) error {
-	compiled, err := compileContractRoot(opts.AppRoot)
+	compiled, err := compileOpenAPIContract(opts.AppRoot)
 	if err != nil {
 		return err
 	}

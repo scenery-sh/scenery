@@ -11,6 +11,7 @@
     "applied",
     "revision",
     "records",
+    "build_workspaces",
     "selected_bytes",
     "removed",
     "failed"
@@ -20,7 +21,7 @@
       "const": "scenery.prune.orphaned"
     },
     "schema_revision": {
-      "const": "sha256:beee3ef831b18116f5cd2be34716832232eb60bf44d87e3a6d73c948629f7215"
+      "const": "sha256:8d197f0a8774a5bd62e737770aa5d4ee29659ee0558190d12c4e4fc8d0db46b6"
     },
     "cutoff": {
       "type": "string",
@@ -88,6 +89,46 @@
                 "type": "string"
               }
             }
+          },
+          "selected": {
+            "type": "boolean"
+          },
+          "removed": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "build_workspaces": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path",
+          "app_root",
+          "updated_at",
+          "bytes",
+          "selected",
+          "removed"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "app_root": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0
           },
           "selected": {
             "type": "boolean"
