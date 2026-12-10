@@ -9,6 +9,7 @@ type PayloadIdentity struct {
 
 var payloadSchemaRevisions = map[string]string{
 	"scenery.add.module.result":         "sha256:f744aabae9ddab0da0bff9fddf2437c817ab4f190e232ae40b088428410994fa",
+	"scenery.new.result":                "sha256:63fe83814dd5353df5c5f02c05361a0eba2e77609240eb06b9274d96a0fb9b20",
 	"scenery.auth.superadmin":           "sha256:ed7b30c3124b08ad3177d3db2af8da4555f11917b78dd031c2c7ba6054a94114",
 	"scenery.durable.run.result":        "sha256:52be1b17481ad2e3b0b97647802b9c76959c80e0ae792aab927dbb90c0040f5c",
 	"scenery.db.query.result":           "sha256:0ac6740ae588d177b3789c216b2e3ea81a085fa4b7336a6f5b229d82c7465ecc",

@@ -56,16 +56,24 @@ func parseAddModuleArgs(args []string) (addModuleOptions, error) {
 		return opts, usageErrorf("add module requires one .scn module identifier (lowercase letters, digits, and underscores)")
 	}
 	opts.name = positionals[0]
-	if !slices.Contains([]string{"go", "rust", "ts", "js", "python"}, opts.runtime) {
+	if !slices.Contains(scaffoldRuntimes, opts.runtime) {
 		return opts, usageErrorf("--runtime must be go, rust, ts, js, or python")
 	}
-	if strings.Contains(opts.name, "scenery") || (opts.runtime == "go" && token.Lookup(opts.name).IsKeyword()) || (opts.runtime == "python" && !compiler.IsValidPythonIdentifier(opts.name)) {
-		return opts, usageErrorf("module name %q cannot be used in the generated package or HTTP route", opts.name)
+	return opts, validateScaffoldName("module", opts.name, opts.runtime)
+}
+
+var scaffoldRuntimes = []string{"go", "rust", "ts", "js", "python"}
+
+// validateScaffoldName rejects module and application names that the
+// generated runtime package, HTTP route, or source watching cannot use.
+func validateScaffoldName(noun, name, runtime string) error {
+	if strings.Contains(name, "scenery") || (runtime == "go" && token.Lookup(name).IsKeyword()) || (runtime == "python" && !compiler.IsValidPythonIdentifier(name)) {
+		return usageErrorf("%s name %q cannot be used in the generated package or HTTP route", noun, name)
 	}
-	if reservedModuleName(opts.name, opts.runtime) {
-		return opts, usageErrorf("module name %q is reserved or names a directory that source watching skips", opts.name)
+	if reservedModuleName(name, runtime) {
+		return usageErrorf("%s name %q is reserved or names a directory that source watching skips", noun, name)
 	}
-	return opts, nil
+	return nil
 }
 
 // reservedModuleName reports names that collide with the root `app` or

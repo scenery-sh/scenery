@@ -201,6 +201,8 @@ func runWithCLITelemetry(args []string, telemetry *cliTelemetryInvocation) error
 			return runDurableCommand(context.Background(), os.Stdout, args[2:])
 		}
 		return usageErrorf("usage: scenery durable run <target>")
+	case "new":
+		return runNew(context.Background(), os.Stdout, args[1:])
 	case "add":
 		if len(args) > 1 && args[1] == "module" {
 			return runAddModule(context.Background(), os.Stdout, args[2:])

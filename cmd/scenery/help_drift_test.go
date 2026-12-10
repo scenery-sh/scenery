@@ -113,6 +113,7 @@ func TestHelpDescriptorsDocumentEveryParserFlag(t *testing.T) {
 		"auth":          {ignoreParse(parseAuthSuperadminArgs)},
 		"durable run":   {ignoreParse(parseDurableRunArgs)},
 		"add module":    {ignoreParse(parseAddModuleArgs)},
+		"new":           {ignoreParse(parseNewArgs)},
 		"contract lift": {ignoreParse(parseContractLiftArgs)},
 		"verify":        {ignoreParse(parseVerifyArgs)},
 	}

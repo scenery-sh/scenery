@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://scenery.sh/schemas/scenery.new.result.schema.json",
+  "title": "scenery.new.result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "kind",
+    "schema_revision",
+    "app",
+    "dir",
+    "runtime",
+    "frontend",
+    "db",
+    "auth",
+    "created_files",
+    "generated_roots",
+    "check_ok",
+    "diagnostics",
+    "next"
+  ],
+  "properties": {
+    "kind": {
+      "const": "scenery.new.result"
+    },
+    "schema_revision": {
+      "const": "sha256:63fe83814dd5353df5c5f02c05361a0eba2e77609240eb06b9274d96a0fb9b20"
+    },
+    "app": {
+      "type": "string"
+    },
+    "dir": {
+      "type": "string"
+    },
+    "runtime": {
+      "enum": [
+        "go",
+        "rust",
+        "ts",
+        "js",
+        "python"
+      ]
+    },
+    "frontend": {
+      "enum": [
+        "none",
+        "vite"
+      ]
+    },
+    "db": {
+      "type": "boolean"
+    },
+    "auth": {
+      "type": "boolean"
+    },
+    "created_files": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "generated_roots": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "check_ok": {
+      "type": "boolean"
+    },
+    "diagnostics": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "next": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}
