@@ -10,9 +10,12 @@ import (
 )
 
 // dotenvAllowedFiles only exclude dotenv files from builds, watches and
-// deployed sources; none reads one.
+// deployed sources, or name the .env.example template and operator .env file
+// of `scenery build --compose` (publication copies that file opaquely across
+// regenerations); none parses or loads one.
 var dotenvAllowedFiles = map[string]bool{
 	"internal/build/source.go":             true,
+	"internal/deploygen/compose.go":        true,
 	"internal/generate/generate_python.go": true,
 	"internal/rustbuild/build.go":          true,
 	"internal/watchignore/inputs.go":       true,

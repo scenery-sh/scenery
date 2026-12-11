@@ -68,7 +68,7 @@ var payloadSchemaRevisions = map[string]string{
 	"scenery.harness.self.summary":      "sha256:56b62406d978106c303b79a830a4655c69a0f9a8fe4d2ab74a5922b917241b7d",
 	"scenery.harness.test_timing":       "sha256:ad1fdd2df41c8f116886f3d399729816183e8424d870be6dd62e2d269d53aab3",
 	"scenery.harness.toolchain":         "sha256:edb5bd2a880e5ed8d87baa7906437520766479ffe7f9a26d754ce35c3656e3a3",
-	"scenery.build.result":              "sha256:ec81503bb7e8d37ae0b258b779649b1e474dd32e0b2d5c98ba1d6d6b20f1a76b",
+	"scenery.build.result":              "sha256:fff5ecf3ef86dfee620b5c37e05b41f2bf39d7336461230567bff55eb931a421",
 	"scenery.build.desktop":             "sha256:7cfea8f3c11ee0afce6b9718565506a3ef86ae2de7da0265f896c67ca3eccfe7",
 	"scenery.run.event":                 "sha256:783d6c49d9a0f2b57acebc0d1c11f9e155a7b2d9a3c70bc171f4a7d48e6d8138",
 	"scenery.dev-runtime.wait":          "sha256:5af3ad92479f7dba849334ba8175ce38d157da809a999882431f6673676ae427",

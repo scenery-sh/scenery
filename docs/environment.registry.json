@@ -2348,6 +2348,26 @@
       "docs": []
     },
     {
+      "name": "SCENERY_AUTH_DELIVERY_WEBHOOK_SECRET",
+      "match": "exact",
+      "scope": "runtime",
+      "direction": "injected_user_input",
+      "category": "app.services.auth",
+      "stability": "beta",
+      "secret": true,
+      "allowed_in": [
+        "code",
+        "docs",
+        "tests"
+      ],
+      "owner": "scenery kernel / auth delivery",
+      "rationale": "Default HMAC secret a production scenery-kernel signs auth.delivery.mode = \"webhook\" requests with when auth.delivery.webhook_secret_env names no other variable; `scenery build --compose|--k8s` lists it for operators.",
+      "preferred_surface": "operator deployment secret named by auth.delivery.webhook_secret_env",
+      "replacement": "",
+      "sunset": "",
+      "docs": []
+    },
+    {
       "name": "SCENERY_PROD_URL",
       "match": "exact",
       "scope": "runtime",

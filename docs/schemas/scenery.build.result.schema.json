@@ -25,10 +25,10 @@
       "const": "scenery.build.result"
     },
     "schema_revision": {
-      "const": "sha256:ec81503bb7e8d37ae0b258b779649b1e474dd32e0b2d5c98ba1d6d6b20f1a76b"
+      "const": "sha256:fff5ecf3ef86dfee620b5c37e05b41f2bf39d7336461230567bff55eb931a421"
     },
     "output_path": {
-      "description": "The application bundle directory, or with --oci-context the image build context directory.",
+      "description": "The application bundle directory, with --oci-context the image build context directory, or with --compose or --k8s the deployment manifest directory.",
       "type": "string",
       "minLength": 1
     },
@@ -59,6 +59,50 @@
         "image_id": {
           "type": "string",
           "pattern": "^sha256:[a-f0-9]{64}$"
+        }
+      }
+    },
+    "deploy": {
+      "description": "The deployment manifests of a --compose or --k8s build, written to output_path.",
+      "type": "object",
+      "required": [
+        "format",
+        "image",
+        "replicas",
+        "split_roles",
+        "files"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "format": {
+          "enum": [
+            "compose",
+            "k8s"
+          ]
+        },
+        "image": {
+          "type": "string",
+          "minLength": 1
+        },
+        "replicas": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "split_roles": {
+          "type": "boolean"
+        },
+        "namespace": {
+          "type": "string",
+          "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$"
+        },
+        "files": {
+          "description": "Generated files relative to output_path, sorted.",
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
         }
       }
     }

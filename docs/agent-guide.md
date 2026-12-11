@@ -48,6 +48,8 @@ scenery add module <name> --runtime go|rust|ts|js|python -o json
 
 Start a new application with `scenery new <name> [--runtime go|rust|ts|js|python] [--frontend vite] [--db] [--auth] -o json`: it writes a concise app (`app.scn`, a `hello` starter module with `GET /api/hello/ping`, a starter test, optional `provider.postgres` data source with pinned `app.lock.scn`, standard session auth, and a Vite frontend using `typescript_client`), generates contracts, and compiles it offline. Follow its `next` steps (`scenery check` validates native implementations).
 
+Deploy with `scenery build --oci <image>` and derive manifests for that image from the compiled graph (no Docker needed): `scenery build --compose|--k8s [--image <ref>] [--replicas <n>] [--split-roles] [--namespace <name>] -o json` writes `dist/deploy/<format>` with a `config.snapshot.json` whose secrets are `{"$env": "NAME"}` references, plus PostgreSQL, storage and probe wiring the graph needs.
+
 ## 2. Concise `.scn` Conventions
 
 ### Always explicit (fail-closed)

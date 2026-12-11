@@ -15,8 +15,9 @@ import (
 )
 
 // buildCommand builds the application's portable Rust host bundle, with
-// --oci a Linux container image of it, or with --desktop the Tauri desktop
-// shells of its frontends.
+// --oci a Linux container image of it, with --compose or --k8s deployment
+// manifests for that image, or with --desktop the Tauri desktop shells of its
+// frontends.
 func buildCommand(out io.Writer, args []string) error {
 	outputPath := ""
 	appRootFlag := ""
@@ -28,6 +29,9 @@ func buildCommand(out io.Writer, args []string) error {
 	desktop := false
 	development := false
 	jsonOutput := false
+	compose, k8s, splitRoles := false, false, false
+	deployImage, namespace := "", ""
+	replicas := 1
 	flags := newCLIFlagSet("build")
 	flags.StringVar(&outputPath, "output", "", "")
 	registerJSONOutput(flags, &jsonOutput)
@@ -39,11 +43,21 @@ func buildCommand(out io.Writer, args []string) error {
 	flags.StringVar(&ociContext, "oci-context", "", "")
 	flags.BoolVar(&desktop, "desktop", false, "")
 	flags.BoolVar(&development, "development", false, "")
+	flags.BoolVar(&compose, "compose", false, "")
+	flags.BoolVar(&k8s, "k8s", false, "")
+	flags.StringVar(&deployImage, "image", "", "")
+	flags.StringVar(&namespace, "namespace", "", "")
+	flags.IntVar(&replicas, "replicas", 1, "")
+	flags.BoolVar(&splitRoles, "split-roles", false, "")
 	positionals, err := parseCLIFlags(flags, args)
 	if err != nil {
 		return fmt.Errorf("invalid_request: %w", err)
 	}
 	if err := rejectCLIPositionals(positionals); err != nil {
+		return fmt.Errorf("invalid_request: %w", err)
+	}
+	deploy, err := parseDeployRequest(flags, compose, k8s, deployImage, namespace, replicas, splitRoles, outputPath)
+	if err != nil {
 		return fmt.Errorf("invalid_request: %w", err)
 	}
 	oci := cliFlagSet(flags, "oci")
@@ -100,6 +114,9 @@ func buildCommand(out io.Writer, args []string) error {
 	role := "artifact"
 	if development {
 		role = "development"
+	}
+	if deploy != nil {
+		return buildDeployCommand(out, compiled, appRoot, cfg, *deploy, jsonOutput)
 	}
 	if oci {
 		return buildOCICommand(context.Background(), out, compiled, appRoot, cfg, targetName, image, jsonOutput)

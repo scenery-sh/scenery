@@ -196,7 +196,7 @@ curl --json '{"amount":"42"}' http://localhost:4624/api/quote
 | `scenery db query --service <module> '<sql>' -o json` | Run one parameterized statement in the module's PostgreSQL schema (`--param`, `--limit`, `--timeout`) |
 | `scenery durable run <target> -o json` | Run a durable execution or schedule in the dev Host and collect its result, logs, and spans (`--wait=false` for async dispatch) |
 | `scenery add module <name> --runtime <go\|rust\|ts\|js\|python> -o json` | Scaffold a module and starter test, generate contracts, and check the app |
-| `scenery build [--oci <image>]` | Build a self-contained Host bundle or a distroless Linux OCI container image |
+| `scenery build [--oci <image> \| --compose \| --k8s]` | Build a self-contained Host bundle, a distroless Linux OCI container image, or Docker Compose / Kubernetes manifests for it |
 | `scenery openapi` | Emit a brand-neutral OpenAPI 3.1.1 document for declared HTTP gateways |
 | `scenery logs --follow` | Stream application logs |
 | `scenery check -o json` | Validate `.scn` declarations and worker contracts across runtimes with `file:line`, expected signatures, and `used_by` blast radius |
@@ -222,6 +222,18 @@ docker run -p 4000:4000 \
   -e OTEL_EXPORTER_OTLP_ENDPOINT=https://otel.example.com \
   -e OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20$OTEL_TOKEN" \
   registry.example.com/shop:1.4.0
+```
+
+`scenery build --compose` and `scenery build --k8s` derive deployment manifests
+from the compiled graph without Docker or toolchains: a `config.snapshot.json`
+with `{"$env": ...}` references for every declared secret, PostgreSQL when the
+graph needs SQL, hardened distroless-nonroot containers, `/healthz` and
+`/readyz` probes, and `--split-roles` ingress/worker workloads
+(`--image`, `--replicas`, `--namespace`; output in `dist/deploy/<format>`):
+
+```sh
+scenery build --compose --image registry.example.com/shop:1.4.0
+scenery build --k8s --image registry.example.com/shop:1.4.0 --split-roles --replicas 3 --namespace prod
 ```
 
 Configuration snapshots reference injected secrets as `{"$env": "STRIPE_KEY"}`;

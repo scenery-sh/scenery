@@ -42,6 +42,15 @@ var scalarGoTypes = map[string]reflect.Type{
 // numberWire lists scalar types whose contract wire form is a JSON number.
 var numberWire = map[string]bool{"int32": true, "uint32": true, "float32": true, "float64": true}
 
+// StringWire reports whether the input's value has a JSON string wire form,
+// so it can be supplied as text such as an environment variable. Booleans,
+// JSON-number scalars and collections cannot.
+func StringWire(input Input) bool {
+	typeExpression := valueType(input)
+	_, scalar := scalarGoTypes[typeExpression]
+	return scalar && typeExpression != "bool" && !numberWire[typeExpression]
+}
+
 // valueType returns the type a configured value must satisfy: an optional
 // input's value is its inner type, because absence is expressed by not
 // configuring (or by an explicit null), never by the wire value itself.

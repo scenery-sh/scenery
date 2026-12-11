@@ -465,10 +465,12 @@ var helpCommands = []helpCommandEntry{
 	{
 		Command: "build",
 		Group:   "Build and checks",
-		Summary: "Build the deployable application bundle, its Linux container image, or a configured desktop shell.",
+		Summary: "Build the deployable application bundle, its Linux container image, Docker Compose or Kubernetes manifests for that image, or a configured desktop shell.",
 		Usage: []string{
 			"scenery build [--development] [--target <go-target>] [--app-root <path>] [--output <dir>] [-o human|json]",
 			"scenery build --oci <image> [--platform linux/amd64|linux/arm64] [--oci-context <dir>] [--target <go-target>] [--app-root <path>] [-o human|json]",
+			"scenery build --compose [--image <ref>] [--replicas <n>] [--split-roles] [--app-root <path>] [--output <dir>] [-o human|json]",
+			"scenery build --k8s [--image <ref>] [--namespace <name>] [--replicas <n>] [--split-roles] [--app-root <path>] [--output <dir>] [-o human|json]",
 			"scenery build --desktop [--env <name>] [--app-root <path>] [-o human|json]",
 		},
 		Flags: []string{
@@ -478,12 +480,24 @@ var helpCommands = []helpCommandEntry{
 			"--oci <image>",
 			"--platform linux/amd64|linux/arm64",
 			"--oci-context <dir>",
+			"--compose",
+			"--k8s",
+			"--image <ref>",
+			"--namespace <name>",
+			"--replicas <n>",
+			"--split-roles",
 			"--desktop",
 			"--env <name>",
 			"--app-root <path>",
 			"-o human|json",
 		},
 		RequiredCombinations: []helpRequiredCombination{
+			{When: "--compose", ConflictsWith: []string{"--k8s", "--oci", "--desktop", "--development", "--target", "--env", "--platform", "--oci-context"}},
+			{When: "--k8s", ConflictsWith: []string{"--compose", "--oci", "--desktop", "--development", "--target", "--env", "--platform", "--oci-context"}},
+			{When: "--image", Requires: []string{"--compose|--k8s"}},
+			{When: "--replicas", Requires: []string{"--compose|--k8s"}},
+			{When: "--split-roles", Requires: []string{"--compose|--k8s"}},
+			{When: "--namespace", Requires: []string{"--k8s"}},
 			{When: "--env", Requires: []string{"--desktop"}},
 			{When: "--development", ConflictsWith: []string{"--desktop"}},
 			{When: "--desktop", ConflictsWith: []string{"--target", "--output", "--development"}},
@@ -496,6 +510,8 @@ var helpCommands = []helpCommandEntry{
 		OutputSchemas: []helpOutputSchema{
 			{Mode: "application", Kind: "scenery.build.result"},
 			{Mode: "oci", Kind: "scenery.build.result"},
+			{Mode: "compose", Kind: "scenery.build.result"},
+			{Mode: "k8s", Kind: "scenery.build.result"},
 			{Mode: "desktop", Kind: "scenery.build.desktop"},
 		},
 		CommonExitCategories: []helpExitCategory{
