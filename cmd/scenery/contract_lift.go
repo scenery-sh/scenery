@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -250,38 +251,33 @@ func liftGoStructsToRecords(dir string, selectedTypes []string) ([]liftedRecord,
 		for len(queue) > 0 {
 			cur := queue[0]
 			queue = queue[1:]
-			st := rawStructs[cur]
-			if st == nil || st.Fields == nil {
-				continue
-			}
-			for _, f := range st.Fields.List {
-				for _, ref := range referencedLocalIdents(f.Type) {
-					if _, exists := rawStructs[ref]; exists && !selectedSet[ref] {
-						selectedSet[ref] = true
-						names = append(names, ref)
-						queue = append(queue, ref)
-					}
+			for _, ref := range referencedLocalIdents(rawStructs[cur]) {
+				if _, exists := rawStructs[ref]; exists && !selectedSet[ref] {
+					selectedSet[ref] = true
+					names = append(names, ref)
+					queue = append(queue, ref)
 				}
 			}
 		}
 		sort.Strings(names)
 	}
 
-	knownRecords := map[string]string{}
+	lift := goRecordLift{named: map[string]string{}, reserved: map[string]bool{}}
+	for name := range rawStructs {
+		lift.reserved[goStructToSnake(name)] = true
+	}
 	for _, name := range names {
-		knownRecords[name] = goStructToSnake(name)
+		lift.named[name] = goStructToSnake(name)
 	}
 
-	var out []liftedRecord
 	for _, name := range names {
-		st := rawStructs[name]
-		rec := buildLiftedRecord(name, st, knownRecords)
+		rec := lift.record(name, lift.named[name], rawStructs[name])
 		if len(rec.Fields) == 0 && len(explicitFilter) == 0 {
 			continue
 		}
-		out = append(out, rec)
+		lift.records = append(lift.records, rec)
 	}
-	return out, nil
+	return lift.records, nil
 }
 
 func shouldSkipInferredStruct(name string, st *ast.StructType) bool {
@@ -326,6 +322,16 @@ func isLiftableGoType(expr ast.Expr) bool {
 		return isLiftableGoType(t.Value)
 	case *ast.SelectorExpr:
 		return true
+	case *ast.StructType:
+		for _, field := range t.Fields.List {
+			_, _, skip := parseJSONStructTag(field.Tag)
+			if !skip && slices.ContainsFunc(field.Names, (*ast.Ident).IsExported) && !isLiftableGoType(field.Type) {
+				return false
+			}
+		}
+		return true
+	case *ast.ParenExpr:
+		return isLiftableGoType(t.X)
 	case *ast.InterfaceType:
 		return t.Methods == nil || len(t.Methods.List) == 0
 	default:
@@ -345,12 +351,28 @@ func referencedLocalIdents(expr ast.Expr) []string {
 		return referencedLocalIdents(t.Elt)
 	case *ast.MapType:
 		return referencedLocalIdents(t.Value)
+	case *ast.ParenExpr:
+		return referencedLocalIdents(t.X)
+	case *ast.StructType:
+		var refs []string
+		for _, field := range t.Fields.List {
+			_, _, skip := parseJSONStructTag(field.Tag)
+			if !skip && slices.ContainsFunc(field.Names, (*ast.Ident).IsExported) {
+				refs = append(refs, referencedLocalIdents(field.Type)...)
+			}
+		}
+		return refs
 	}
 	return nil
 }
 
-func buildLiftedRecord(goName string, st *ast.StructType, knownRecords map[string]string) liftedRecord {
-	recName := goStructToSnake(goName)
+type goRecordLift struct {
+	named    map[string]string
+	reserved map[string]bool
+	records  []liftedRecord
+}
+
+func (lift *goRecordLift) record(goName, recName string, st *ast.StructType) liftedRecord {
 	var fields []liftedField
 	if st.Fields != nil {
 		for _, f := range st.Fields.List {
@@ -366,15 +388,14 @@ func buildLiftedRecord(goName string, st *ast.StructType, knownRecords map[strin
 					continue
 				}
 				fieldName := goStructToSnake(ident.Name)
-				wireName := ""
-				if tagName != "" {
-					if isValidSceneryFieldName(tagName) {
-						fieldName = tagName
-					} else {
-						wireName = tagName
-					}
+				wireName := tagName
+				if wireName == "" {
+					wireName = ident.Name
 				}
-				scnType := goExprToSceneryType(f.Type, knownRecords)
+				if isValidSceneryFieldName(wireName) {
+					fieldName, wireName = wireName, ""
+				}
+				scnType := lift.fieldType(f.Type, goName+"."+ident.Name, recName+"_"+fieldName)
 				if omitempty && !strings.HasPrefix(scnType, "optional(") {
 					scnType = "optional(" + scnType + ")"
 				}
@@ -398,7 +419,10 @@ func parseJSONStructTag(tag *ast.BasicLit) (name string, omitempty, skip bool) {
 	if tag == nil {
 		return "", false, false
 	}
-	raw := strings.Trim(tag.Value, "`")
+	raw, err := strconv.Unquote(tag.Value)
+	if err != nil {
+		return "", false, false
+	}
 	jsonTag := reflect.StructTag(raw).Get("json")
 	if jsonTag == "-" {
 		return "", false, true
@@ -412,8 +436,10 @@ func parseJSONStructTag(tag *ast.BasicLit) (name string, omitempty, skip bool) {
 	return name, omitempty, false
 }
 
-func goExprToSceneryType(expr ast.Expr, knownRecords map[string]string) string {
+func (lift *goRecordLift) fieldType(expr ast.Expr, goPath, recordName string) string {
 	switch t := expr.(type) {
+	case *ast.ParenExpr:
+		return lift.fieldType(t.X, goPath, recordName)
 	case *ast.Ident:
 		switch t.Name {
 		case "string":
@@ -435,13 +461,13 @@ func goExprToSceneryType(expr ast.Expr, knownRecords map[string]string) string {
 		case "any":
 			return "json"
 		default:
-			if rec, ok := knownRecords[t.Name]; ok {
+			if rec, ok := lift.named[t.Name]; ok {
 				return "record." + rec
 			}
 			return "json"
 		}
 	case *ast.StarExpr:
-		inner := goExprToSceneryType(t.X, knownRecords)
+		inner := lift.fieldType(t.X, goPath, recordName)
 		if strings.HasPrefix(inner, "nullable(") {
 			return inner
 		}
@@ -450,16 +476,31 @@ func goExprToSceneryType(expr ast.Expr, knownRecords map[string]string) string {
 		if ident, ok := t.Elt.(*ast.Ident); ok && ident.Name == "byte" {
 			return "bytes"
 		}
-		return "list(" + goExprToSceneryType(t.Elt, knownRecords) + ")"
+		return "list(" + lift.fieldType(t.Elt, goPath, recordName) + ")"
 	case *ast.MapType:
 		if keyIdent, ok := t.Key.(*ast.Ident); ok && keyIdent.Name == "string" {
-			valType := goExprToSceneryType(t.Value, knownRecords)
+			valType := lift.fieldType(t.Value, goPath, recordName)
 			if valType == "json" {
 				return "json"
 			}
 			return "map(" + valType + ")"
 		}
 		return "json"
+	case *ast.StructType:
+		// Embedded fields can change the set of JSON object keys through promotion.
+		for _, field := range t.Fields.List {
+			if _, _, skip := parseJSONStructTag(field.Tag); len(field.Names) == 0 && !skip {
+				return "json"
+			}
+		}
+		name := recordName
+		for suffix := 2; lift.reserved[name]; suffix++ {
+			name = fmt.Sprintf("%s_%d", recordName, suffix)
+		}
+		lift.reserved[name] = true
+		rec := lift.record(goPath, name, t)
+		lift.records = append(lift.records, rec)
+		return "record." + name
 	case *ast.SelectorExpr:
 		if pkg, ok := t.X.(*ast.Ident); ok {
 			full := pkg.Name + "." + t.Sel.Name
