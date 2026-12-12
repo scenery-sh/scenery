@@ -64,7 +64,7 @@ func resolveModuleLocation(root, callerDirectory, source string, lockfile *Lockf
 		return resolvedModuleLocation{}, fmt.Errorf("module source must be a non-empty portable path or registry identity")
 	}
 	localPath := filepath.Clean(filepath.Join(callerDirectory, filepath.FromSlash(source)))
-	localInfo, localErr := os.Stat(localPath)
+	localInfo, localErr := observedStat(localPath)
 	local := strings.HasPrefix(source, "./") || strings.HasPrefix(source, "../") || localErr == nil && localInfo.IsDir()
 	if local {
 		if !pathWithin(root, localPath) {
@@ -435,6 +435,9 @@ func lockedProviderDescriptor(root string, entry LockEntry) (ProviderDescriptor,
 }
 
 func lockedCachePath(root, integrity string) (string, error) {
+	// Registry cache entries live outside the workspace; compile reuse does
+	// not replay them, so a graph that consulted one is always recompiled.
+	markCompileOpaque()
 	hexDigest := strings.TrimPrefix(integrity, "sha256:")
 	type cacheCandidate struct {
 		anchor string
@@ -461,6 +464,7 @@ func lockedCachePath(root, integrity string) (string, error) {
 }
 
 func registryContentDigest(root string) (string, error) {
+	markCompileOpaque()
 	info, err := os.Lstat(root)
 	if err != nil {
 		return "", err

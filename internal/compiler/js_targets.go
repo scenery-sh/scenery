@@ -2,7 +2,6 @@ package compiler
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -30,7 +29,7 @@ func validateJSTargets(root string, resources []Resource) []Diagnostic {
 		case "scenery.js-workspace":
 			relative := stringValue(resource.Spec["root"])
 			directory := filepath.Join(root, filepath.FromSlash(relative))
-			info, err := os.Lstat(directory)
+			info, err := observedLstat(directory)
 			if !filepath.IsLocal(relative) || err != nil || !info.IsDir() || rejectPathSymlinks(root, directory) != nil {
 				report(resource, "SCN6164", "js_workspace root must be a workspace-relative directory without symlinks")
 				continue
@@ -92,7 +91,7 @@ func selectJSWorkerTarget(root string, resources []Resource, byAddress map[strin
 		Entry:     stringValue(declaration["entry"]),
 	}
 	entryPath := filepath.Join(root, target.Directory, filepath.FromSlash(target.Entry))
-	info, err := os.Lstat(entryPath)
+	info, err := observedLstat(entryPath)
 	extensions := []string{".js", ".mjs"}
 	if stringValue(service.Spec["runtime"]) == "ts" {
 		extensions = []string{".ts", ".mts"}

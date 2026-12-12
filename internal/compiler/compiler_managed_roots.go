@@ -334,7 +334,7 @@ func declaredResourceFileInputs(root string, sources []*Source) ([]workspaceRevi
 	inputs := make([]workspaceRevisionInputPath, 0, len(sorted))
 	for _, rel := range sorted {
 		full := filepath.Join(root, filepath.FromSlash(rel))
-		info, err := os.Lstat(full)
+		info, err := observedLstat(full)
 		if err == nil {
 			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 				return nil, fmt.Errorf("%s must be a regular workspace file", rel)

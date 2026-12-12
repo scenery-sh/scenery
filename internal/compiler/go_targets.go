@@ -2,7 +2,6 @@ package compiler
 
 import (
 	"go/build"
-	"os"
 	"path/filepath"
 	goruntime "runtime"
 	"sort"
@@ -22,7 +21,7 @@ func validateGoTargets(root string, resources []Resource) []Diagnostic {
 			absolute := filepath.Clean(filepath.Join(root, filepath.FromSlash(rootValue)))
 			if rootValue == "" || filepath.IsAbs(rootValue) || !pathWithin(root, absolute) {
 				diagnostics = append(diagnostics, goTargetDiagnostic("SCN6130", "Go module root must be a workspace-relative path", resource))
-			} else if info, err := os.Lstat(absolute); err != nil || !info.IsDir() {
+			} else if info, err := observedLstat(absolute); err != nil || !info.IsDir() {
 				diagnostics = append(diagnostics, goTargetDiagnostic("SCN6130", "Go module root must be an available directory", resource))
 			} else if err := rejectPathSymlinks(root, absolute); err != nil {
 				diagnostics = append(diagnostics, goTargetDiagnostic("SCN6130", "Go module root must not traverse symlinks", resource))

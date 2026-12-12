@@ -14,6 +14,12 @@ const standardAuthProjectionModule = "std_auth"
 // inspection and client generation. Runtime composition excludes this slice
 // because scenery.sh/auth registers the handlers itself.
 func frameworkAuthConfig(root string) (appcfg.AuthConfig, error) {
+	cfg, err := discoverFrameworkAuthConfig(root)
+	recordObservation(fsObservationKey{kind: observeAuthConfig, path: root}, authConfigOutcome(cfg, err), false)
+	return cfg, err
+}
+
+func discoverFrameworkAuthConfig(root string) (appcfg.AuthConfig, error) {
 	_, cfg, err := appcfg.DiscoverRoot(root)
 	if err != nil {
 		if errors.Is(err, appcfg.ErrRootNotFound) {

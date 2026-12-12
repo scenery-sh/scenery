@@ -27,7 +27,7 @@ var (
 	Format             = scn.Format
 
 	pathWithin         = scn.PathWithin
-	rejectPathSymlinks = scn.RejectPathSymlinks
+	rejectPathSymlinks = observedRejectPathSymlinks
 
 	literalString            = scn.LiteralString
 	requireLiteralString     = scn.RequireLiteralString

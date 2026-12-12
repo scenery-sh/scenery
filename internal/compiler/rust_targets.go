@@ -1,7 +1,6 @@
 package compiler
 
 import (
-	"os"
 	"path/filepath"
 	"regexp"
 )
@@ -25,7 +24,7 @@ func validateRustTargets(root string, resources []Resource) []Diagnostic {
 			relative := stringValue(resource.Spec["root"])
 			directory := filepath.Join(root, filepath.FromSlash(relative))
 			manifest := filepath.Join(directory, "Cargo.toml")
-			info, err := os.Lstat(manifest)
+			info, err := observedLstat(manifest)
 			if relative == "" || filepath.IsAbs(relative) || !pathWithin(root, directory) || err != nil || !info.Mode().IsRegular() || rejectPathSymlinks(root, manifest) != nil {
 				report(resource, "SCN6160", "rust_workspace root requires a workspace-relative regular Cargo.toml without symlinks")
 				continue
@@ -68,7 +67,7 @@ func validateRustTargets(root string, resources []Resource) []Diagnostic {
 		}
 		directory := filepath.Join(root, filepath.FromSlash(stringValue(module.Spec["workspace_package_root"])))
 		manifest := filepath.Join(directory, "Cargo.toml")
-		info, err := os.Lstat(manifest)
+		info, err := observedLstat(manifest)
 		if err != nil || !info.Mode().IsRegular() || rejectPathSymlinks(root, manifest) != nil {
 			report(service, "SCN6163", "Rust service module requires a regular Cargo.toml without symlinks")
 			continue

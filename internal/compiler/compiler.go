@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"unicode/utf8"
 
 	"scenery.sh/internal/machine"
 	"scenery.sh/internal/scn"
@@ -68,25 +67,55 @@ func CompileDeclarationsUnvalidatedContext(ctx context.Context, root string) (*R
 }
 
 func compileUnvalidatedResult(ctx context.Context, root string, mode workspacetx.ReadMode, declarationsOnly bool) (*Result, error) {
+	result, _, err := compileReusingResult(ctx, root, mode, declarationsOnly)
+	return result, err
+}
+
+// compileReusingResult compiles root or, when the workspace provably still
+// compiles to a remembered graph, returns a private copy of it. reused
+// reports the latter; a reused graph was validated against the current
+// workspace after this call began.
+func compileReusingResult(ctx context.Context, root string, mode workspacetx.ReadMode, declarationsOnly bool) (_ *Result, reused bool, _ error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if err := workspacetx.RecoverOrReject(root, mode); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	result, err := compileResultWithMode(root, declarationsOnly)
+	absRoot, err := filepath.Abs(root)
 	if err != nil {
-		return result, err
+		return nil, false, err
+	}
+	if !compileReuseEnabled.Load() {
+		result, err := compileResultWithMode(absRoot, declarationsOnly)
+		if err == nil {
+			err = ctx.Err()
+		}
+		return result, false, err
+	}
+	key := compileReuseKey{root: absRoot, declarationsOnly: declarationsOnly}
+	if result, ok := reuseCompile(key, mode); ok {
+		if err := ctx.Err(); err != nil {
+			return result, true, err
+		}
+		return result, true, nil
+	}
+	recorder := startCompileRecorder()
+	result, err := compileResultWithMode(absRoot, declarationsOnly)
+	observations, opaque := recorder.stop()
+	if err != nil {
+		return result, false, err
 	}
 	if err := ctx.Err(); err != nil {
-		return result, err
+		return result, false, err
 	}
-	return result, nil
+	rememberCompile(key, result, observations, opaque)
+	return result, false, nil
 }
 
 func compileValidatedResult(ctx context.Context, root string, mode workspacetx.ReadMode) (*Result, error) {
-	result, err := compileUnvalidatedResult(ctx, root, mode, false)
-	if err != nil {
+	result, reused, err := compileReusingResult(ctx, root, mode, false)
+	if err != nil || reused {
 		return result, err
 	}
 	unchanged, err := snapshotUnchanged(result, mode)
@@ -830,132 +859,6 @@ func literalStringList(block *Block, name string) []string {
 		}
 	}
 	return result
-}
-
-// globMatcher holds pattern segments split once. A workspace-revision walk
-// tests every file against the same constant include/exclude patterns, so
-// splitting them per file is pure repeated work.
-type globMatcher [][]string
-
-func newGlobMatcher(patterns []string) globMatcher {
-	if len(patterns) == 0 {
-		return nil
-	}
-	matcher := make(globMatcher, 0, len(patterns))
-	for _, pattern := range patterns {
-		matcher = append(matcher, strings.Split(filepath.ToSlash(pattern), "/"))
-	}
-	return matcher
-}
-
-func (m globMatcher) matches(value string) bool {
-	if len(m) == 0 {
-		return false
-	}
-	var storage [16]string
-	return m.matchesSegments(splitGlobValue(value, storage[:0]))
-}
-
-func (m globMatcher) matchesSegments(segments []string) bool {
-	for _, pattern := range m {
-		if matchGlobSegments(pattern, segments) {
-			return true
-		}
-	}
-	return false
-}
-
-// coversDirectory reports whether one pattern matches every path beneath
-// directory, which is the case for a pattern that names the directory segment
-// by segment and ends in `**`. It is deliberately conservative: a pattern of
-// another shape may cover the directory too, and the directory is then walked.
-func (m globMatcher) coversDirectory(directory string) bool {
-	if len(m) == 0 {
-		return false
-	}
-	var storage [16]string
-	segments := splitGlobValue(directory, storage[:0])
-	for _, pattern := range m {
-		if len(pattern) != len(segments)+1 || pattern[len(segments)] != "**" {
-			continue
-		}
-		covered := true
-		for index, segment := range segments {
-			if pattern[index] == "**" || !matchGlobSegment(pattern[index], segment) {
-				covered = false
-				break
-			}
-		}
-		if covered {
-			return true
-		}
-	}
-	return false
-}
-
-// Common workspace paths fit on the caller's stack. Deeper paths allocate one
-// correctly sized slice, preserving empty segments and the same glob grammar.
-func splitGlobValue(value string, storage []string) []string {
-	value = filepath.ToSlash(value)
-	count := strings.Count(value, "/") + 1
-	if cap(storage) < count {
-		storage = make([]string, 0, count)
-	}
-	for segment := range strings.SplitSeq(value, "/") {
-		storage = append(storage, segment)
-	}
-	return storage
-}
-
-func matchGlobSegments(pattern, value []string) bool {
-	if len(pattern) == 0 {
-		return len(value) == 0
-	}
-	if pattern[0] == "**" {
-		for index := 0; index <= len(value); index++ {
-			if matchGlobSegments(pattern[1:], value[index:]) {
-				return true
-			}
-		}
-		return false
-	}
-	if len(value) == 0 {
-		return false
-	}
-	return matchGlobSegment(pattern[0], value[0]) && matchGlobSegments(pattern[1:], value[1:])
-}
-
-// matchGlobSegment matches `*`/`?` with rune semantics. Walk UTF-8 byte
-// boundaries directly so even long filenames need no temporary rune slices.
-func matchGlobSegment(pattern, value string) bool {
-	patternIndex, valueIndex := 0, 0
-	starPattern, starValue := -1, 0
-	for valueIndex < len(value) {
-		if patternIndex < len(pattern) && pattern[patternIndex] == '*' {
-			starPattern, starValue = patternIndex, valueIndex
-			patternIndex++
-			continue
-		}
-		if patternIndex < len(pattern) {
-			patternRune, patternWidth := utf8.DecodeRuneInString(pattern[patternIndex:])
-			valueRune, valueWidth := utf8.DecodeRuneInString(value[valueIndex:])
-			if patternRune == '?' || patternRune == valueRune {
-				patternIndex += patternWidth
-				valueIndex += valueWidth
-				continue
-			}
-		}
-		if starPattern < 0 {
-			return false
-		}
-		_, width := utf8.DecodeRuneInString(value[starValue:])
-		starValue += width
-		patternIndex, valueIndex = starPattern+1, starValue
-	}
-	for patternIndex < len(pattern) && pattern[patternIndex] == '*' {
-		patternIndex++
-	}
-	return patternIndex == len(pattern)
 }
 
 func containsBase(paths []string, base string) bool {

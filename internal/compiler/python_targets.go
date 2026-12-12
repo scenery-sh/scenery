@@ -2,7 +2,6 @@ package compiler
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -46,7 +45,7 @@ func validatePythonTargets(root string, resources []Resource) []Diagnostic {
 		case "scenery.python-workspace":
 			relative := stringValue(resource.Spec["root"])
 			directory := filepath.Join(root, filepath.FromSlash(relative))
-			info, err := os.Lstat(directory)
+			info, err := observedLstat(directory)
 			if !filepath.IsLocal(relative) || err != nil || !info.IsDir() || rejectPathSymlinks(root, directory) != nil {
 				report(resource, "SCN6168", "python_workspace root must be a workspace-relative directory without symlinks")
 				continue
@@ -108,7 +107,7 @@ func selectPythonWorkerTarget(root string, resources []Resource, byAddress map[s
 		Entry:     stringValue(declaration["entry"]),
 	}
 	entryPath := filepath.Join(root, target.Directory, filepath.FromSlash(target.Entry))
-	info, err := os.Lstat(entryPath)
+	info, err := observedLstat(entryPath)
 	if !filepath.IsLocal(target.Directory) || !filepath.IsLocal(target.Entry) || filepath.Ext(target.Entry) != ".py" ||
 		err != nil || !info.Mode().IsRegular() || rejectPathSymlinks(root, entryPath) != nil {
 		return PythonWorkerTarget{}, fmt.Errorf("python_contract entry must be a regular module-relative .py source file")

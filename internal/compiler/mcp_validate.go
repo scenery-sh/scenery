@@ -2,7 +2,6 @@ package compiler
 
 import (
 	"encoding/json"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -235,7 +234,7 @@ func validateMCPAssistantPaths(root string, resources []Resource) []Diagnostic {
 			absolute := filepath.Clean(filepath.Join(root, filepath.FromSlash(source)))
 			if !pathWithin(root, absolute) {
 				diagnostics = append(diagnostics, mcpDiagnostic(assistantSourcePathCode, "assistant source escapes the workspace", assistant, "/spec/implementation/source"))
-			} else if info, err := os.Lstat(absolute); err != nil || !info.IsDir() {
+			} else if info, err := observedLstat(absolute); err != nil || !info.IsDir() {
 				diagnostics = append(diagnostics, mcpDiagnostic(assistantSourcePathCode, "assistant source must be an available directory", assistant, "/spec/implementation/source"))
 			} else if err := rejectPathSymlinks(root, absolute); err != nil {
 				diagnostics = append(diagnostics, mcpDiagnostic(assistantSourcePathCode, "assistant source must not traverse symlinks", assistant, "/spec/implementation/source"))
@@ -269,7 +268,7 @@ func validateMCPAssistantPaths(root string, resources []Resource) []Diagnostic {
 					continue
 				}
 			}
-			info, err := os.Lstat(absolute)
+			info, err := observedLstat(absolute)
 			if err != nil || (regular && !info.Mode().IsRegular()) || (!regular && !info.IsDir()) {
 				diagnostics = append(diagnostics, mcpDiagnostic(assistantPackageLockCode, "assistant package file is unavailable", assistant, field))
 				continue
@@ -278,7 +277,7 @@ func validateMCPAssistantPaths(root string, resources []Resource) []Diagnostic {
 				diagnostics = append(diagnostics, mcpDiagnostic(assistantPackageLockCode, "assistant package file must not traverse symlinks", assistant, field))
 			}
 			if filepath.Base(filepath.FromSlash(path)) == "package.json" {
-				if content, err := os.ReadFile(absolute); err != nil || !json.Valid(content) {
+				if content, err := observedReadFile(absolute); err != nil || !json.Valid(content) {
 					diagnostics = append(diagnostics, mcpDiagnostic(assistantPackageLockCode, "assistant package.json must contain valid JSON", assistant, field))
 				}
 			}

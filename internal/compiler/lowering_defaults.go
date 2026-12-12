@@ -149,14 +149,14 @@ func readWorkspaceGoMod(root string) inferredGoMod {
 		return inferredGoMod{}
 	}
 	modPath := filepath.Join(root, "go.mod")
-	info, err := os.Lstat(modPath)
+	info, err := observedLstat(modPath)
 	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return inferredGoMod{}
 	}
 	if rejectPathSymlinks(root, modPath) != nil {
 		return inferredGoMod{}
 	}
-	data, err := os.ReadFile(modPath)
+	data, err := observedReadFile(modPath)
 	if err != nil {
 		return inferredGoMod{}
 	}
@@ -184,7 +184,7 @@ func regularWorkspaceFileExists(root, rel string) bool {
 		return false
 	}
 	full := filepath.Join(root, filepath.FromSlash(rel))
-	info, err := os.Lstat(full)
+	info, err := observedLstat(full)
 	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return false
 	}
@@ -197,14 +197,14 @@ func readCargoPackageName(root, relDir string) string {
 	}
 	rel := filepath.ToSlash(filepath.Join(relDir, "Cargo.toml"))
 	full := filepath.Join(root, filepath.FromSlash(rel))
-	info, err := os.Lstat(full)
+	info, err := observedLstat(full)
 	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return ""
 	}
 	if rejectPathSymlinks(root, full) != nil {
 		return ""
 	}
-	data, err := os.ReadFile(full)
+	data, err := observedReadFile(full)
 	if err != nil {
 		return ""
 	}

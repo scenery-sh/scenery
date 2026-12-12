@@ -79,6 +79,9 @@ func acquireWorktreeRuntime(ctx context.Context, machinePaths localagent.Paths, 
 		return nil, err
 	}
 	o := &worktreeRuntimeOwner{paths: paths, live: live, failure: make(chan error, 1)}
+	// The owner compiles this root from several subsystems (watch scan, build
+	// preparation, dev host, worker rebuilds); share validated graphs.
+	compiler.EnableCompileReuse()
 	success := false
 	defer func() {
 		if !success {
