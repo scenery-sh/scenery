@@ -2018,6 +2018,9 @@ export async function matchResponse(
     throw new ClientError("contract_violation", binding.address, `unexpected response ${response.status}`);
   }
 
+  // A single declared case for the status is unambiguous, so its decode error
+  // (which carries the offending field path) is reported instead of a generic one.
+  let violation: ClientError | undefined;
   for (const candidate of cases) {
     if (candidate.role !== "failure") continue;
     try {
@@ -2027,6 +2030,7 @@ export async function matchResponse(
       return { kind: "failure", name: candidate.name, problem: payload };
     } catch (cause) {
       if (!(cause instanceof ClientError) || cause.code !== "contract_violation") throw cause;
+      violation = cause;
     }
   }
   const completionMatches: unknown[] = [];
@@ -2037,9 +2041,11 @@ export async function matchResponse(
       completionMatches.push(bindingCompletionOutcome(candidate, await decodeBindingResponse(response.clone(), candidate, binding, registry)));
     } catch (cause) {
       if (!(cause instanceof ClientError) || cause.code !== "contract_violation") throw cause;
+      violation = cause;
     }
   }
   if (completionMatches.length === 1) return completionMatches[0];
+  if (cases.length === 1 && violation !== undefined) throw violation;
   throw new ClientError("contract_violation", binding.address, "response body contradicts the contract");
 }
 

@@ -10,6 +10,8 @@
   "files": [
     "../../compiler/testdata/house/clients/generated/public_api/index.ts",
     "../../compiler/testdata/house/clients/generated/public_api/dev-runtime.ts",
+    "../../compiler/testdata/house/clients/generated/public_api/testing.ts",
+    "../../compiler/testdata/native/clients/generated/public_api/testing.ts",
     "../../compiler/testdata/native/clients/generated/public_api/index.ts",
     "../../../testdata/assistant/clients/generated/public_api/index.ts",
     "./typescript_request_body_typecheck.ts"

@@ -268,6 +268,29 @@ scenery harness -o json --write
 
 Discover exact command grammar with `scenery help <command> -o json`.
 
+### Test a generated client offline
+
+The generated `testing.ts` module turns typed outcomes into HTTP responses
+using the same field names and codecs as the client. For example, from
+[`examples/webhook-inbox/client`](examples/webhook-inbox/client):
+
+```ts
+import { createScenarioClient } from "./generated/testing.js";
+
+const scenario = createScenarioClient([
+  { method: "status", outcome: {
+    kind: "result", name: "missing", value: { eventId: "evt-42" },
+  } },
+]);
+const result = await scenario.client.status({ eventId: "evt-42" });
+if (result.name !== "missing") throw new Error("Expected an unknown event");
+scenario.assertDone();
+```
+
+The client consumes responses in order and fails on unexpected requests.
+Pass a raw `response` in place of `outcome` to test malformed payloads,
+streams, or custom HTTP metadata. Import the helper directly in tests.
+
 ## Built for software factories
 
 <p align="center">

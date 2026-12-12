@@ -1,6 +1,6 @@
 {
   "compatibility_catalog": "scenery.compatibility-core",
-  "content_digest": "sha256:dd51568d2c606ae4b0f5caaf457d74372f42487bd5aaeca7b7f8cdea89b207b3",
+  "content_digest": "sha256:f98ab6d5dfe81c59ce23c399b161bb99d615e199d2a1079423fa6909b5ab54fb",
   "contract_revision": "sha256:920681e8bcff66bbe52a64f76451821a175cbf02bf2915bdcde09801f3ca3b54",
   "covered_bindings": [
     "house/binding/list_scene_events_http",
@@ -30,6 +30,7 @@
     "runtime.ts",
     "services/house.ts",
     "sync.ts",
+    "testing.ts",
     "types.ts"
   ],
   "generator": "scenery.generate.typescript",
@@ -43,9 +44,7 @@
   },
   "package": "@example/scenery-client",
   "producer": {
-    "version": "v0.3.7-0.20261209002011-c6a243a3eb0a+dirty",
-    "commit": "c6a243a3eb0a685c40881c1c3e039fb8ad93f8e8",
-    "built_at": "2026-12-09T00:20:11Z",
+    "version": "dev",
     "toolchain": {
       "go_version": "go1.27.0"
     }

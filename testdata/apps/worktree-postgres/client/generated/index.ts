@@ -1,5 +1,5 @@
 // Code generated for the application. DO NOT EDIT.
-export * from "./client.js";
+export { PublicApiClient, type PublicApiClientOptions, type PublicApiClientThrowing } from "./client.js";
 export * from "./types.js";
 export { createBrowserAuth, createReauthorizingFetch, extractJwtLifetimeMs } from "./auth.js";
 export type { BrowserAuthChangeEvent, BrowserAuthChannel, BrowserAuthLock, BrowserAuthOptions, BrowserAuthPauseReason, BrowserAuthPayload, BrowserAuthPrincipal, BrowserAuthSession, BrowserFetch, ReauthorizingFetchOptions } from "./auth.js";
