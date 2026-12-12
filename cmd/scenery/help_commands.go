@@ -19,6 +19,7 @@ var rootHelpGroups = []helpRootGroup{
 		{Command: "worker", Summary: "Run app workers"},
 		{Command: "build", Summary: "Build the deployable bundle"},
 		{Command: "check", Summary: "Check the app model and rolling-upgrade safety"},
+		{Command: "change", Summary: "Review contract changes and migrate compatible fixtures"},
 		{Command: "verify", Summary: "Run automatic contract proofs (rolling-upgrade safety and DB-branch fuzzing)"},
 		{Command: "test", Summary: "Run native module tests"},
 	}},
@@ -136,6 +137,7 @@ var helpReferenceGroups = []helpReferenceGroup{
 	{Name: "Build and checks", Commands: []string{
 		"scenery build",
 		"scenery check",
+		"scenery change",
 		"scenery verify",
 	}},
 	{Name: "Harness", Commands: []string{
@@ -593,6 +595,24 @@ var helpCommands = []helpCommandEntry{
 		SideEffectClass:      "local_artifacts",
 		JSON:                 true,
 		Stability:            "stable",
+	},
+	{
+		Command: "change",
+		Group:   "Build and checks",
+		Summary: "Compare effective contracts, locate consumers, and preview mechanical migrations.",
+		Usage: []string{
+			"scenery change --against <ref> [--fix] [--app-root <path>] [--quiet] [-o human|json]",
+		},
+		Flags: []string{"--against <ref>", "--fix", "--app-root <path>", "--quiet", "-o human|json"},
+		Notes: []string{
+			"Use a Git revision or a local application directory as the baseline. The default preview leaves application sources unchanged.",
+			"Use --fix to refresh managed artifacts and migrate supported *.scenery-fixture.json responses. The rolling_upgrade result is advisory. Use scenery verify --against <ref> to enforce compatibility.",
+		},
+		AppRootRequirement: "required",
+		SideEffectClass:    "local_artifacts",
+		OutputSchemas:      []helpOutputSchema{{Mode: "change", Kind: "scenery.change.result"}},
+		JSON:               true,
+		Stability:          "beta",
 	},
 	{
 		Command: "verify",

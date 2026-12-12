@@ -200,6 +200,7 @@ curl --json '{"amount":"42"}' http://localhost:4624/api/quote
 | `scenery openapi` | Emit a brand-neutral OpenAPI 3.1.1 document for declared HTTP gateways |
 | `scenery logs --follow` | Stream application logs |
 | `scenery check -o json` | Validate `.scn` declarations and worker contracts across runtimes with `file:line`, expected signatures, and `used_by` blast radius |
+| `scenery change --against main -o json` | Preview contract changes and their consumers before migrating test fixtures |
 | `scenery telemetry report --since 96h -o json` | Inspect local check timings, cache outcomes, and recovery after failed checks |
 | `scenery generate` | Regenerate worker contracts, TypeScript clients, OpenAPI, and SQLC outputs |
 | `scenery down` | Stop the app |
@@ -258,6 +259,7 @@ scenery help --agent
 scenery context --for <module|service|operation|type|event|route|file[:line]> -o json
 scenery inspect routes -o json
 scenery check --check -o json
+scenery change --against main -o json
 scenery call <target> -o json
 scenery replay <report-token> --emit-test -o json
 scenery durable run <target> -o json
@@ -272,7 +274,8 @@ Discover exact command grammar with `scenery help <command> -o json`.
 Use `scenery check --fix` to refresh stale generated files and report any
 remaining errors. Outside CI, `SCENERY_EXECUTION_PURPOSE=development` enables
 this behavior for plain `check`. The `--check` flag always keeps the gate
-read-only.
+read-only. See the [agent guide](docs/agent-guide.md#preview-a-contract-change)
+for the opt-in fixture format and migration limits.
 
 ### Test a generated client offline
 

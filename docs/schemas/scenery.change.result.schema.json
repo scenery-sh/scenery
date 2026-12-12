@@ -1,0 +1,202 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://scenery.sh/schemas/scenery.change.result.schema.json",
+  "title": "scenery.change.result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "kind",
+    "schema_revision",
+    "ok",
+    "mode",
+    "app_root",
+    "baseline_ref",
+    "baseline_contract_revision",
+    "current_contract_revision",
+    "changes",
+    "impacts",
+    "rolling_upgrade",
+    "actions",
+    "refusals",
+    "applied"
+  ],
+  "properties": {
+    "kind": {"const": "scenery.change.result"},
+    "schema_revision": {"const": "sha256:2658d04f20d824973eac58c2b370d64cafcb3576a86ca4820978c616435863d0"},
+    "ok": {"type": "boolean"},
+    "mode": {"enum": ["preview", "fix"]},
+    "app_root": {"type": "string"},
+    "baseline_ref": {"type": "string"},
+    "baseline_commit": {"type": "string"},
+    "baseline_contract_revision": {"type": "string"},
+    "current_contract_revision": {"type": "string"},
+    "changes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "resource", "resource_kind", "summary", "operations"],
+        "properties": {
+          "kind": {"type": "string"},
+          "resource": {"type": "string"},
+          "resource_kind": {"type": "string"},
+          "member": {"type": "string"},
+          "before": {"type": "string"},
+          "after": {"type": "string"},
+          "summary": {"type": "string"},
+          "operations": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["operation", "role", "path"],
+              "properties": {
+                "operation": {"type": "string"},
+                "role": {"type": "string"},
+                "variant": {"type": "string"},
+                "path": {"type": "string"}
+              }
+            }
+          }
+        }
+      }
+    },
+    "impacts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["subject", "kind", "callers"],
+        "properties": {
+          "subject": {"type": "string"},
+          "kind": {"enum": ["type", "operation"]},
+          "paths": {"type": "array", "items": {"type": "string"}},
+          "handler": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "method": {"type": "string"},
+              "file": {"type": "string"},
+              "location": {"type": "string"},
+              "line": {"type": "integer"}
+            }
+          },
+          "callers": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "consumer", "module"],
+              "properties": {
+                "kind": {"type": "string"},
+                "consumer": {"type": "string"},
+                "module": {"type": "string"},
+                "via": {"type": "string"},
+                "symbol": {"type": "string"},
+                "file": {"type": "string"},
+                "location": {"type": "string"},
+                "line": {"type": "integer"}
+              }
+            }
+          }
+        }
+      }
+    },
+    "rolling_upgrade": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ok", "baseline_ref", "summary", "findings"],
+      "properties": {
+        "ok": {"type": "boolean"},
+        "baseline_ref": {"type": "string"},
+        "baseline_commit": {"type": "string"},
+        "baseline_contract_revision": {"type": "string"},
+        "current_contract_revision": {"type": "string"},
+        "skipped": {"type": "boolean"},
+        "skip_reason": {"type": "string"},
+        "summary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "durable_executions_checked",
+            "openapi_gateways_checked",
+            "openapi_operations_checked",
+            "sql_migrations_checked",
+            "errors",
+            "warnings"
+          ],
+          "properties": {
+            "durable_executions_checked": {"type": "integer", "minimum": 0},
+            "openapi_gateways_checked": {"type": "integer", "minimum": 0},
+            "openapi_operations_checked": {"type": "integer", "minimum": 0},
+            "sql_migrations_checked": {"type": "integer", "minimum": 0},
+            "errors": {"type": "integer", "minimum": 0},
+            "warnings": {"type": "integer", "minimum": 0}
+          }
+        },
+        "findings": {"type": "array", "items": {"$ref": "#/$defs/finding"}}
+      }
+    },
+    "actions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "path", "status"],
+        "properties": {
+          "kind": {"enum": ["regenerate", "fixture_json_retype"]},
+          "path": {"type": "string"},
+          "status": {"enum": ["planned", "applied"]},
+          "binding": {"type": "string"},
+          "response": {"type": "string"},
+          "edits": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["pointer", "field", "before", "after"],
+              "properties": {
+                "pointer": {"type": "string"},
+                "field": {"type": "string"},
+                "before": {"type": "string"},
+                "after": {"type": "string"}
+              }
+            }
+          }
+        }
+      }
+    },
+    "refusals": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "rule", "message"],
+        "properties": {
+          "path": {"type": "string"},
+          "rule": {"type": "string"},
+          "pointer": {"type": "string"},
+          "message": {"type": "string"}
+        }
+      }
+    },
+    "applied": {"type": "boolean"}
+  },
+  "$defs": {
+    "finding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["category", "rule", "code", "severity", "subject", "message"],
+      "properties": {
+        "category": {"type": "string"},
+        "rule": {"type": "string"},
+        "code": {"type": "string"},
+        "severity": {"enum": ["error", "warning"]},
+        "subject": {"type": "string"},
+        "message": {"type": "string"},
+        "suggestion": {"type": "string"},
+        "details": {"type": "object"}
+      }
+    }
+  }
+}

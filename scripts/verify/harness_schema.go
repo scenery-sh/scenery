@@ -316,6 +316,18 @@ func buildHarnessSchemaValidationReportWithReader(repoRoot string, resp harnessS
 				"operations": 1, "content_digest": digest, "document": map[string]any{"openapi": "3.1.1"},
 			}},
 		})},
+		{"scenery.change.result", withCLIPayloadIdentity("scenery.change.result", map[string]any{
+			"ok": true, "app_root": "/tmp/app", "mode": "preview", "baseline_ref": "main",
+			"baseline_contract_revision": digest, "current_contract_revision": digest, "applied": false,
+			"changes": []any{}, "impacts": []any{}, "actions": []any{}, "refusals": []any{},
+			"rolling_upgrade": map[string]any{
+				"ok": true, "baseline_ref": "main", "findings": []any{},
+				"summary": map[string]any{
+					"durable_executions_checked": 0, "openapi_gateways_checked": 1,
+					"openapi_operations_checked": 2, "sql_migrations_checked": 0, "errors": 0, "warnings": 0,
+				},
+			},
+		})},
 		{"scenery.verify.result", withCLIPayloadIdentity("scenery.verify.result", map[string]any{
 			"ok": true, "app_root": "/tmp/app", "contract_revision": digest, "duration_ms": 25,
 			"rolling_upgrade": map[string]any{

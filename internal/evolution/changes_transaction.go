@@ -4,9 +4,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -57,7 +59,39 @@ func confinedPath(root, relative string) (string, error) {
 	return target, nil
 }
 
+func validateSourceEdit(root string, edit SourceEdit) error {
+	path, err := confinedPath(root, edit.Path)
+	if err != nil {
+		return err
+	}
+	info, err := os.Lstat(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if (err == nil) != edit.BeforeExists {
+		return fmt.Errorf("revision_conflict: %s existence changed", edit.Path)
+	}
+	if !edit.BeforeExists {
+		return nil
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("planned target is not a regular file: %s", edit.Path)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if byteDigest(before) != edit.BeforeDigest {
+		return fmt.Errorf("revision_conflict: %s changed", edit.Path)
+	}
+	return nil
+}
+
 func commitPlannedEdits(root string, edits []SourceEdit) (rollback func(), finalize func(), err error) {
+	return commitPlannedEditsChecked(root, edits, nil)
+}
+
+func commitPlannedEditsChecked(root string, edits []SourceEdit, validate func() error) (rollback func(), finalize func(), err error) {
 	absoluteRoot, err := filepath.Abs(root)
 	if err != nil {
 		return nil, nil, err
@@ -113,41 +147,10 @@ func commitPlannedEdits(root string, edits []SourceEdit) (rollback func(), final
 	ordered := append([]SourceEdit(nil), edits...)
 	sort.Slice(ordered, func(i, j int) bool { return ordered[i].Path < ordered[j].Path })
 	for index, edit := range ordered {
-		path, pathErr := confinedPath(absoluteRoot, edit.Path)
-		if pathErr != nil {
+		if err := validateSourceEdit(absoluteRoot, edit); err != nil {
 			_ = os.RemoveAll(transactionDir)
 			releaseLock()
-			return nil, nil, pathErr
-		}
-		info, statErr := os.Lstat(path)
-		exists := statErr == nil
-		if statErr != nil && !os.IsNotExist(statErr) {
-			_ = os.RemoveAll(transactionDir)
-			releaseLock()
-			return nil, nil, statErr
-		}
-		if exists && (info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular()) {
-			_ = os.RemoveAll(transactionDir)
-			releaseLock()
-			return nil, nil, fmt.Errorf("planned target is not a regular file: %s", edit.Path)
-		}
-		if exists != edit.BeforeExists {
-			_ = os.RemoveAll(transactionDir)
-			releaseLock()
-			return nil, nil, fmt.Errorf("revision_conflict: %s existence changed", edit.Path)
-		}
-		if exists {
-			before, readErr := os.ReadFile(path)
-			if readErr != nil {
-				_ = os.RemoveAll(transactionDir)
-				releaseLock()
-				return nil, nil, readErr
-			}
-			if byteDigest(before) != edit.BeforeDigest {
-				_ = os.RemoveAll(transactionDir)
-				releaseLock()
-				return nil, nil, fmt.Errorf("revision_conflict: %s changed", edit.Path)
-			}
+			return nil, nil, err
 		}
 		stage := filepath.Join(transactionDir, "staged", fmt.Sprintf("%06d", index))
 		backup := filepath.Join(transactionDir, "backups", fmt.Sprintf("%06d", index))
@@ -172,34 +175,111 @@ func commitPlannedEdits(root string, edits []SourceEdit) (rollback func(), final
 		releaseLock()
 		return nil, nil, err
 	}
-	rollbackCommitted := func() { _ = workspacetx.ForceRecover(absoluteRoot) }
-	for index, edit := range ordered {
-		path, _ := confinedPath(absoluteRoot, edit.Path)
-		entry := journal.Entries[index]
-		if edit.BeforeExists {
-			if renameErr := os.Rename(path, entry.Backup); renameErr != nil {
-				rollbackCommitted()
-				return nil, nil, renameErr
-			}
-		}
-		if edit.AfterExists {
-			if mkdirErr := os.MkdirAll(filepath.Dir(path), 0o755); mkdirErr != nil {
-				rollbackCommitted()
-				return nil, nil, mkdirErr
-			}
-			if renameErr := os.Rename(entry.Stage, path); renameErr != nil {
-				rollbackCommitted()
-				return nil, nil, renameErr
-			}
-		}
-	}
-	rollback = rollbackCommitted
 	finalize = func() {
-		_ = os.RemoveAll(transactionDir)
 		_ = os.Remove(journalPath)
+		_ = os.RemoveAll(transactionDir)
 		releaseLock()
 	}
+	// Staging and syncing a large batch can take time. Revalidate under
+	// the owner lock after the last sync and before publishing any file.
+	// No backup exists yet, so a conflict only discards our staged data.
+	if validate != nil {
+		if err := validate(); err != nil {
+			finalize()
+			return nil, nil, err
+		}
+	}
+	for _, edit := range ordered {
+		if err := validateSourceEdit(absoluteRoot, edit); err != nil {
+			finalize()
+			return nil, nil, err
+		}
+	}
+	rollback, err = publishSourceEdits(absoluteRoot, journal.Entries, finalize)
+	if err != nil {
+		return nil, nil, err
+	}
 	return rollback, finalize, nil
+}
+
+// The live owner knows exactly which entries it installed. Undo only those
+// entries and leave subsequent editor saves alone. Crash recovery has no
+// such knowledge and still uses the strict on-disk journal.
+func publishSourceEdits(root string, entries []workspacetx.Entry, finalize func()) (func(), error) {
+	undo := func(published []workspacetx.Entry) error {
+		var failures error
+		for _, e := range slices.Backward(published) {
+			// A conflict in reverse means the editor now owns this path.
+			_, err := exchangeSourceFile(root, workspacetx.Entry{
+				Path: e.Path, BeforeExists: e.AfterExists, BeforeDigest: e.AfterDigest,
+				AfterExists: e.BeforeExists, Stage: e.Backup, Backup: e.Stage + ".rollback",
+			})
+			failures = errors.Join(failures, err)
+		}
+		return failures
+	}
+	for i, entry := range entries {
+		applied, err := exchangeSourceFile(root, entry)
+		if applied {
+			continue
+		}
+		if failure := errors.Join(err, undo(entries[:i])); failure != nil {
+			return nil, fmt.Errorf("transaction recovery requires attention: %w", failure)
+		}
+		finalize()
+		return nil, fmt.Errorf("revision_conflict: %s changed during publication", entry.Path)
+	}
+	return func() {
+		if undo(entries) == nil {
+			finalize()
+		}
+	}, nil
+}
+
+// exchangeSourceFile returns false without an error on an external edit.
+// Check the displaced file itself and always install exclusively, in either
+// direction, so a save racing the exchange is never overwritten.
+func exchangeSourceFile(root string, entry workspacetx.Entry) (bool, error) {
+	path, err := confinedPath(root, entry.Path)
+	if err != nil {
+		return false, err
+	}
+	if entry.BeforeExists {
+		info, err := os.Lstat(path)
+		if os.IsNotExist(err) || err == nil && !info.Mode().IsRegular() {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if err := os.Rename(path, entry.Backup); err != nil {
+			if os.IsNotExist(err) {
+				return false, nil
+			}
+			return false, err
+		}
+		original, err := os.ReadFile(entry.Backup)
+		if err != nil || byteDigest(original) != entry.BeforeDigest {
+			if restore := os.Link(entry.Backup, path); restore != nil && !os.IsExist(restore) {
+				return false, errors.Join(err, restore)
+			}
+			return false, err
+		}
+	} else if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return false, err
+	}
+	if entry.AfterExists {
+		if err := os.Link(entry.Stage, path); err != nil {
+			if os.IsExist(err) {
+				return false, nil
+			}
+			if entry.BeforeExists {
+				err = errors.Join(err, os.Link(entry.Backup, path))
+			}
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 func writeSyncedFile(path string, data []byte, mode os.FileMode) error {

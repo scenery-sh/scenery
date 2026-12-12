@@ -53,6 +53,42 @@ separately. The p95 requires at least 20 recoveries. Set `SCENERY_CALLER=agent`
 when the invoking tool is unknown. The telemetry field `purpose_source` distinguishes
 explicit purposes from verification inferred in CI.
 
+### Preview a contract change
+
+Run `scenery change --against main -o json` with a Git ref or a local baseline
+directory. Inspect the affected operations, Go handlers, frontend call sites,
+generated clients, planned actions and refusals. A completed preview exits 0
+even when the change is incompatible. The `rolling_upgrade` result is advisory.
+Use `scenery verify --against main` to enforce compatibility.
+
+To opt a JSON response into automatic migration, give it a filename ending in
+`.scenery-fixture.json` and identify its binding and response explicitly.
+
+```json
+{
+  "scenery_fixture": {"binding": "items/binding/get_item_http", "response": "ok"},
+  "body": {"id": "42", "label": "Answer"}
+}
+```
+
+With a change from string to int32, `scenery change --against main --fix`
+regenerates managed files and changes only `"id": "42"` to `"id": 42` in
+this fixture. The command supports canonical decimal strings in range for
+int32 or uint32, including optional fields and nested records in JSON result
+bodies. The field must resolve to the same record and wire name in both
+revisions. Scenery validates the full rewritten body against the current
+response schema, including constraints such as minimum and maximum. Migrate
+other type changes, lists and unions manually.
+
+A refusal blocks all planned writes and exits 3 in fix mode. Check for an
+unknown binding, malformed header, duplicate key, missing required field,
+ambiguous value such as `"042"`, symlink or file larger than 8 MiB.
+Regeneration and fixture migration have separate write transactions. If a
+concurrent edit stops the second one, the first may already have completed.
+On a conflict, Scenery rolls back the fixtures it wrote, leaving subsequent
+edits and deletions intact. Review the reported action statuses and any
+concurrent edits before retrying.
+
 ### Live dev runtime (when `scenery up` is running)
 
 Check `scenery ps -o json`:
