@@ -31,6 +31,20 @@ func ReconcileGeneratedPaths(root string) (map[string]bool, error) {
 }
 
 func generatedPaths(root string, fresh bool) (map[string]bool, error) {
+	walk := generatedPathListings(root).Begin(fresh)
+	paths, err := GeneratedPathsReading(root, func(path string) ([]os.DirEntry, error) {
+		entries, _, err := walk.ReadDir(path)
+		return entries, err
+	})
+	if err == nil {
+		walk.Finish()
+	}
+	return paths, err
+}
+
+// GeneratedPathsReading discovers descriptor claims using the caller's
+// directory observation. Descriptor contents are always read from disk.
+func GeneratedPathsReading(root string, readDir DirectoryReader) (map[string]bool, error) {
 	paths := map[string]bool{}
 	receipt, err := ReadSQLCArtifactReceipt(root)
 	if err != nil {
@@ -44,12 +58,7 @@ func generatedPaths(root string, fresh bool) (map[string]bool, error) {
 	} else if err != nil {
 		return paths, err
 	}
-	walk := generatedPathListings(root).Begin(fresh)
-	if err := collectGeneratedPathsRoot(root, walk, paths); err != nil {
-		return paths, err
-	}
-	walk.Finish()
-	return paths, nil
+	return paths, collectGeneratedPathsRoot(root, readDir, paths)
 }
 
 func generatedPathListings(root string) *dirlisting.Tree {
@@ -62,8 +71,8 @@ func InvalidateGeneratedPathListings(root string) {
 	generatedPathListings(root).Invalidate()
 }
 
-func collectGeneratedPathsRoot(root string, walk *dirlisting.Walk, paths map[string]bool) error {
-	entries, _, err := walk.ReadDir(root)
+func collectGeneratedPathsRoot(root string, readDir DirectoryReader, paths map[string]bool) error {
+	entries, err := readDir(root)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
@@ -95,7 +104,7 @@ func collectGeneratedPathsRoot(root string, walk *dirlisting.Walk, paths map[str
 	for i, dir := range subdirs {
 		wg.Go(func() {
 			local := map[string]bool{}
-			err := collectGeneratedPaths(root, dir, walk, local)
+			err := collectGeneratedPaths(root, dir, readDir, local)
 			results[i] = branchResult{paths: local, err: err}
 		})
 	}
@@ -112,8 +121,8 @@ func collectGeneratedPathsRoot(root string, walk *dirlisting.Walk, paths map[str
 }
 
 // collectGeneratedPaths walks dir without following symbolic links.
-func collectGeneratedPaths(root, dir string, walk *dirlisting.Walk, paths map[string]bool) error {
-	entries, _, err := walk.ReadDir(dir)
+func collectGeneratedPaths(root, dir string, readDir DirectoryReader, paths map[string]bool) error {
+	entries, err := readDir(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
@@ -125,7 +134,7 @@ func collectGeneratedPaths(root, dir string, walk *dirlisting.Walk, paths map[st
 			if strings.HasPrefix(entry.Name(), ".") || appwalk.SkipDirName(entry.Name()) {
 				continue
 			}
-			if err := collectGeneratedPaths(root, filepath.Join(dir, entry.Name()), walk, paths); err != nil {
+			if err := collectGeneratedPaths(root, filepath.Join(dir, entry.Name()), readDir, paths); err != nil {
 				return err
 			}
 			continue

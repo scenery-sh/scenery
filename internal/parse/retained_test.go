@@ -156,7 +156,7 @@ func TestAnalysisSourceDirsFollowBytesAndMembershipNotTimes(t *testing.T) {
 	} {
 		retainedTestWrite(t, root, path, data)
 	}
-	first, err := analysisSourceDirs(root)
+	first, err := analysisSourceDirsReading(root, os.ReadDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,7 +171,7 @@ func TestAnalysisSourceDirsFollowBytesAndMembershipNotTimes(t *testing.T) {
 	changes := func(name string, edit func(), want ...string) {
 		t.Helper()
 		edit()
-		next, err := analysisSourceDirs(root)
+		next, err := analysisSourceDirsReading(root, os.ReadDir)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -235,7 +235,7 @@ func runContractCheckContext(ctx context.Context, stdout io.Writer, args []strin
 		return &codedCLIError{err: err, code: 3}
 	}
 	if against == "" {
-		if cached, ok := tryCheckCacheHit(root, pinned); ok {
+		if cached, ok, _ := tryCheckCacheHitDetailed(root, pinned); ok {
 			return writeCachedCheckResult(stdout, opts.Output, opts.Quiet, cached)
 		}
 	}
@@ -262,8 +262,11 @@ func runContractCheckContext(ctx context.Context, stdout io.Writer, args []strin
 			}
 		}
 	}
+	var verifiedOutputs map[string]string
 	if result.Valid() {
-		generate.ApplyImplementationCheck(result)
+		check := generate.Check(result)
+		generate.ApplyCheck(result, check)
+		verifiedOutputs = check.VerifiedOutputs
 	}
 	if result.Valid() {
 		if _, err := buildWorkerBundle(ctx, result, "development", "", true); err != nil {
@@ -310,7 +313,7 @@ func runContractCheckContext(ctx context.Context, stdout io.Writer, args []strin
 		}
 	}
 	if result.Valid() && against == "" {
-		recordCheckCache(root, pinned, result)
+		recordCheckCache(root, pinned, result, verifiedOutputs)
 	}
 	return nil
 }

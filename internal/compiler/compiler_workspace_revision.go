@@ -247,9 +247,6 @@ func workspaceRevisionInputPathsReading(root string, sources []*Source, generate
 // with the implementation roots optionally walked ahead; see
 // beginImplementationWalk.
 func workspaceRevisionInputPathsWalked(root string, sources []*Source, generatedPaths map[string]bool, readDir DirectoryReader, walk *implementationWalk) ([]workspaceRevisionInputPath, error) {
-	if readDir == nil {
-		readDir = os.ReadDir
-	}
 	resourcePaths, err := declaredResourceFileInputs(root, sources)
 	if err != nil {
 		return nil, err
@@ -453,7 +450,7 @@ func beginImplementationWalk(root string, sources []*Source) *implementationWalk
 			generated, genErr = GeneratedPaths(root)
 		})
 		wg.Go(func() {
-			rawPaths, walkErr = walkImplementationRoots(root, workspace, managedRoots, nil, os.ReadDir)
+			rawPaths, walkErr = walkImplementationRoots(root, workspace, managedRoots, nil, nil)
 		})
 		wg.Wait()
 		if genErr != nil {
@@ -510,7 +507,25 @@ func rootWorkspaceBlock(sources []*Source) *Block {
 // walkImplementationRoots lists, relative to root, every file the workspace's
 // implementation roots contribute to the workspace revision.
 func walkImplementationRoots(root string, workspace *Block, managedRoots []string, generatedPaths map[string]bool, readDir DirectoryReader) ([]string, error) {
-	var walked []string
+	specs, err := implementationRootSpecs(workspace)
+	if err != nil {
+		return nil, err
+	}
+	return walkImplementationRootSpecs(root, specs, managedRoots, generatedPaths, readDir, readDir == nil)
+}
+
+// WorkspaceImplementationRoot is one validated workspace implementation_root:
+// its workspace-relative path and revision_include/revision_exclude globs.
+type WorkspaceImplementationRoot struct {
+	Path    string   `json:"path"`
+	Include []string `json:"include,omitempty"`
+	Exclude []string `json:"exclude,omitempty"`
+}
+
+// implementationRootSpecs reads and validates every implementation_root of
+// workspace in declaration order.
+func implementationRootSpecs(workspace *Block) ([]WorkspaceImplementationRoot, error) {
+	var specs []WorkspaceImplementationRoot
 	for _, implementationRoot := range workspace.Blocks {
 		if implementationRoot.Type != "implementation_root" {
 			continue
@@ -524,10 +539,57 @@ func walkImplementationRoots(root string, workspace *Block, managedRoots []strin
 		if err := validateWorkspaceGlobs(append(append([]string(nil), includes...), excludes...)); err != nil {
 			return nil, err
 		}
-		includeMatcher, excludeMatcher := newGlobMatcher(includes), newGlobMatcher(excludes)
-		walkRoot := filepath.Join(root, filepath.FromSlash(rootPath))
+		specs = append(specs, WorkspaceImplementationRoot{Path: rootPath, Include: includes, Exclude: excludes})
+	}
+	return specs, nil
+}
+
+// WorkspaceRevisionImplementationRoots returns the validated implementation
+// roots of the result's root workspace block, or nil without one. Callers that
+// snapshot workspace membership persist these rules next to the snapshot; the
+// rules are valid for as long as the declaring app source is byte-identical.
+func WorkspaceRevisionImplementationRoots(result *Result) ([]WorkspaceImplementationRoot, error) {
+	if result == nil {
+		return nil, errors.New("compiler result is unavailable")
+	}
+	workspace := rootWorkspaceBlock(result.Sources)
+	if workspace == nil {
+		return nil, nil
+	}
+	return implementationRootSpecs(workspace)
+}
+
+// WalkWorkspaceRevisionMembership lists, sorted and workspace-relative, every
+// file the implementation roots select for the workspace revision, with the
+// exact skip, glob, symlink and absent-root rules of revision hashing. It does
+// not drop generated files of managed roots: callers comparing two snapshots
+// compare the generated-path set separately, which makes both equal exactly
+// when the filtered memberships are equal.
+// When provided, readDir must permit concurrent calls at every depth.
+func WalkWorkspaceRevisionMembership(root string, roots []WorkspaceImplementationRoot, readDir DirectoryReader) ([]string, error) {
+	for _, spec := range roots {
+		if spec.Path == "" || filepath.IsAbs(spec.Path) || strings.HasPrefix(filepath.Clean(spec.Path), "..") {
+			return nil, fmt.Errorf("workspace implementation_root requires a workspace-relative path")
+		}
+		if err := validateWorkspaceGlobs(append(append([]string(nil), spec.Include...), spec.Exclude...)); err != nil {
+			return nil, err
+		}
+	}
+	return walkImplementationRootSpecs(root, roots, nil, nil, readDir, true)
+}
+
+// walkImplementationRootSpecs lists the revision files of every root.
+// Watchers can restrict concurrency to the root's direct subdirectories.
+func walkImplementationRootSpecs(root string, specs []WorkspaceImplementationRoot, managedRoots []string, generatedPaths map[string]bool, readDir DirectoryReader, parallelDepth bool) ([]string, error) {
+	slots := make(chan struct{}, revisionWalkParallelism()-1)
+	if readDir == nil {
+		readDir = os.ReadDir
+	}
+	var walked []string
+	for _, spec := range specs {
+		walkRoot := filepath.Join(root, filepath.FromSlash(spec.Path))
 		if err := rejectPathSymlinks(root, walkRoot); err != nil {
-			return nil, fmt.Errorf("workspace implementation_root %s: %w", rootPath, err)
+			return nil, fmt.Errorf("workspace implementation_root %s: %w", spec.Path, err)
 		}
 		rootEntries, err := readDir(walkRoot)
 		if err != nil {
@@ -536,171 +598,146 @@ func walkImplementationRoots(root string, workspace *Block, managedRoots []strin
 			}
 			return nil, err
 		}
-		var subdirs []string
-		for _, entry := range rootEntries {
-			filePath := filepath.Join(walkRoot, entry.Name())
-			workspaceRelative, err := filepath.Rel(root, filePath)
-			if err != nil {
-				return nil, err
-			}
-			workspaceRelative = filepath.ToSlash(workspaceRelative)
-			if generatedPaths[workspaceRelative] && workspacePathWithinManagedRoot(workspaceRelative, managedRoots) {
-				continue
-			}
-			relToImplementation := filepath.ToSlash(entry.Name())
-			if entry.IsDir() {
-				if entry.Name() == ".git" || entry.Name() == ".scenery" || entry.Name() == "node_modules" {
-					continue
-				}
-				if excludeMatcher.coversDirectory(relToImplementation) {
-					continue
-				}
-				subdirs = append(subdirs, filePath)
-				continue
-			}
-			var storage [16]string
-			segments := splitGlobValue(relToImplementation, storage[:0])
-			included, excluded := includeMatcher.matchesSegments(segments), excludeMatcher.matchesSegments(segments)
-			if !included || excluded {
-				continue
-			}
-			if entry.Type()&os.ModeSymlink != 0 {
-				return nil, fmt.Errorf("workspace revision input is a symlink: %s", filePath)
-			}
-			walked = append(walked, workspaceRelative)
+		rootRelative, err := filepath.Rel(root, walkRoot)
+		if err != nil {
+			return nil, err
 		}
-		if len(subdirs) > 0 {
-			type branchResult struct {
-				paths []string
-				err   error
-			}
-			results := make([]branchResult, len(subdirs))
-			var wg sync.WaitGroup
-			for i, dir := range subdirs {
-				wg.Go(func() {
-					var local []string
-					err := walkRevisionTree(dir, readDir, func(filePath string, entry os.DirEntry, walkErr error) error {
-						if walkErr != nil {
-							return walkErr
-						}
-						workspaceRelative, err := filepath.Rel(root, filePath)
-						if err != nil {
-							return err
-						}
-						workspaceRelative = filepath.ToSlash(workspaceRelative)
-						if generatedPaths[workspaceRelative] && workspacePathWithinManagedRoot(workspaceRelative, managedRoots) {
-							return nil
-						}
-						relToImplementation, err := filepath.Rel(walkRoot, filePath)
-						if err != nil {
-							return err
-						}
-						relToImplementation = filepath.ToSlash(relToImplementation)
-						if entry.IsDir() {
-							if entry.Name() == ".git" || entry.Name() == ".scenery" || entry.Name() == "node_modules" {
-								return filepath.SkipDir
-							}
-							if excludeMatcher.coversDirectory(relToImplementation) {
-								return filepath.SkipDir
-							}
-							return nil
-						}
-						var storage [16]string
-						segments := splitGlobValue(relToImplementation, storage[:0])
-						included, excluded := includeMatcher.matchesSegments(segments), excludeMatcher.matchesSegments(segments)
-						if !included || excluded {
-							return nil
-						}
-						if entry.Type()&os.ModeSymlink != 0 {
-							return fmt.Errorf("workspace revision input is a symlink: %s", filePath)
-						}
-						local = append(local, workspaceRelative)
-						return nil
-					})
-					results[i] = branchResult{paths: local, err: err}
-				})
-			}
-			wg.Wait()
-			for _, res := range results {
-				if res.err != nil {
-					return nil, res.err
-				}
-				walked = append(walked, res.paths...)
-			}
+		walker := &revisionRootWalker{
+			include:       newGlobMatcher(spec.Include),
+			exclude:       newGlobMatcher(spec.Exclude),
+			managedRoots:  managedRoots,
+			generated:     generatedPaths,
+			readDir:       readDir,
+			slots:         slots,
+			parallelDepth: parallelDepth,
 		}
+		walker.listed(walkRoot, filepath.ToSlash(rootRelative), "", rootEntries, true)
+		walker.wg.Wait()
+		if walker.err != nil {
+			return nil, walker.err
+		}
+		walked = append(walked, walker.paths...)
 	}
 	sort.Strings(walked)
 	return walked, nil
 }
 
-// WorkspaceRevisionWatchedDirs returns the sorted, workspace-relative
-// directories scanned beneath workspace implementation_root blocks using the
-// same skip and revision_exclude rules as workspace revision hashing.
-func WorkspaceRevisionWatchedDirs(result *Result) ([]string, error) {
-	if result == nil {
-		return nil, errors.New("compiler result is unavailable")
+// revisionWalkParallelism bounds concurrent directory reads of one
+// implementation-root walk. Large trees are dominated by open and getdents
+// system calls, which overlap well beyond the CPU count.
+func revisionWalkParallelism() int {
+	return min(32, max(8, 2*runtime.GOMAXPROCS(0)))
+}
+
+// revisionRootWalker selects the revision files beneath one implementation
+// root. Directories are read concurrently up to a bound; the selection rules
+// are those of a sequential filepath.WalkDir over the root: the root's own
+// entries are filtered once, each nested directory is then visited with its
+// own name and the exclude globs, and selected symlinks are errors. Callers
+// sort the result.
+type revisionRootWalker struct {
+	include, exclude globMatcher
+	managedRoots     []string
+	generated        map[string]bool
+	readDir          DirectoryReader
+	slots            chan struct{}
+	parallelDepth    bool
+	wg               sync.WaitGroup
+	mu               sync.Mutex
+	paths            []string
+	err              error
+	failed           atomic.Bool
+}
+
+func (w *revisionRootWalker) fail(err error) {
+	w.mu.Lock()
+	if w.err == nil {
+		w.err = err
 	}
-	workspace := rootWorkspaceBlock(result.Sources)
-	if workspace == nil {
-		return nil, nil
+	w.mu.Unlock()
+	w.failed.Store(true)
+}
+
+// visit reads one nested directory. workspaceRelative and implRelative name it
+// relative to the workspace and the implementation root.
+func (w *revisionRootWalker) visit(dir, workspaceRelative, implRelative string) {
+	if w.failed.Load() {
+		return
 	}
-	seen := map[string]bool{}
-	for _, implementationRoot := range workspace.Blocks {
-		if implementationRoot.Type != "implementation_root" {
+	entries, err := w.readDir(dir)
+	if err != nil {
+		w.fail(err)
+		return
+	}
+	w.listed(dir, workspaceRelative, implRelative, entries, false)
+}
+
+func (w *revisionRootWalker) listed(dir, workspaceRelative, implRelative string, entries []fs.DirEntry, isRoot bool) {
+	var local []string
+	for _, entry := range entries {
+		if w.failed.Load() {
+			return
+		}
+		name := entry.Name()
+		if !entry.IsDir() && !w.include.mayIncludeFile(name) {
 			continue
 		}
-		rootPath, ok := literalString(implementationRoot, "path")
-		if !ok || filepath.IsAbs(rootPath) || strings.HasPrefix(filepath.Clean(rootPath), "..") {
-			return nil, fmt.Errorf("workspace implementation_root requires a workspace-relative path")
-		}
-		excludes := literalStringList(implementationRoot, "revision_exclude")
-		if err := validateWorkspaceGlobs(excludes); err != nil {
-			return nil, err
-		}
-		excludeMatcher := newGlobMatcher(excludes)
-		walkRoot := filepath.Join(result.Root, filepath.FromSlash(rootPath))
-		if err := rejectPathSymlinks(result.Root, walkRoot); err != nil {
-			return nil, fmt.Errorf("workspace implementation_root %s: %w", rootPath, err)
-		}
-		if _, err := os.Lstat(walkRoot); errors.Is(err, os.ErrNotExist) {
+		childWorkspace := joinRevisionRelative(workspaceRelative, name)
+		childImpl := joinRevisionRelative(implRelative, name)
+		if w.generated[childWorkspace] && workspacePathWithinManagedRoot(childWorkspace, w.managedRoots) {
+			if isRoot || !entry.IsDir() {
+				continue
+			}
+			// A claimed nested directory is still descended, unfiltered.
+			w.descend(filepath.Join(dir, name), childWorkspace, childImpl, false)
 			continue
-		} else if err != nil {
-			return nil, err
 		}
-		err := walkRevisionTree(walkRoot, os.ReadDir, func(filePath string, entry os.DirEntry, walkErr error) error {
-			if walkErr != nil {
-				return walkErr
+		if entry.IsDir() {
+			if name == ".git" || name == ".scenery" || name == "node_modules" || w.exclude.coversDirectory(childImpl) {
+				continue
 			}
-			if !entry.IsDir() {
-				return nil
-			}
-			if filePath != walkRoot {
-				if entry.Name() == ".git" || entry.Name() == ".scenery" || entry.Name() == "node_modules" {
-					return filepath.SkipDir
-				}
-				relToImpl, err := filepath.Rel(walkRoot, filePath)
-				if err != nil {
-					return err
-				}
-				if excludeMatcher.coversDirectory(filepath.ToSlash(relToImpl)) {
-					return filepath.SkipDir
-				}
-			}
-			rel, err := filepath.Rel(result.Root, filePath)
-			if err != nil {
-				return err
-			}
-			seen[filepath.ToSlash(filepath.Clean(rel))] = true
-			return nil
+			w.descend(filepath.Join(dir, name), childWorkspace, childImpl, isRoot)
+			continue
+		}
+		var storage [16]string
+		segments := splitGlobValue(childImpl, storage[:0])
+		if !w.include.matchesSegments(segments) || w.exclude.matchesSegments(segments) {
+			continue
+		}
+		if entry.Type()&os.ModeSymlink != 0 {
+			w.fail(fmt.Errorf("workspace revision input is a symlink: %s", filepath.Join(dir, name)))
+			return
+		}
+		local = append(local, childWorkspace)
+	}
+	if len(local) > 0 {
+		w.mu.Lock()
+		w.paths = append(w.paths, local...)
+		w.mu.Unlock()
+	}
+}
+
+// descend reads inline when all slots are taken. Waiting for a slot here
+// could deadlock a recursive walk.
+func (w *revisionRootWalker) descend(dir, workspaceRelative, implRelative string, rootChild bool) {
+	if !rootChild && !w.parallelDepth {
+		w.visit(dir, workspaceRelative, implRelative)
+		return
+	}
+	select {
+	case w.slots <- struct{}{}:
+		w.wg.Go(func() {
+			defer func() { <-w.slots }()
+			w.visit(dir, workspaceRelative, implRelative)
 		})
-		if err != nil {
-			return nil, err
-		}
+	default:
+		w.visit(dir, workspaceRelative, implRelative)
 	}
-	dirs := make([]string, 0, len(seen))
-	for dir := range seen {
-		dirs = append(dirs, dir)
+}
+
+func joinRevisionRelative(parent, name string) string {
+	if parent == "" || parent == "." {
+		return name
 	}
-	sort.Strings(dirs)
-	return dirs, nil
+	return parent + "/" + name
 }

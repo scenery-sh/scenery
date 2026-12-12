@@ -15,7 +15,7 @@ import (
 	"scenery.sh/internal/atomicfile"
 )
 
-const generateStampCacheVersion = 1
+const generateStampCacheVersion = 2
 
 type generateStampState struct {
 	Version int                           `json:"version"`
@@ -320,9 +320,10 @@ func (op *generationOperation) tryStampCacheHit() (GenerateResult, bool) {
 		return GenerateResult{}, false
 	}
 	return GenerateResult{
-		Changed:     []string{},
-		Checked:     checked,
-		Compilation: op.compilation,
+		Changed:       []string{},
+		Checked:       checked,
+		outputDigests: stamp.Files,
+		Compilation:   op.compilation,
 	}, true
 }
 
@@ -340,42 +341,11 @@ func (op *generationOperation) recordStampCache() {
 		return
 	}
 	root := op.compilation.Root
-	checked := op.result.Checked
-	digests := make([]string, len(checked))
-	var failed atomic.Bool
-	workers := min(16, max(4, runtime.GOMAXPROCS(0)), len(checked))
-	var next atomic.Int64
-	var wg sync.WaitGroup
-	for range workers {
-		wg.Go(func() {
-			for !failed.Load() {
-				i := int(next.Add(1)) - 1
-				if i >= len(checked) {
-					return
-				}
-				abs := filepath.Join(root, filepath.FromSlash(checked[i]))
-				info, err := os.Lstat(abs)
-				if err != nil || !info.Mode().IsRegular() {
-					failed.Store(true)
-					return
-				}
-				data, err := os.ReadFile(abs)
-				if err != nil {
-					failed.Store(true)
-					return
-				}
-				sum := sha256.Sum256(data)
-				digests[i] = "sha256:" + hex.EncodeToString(sum[:])
-			}
-		})
-	}
-	wg.Wait()
-	if failed.Load() {
+	// Never certify bytes read after verification or publication. A later
+	// edit must miss on the next lookup, even if it races this write.
+	files := op.result.outputDigests
+	if len(files) != len(op.result.Checked) {
 		return
-	}
-	files := make(map[string]string, len(checked))
-	for i, rel := range checked {
-		files[rel] = digests[i]
 	}
 	state, ok := readGenerateStampState(root)
 	if !ok {

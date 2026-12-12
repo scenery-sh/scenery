@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -78,7 +79,7 @@ func AnalysisInputDigests(root string, overlay map[string][]byte, targets []gota
 		if err != nil {
 			return nil, err
 		}
-		stamp, err := captureAnalysisStampCached(moduleRoot, &target, tool, flags, target.Patterns, linkedRoot, dirCache)
+		stamp, err := captureAnalysisStampCached(moduleRoot, &target, tool, flags, target.Patterns, linkedRoot, dirCache, os.ReadDir)
 		if err != nil {
 			return nil, err
 		}

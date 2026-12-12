@@ -26,6 +26,9 @@ import (
 type GenerateResult struct {
 	Changed []string `json:"changed"`
 	Checked []string `json:"checked"`
+	// Digests of the bytes actually accepted by inspection, or the exact
+	// replacement bytes for a successfully published change.
+	outputDigests map[string]string
 	// Compilation is the exact snapshot that produced these artifacts. Response
 	// adapters must use it instead of compiling a potentially newer revision.
 	Compilation *compiler.Result `json:"-"`
@@ -154,7 +157,7 @@ func validateInvariantPackageABIs(result *Result) error {
 }
 
 func inspectGeneratedFiles(root string, files []generatedFile) (GenerateResult, error) {
-	result := GenerateResult{Changed: []string{}, Checked: []string{}}
+	result := GenerateResult{Changed: []string{}, Checked: []string{}, outputDigests: make(map[string]string, len(files))}
 	seen := map[string]bool{}
 	for _, file := range files {
 		path := filepath.Clean(file.Path)
@@ -180,13 +183,17 @@ func inspectGeneratedFiles(root string, files []generatedFile) (GenerateResult, 
 			continue
 		}
 		current, readErr := os.ReadFile(path)
-		if readErr == nil && generatedFileBytesEqual(path, current, file.Bytes) {
-			continue
-		}
 		if readErr != nil && !os.IsNotExist(readErr) {
 			return result, readErr
 		}
-		result.Changed = append(result.Changed, rel)
+		// Descriptors can match despite a different producer stamp. Hash
+		// the bytes we saw, not a reconstruction from the current producer.
+		if readErr != nil || !generatedFileBytesEqual(path, current, file.Bytes) {
+			result.Changed = append(result.Changed, rel)
+			current = file.Bytes
+		}
+		sum := sha256.Sum256(current)
+		result.outputDigests[rel] = "sha256:" + hex.EncodeToString(sum[:])
 	}
 	sort.Strings(result.Changed)
 	sort.Strings(result.Checked)

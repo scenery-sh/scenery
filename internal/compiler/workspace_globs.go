@@ -131,3 +131,15 @@ func matchGlobSegment(pattern, value string) bool {
 	}
 	return patternIndex == len(pattern)
 }
+
+// A file must match the final segment of at least one inclusion pattern.
+// Avoid allocating relative paths for unrelated files in large build trees.
+func (m globMatcher) mayIncludeFile(name string) bool {
+	for _, pattern := range m {
+		last := pattern[len(pattern)-1]
+		if last == "**" || matchGlobSegment(last, name) {
+			return true
+		}
+	}
+	return false
+}

@@ -121,10 +121,10 @@ var errAnalysisNotRetainable = errors.New("analysis is not retainable")
 // captureAnalysisStamp reads what identifies an analysis of the module at
 // moduleRoot for target.
 func captureAnalysisStamp(moduleRoot string, target *gotarget.Context, environment, buildFlags, patterns []string, linkedFrameworkRoot string) (analysisStamp, error) {
-	return captureAnalysisStampCached(moduleRoot, target, environment, buildFlags, patterns, linkedFrameworkRoot, nil)
+	return captureAnalysisStampCached(moduleRoot, target, environment, buildFlags, patterns, linkedFrameworkRoot, nil, os.ReadDir)
 }
 
-func captureAnalysisStampCached(moduleRoot string, target *gotarget.Context, environment, buildFlags, patterns []string, linkedFrameworkRoot string, dirCache map[string]map[string]string) (analysisStamp, error) {
+func captureAnalysisStampCached(moduleRoot string, target *gotarget.Context, environment, buildFlags, patterns []string, linkedFrameworkRoot string, dirCache map[string]map[string]string, readDir func(string) ([]os.DirEntry, error)) (analysisStamp, error) {
 	identity := sha256.New()
 	encoded, err := json.Marshal(struct {
 		Target      *gotarget.Context
@@ -173,7 +173,7 @@ func captureAnalysisStampCached(moduleRoot string, target *gotarget.Context, env
 			// the load this stamp avoids.
 			continue
 		}
-		dirs, err := analysisSourceDirs(local)
+		dirs, err := analysisSourceDirsReading(local, readDir)
 		if err != nil {
 			return analysisStamp{}, err
 		}
@@ -185,7 +185,7 @@ func captureAnalysisStampCached(moduleRoot string, target *gotarget.Context, env
 				return cached, nil
 			}
 		}
-		dirs, err := analysisSourceDirs(dir)
+		dirs, err := analysisSourceDirsReading(dir, readDir)
 		if err != nil {
 			return nil, err
 		}
@@ -235,13 +235,13 @@ func digestAnalysisDirs(dirs map[string]string) string {
 	return hex.EncodeToString(hash.Sum(nil))
 }
 
-// analysisSourceDirs digests every source directory beneath root that the Go
+// analysisSourceDirsReading digests every source directory beneath root that the Go
 // command matches with `./...`: it skips directories whose name starts with a
 // dot or an underscore, `testdata`, and nested modules. A directory without a
 // source file of its own belongs to the nearest source directory above it, and
 // contributes the names of its files there, because an embed pattern may reach
 // them.
-func analysisSourceDirs(root string) (map[string]string, error) {
+func analysisSourceDirsReading(root string, readDir func(string) ([]os.DirEntry, error)) (map[string]string, error) {
 	type fileTask struct {
 		owner string
 		name  string
@@ -256,7 +256,7 @@ func analysisSourceDirs(root string) (map[string]string, error) {
 	var tasks []fileTask
 	var walk func(dir, rel, owner string) error
 	walk = func(dir, rel, owner string) error {
-		entries, err := os.ReadDir(dir)
+		entries, err := readDir(dir)
 		if err != nil {
 			return err
 		}

@@ -3,6 +3,7 @@ package parse
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -26,6 +27,12 @@ type PackageSnapshot struct {
 // CaptureTargetAnalysisStamp returns the target identity digest and per-dir
 // Go source digests for target, matching AnalysisInputDigests.
 func CaptureTargetAnalysisStamp(target gotarget.Context) (string, map[string]string, error) {
+	return CaptureTargetAnalysisStampReading(target, os.ReadDir)
+}
+
+// CaptureTargetAnalysisStampReading uses an existing directory observation
+// while still reading source bytes and module files from disk.
+func CaptureTargetAnalysisStampReading(target gotarget.Context, readDir func(string) ([]os.DirEntry, error)) (string, map[string]string, error) {
 	if len(target.Patterns) == 0 {
 		return "", nil, errors.New("go target has no package patterns")
 	}
@@ -45,7 +52,7 @@ func CaptureTargetAnalysisStamp(target gotarget.Context) (string, map[string]str
 	if err != nil {
 		return "", nil, err
 	}
-	stamp, err := captureAnalysisStamp(moduleRoot, &target, tool, flags, target.Patterns, linkedRoot)
+	stamp, err := captureAnalysisStampCached(moduleRoot, &target, tool, flags, target.Patterns, linkedRoot, nil, readDir)
 	if err != nil {
 		return "", nil, err
 	}

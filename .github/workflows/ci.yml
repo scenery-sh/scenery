@@ -80,6 +80,13 @@ jobs:
         if: ${{ !cancelled() }}
         run: go run ./scripts/verify --probe native-contract --summary --write
 
+      - name: Benchmark check on a large monorepo
+        run: |
+          set -o pipefail
+          mkdir -p .scenery/harness/artifacts
+          go test ./cmd/scenery -run '^$' -bench '^BenchmarkCheckCacheLargeMonorepo$' -benchtime=3x \
+            | tee .scenery/harness/artifacts/check-cache-benchmark.txt
+
       - name: Retain verification evidence
         if: ${{ always() }}
         uses: actions/upload-artifact@v7.0.2

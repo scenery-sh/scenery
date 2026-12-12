@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -226,9 +227,12 @@ func TestWorkspaceRevisionWalkSkipsACompletelyExcludedDirectoryWithTheSameMember
 		t.Fatalf("compile: %v", err)
 	}
 	var read []string
+	var mu sync.Mutex
 	inputs, err := WorkspaceRevisionInputsReading(result, nil, func(path string) ([]fs.DirEntry, error) {
 		relative, _ := filepath.Rel(root, path)
+		mu.Lock()
 		read = append(read, filepath.ToSlash(relative))
+		mu.Unlock()
 		return os.ReadDir(path)
 	})
 	if err != nil {
