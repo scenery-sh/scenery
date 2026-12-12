@@ -28,6 +28,7 @@ type cliTelemetryRecord struct {
 	RejectedToken  string            `json:"rejected_token,omitempty"`
 	Caller         string            `json:"caller,omitempty"`
 	Purpose        string            `json:"purpose,omitempty"`
+	PurposeSource  string            `json:"purpose_source,omitempty"`
 	Dirty          *bool             `json:"dirty,omitempty"`
 	At             time.Time         `json:"at"`
 	Command        string            `json:"command"`
@@ -38,6 +39,8 @@ type cliTelemetryRecord struct {
 	Mode           string            `json:"mode"`
 	Measurement    string            `json:"measurement,omitempty"`
 	App            *cliTelemetryApp  `json:"app,omitempty"`
+	// Check is the workflow detail of a `scenery check` completion.
+	Check *devtelemetry.Check `json:"check,omitempty"`
 }
 
 const (
@@ -61,6 +64,7 @@ type cliTelemetryInvocation struct {
 	recorder        func(cliTelemetryRecord)
 	startupRecorded bool
 	suppressed      bool
+	check           *devtelemetry.Check
 }
 
 func newCLITelemetryInvocation(started time.Time, args []string) *cliTelemetryInvocation {
@@ -116,6 +120,11 @@ func (i *cliTelemetryInvocation) recordData(measurement string, exitCode int) cl
 	producer := cliProducer()
 	dirty := cliBuildDirty()
 	mode := telemetryMode(i.args)
+	purpose, purposeSource := telemetryExecutionPurpose()
+	var check *devtelemetry.Check
+	if measurement == "" && i.check != nil {
+		check = i.check
+	}
 	return cliTelemetryRecord{
 		InvocationID:   i.invocationID,
 		Producer:       &producer,
@@ -124,7 +133,8 @@ func (i *cliTelemetryInvocation) recordData(measurement string, exitCode int) cl
 		ErrorSubreason: i.errorSubreason,
 		RejectedToken:  i.rejectedToken,
 		Caller:         telemetryCaller(),
-		Purpose:        telemetryExecutionPurpose(),
+		Purpose:        purpose,
+		PurposeSource:  purposeSource,
 		Dirty:          &dirty,
 		At:             i.started.UTC(),
 		Command:        telemetryCommand(i.args),
@@ -135,12 +145,21 @@ func (i *cliTelemetryInvocation) recordData(measurement string, exitCode int) cl
 		LongRunning:    new(mode == "long_running"),
 		Measurement:    measurement,
 		App:            telemetryInvocationApp(i.args),
+		Check:          check,
 	}
 }
 
+// telemetryCallers is the closed caller vocabulary; SCENERY_CALLER may name
+// any of them explicitly.
+var telemetryCallers = []string{"human", "claude", "codex", "antigravity", "gemini", "t3", "agent", "ci", "automated"}
+
 // telemetryCaller classifies the direct caller process without reading
-// third-party transcripts.
+// third-party transcripts. An explicit SCENERY_CALLER wins; known agent
+// markers win over a terminal, since agents commonly run commands in a PTY.
 func telemetryCaller() string {
+	if explicit := envpolicy.Get("SCENERY_CALLER"); explicit != "" && slices.Contains(telemetryCallers, explicit) {
+		return explicit
+	}
 	switch {
 	case envpolicy.Get("CLAUDECODE") != "":
 		return "claude"
@@ -148,6 +167,8 @@ func telemetryCaller() string {
 		return "codex"
 	case envpolicy.Get("ANTIGRAVITY_AGENT") != "":
 		return "antigravity"
+	case envpolicy.Get("GEMINI_CLI") != "":
+		return "gemini"
 	case envpolicy.Get("T3CODE_THREAD_ID") != "":
 		return "t3"
 	case envpolicy.Get("CI") != "":
@@ -283,14 +304,27 @@ func sanitizeTelemetryToken(raw string) string {
 	return raw
 }
 
-// Purpose is explicit process attribution, independent of app/build identity.
-// Unmarked invocations remain unknown rather than inferred from their home.
-func telemetryExecutionPurpose() string {
+// telemetryExecutionPurpose attributes the process purpose, independent of
+// app/build identity. An explicit SCENERY_EXECUTION_PURPOSE wins. Otherwise
+// only CI is inferred, as verification; every other unmarked invocation
+// stays unknown rather than inferred from its caller or home.
+func telemetryExecutionPurpose() (purpose, source string) {
+	if explicit := explicitExecutionPurpose(); explicit != "" {
+		return explicit, "explicit"
+	}
+	if envpolicy.Get("CI") != "" {
+		return "verification", "inferred"
+	}
+	return "unknown", ""
+}
+
+// explicitExecutionPurpose is the declared SCENERY_EXECUTION_PURPOSE, or empty.
+func explicitExecutionPurpose() string {
 	switch value := envpolicy.Get("SCENERY_EXECUTION_PURPOSE"); value {
 	case "development", "verification", "release":
 		return value
 	default:
-		return "unknown"
+		return ""
 	}
 }
 

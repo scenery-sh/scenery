@@ -2,6 +2,7 @@ package generate
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -13,6 +14,9 @@ import (
 	"scenery.sh/internal/workspacetx"
 )
 
+// ErrStaleArtifacts identifies drift after a successful snapshot validation.
+var ErrStaleArtifacts = errors.New("generated artifacts are stale")
+
 // GenerateWithContext captures once and preserves that result through every
 // renderer, validation, publication and response adapter.
 func GenerateWithContext(ctx context.Context, root, selector string, check bool) (GenerateResult, error) {
@@ -23,8 +27,20 @@ func GenerateWithContext(ctx context.Context, root, selector string, check bool)
 	if err != nil {
 		return GenerateResult{Compilation: compiled}, err
 	}
+	return GenerateFromCompilationContext(ctx, compiled, selector, check)
+}
+
+// GenerateFromCompilationContext generates from a compilation the caller
+// already captured with compiler.CompileUnvalidatedContext, so a caller that
+// compiled to validate need not compile the same workspace again. The
+// snapshot is still revalidated before publication, and a failure caused by
+// a workspace that changed since compiled reports the revision conflict.
+func GenerateFromCompilationContext(ctx context.Context, compiled *compiler.Result, selector string, check bool) (GenerateResult, error) {
+	if err := ctx.Err(); err != nil {
+		return GenerateResult{Compilation: compiled}, err
+	}
 	res, err := GenerateSnapshotWithContext(ctx, compiled, selector, check)
-	if err != nil {
+	if err != nil && compiled != nil {
 		if conflict := validateGenerationSnapshot(compiled, false); conflict != nil {
 			return res, conflict
 		}
@@ -259,7 +275,7 @@ func (op *generationOperation) plan(owner bool) ([]lifecycle.Node, error) {
 				return err
 			}
 			if len(generated.Changed) > 0 {
-				return fmt.Errorf("generated artifacts are stale: %s", strings.Join(generated.Changed, ", "))
+				return fmt.Errorf("%w: %s", ErrStaleArtifacts, strings.Join(generated.Changed, ", "))
 			}
 			return nil
 		}

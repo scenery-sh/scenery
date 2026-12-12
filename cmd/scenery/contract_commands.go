@@ -188,7 +188,7 @@ func runContractCheck(stdout io.Writer, args []string) error {
 	return runContractCheckContext(context.Background(), stdout, args)
 }
 
-func runContractCheckContext(ctx context.Context, stdout io.Writer, args []string) error {
+func runContractCheckContext(ctx context.Context, stdout io.Writer, args []string) (err error) {
 	opts := contractOptions{Output: "human", View: "expanded"}
 	var against string
 	var fix bool
@@ -234,18 +234,51 @@ func runContractCheckContext(ctx context.Context, stdout io.Writer, args []strin
 	if err := build.VerifyPrebuiltFramework(root, pinned, runningFrameworkVersion()); err != nil {
 		return &codedCLIError{err: err, code: 3}
 	}
+	// Validation profiles, harnesses and scaffolds call this function too.
+	// Only a directly invoked check may opt into development auto-refresh.
+	mode := checkMode(opts.Check, fix)
+	if mode == "development" && ctx.Value(checkTelemetryKey{}) == nil {
+		mode = "read_only"
+	}
+	// Development mode is --fix chosen by an explicit development purpose:
+	// stale managed artifacts are refreshed and remaining problems reported.
+	refresh := mode == "fix" || mode == "development"
+	rec := newCheckRecorder(mode)
+	var result *compiler.Result
+	defer func() {
+		outcome := "error"
+		if err == nil && (rec.detail.Cache == "hit" || result != nil && result.Valid()) {
+			outcome = "valid"
+		} else if result != nil && !result.Valid() {
+			outcome = "invalid"
+		}
+		rec.finish(ctx, outcome)
+	}()
 	if against == "" {
-		if cached, ok, _ := tryCheckCacheHitDetailed(root, pinned); ok {
+		done := rec.phase("cache_lookup")
+		cached, ok, reason := tryCheckCacheHitDetailed(root, pinned)
+		done()
+		rec.cacheOutcome(ok, reason)
+		if ok {
 			return writeCachedCheckResult(stdout, opts.Output, opts.Quiet, cached)
 		}
+	} else {
+		rec.detail.Cache = "bypass"
 	}
-	result, err := compileForContractCheck(ctx, root)
+	done := rec.phase("compile")
+	result, err = compileForContractCheck(ctx, root)
+	done()
+	rec.detail.Compilations++
 	if err != nil {
 		return err
 	}
 	var fixedFiles []string
-	if fix && result.Valid() {
-		genResult, genErr := generate.GenerateWithContext(ctx, root, "", false)
+	if refresh && result.Valid() {
+		// Generate from this compilation: the generator revalidates the
+		// snapshot before publishing, so a second compile adds nothing.
+		done := rec.phase("generate")
+		genResult, genErr := generate.GenerateFromCompilationContext(ctx, result, "", false)
+		done()
 		if genErr != nil {
 			code := "SCN6207"
 			if strings.HasPrefix(genErr.Error(), "revision_conflict:") {
@@ -256,7 +289,13 @@ func runContractCheckContext(ctx context.Context, stdout io.Writer, args []strin
 		} else if len(genResult.Changed) > 0 {
 			fixedFiles = append([]string(nil), genResult.Changed...)
 			sort.Strings(fixedFiles)
+			rec.detail.RefreshedFiles = len(fixedFiles)
+			// Published artifacts change the workspace revision, so the
+			// implementation check needs a compilation that includes them.
+			done := rec.phase("recompile")
 			result, err = compileForContractCheck(ctx, root)
+			done()
+			rec.detail.Compilations++
 			if err != nil {
 				return err
 			}
@@ -264,21 +303,30 @@ func runContractCheckContext(ctx context.Context, stdout io.Writer, args []strin
 	}
 	var verifiedOutputs map[string]string
 	if result.Valid() {
+		done := rec.phase("implementation_check")
+		stats := generate.TrackGoVerify(result)
 		check := generate.Check(result)
 		generate.ApplyCheck(result, check)
 		verifiedOutputs = check.VerifiedOutputs
+		rec.goVerification(stats())
+		done()
 	}
 	if result.Valid() {
-		if _, err := buildWorkerBundle(ctx, result, "development", "", true); err != nil {
+		done := rec.phase("worker_bundle")
+		_, bundleErr := buildWorkerBundle(ctx, result, "development", "", true)
+		done()
+		if bundleErr != nil {
 			result.ImplementationStatus = "invalid"
-			result.Diagnostics = append(result.Diagnostics, workerCheckDiagnostic(result, err))
+			result.Diagnostics = append(result.Diagnostics, workerCheckDiagnostic(result, bundleErr))
 		} else {
 			result.ImplementationStatus = "valid"
 		}
 	}
 	var rollingReport *contractproof.RollingUpgradeReport
 	if against != "" && result.Manifest != nil && result.ContractStatus == "valid" {
+		done := rec.phase("rolling_upgrade")
 		report, proofErr := runRollingUpgradeProof(ctx, root, result, against)
+		done()
 		if proofErr != nil {
 			return proofErr
 		}
@@ -313,7 +361,9 @@ func runContractCheckContext(ctx context.Context, stdout io.Writer, args []strin
 		}
 	}
 	if result.Valid() && against == "" {
+		done := rec.phase("cache_record")
 		recordCheckCache(root, pinned, result, verifiedOutputs)
+		done()
 	}
 	return nil
 }

@@ -79,6 +79,14 @@ func verifyGoTargetsIncremental(ctx context.Context, result *compiler.Result, ro
 		state = goVerifyCacheState{Version: goVerifyCacheVersion, Targets: map[string]goVerifyTargetRecord{}}
 	}
 	moduleContracts := goVerifyModuleContractDigests(result.Manifest.Resources)
+	// Every successfully verified target stores the same app-wide digests.
+	// Compare once per check, regardless of how many Go targets it builds.
+	if len(targets) != 0 {
+		prior := state.Targets[targets[0].Address]
+		if prior.Producer == producer && prior.AppName == result.Manifest.Application.Name {
+			recordModuleContracts(result, moduleContracts, prior.ModuleContracts)
+		}
+	}
 	updated := make(map[string]goVerifyTargetRecord, len(targets))
 	var diagnostics []Diagnostic
 	for _, target := range targets {
@@ -112,6 +120,7 @@ func verifySingleGoTargetIncremental(
 	if stampErr == nil && cached.Producer == producer && cached.AppName == result.Manifest.Application.Name && cached.Role == target.Role && cached.Identity == identity && len(cached.Packages) > 0 {
 		if changedDirs, ok := planIncrementalGoVerifyDirs(result, target.Context.ModuleRoot, dirs, overlayDirs, moduleContracts, cached); ok {
 			if len(changedDirs) == 0 {
+				recordGoVerifyTarget(result, goVerifyReused, 0, len(cached.Packages))
 				next := cached
 				next.Dirs = dirs
 				next.OverlayDirs = overlayDirs
@@ -131,6 +140,7 @@ func verifySingleGoTargetIncremental(
 	verificationContext.Patterns = slices.Clone(sourceContext.Patterns)
 	appModel, snapshots, modulePath, err := analyzeTargetWithSnapshotFunc(ctx, root, result.Manifest.Application.Name, overlay, verificationContext, nil)
 	if err != nil {
+		recordGoVerifyTarget(result, goVerifyFailed, 0, 0)
 		if ctx.Err() != nil {
 			return nil, nil
 		}
@@ -148,8 +158,10 @@ func verifySingleGoTargetIncremental(
 		diagnostics = append(diagnostics, validateNativeGoHandlers(appModel, result.Manifest.Resources)...)
 	}
 	if len(diagnostics) > 0 || stampErr != nil {
+		recordGoVerifyTarget(result, goVerifyFailed, 0, 0)
 		return nil, diagnostics
 	}
+	recordGoVerifyTarget(result, goVerifyFull, len(snapshots), len(snapshots))
 	return &goVerifyTargetRecord{
 		Producer:        producer,
 		AppName:         result.Manifest.Application.Name,
@@ -300,6 +312,7 @@ func runIncrementalGoVerify(
 	for k, v := range loadedSnaps {
 		mergedPkgs[k] = v
 	}
+	recordGoVerifyTarget(result, goVerifyIncremental, len(loadedSnaps), len(mergedPkgs))
 	return &goVerifyTargetRecord{
 		Producer:        cached.Producer,
 		AppName:         cached.AppName,

@@ -256,6 +256,41 @@ func writeTelemetryReportHuman(stdout io.Writer, report telemetryreport.Report) 
 		rows = append(rows, timing(command.Command, command.Timing))
 	}
 	table(rows)
+	if checks := cli.Checks; checks.Records > 0 {
+		line("scenery check (%d completions, %d with workflow detail)", checks.Records, checks.Detailed)
+		rows = nil
+		for _, cache := range checks.Cache {
+			rows = append(rows, timing("cache "+cache.Cache, cache.Timing))
+		}
+		for _, phase := range checks.Phases {
+			rows = append(rows, timing("  phase "+phase.Step, phase.Timing))
+		}
+		table(rows)
+		for _, reason := range checks.CacheMissReasons {
+			line("  cache miss %s: %d", reason.Name, reason.Count)
+		}
+		for _, mode := range checks.Modes {
+			line("  mode %s: %d", mode.Name, mode.Count)
+		}
+		if checks.Detailed > 0 {
+			line("  %d compilations, %d managed files refreshed.", checks.Compilations, checks.RefreshedFiles)
+		}
+		if g := checks.GoVerification; g.Samples > 0 {
+			if g.ComparedModules > 0 {
+				line("  Module contracts: %d changed or new out of %d compared during Go verification", g.ChangedModules, g.ComparedModules)
+			}
+			line("  Go verification over %d checks: %d targets (%d reused, %d incremental, %d full); %d of %d packages analyzed.", g.Samples, g.Targets, g.ReusedTargets, g.IncrementalTargets, g.FullTargets, g.AnalyzedPackages, g.Packages)
+		}
+		green := checks.TimeToGreen
+		line("  Time to green: %d recovered (timed n=%d, p50 %s, p95 %s), %d still red, %d failed checks; %d unattributed failures.", green.Recovered, green.PercentileSampleCount, ms(green.P50MS), ms(green.P95MS), green.Unresolved, green.FailedChecks, green.UnattributedFailures)
+		for index, app := range green.Apps {
+			if index == 10 {
+				break
+			}
+			line("    %s (%s): %d recovered (p50 %s), %d still red", app.ID, app.Name, app.Recovered, ms(app.P50MS), app.Unresolved)
+		}
+		line("  %s", green.Definition)
+	}
 	if len(cli.Daily) > 0 {
 		line("Daily CLI trend (UTC)")
 		rows = nil

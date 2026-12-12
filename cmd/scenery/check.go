@@ -6,8 +6,8 @@ import (
 	"os"
 )
 
-func checkCommand(args []string) error {
-	return runSceneryCheck(context.Background(), os.Stdout, args)
+func checkCommandWithTelemetry(args []string, telemetry *cliTelemetryInvocation) error {
+	return runSceneryCheck(withCheckTelemetry(context.Background(), telemetry), os.Stdout, args)
 }
 
 func runSceneryCheck(ctx context.Context, stdout io.Writer, args []string) error {

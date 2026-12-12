@@ -30,6 +30,29 @@ What `scenery context --for ... -o json` gives you in one call:
 - **Effective operation view (`effective`)** after applying `service.http_defaults`, `http_gateway` limits/timeouts/`base_path`, `operation.http` shorthands, `auto_bind`, inline records, `problems`, implicit direct executions, and `subscription`/`schedule` triggers.
 - **Blast radius (`used_by`)** across sibling `.scn` modules (`service.client`, `subscription`, `schedule`, `invalidates`/`updates`, `authorization.check`, `mcp_server`, `assistant`, type refs), `typescript_client` targets, and authored frontend `.ts`/`.tsx`/`.js`/`.jsx` files with exact `file:line`.
 
+### Check and recover
+
+Plain `scenery check` reports stale managed files. Use `scenery check --fix` to
+refresh them and see any remaining errors in one command. Outside CI, explicitly
+setting `SCENERY_EXECUTION_PURPOSE=development` opts plain checks into the same
+refresh behavior. Use `scenery check --check` for a read-only gate, including
+in CI. A cache hit still verifies selected inputs. Unrelated build output can
+change without invalidating the result.
+
+Run `scenery telemetry report --since 96h -o json` and inspect `cli.checks`.
+It includes cache misses by reason, phase timings, compilations, refreshed
+files and Go analysis counts. Where a previous Go verification is available,
+module counts compare current Scenery module contract digests with that
+baseline. New modules count as changed. Removed modules and app-level
+resources are outside the current set. Older records lack phase detail.
+
+Time to green includes editing time from the first failed check to the end of
+the next successful check for the same app ID. Worktrees of that app can
+overlap. Usage errors are excluded and unresolved episodes are counted
+separately. The p95 requires at least 20 recoveries. Set `SCENERY_CALLER=agent`
+when the invoking tool is unknown. The telemetry field `purpose_source` distinguishes
+explicit purposes from verification inferred in CI.
+
 ### Live dev runtime (when `scenery up` is running)
 
 Check `scenery ps -o json`:

@@ -21,7 +21,7 @@
       "const": "scenery.telemetry"
     },
     "schema_revision": {
-      "const": "sha256:e981089fc3702354fd1927c1b2120ee43064bd5a78dc9c979dc157c2c6be37c4"
+      "const": "sha256:d1f40857e6a7403d2ec98207e5d6d33093170dcb1134c12fabea1dcb8f2d2325"
     },
     "query": {
       "type": "object",
@@ -154,6 +154,49 @@
         "p95_duration_ms": {"type": "integer", "minimum": 0}
       }
     },
+    "check": {
+      "description": "Workflow detail of one scenery check completion. Counts and closed vocabulary only.",
+      "type": "object",
+      "required": ["mode", "cache", "outcome", "phases", "compilations", "refreshed_files"],
+      "additionalProperties": false,
+      "properties": {
+        "mode": {"enum": ["read_only", "strict", "fix", "development"]},
+        "cache": {"enum": ["hit", "miss", "bypass"]},
+        "cache_miss_reason": {"type": "string", "pattern": "^[a-z0-9_]{1,48}$"},
+        "outcome": {"enum": ["valid", "invalid", "error"]},
+        "phases": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "required": ["name", "duration_ms"],
+            "additionalProperties": false,
+            "properties": {
+              "name": {"enum": ["cache_lookup", "compile", "generate", "recompile", "implementation_check", "worker_bundle", "rolling_upgrade", "cache_record"]},
+              "duration_ms": {"type": "number", "minimum": 0}
+            }
+          }
+        },
+        "compilations": {"type": "integer", "minimum": 0},
+        "refreshed_files": {"type": "integer", "minimum": 0},
+        "go_verification": {
+          "description": "Go build targets (not Scenery modules) and packages the implementation check analyzed. Absent when unknown, such as when an implementation proof answered.",
+          "type": "object",
+          "required": ["targets", "reused_targets", "incremental_targets", "full_targets", "analyzed_packages", "packages"],
+          "additionalProperties": false,
+          "properties": {
+            "compared_modules": {"type": "integer", "minimum": 0, "description": "Current Scenery module contract digests compared with a prior successful Go verification."},
+            "changed_modules": {"type": "integer", "minimum": 0, "description": "Current modules with new or different digests among those compared."},
+            "targets": {"type": "integer", "minimum": 0},
+            "reused_targets": {"type": "integer", "minimum": 0},
+            "incremental_targets": {"type": "integer", "minimum": 0},
+            "full_targets": {"type": "integer", "minimum": 0},
+            "analyzed_packages": {"type": "integer", "minimum": 0},
+            "packages": {"type": "integer", "minimum": 0}
+          }
+        }
+      }
+    },
     "record": {
       "type": "object",
       "required": ["at", "command", "duration_ms", "exit_code", "version", "mode"],
@@ -203,8 +246,13 @@
           "pattern": "^SCN[0-9]{4}$"
         },
         "rejected_token": {"type": "string", "minLength": 1},
-        "caller": {"enum": ["human", "claude", "codex", "antigravity", "t3", "ci", "automated"]},
+        "caller": {"enum": ["human", "claude", "codex", "antigravity", "gemini", "t3", "agent", "ci", "automated"]},
         "purpose": {"enum": ["unknown", "development", "verification", "release"]},
+        "purpose_source": {
+          "description": "explicit: SCENERY_EXECUTION_PURPOSE declared the purpose; inferred: derived from CI. Absent on unknown purpose and on records older than this field, whose known purposes were explicit.",
+          "enum": ["explicit", "inferred"]
+        },
+        "check": {"$ref": "#/$defs/check"},
         "dirty": {"type": "boolean"},
         "at": {"type": "string", "format": "date-time"},
         "command": {"type": "string", "minLength": 1},

@@ -253,7 +253,7 @@ func runWithCLITelemetry(args []string, telemetry *cliTelemetryInvocation) error
 	case "test":
 		return runAgentTests(context.Background(), os.Stdout, args[1:])
 	case "check":
-		return checkCommand(args[1:])
+		return checkCommandWithTelemetry(args[1:], telemetry)
 	case "verify":
 		return verifyCommand(args[1:])
 	case "fmt":

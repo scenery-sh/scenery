@@ -115,6 +115,7 @@ func TestHelpDescriptorsDocumentEveryParserFlag(t *testing.T) {
 		"add module":    {ignoreParse(parseAddModuleArgs)},
 		"new":           {ignoreParse(parseNewArgs)},
 		"contract lift": {ignoreParse(parseContractLiftArgs)},
+		"check":         {func(args []string) error { return runContractCheck(io.Discard, args) }},
 		"verify":        {ignoreParse(parseVerifyArgs)},
 		"build":         {func(args []string) error { return buildCommand(io.Discard, args) }},
 	}

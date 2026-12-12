@@ -16,8 +16,47 @@
         "tests"
       ],
       "owner": "scenery verifier / telemetry",
-      "rationale": "Explicit descendant telemetry attribution independent of producer version and agent home. Verifier/release lanes set verification/release; unmarked invocations remain unknown.",
-      "preferred_surface": "Automatically injected by the verification lane; optional development attribution for a command process",
+      "rationale": "Labels local invocations by purpose. Explicit development mode enables automatic artifact refresh for direct checks outside CI. Without a label, only CI is inferred as verification.",
+      "preferred_surface": "Use scenery check --check for strict validation and scenery check --fix for explicit regeneration.",
+      "replacement": "",
+      "sunset": "",
+      "docs": []
+    },
+    {
+      "name": "SCENERY_CALLER",
+      "match": "exact",
+      "scope": "internal",
+      "direction": "internal",
+      "category": "telemetry",
+      "stability": "internal",
+      "secret": false,
+      "allowed_in": [
+        "code",
+        "docs",
+        "tests"
+      ],
+      "owner": "scenery telemetry",
+      "rationale": "Explicit caller classification from a fixed vocabulary for local telemetry.",
+      "preferred_surface": "Set SCENERY_CALLER=agent for an unrecognized local agent runner.",
+      "replacement": "",
+      "sunset": "",
+      "docs": []
+    },
+    {
+      "name": "GEMINI_CLI",
+      "match": "exact",
+      "scope": "internal",
+      "direction": "internal",
+      "category": "telemetry",
+      "stability": "internal",
+      "secret": false,
+      "allowed_in": [
+        "code",
+        "tests"
+      ],
+      "owner": "scenery telemetry",
+      "rationale": "Detects a Gemini CLI invocation for local telemetry. Only the caller category is recorded.",
+      "preferred_surface": "Automatic caller attribution for local CLI telemetry",
       "replacement": "",
       "sunset": "",
       "docs": []
@@ -149,7 +188,7 @@
         "tests"
       ],
       "owner": "scenery runtime",
-      "rationale": "Conventional CI marker used to disable interactive console behavior.",
+      "rationale": "Conventional CI marker used to disable interactive output and implicit artifact refresh, and to classify unmarked verification runs.",
       "preferred_surface": ".scenery.json, explicit CLI flags, or scenery.toolchain.json for stable non-secret configuration",
       "replacement": "",
       "sunset": "",

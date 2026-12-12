@@ -161,7 +161,7 @@ func TestTelemetryQueryPreservesUnknownDirtyIdentity(t *testing.T) {
 }
 
 func TestNativeTelemetryUsesResolvedIdentityAndExplicitPurpose(t *testing.T) {
-	for _, envName := range []string{"CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SANDBOX", "ANTIGRAVITY_AGENT", "T3CODE_THREAD_ID", "CI", "SCENERY_TELEMETRY_SUPPRESS"} {
+	for _, envName := range []string{"CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SANDBOX", "ANTIGRAVITY_AGENT", "GEMINI_CLI", "T3CODE_THREAD_ID", "CI", "SCENERY_CALLER", "SCENERY_TELEMETRY_SUPPRESS"} {
 		t.Setenv(envName, "")
 	}
 	t.Setenv("SCENERY_EXECUTION_PURPOSE", "verification")
@@ -169,15 +169,26 @@ func TestNativeTelemetryUsesResolvedIdentityAndExplicitPurpose(t *testing.T) {
 	var record cliTelemetryRecord
 	invocation.recorder = func(value cliTelemetryRecord) { record = value }
 	invocation.finish(0)
-	if record.Producer == nil || record.Version != record.Producer.Version || record.Purpose != "verification" || record.Dirty == nil || *record.Dirty != cliBuildDirty() {
+	if record.Producer == nil || record.Version != record.Producer.Version || record.Purpose != "verification" || record.PurposeSource != "explicit" || record.Dirty == nil || *record.Dirty != cliBuildDirty() {
 		t.Fatalf("record identity = %+v", record)
 	}
 	for _, invalid := range []string{"", "dev", "fixture", "secret text"} {
 		t.Setenv("SCENERY_EXECUTION_PURPOSE", invalid)
-		if got := telemetryExecutionPurpose(); got != "unknown" {
-			t.Fatalf("purpose %q = %q", invalid, got)
+		if got, source := telemetryExecutionPurpose(); got != "unknown" || source != "" {
+			t.Fatalf("purpose %q = %q (%q)", invalid, got, source)
 		}
 	}
+	// CI is the only inferred purpose, and an explicit purpose still wins.
+	t.Setenv("CI", "true")
+	if got, source := telemetryExecutionPurpose(); got != "verification" || source != "inferred" {
+		t.Fatalf("CI purpose = %q (%q)", got, source)
+	}
+	t.Setenv("SCENERY_EXECUTION_PURPOSE", "release")
+	if got, source := telemetryExecutionPurpose(); got != "release" || source != "explicit" {
+		t.Fatalf("explicit purpose under CI = %q (%q)", got, source)
+	}
+	t.Setenv("SCENERY_EXECUTION_PURPOSE", "")
+	t.Setenv("CI", "")
 	t.Setenv("SCENERY_TELEMETRY_SUPPRESS", "1")
 	suppressed := newCLITelemetryInvocation(time.Now(), []string{"help"})
 	called := false
@@ -208,6 +219,21 @@ func TestNativeTelemetryUsesResolvedIdentityAndExplicitPurpose(t *testing.T) {
 		t.Fatalf("caller = %q, want t3", got)
 	}
 	t.Setenv("T3CODE_THREAD_ID", "")
+	t.Setenv("GEMINI_CLI", "1")
+	if got := telemetryCaller(); got != "gemini" {
+		t.Fatalf("caller = %q, want gemini", got)
+	}
+	// An explicit caller tag wins over detected markers; unknown tags do not.
+	t.Setenv("SCENERY_CALLER", "agent")
+	if got := telemetryCaller(); got != "agent" {
+		t.Fatalf("caller = %q, want agent", got)
+	}
+	t.Setenv("SCENERY_CALLER", "/home/someone")
+	if got := telemetryCaller(); got != "gemini" {
+		t.Fatalf("caller = %q, want gemini for an unknown tag", got)
+	}
+	t.Setenv("SCENERY_CALLER", "")
+	t.Setenv("GEMINI_CLI", "")
 	for _, tc := range []struct {
 		code string
 		err  error
@@ -392,7 +418,11 @@ func TestLoadCLITelemetryFiltersAndBoundsRecords(t *testing.T) {
 		{At: now.Add(-2 * time.Hour), Command: "check", DurationMS: 900, ExitCode: 0, Version: "dev", Mode: "oneshot", App: &cliTelemetryApp{ID: "app-a", Name: "Alpha"}},
 		{At: now.Add(-40 * time.Minute), Command: "check", DurationMS: 100, ExitCode: 0, Version: "dev", Mode: "oneshot", App: &cliTelemetryApp{ID: "app-a", Name: "Alpha"}},
 		{At: now.Add(-30 * time.Minute), Command: "build", DurationMS: 300, ExitCode: 1, Version: "dev", Mode: "oneshot", App: &cliTelemetryApp{ID: "app-a", Name: "Alpha"}},
-		{At: now.Add(-20 * time.Minute), Command: "check", DurationMS: 50, ExitCode: 0, Version: "dev", Mode: "oneshot", App: &cliTelemetryApp{ID: "app-b", Name: "Beta"}},
+		{At: now.Add(-20 * time.Minute), Command: "check", DurationMS: 50, ExitCode: 0, Version: "dev", Mode: "oneshot", App: &cliTelemetryApp{ID: "app-b", Name: "Beta"}, Purpose: "verification", PurposeSource: "inferred", Check: &devtelemetry.Check{
+			Mode: "development", Cache: "miss", CacheMissReason: "file_changed", Outcome: "valid", Compilations: 2, RefreshedFiles: 1,
+			Phases:         []devtelemetry.CheckPhase{{Name: "compile", DurationMS: 20.25}, {Name: "generate", DurationMS: 4}},
+			GoVerification: &devtelemetry.GoVerification{Targets: 2, ReusedTargets: 1, IncrementalTargets: 1, AnalyzedPackages: 1, Packages: 5},
+		}},
 		{At: now.Add(-10 * time.Minute), Command: "version", DurationMS: 25, ExitCode: 0, Version: "dev", Mode: "oneshot"},
 	}
 	var encoded bytes.Buffer
@@ -424,6 +454,9 @@ func TestLoadCLITelemetryFiltersAndBoundsRecords(t *testing.T) {
 	}
 	if len(response.Warnings) != 1 || !strings.Contains(response.Warnings[0], "1 invalid") {
 		t.Fatalf("warnings = %#v", response.Warnings)
+	}
+	if response.Records[1].Check == nil || response.Records[1].Check.GoVerification == nil || response.Records[1].PurposeSource != "inferred" {
+		t.Fatalf("check detail was not returned: %#v", response.Records[1])
 	}
 	if diagnostics := validateHarnessJSONSchemaFile(filepath.Join(repoRootForTest(t), "docs", "schemas", "scenery.telemetry.schema.json"), response); len(diagnostics) > 0 {
 		t.Fatalf("telemetry schema diagnostics = %v", diagnostics)

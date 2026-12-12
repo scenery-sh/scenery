@@ -26,26 +26,29 @@ const burstHourlyFailures = 60
 // Failures, Unattributed, Unversioned and Apps count every record; Commands
 // count command completions and Startup the scenery up startup measurements.
 type CLIReport struct {
-	Events                []devtelemetry.Event `json:"events"`
-	UptimeRecords         int                  `json:"uptime_records"`
-	ErrorCategories       []Count              `json:"error_categories"`
-	ErrorSubreasons       []Count              `json:"error_subreasons"`
-	Purposes              []Count              `json:"purposes"`
-	Callers               []Count              `json:"callers"`
-	RejectedTokens        []Count              `json:"rejected_tokens"`
-	ProxyFaults           []Count              `json:"proxy_faults"`
-	RuntimeFaults         []Count              `json:"runtime_faults"`
-	WorkerFaults          []Count              `json:"worker_faults"`
-	NoOpRebuilds          int                  `json:"noop_rebuilds"`
-	Daily                 []DailySummary       `json:"daily"`
-	ProducerTrends        []ProducerTrend      `json:"producer_trends"`
-	Cohorts               []CLICohort          `json:"cohorts"`
-	Producers             []Count              `json:"producers"`
-	Diagnostics           []Count              `json:"diagnostics"`
-	IdentifiedInvocations int                  `json:"identified_invocations"`
-	Records               int                  `json:"records"`
-	Failures              int                  `json:"failures"`
-	Unattributed          int                  `json:"unattributed"`
+	Events          []devtelemetry.Event `json:"events"`
+	UptimeRecords   int                  `json:"uptime_records"`
+	ErrorCategories []Count              `json:"error_categories"`
+	ErrorSubreasons []Count              `json:"error_subreasons"`
+	Purposes        []Count              `json:"purposes"`
+	// InferredPurposes counts records whose purpose was inferred (CI as
+	// verification) rather than declared; Purposes includes them.
+	InferredPurposes      int             `json:"inferred_purposes"`
+	Callers               []Count         `json:"callers"`
+	RejectedTokens        []Count         `json:"rejected_tokens"`
+	ProxyFaults           []Count         `json:"proxy_faults"`
+	RuntimeFaults         []Count         `json:"runtime_faults"`
+	WorkerFaults          []Count         `json:"worker_faults"`
+	NoOpRebuilds          int             `json:"noop_rebuilds"`
+	Daily                 []DailySummary  `json:"daily"`
+	ProducerTrends        []ProducerTrend `json:"producer_trends"`
+	Cohorts               []CLICohort     `json:"cohorts"`
+	Producers             []Count         `json:"producers"`
+	Diagnostics           []Count         `json:"diagnostics"`
+	IdentifiedInvocations int             `json:"identified_invocations"`
+	Records               int             `json:"records"`
+	Failures              int             `json:"failures"`
+	Unattributed          int             `json:"unattributed"`
 	// Unversioned counts records whose producer reported no release version
 	// ("dev") and no producer commit.
 	Unversioned int             `json:"unversioned"`
@@ -53,6 +56,7 @@ type CLIReport struct {
 	Commands    []CommandTiming `json:"commands"`
 	Apps        []AppTiming     `json:"apps"`
 	Bursts      []FailureBurst  `json:"failure_bursts"`
+	Checks      CheckReport     `json:"checks"`
 	// runtimeProxyFaults counts proxy faults observed during steady-state
 	// serving (phase empty or "running") so findings distinguish startup noise.
 	runtimeProxyFaults int
@@ -134,23 +138,25 @@ type FailureBurst struct {
 }
 
 type cliRecord struct {
-	LongRunning    *bool             `json:"long_running"`
-	Mode           string            `json:"mode"`
-	ErrorCategory  string            `json:"error_category"`
-	ErrorSubreason string            `json:"error_subreason"`
-	InvocationID   string            `json:"invocation_id"`
-	Producer       *machine.Producer `json:"producer"`
-	DiagnosticCode string            `json:"diagnostic_code"`
-	RejectedToken  string            `json:"rejected_token"`
-	Caller         string            `json:"caller"`
-	Purpose        string            `json:"purpose"`
-	Dirty          *bool             `json:"dirty"`
-	At             time.Time         `json:"at"`
-	Command        string            `json:"command"`
-	DurationMS     int64             `json:"duration_ms"`
-	ExitCode       int               `json:"exit_code"`
-	Version        string            `json:"version"`
-	Measurement    string            `json:"measurement"`
+	LongRunning    *bool               `json:"long_running"`
+	Mode           string              `json:"mode"`
+	ErrorCategory  string              `json:"error_category"`
+	ErrorSubreason string              `json:"error_subreason"`
+	InvocationID   string              `json:"invocation_id"`
+	Producer       *machine.Producer   `json:"producer"`
+	DiagnosticCode string              `json:"diagnostic_code"`
+	RejectedToken  string              `json:"rejected_token"`
+	Caller         string              `json:"caller"`
+	Purpose        string              `json:"purpose"`
+	PurposeSource  string              `json:"purpose_source"`
+	Dirty          *bool               `json:"dirty"`
+	At             time.Time           `json:"at"`
+	Command        string              `json:"command"`
+	DurationMS     int64               `json:"duration_ms"`
+	ExitCode       int                 `json:"exit_code"`
+	Version        string              `json:"version"`
+	Measurement    string              `json:"measurement"`
+	Check          *devtelemetry.Check `json:"check"`
 	App            *struct {
 		ID   string `json:"id"`
 		Name string `json:"name"`
@@ -183,6 +189,7 @@ func readCLI(opts Options) (CLIReport, error) {
 	apps := map[string]*timingAccumulator{}
 	appNames := map[string]string{}
 	startup := &timingAccumulator{}
+	checks := newCheckAccumulator()
 	type trendAccum struct {
 		count, failures int
 		first, last     time.Time
@@ -368,6 +375,9 @@ func readCLI(opts Options) (CLIReport, error) {
 				purpose = "unknown"
 			}
 			purposes[purpose]++
+			if purpose != "unknown" && record.PurposeSource == "inferred" {
+				report.InferredPurposes++
+			}
 			cohort := CLICohort{Purpose: purpose, Producer: producer, Dirty: "unknown", Command: record.Command, Measurement: measurement}
 			if record.Dirty != nil {
 				cohort.Dirty = "clean"
@@ -406,6 +416,9 @@ func readCLI(opts Options) (CLIReport, error) {
 				sample(startup)
 				return
 			}
+			if record.Command == "check" {
+				checks.add(record)
+			}
 			sample(cliTimingGroup(commands, record.Command))
 		})
 		_ = file.Close()
@@ -420,6 +433,7 @@ func readCLI(opts Options) (CLIReport, error) {
 		}
 		report.files = append(report.files, coverage)
 	}
+	report.Checks = checks.finish()
 	report.ErrorCategories = sortedCounts(categories, 0)
 	report.ErrorSubreasons = sortedCounts(subreasons, 0)
 	report.Purposes = sortedCounts(purposes, 0)

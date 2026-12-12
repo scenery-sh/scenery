@@ -18,7 +18,7 @@
       "const": "scenery.telemetry.report"
     },
     "schema_revision": {
-      "const": "sha256:5caacbe1da2c64a487196e9f24ebaa5da5850feca6189ff648fb99fbeaa3180b"
+      "const": "sha256:2f16904242f30f3d8ecd6ebf4df3fd1ad8e8dd9219f5c8779fb3c0c97a78080d"
     },
     "window": {
       "type": "object",
@@ -198,7 +198,9 @@
         "noop_rebuilds",
         "daily",
         "producer_trends",
-        "cohorts"
+        "cohorts",
+        "inferred_purposes",
+        "checks"
       ],
       "additionalProperties": false,
       "properties": {
@@ -304,6 +306,14 @@
         "noop_rebuilds": {
           "type": "integer",
           "minimum": 0
+        },
+        "inferred_purposes": {
+          "description": "Records whose purpose was inferred (CI as verification) rather than declared; purposes include them.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "checks": {
+          "$ref": "#/$defs/checkReport"
         },
         "daily": {
           "items": {
@@ -1082,6 +1092,92 @@
         "measurement"
       ],
       "type": "object"
+    },
+    "checkReport": {
+      "description": "scenery check completions in the window. records counts all; detailed counts those carrying workflow detail (older producers record none). Mode, cache, phase, compilation, refresh and Go verification aggregates use detailed records only.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["records", "detailed", "modes", "cache", "cache_miss_reasons", "phases", "compilations", "refreshed_files", "go_verification", "time_to_green"],
+      "properties": {
+        "records": {"type": "integer", "minimum": 0},
+        "detailed": {"type": "integer", "minimum": 0},
+        "modes": {"type": "array", "items": {"$ref": "#/$defs/count"}},
+        "cache": {
+          "description": "Whole-check timing by cache outcome; percentiles describe successful checks.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["cache", "count", "failure_count", "p50_ms", "p95_ms", "percentile_sample_count"],
+            "properties": {
+              "cache": {"enum": ["hit", "miss", "bypass"]},
+              "count": {"type": "integer", "minimum": 0},
+              "failure_count": {"type": "integer", "minimum": 0},
+              "p50_ms": {"type": ["integer", "null"], "minimum": 0},
+              "p95_ms": {"type": ["integer", "null"], "minimum": 0},
+              "percentile_sample_count": {"type": "integer", "minimum": 0}
+            }
+          }
+        },
+        "cache_miss_reasons": {"type": "array", "items": {"$ref": "#/$defs/count"}},
+        "phases": {
+          "description": "Per-phase wall time of every detailed check whatever its verdict; p95 is null below 20 samples.",
+          "type": "array",
+          "items": {"$ref": "#/$defs/stepTiming"}
+        },
+        "compilations": {"type": "integer", "minimum": 0},
+        "refreshed_files": {"type": "integer", "minimum": 0},
+        "go_verification": {
+          "description": "Sums over the samples checks that observed Go verification. Targets are Go build targets, not Scenery modules.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["samples", "targets", "reused_targets", "incremental_targets", "full_targets", "analyzed_packages", "packages"],
+          "properties": {
+            "compared_modules": {"type": "integer", "minimum": 0, "description": "Current Scenery module contract digests compared with a prior successful Go verification."},
+            "changed_modules": {"type": "integer", "minimum": 0, "description": "Current modules with new or different digests among those compared."},
+            "samples": {"type": "integer", "minimum": 0},
+            "targets": {"type": "integer", "minimum": 0},
+            "reused_targets": {"type": "integer", "minimum": 0},
+            "incremental_targets": {"type": "integer", "minimum": 0},
+            "full_targets": {"type": "integer", "minimum": 0},
+            "analyzed_packages": {"type": "integer", "minimum": 0},
+            "packages": {"type": "integer", "minimum": 0}
+          }
+        },
+        "time_to_green": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["definition", "recovered", "unresolved", "failed_checks", "percentile_sample_count", "p50_ms", "p95_ms", "unattributed_failures", "apps"],
+          "properties": {
+            "definition": {"type": "string", "minLength": 1},
+            "recovered": {"type": "integer", "minimum": 0},
+            "unresolved": {"type": "integer", "minimum": 0},
+            "failed_checks": {"type": "integer", "minimum": 0},
+            "percentile_sample_count": {"type": "integer", "minimum": 0},
+            "p50_ms": {"type": ["integer", "null"], "minimum": 0},
+            "p95_ms": {"type": ["integer", "null"], "minimum": 0},
+            "unattributed_failures": {"type": "integer", "minimum": 0},
+            "apps": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "name", "recovered", "unresolved", "failed_checks", "percentile_sample_count", "p50_ms", "p95_ms"],
+                "properties": {
+                  "id": {"type": "string", "minLength": 1},
+                  "name": {"type": "string"},
+                  "recovered": {"type": "integer", "minimum": 0},
+                  "unresolved": {"type": "integer", "minimum": 0},
+                  "failed_checks": {"type": "integer", "minimum": 0},
+                  "percentile_sample_count": {"type": "integer", "minimum": 0},
+                  "p50_ms": {"type": ["integer", "null"], "minimum": 0},
+                  "p95_ms": {"type": ["integer", "null"], "minimum": 0}
+                }
+              }
+            }
+          }
+        }
+      }
     },
     "cliFileCoverage": {
       "additionalProperties": false,

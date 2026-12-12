@@ -234,6 +234,7 @@ func loadCLITelemetry(path string, opts telemetryQueryOptions) (telemetryRespons
 				continue
 			}
 			record.Command = devtelemetry.CommandKey(record.Command)
+			sanitizeCLITelemetryDetail(&record)
 			measurement := telemetryRecordMeasurement(record)
 			if record.InvocationID != "" {
 				key := record.InvocationID + "\x00" + measurement
@@ -345,6 +346,17 @@ func loadCLITelemetry(path string, opts telemetryQueryOptions) (telemetryRespons
 	})
 	applyTelemetryPercentiles(&response, percentileSamples, appGroups, commandGroups, measurementGroups)
 	return response, nil
+}
+
+// sanitizeCLITelemetryDetail drops optional detail outside the closed
+// vocabulary, so a foreign or corrupt detail never voids its record.
+func sanitizeCLITelemetryDetail(record *cliTelemetryRecord) {
+	if record.Check != nil && (record.Command != "check" || !record.Check.Valid()) {
+		record.Check = nil
+	}
+	if record.PurposeSource != "explicit" && record.PurposeSource != "inferred" {
+		record.PurposeSource = ""
+	}
 }
 
 func validCLITelemetryRecord(record cliTelemetryRecord) bool {
