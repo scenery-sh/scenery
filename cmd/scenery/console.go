@@ -30,11 +30,12 @@ type runConsole struct {
 type runURLs struct {
 	// App is the dev domain base URL when dev.routing.domain is configured
 	// and the local edge is serving it; empty otherwise.
-	App       string
-	API       string
-	DevMCP    string
-	Frontends map[string]string
-	Victoria  map[string]string
+	App        string
+	API        string
+	DevMCP     string
+	Playground string
+	Frontends  map[string]string
+	Victoria   map[string]string
 }
 
 type runEvent struct {
@@ -279,6 +280,9 @@ func (c *runConsole) printURLRows(urls runURLs) {
 		rows = append(rows, bannerRow{label: "App:", url: urls.App})
 	}
 	rows = append(rows, bannerRow{label: "API:", url: urls.API})
+	if urls.Playground != "" {
+		rows = append(rows, bannerRow{label: "Playground:", url: urls.Playground})
+	}
 	if urls.DevMCP != "" {
 		rows = append(rows, bannerRow{label: "Dev MCP:", url: urls.DevMCP})
 	}
@@ -387,6 +391,9 @@ func runURLData(urls runURLs, verbose bool) map[string]any {
 	}
 	if urls.DevMCP != "" {
 		data["dev_mcp_url"] = urls.DevMCP
+	}
+	if urls.Playground != "" {
+		data["playground_url"] = urls.Playground
 	}
 	if verbose {
 		data["victoria_urls"] = urls.Victoria

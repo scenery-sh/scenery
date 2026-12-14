@@ -444,9 +444,10 @@ func detachedDevRunURLs(session localagent.Session) runURLs {
 		}
 	}
 	return runURLs{
-		API:       session.RouteManifest.Routes[localagent.RouteAPI].URL,
-		DevMCP:    devMCP,
-		Frontends: frontendURLsFromAgentRoutes(session.RouteManifest.URLs(), nil),
+		API:        session.RouteManifest.Routes[localagent.RouteAPI].URL,
+		DevMCP:     devMCP,
+		Playground: playgroundURL(session.AppRoot),
+		Frontends:  frontendURLsFromAgentRoutes(session.RouteManifest.URLs(), nil),
 	}
 }
 

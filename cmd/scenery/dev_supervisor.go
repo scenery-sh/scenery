@@ -48,6 +48,7 @@ type devSupervisor struct {
 	standby               standbyRuntimeServer
 	portLease             localagent.PortLease
 	dashboardAddr         string
+	playgroundURL         string
 	victoriaDesiredEnv    []string
 	// victoriaPlanned are the OTLP endpoints, by signal, of the planned
 	// worktree Victoria components.

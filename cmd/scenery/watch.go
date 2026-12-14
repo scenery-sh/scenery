@@ -475,6 +475,15 @@ func runWithWatch(listen devListenRequest, verbose, jsonMode, desktop bool, appR
 	supervisor.dashboardAddr = preparedSession.DashboardAddr
 	supervisor.adoptManagedFrontends(preparedSession.FrontendProcesses)
 	defer func() { _ = supervisor.Close() }()
+	stopPlayground, err := supervisor.startPlayground()
+	if err != nil {
+		console.Event("playground.unavailable", map[string]any{"error": err.Error()})
+		if !jsonMode {
+			_, _ = fmt.Fprintf(errorOutput, "scenery: API Playground unavailable: %v\n", err)
+		}
+	} else {
+		defer stopPlayground()
+	}
 	supervisor.startStandbyRuntime()
 	if err := supervisor.Start(ctx); err != nil {
 		return err

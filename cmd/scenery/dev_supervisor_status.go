@@ -262,10 +262,11 @@ func (s *devSupervisor) devMCPURL() string {
 
 func (s *devSupervisor) runURLs() runURLs {
 	return runURLs{
-		API:       s.apiURL(),
-		DevMCP:    s.devMCPURL(),
-		Frontends: s.frontendURLs(),
-		Victoria:  s.victoria.URLs(),
+		API:        s.apiURL(),
+		DevMCP:     s.devMCPURL(),
+		Playground: s.playgroundURL,
+		Frontends:  s.frontendURLs(),
+		Victoria:   s.victoria.URLs(),
 	}
 }
 

@@ -15,7 +15,32 @@ start services or change the app's generated clients. Keep the files
 private: the schema includes **all** named types, including internal ones,
 constraints and defaults. Only load a trusted compiler-produced schema.
 
-## API Playground
+## Live Playground with scenery up
+
+From the Scenery repository, install the matching Wasm module once per app
+worktree. Use a Scenery CLI that includes the Playground integration.
+
+```sh
+./scripts/wasm-validator/build.sh /path/to/app --live
+.scenery/harness/bin/scenery up --app-root /path/to/app
+```
+
+Open the **Playground** address printed in the startup banner. Foreground
+JSONL events include `playground_url` in the banner data. The listener binds
+only to IPv4 loopback, separately from application routes, and closes with
+the supervisor. The app's `.scenery/playground/port` records its current port.
+No module means no listener. To disable it, remove the app's
+`.scenery/playground/validator.wasm` before the next start. Repeat installation
+after updating the validator.
+
+While the tab is open, it checks the local source contract every two seconds.
+A new valid revision reloads the schema and revalidates the draft by operation
+or type name. Invalid declarations leave the last valid schema in place.
+**Source preview** means the editor is ahead of the running app or the runtime
+is unavailable. Restart the app to serve a changed contract. Only the contract
+is fetched. Validation and drafts stay in the browser.
+
+## Offline Playground
 
 Open `.scenery/wasm-validator/playground.html` directly in a modern browser.
 This single private file embeds the contract, Wasm and worker. It needs no

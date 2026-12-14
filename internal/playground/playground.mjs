@@ -12,22 +12,28 @@ function show(state, message, output = "") {
   element("output").textContent = output;
 }
 
-function start() {
+const drafts = new Map();
+let active;
+function start(contract) {
   const wasm = bytes("wasm");
-  const contract = bytes("contract");
   // Only for the picker and hints. The worker always reads the original bytes.
   const { types, operations, contract_revision } = JSON.parse(new TextDecoder().decode(contract));
-  element("revision").textContent = contract_revision;
+  const groups = [];
+  const labels = [];
   function choices(label, entries) {
     if (!entries.length) return;
     const group = document.createElement("optgroup");
     group.label = label;
-    for (const [name, type] of entries) group.append(new Option(name, type));
-    picker.append(group);
+    for (const [name, type] of entries) {
+      labels.push(name);
+      group.append(new Option(name, type));
+    }
+    groups.push(group);
   }
   choices("Operations", Object.entries(operations));
   choices("Named types", Object.keys(types).map(name => [name, name]));
-  picker.append(new Option("Any JSON · syntax and canonicalization only", ""));
+  labels.push("");
+  groups.push(new Option("Any JSON · syntax and canonicalization only", ""));
 
   function example(type, depth = 0) {
     if (depth > 5 || type.startsWith("nullable(")) return null;
@@ -49,8 +55,7 @@ function start() {
   const worker = new Worker(url, { type: "module" });
   let sequence = 0;
   let timer;
-  const drafts = new Map();
-  let selected = -1;
+  let selected;
   function validate() {
     clearTimeout(timer);
     const id = ++sequence;
@@ -60,8 +65,8 @@ function start() {
     }, 100);
   }
   function select() {
-    if (selected !== -1) drafts.set(selected, editor.value);
-    selected = picker.selectedIndex;
+    if (selected !== undefined) drafts.set(selected, editor.value);
+    selected = labels[picker.selectedIndex];
     const type = picker.value;
     const shape = types[type];
     element("shape").textContent = type || "Any JSON";
@@ -75,6 +80,10 @@ function start() {
     clearTimeout(timer);
     URL.revokeObjectURL(url);
     worker.terminate();
+    if (active && active.worker !== worker) {
+      element("connection").textContent = "Update failed · using previous contract";
+      return;
+    }
     picker.disabled = editor.disabled = reset.disabled = true;
     show("invalid", "Validator unavailable", message);
   }
@@ -82,19 +91,32 @@ function start() {
   worker.onmessage = ({ data }) => {
     if (data.ready) {
       URL.revokeObjectURL(url);
+      const previous = active?.stop();
+      active = {
+        revision: contract_revision, worker,
+        stop() {
+          clearTimeout(timer);
+          worker.terminate();
+          drafts.set(selected, editor.value);
+          return selected;
+        },
+      };
+      element("revision").textContent = contract_revision;
+      picker.replaceChildren(...groups);
+      picker.selectedIndex = Math.max(0, labels.indexOf(previous));
       picker.disabled = editor.disabled = reset.disabled = false;
       picker.onchange = select;
       editor.oninput = validate;
       reset.onclick = () => {
         drafts.delete(selected);
-        selected = -1;
+        selected = undefined;
         select();
         editor.focus();
       };
       select();
     } else if (data.id === undefined) {
       fail(data.error);
-    } else if (data.id === sequence) {
+    } else if (worker === active?.worker && data.id === sequence) {
       if (data.error) show("invalid", "Invalid", data.error);
       else show("valid", "Valid", data.output);
     }
@@ -102,8 +124,39 @@ function start() {
   worker.postMessage({ wasm, contract }, [wasm.buffer, contract.buffer]);
 }
 
+// A conditional GET follows source changes independently of editor events.
+// Keep the previous worker and drafts until a replacement is ready.
+async function refresh() {
+  const connection = element("connection");
+  try {
+    const headers = { "X-Scenery-Playground": "1" };
+    if (active) headers["If-None-Match"] = JSON.stringify(active.revision);
+    const response = await fetch("/contract", {
+      headers, cache: "no-store", signal: AbortSignal.timeout(10000),
+    });
+    if (response.status === 422) {
+      connection.textContent = active ? "Invalid source · using previous contract" : "Invalid source contract";
+      if (!active) show("invalid", "Waiting for valid source");
+      return;
+    }
+    if (response.status !== 304) {
+      if (!response.ok) throw new Error("Contract unavailable");
+      start(new Uint8Array(await response.arrayBuffer()));
+    }
+    const serving = response.headers.get("X-Scenery-Serving");
+    connection.textContent = !serving ? "Source preview · runtime unavailable"
+      : response.headers.get("ETag") === JSON.stringify(serving) ? "● Live"
+      : "Source preview · restart app to apply";
+  } catch {
+    connection.textContent = active ? "Disconnected · using previous contract" : "Waiting for scenery up";
+  } finally {
+    setTimeout(refresh, 2000);
+  }
+}
+
 try {
-  start();
+  if (element("contract")) start(bytes("contract"));
+  else void refresh();
 } catch (error) {
   show("invalid", "Validator unavailable", error.message);
 }
