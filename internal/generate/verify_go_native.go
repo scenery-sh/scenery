@@ -275,88 +275,69 @@ func validateNativeGoHandlersForModules(appModel *model.App, resources []Resourc
 			diagnostics = append(diagnostics, Diagnostic{Code: "SCN6101", Severity: "error", Message: "native operation " + operation.Address + " has no Go service type", Address: operation.Address})
 			continue
 		}
-		contract := DescribeOperationContract(resources, serviceResource, operation, named.Obj().Name())
-		expected := expectedSignature(contract.Signature)
-		suggestions := []string{expected, contract.FormatText()}
-		related := []graph.Related{{Address: operation.Address}}
-
 		selection := types.NewMethodSet(types.NewPointer(named)).Lookup(nil, methodName)
-		if selection == nil {
-			file, rng, line := goObjectLocation(appModel, pkg, named.Obj().Pos())
-			diagnostics = append(diagnostics, Diagnostic{
-				Code:        "SCN6103",
-				Severity:    "error",
-				Message:     "native handler method " + methodName + " not found",
-				Address:     operation.Address,
-				Path:        file,
-				Range:       rng,
-				Related:     related,
-				Suggestions: suggestions,
-				Details: map[string]any{
-					"file":           file,
-					"line":           line,
-					"location":       formatFileLine(file, line),
-					"signature":      contract.Signature,
-					"contract_types": contract,
-				},
-			})
+		code := handlerSignatureDiagnostic(selection, operation, resources)
+		if code == "" {
 			continue
 		}
-		file, rng, line := goObjectLocation(appModel, pkg, selection.Obj().Pos())
-		details := map[string]any{
-			"file":           file,
-			"line":           line,
-			"location":       formatFileLine(file, line),
-			"signature":      contract.Signature,
-			"contract_types": contract,
+		pos := named.Obj().Pos()
+		message := "native handler method " + methodName + " not found"
+		if selection != nil {
+			pos = selection.Obj().Pos()
+			message = "native handler " + methodName + " has type " + types.TypeString(selection.Obj().Type(), packageQualifier)
 		}
-		wantResults := 2
-		streaming := operationUsesHTTPStream(operation, resources)
-		streamOut := operationUsesHTTPStreamOut(operation, resources)
-		if streaming || streamOut {
-			wantResults = 3
-		}
-		signature, ok := selection.Obj().Type().(*types.Signature)
-		observed := "native handler " + methodName + " has type " + types.TypeString(selection.Obj().Type(), packageQualifier)
-		if !ok || signature.Params().Len() != 2 || signature.Results().Len() != wantResults || !isContextParameter(signature) {
-			diagnostics = append(diagnostics, Diagnostic{
-				Code:        "SCN6104",
-				Severity:    "error",
-				Message:     observed,
-				Address:     operation.Address,
-				Path:        file,
-				Range:       rng,
-				Related:     related,
-				Suggestions: suggestions,
-				Details:     details,
-			})
-			continue
-		}
-		name := goName(operation.Name)
-		valid := contractTypeMatches(signature.Params().At(1).Type(), name+"Input") &&
-			contractTypeMatches(signature.Results().At(0).Type(), name+"Outcome") &&
-			types.TypeString(signature.Results().At(wantResults-1).Type(), packageQualifier) == "error"
-		if streaming {
-			stream := types.TypeString(signature.Results().At(1).Type(), packageQualifier)
-			valid = valid && (stream == "scenery.sh.ByteStream" || strings.HasSuffix(stream, "/runtime.ContractByteStream"))
-		} else if streamOut {
-			valid = valid && contractStreamTypeMatches(signature.Results().At(0).Type(), signature.Results().At(1).Type(), name+"Stream")
-		}
-		if !valid {
-			diagnostics = append(diagnostics, Diagnostic{
-				Code:        "SCN6105",
-				Severity:    "error",
-				Message:     observed,
-				Address:     operation.Address,
-				Path:        file,
-				Range:       rng,
-				Related:     related,
-				Suggestions: suggestions,
-				Details:     details,
-			})
-		}
+		// Resolving the complete input and outcome shapes is only needed for a diagnostic.
+		contract := DescribeOperationContract(resources, serviceResource, operation, named.Obj().Name())
+		file, rng, line := goObjectLocation(appModel, pkg, pos)
+		diagnostics = append(diagnostics, Diagnostic{
+			Code:        code,
+			Severity:    "error",
+			Message:     message,
+			Address:     operation.Address,
+			Path:        file,
+			Range:       rng,
+			Related:     []graph.Related{{Address: operation.Address}},
+			Suggestions: []string{expectedSignature(contract.Signature), contract.FormatText()},
+			Details: map[string]any{
+				"file":           file,
+				"line":           line,
+				"location":       formatFileLine(file, line),
+				"signature":      contract.Signature,
+				"contract_types": contract,
+			},
+		})
 	}
 	return diagnostics
+}
+
+func handlerSignatureDiagnostic(selection *types.Selection, operation Resource, resources []Resource) string {
+	if selection == nil {
+		return "SCN6103"
+	}
+	wantResults := 2
+	streaming := operationUsesHTTPStream(operation, resources)
+	streamOut := operationUsesHTTPStreamOut(operation, resources)
+	if streaming || streamOut {
+		wantResults = 3
+	}
+	signature, ok := selection.Obj().Type().(*types.Signature)
+	if !ok || signature.Params().Len() != 2 || signature.Results().Len() != wantResults || !isContextParameter(signature) {
+		return "SCN6104"
+	}
+	name := goName(operation.Name)
+	valid := contractTypeMatches(signature.Params().At(1).Type(), name+"Input") &&
+		contractTypeMatches(signature.Results().At(0).Type(), name+"Outcome") &&
+		types.TypeString(signature.Results().At(wantResults-1).Type(), packageQualifier) == "error"
+	if streaming {
+		stream := types.TypeString(signature.Results().At(1).Type(), packageQualifier)
+		valid = valid && (stream == "scenery.sh.ByteStream" || strings.HasSuffix(stream, "/runtime.ContractByteStream"))
+	} else if streamOut {
+		valid = valid && contractStreamTypeMatches(signature.Results().At(0).Type(), signature.Results().At(1).Type(), name+"Stream")
+	}
+	if !valid {
+		return "SCN6105"
+	}
+	return ""
 }
 
 func isContextParameter(signature *types.Signature) bool {
