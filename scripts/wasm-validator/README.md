@@ -10,10 +10,26 @@ node --test scripts/wasm-validator/validator.test.mjs
 
 Replace the example directory with another Scenery app to build its own
 contract. The build reuses the Host type projection and the kernel's Rust
-codec. It writes three files under `.scenery/wasm-validator/`. It does not
-start services or change the app's generated clients. Keep the files together
-and private: the schema includes **all** named types, including internal ones,
+codec. It writes four files under `.scenery/wasm-validator/`. It does not
+start services or change the app's generated clients. Keep the files
+private: the schema includes **all** named types, including internal ones,
 constraints and defaults. Only load a trusted compiler-produced schema.
+
+## API Playground
+
+Open `.scenery/wasm-validator/playground.html` directly in a modern browser.
+This single private file embeds the contract, Wasm and worker. It needs no
+server. The page blocks network connections and validates locally after a
+100 ms pause in typing. It never invokes an operation.
+
+Choose an operation with a named input or any named type. Enter the complete
+wire input, including fields normally supplied by path, query, context or
+headers. Examples are starting points and may need editing to meet constraints.
+For the sample quote, try `{"amount":42}` and then `{"amount":"42"}`.
+Normalized output preserves exact numbers. Drafts are held in memory per
+selection until the page closes or reloads. Rebuild to refresh the snapshot.
+
+## JavaScript API
 
 ```js
 import { readFile } from "node:fs/promises";

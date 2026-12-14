@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { createValidator } from "../../.scenery/wasm-validator/validator.mjs";
 
@@ -31,4 +33,40 @@ test("exact JSON preserves numeric tokens and rejects invalid wire bytes", () =>
   const long = JSON.stringify("ž".repeat(160_000));
   assert.equal(validator.canonicalize(long), long);
   assert.equal(validator.canonicalize("-0"), "0");
+});
+
+test("the standalone playground embeds its contract and validates without a server", async () => {
+  const page = readFileSync(new URL("playground.html", dir), "utf8");
+  assert.match(page, /connect-src 'none'/);
+  assert.doesNotMatch(page, /<script[^>]*\bsrc=/i);
+  const scripts = [...page.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map(match => match[1]);
+  assert.equal(scripts.length, 4);
+  const [binary, snapshot, source] = scripts;
+  assert.ok(Buffer.from(binary, "base64").equals(wasm));
+  assert.ok(Buffer.from(snapshot, "base64").equals(contract));
+  const type = JSON.parse(contract).operations["pricing/operation/quote"];
+  assert.equal(type, "pricing/record/quote_input");
+
+  // Run the exact embedded module with an isolated message port in Node and Bun.
+  const messages = [];
+  const folder = mkdtempSync(join(tmpdir(), "scenery-playground-"));
+  const module = "const self = {};\n" + source + "\nexport default self;";
+  const path = join(folder, "worker.mjs");
+  let worker;
+  try {
+    writeFileSync(path, module);
+    worker = (await import(path)).default;
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+  worker.postMessage = message => messages.push(message);
+  const send = async data => {
+    await worker.onmessage({ data });
+    return messages.shift();
+  };
+  assert.deepEqual(await send({ wasm, contract }), { ready: true });
+  assert.ok((await send({ id: 1, type, input: '{"amount":2}' })).error);
+  assert.deepEqual(await send({ id: 2, type, input: '{"amount":"9007199254740993"}' }),
+    { id: 2, output: '{"amount":"9007199254740993"}' });
+  assert.ok((await send({ id: 3, type: "", input: '{"a":1,"a":2}' })).error);
 });

@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; worker-src blob:; style-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>API Playground · Scenery</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f6f7f9;color:#17233a;font:15px/1.5 system-ui,sans-serif}
+main,header{width:min(1160px,94%);margin:auto}
+header,.bar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{padding:22px 0;border-bottom:1px solid #d6dce5}
+strong{font-size:18px;letter-spacing:-.04em}
+h1{font-size:clamp(26px,4vw,36px);letter-spacing:-.045em;margin:28px 0 2px}
+p{margin:0 0 20px;color:#516078}
+label,h2,summary{font-size:14px;font-weight:600;margin:0}
+select,button,textarea{font:inherit;color:inherit;background:white;border:1px solid #c9d1de;border-radius:7px;padding:10px}
+select{display:block;width:100%;margin:6px 0 12px}
+button,summary{cursor:pointer}
+button{font-size:13px;padding:5px 10px}
+button:hover{background:#edf1fa}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin:18px 0}
+section,details{background:white;border:1px solid #d6dce5;border-radius:10px;overflow:hidden}
+details{padding:12px 16px}
+.bar{padding:12px 16px;min-height:56px;border-bottom:1px solid #e1e6ee}
+textarea,pre,code,select{font:14px/1.65 ui-monospace,monospace}
+textarea,pre{display:block;width:100%;height:clamp(220px,38vh,480px);padding:16px;margin:0;overflow:auto;border:0;border-radius:0;white-space:pre-wrap;overflow-wrap:anywhere;resize:none}
+textarea:focus{outline:2px solid #4970de;outline-offset:-2px}
+pre{background:#fafbfd}
+#schema{height:auto;max-height:28vh;margin-top:12px}
+small,#status{font-size:13px;color:#516078}
+#status,b{border-radius:20px;padding:4px 10px;background:#edf1f8}
+#status[data-state=valid],b{color:#08634b;background:#dcf6ec}
+#status[data-state=invalid]{color:#a12727;background:#ffebeb}
+#revision{overflow-wrap:anywhere}
+@media(max-width:700px){.grid{grid-template-columns:1fr}textarea,pre{height:230px}}
+</style>
+</head>
+<body>
+<header><strong>Scenery</strong><b>● Offline</b></header>
+<main>
+<h1>API Playground</h1>
+<p>Validate a complete operation input as you type. Include fields supplied by HTTP paths, headers or query parameters. No requests are sent.</p>
+<label for="operation">Operation or named type</label>
+<select id="operation" disabled></select>
+<details open><summary id="shape">Input schema</summary><pre id="schema"></pre></details>
+<div class="grid">
+<section>
+<div class="bar"><label for="input">Request JSON</label><button id="reset" type="button" disabled>Reset example</button></div>
+<textarea id="input" disabled spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off"></textarea>
+</section>
+<section>
+<div class="bar"><h2 id="heading">Normalized JSON</h2><span role="status" id="status">Loading validator…</span></div>
+<pre id="output" aria-labelledby="heading"></pre>
+</section>
+</div>
+<small>Private contract · <span id="revision"></span></small>
+</main>

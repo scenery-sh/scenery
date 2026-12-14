@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
+	cp "scenery.sh/internal/clientprojection"
 	"scenery.sh/internal/compiler"
 	"scenery.sh/internal/contract"
 	"scenery.sh/internal/workerplan"
@@ -44,8 +45,20 @@ func export(app string) error {
 	if err != nil {
 		return err
 	}
+	// Operation inputs use the same qualified names as the execution plan.
+	resources := cp.ResourcesByAddress(compiled.Manifest)
+	operations := make(map[string]string)
+	for _, op := range compiled.Manifest.Resources {
+		if op.Kind == "scenery.operation" {
+			input := workerplan.TypeExpression(resources, op.Module, op.Spec["input"])
+			if _, ok := types[input]; ok {
+				operations[op.Address] = input
+			}
+		}
+	}
 	return json.NewEncoder(os.Stdout).Encode(struct {
-		Revision string                 `json:"contract_revision"`
-		Types    contract.ManifestTypes `json:"types"`
-	}{compiled.Manifest.ContractRevision, types})
+		Operations map[string]string      `json:"operations"`
+		Revision   string                 `json:"contract_revision"`
+		Types      contract.ManifestTypes `json:"types"`
+	}{Operations: operations, Revision: compiled.Manifest.ContractRevision, Types: types})
 }
