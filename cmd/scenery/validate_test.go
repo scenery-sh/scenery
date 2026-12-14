@@ -44,8 +44,25 @@ func TestValidateDryRunDoesNotExecute(t *testing.T) {
 	if err := decodeCLIJSON(out.Bytes(), &resp); err != nil {
 		t.Fatalf("decodeCLIJSON: %v\n%s", err, out.String())
 	}
-	if !resp.OK || len(resp.Steps) != 1 || resp.Steps[0].Name != "task:demo:touch" {
+	if !resp.OK || !resp.DryRun || resp.RunID == "" || len(resp.Steps) != 1 || resp.Steps[0].Name != "task:demo:touch" {
 		t.Fatalf("resp = %+v", resp)
+	}
+
+	out.Reset()
+	if err := runSceneryValidate(t.Context(), &out, []string{"quick", "--app-root", root, "--dry-run", "--write", "-o", "json"}); err != nil {
+		t.Fatal(err)
+	}
+	var written validationPlanResponse
+	if err := decodeCLIJSON(out.Bytes(), &written); err != nil {
+		t.Fatal(err)
+	}
+	archive, err := readHarnessJSON[validationResultResponse](filepath.Join(root, ".scenery/harness/validation/latest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if archive.Run.ID != written.RunID || !archive.Run.InputsStable || archive.Run.InputRevision == "" ||
+		archive.Run.FinalInputRevision != archive.Run.InputRevision || archive.ExecutedSteps != 0 || len(archive.OmittedSteps) != 1 {
+		t.Fatalf("archived preview lost its input identity or step coverage: %+v", archive)
 	}
 }
 

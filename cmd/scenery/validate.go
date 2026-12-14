@@ -150,25 +150,29 @@ func runSceneryValidateWithTaskCommandRunner(ctx context.Context, stdout io.Writ
 		}
 		if opts.DryRun {
 			artifactCtx := newValidationArtifactContext(appRoot, opts.Write)
-			result := newValidationObservation(appRoot, cfg, plan, opts, artifactCtx)
-			result.OK = len(plan.Diagnostics) == 0
-			result.Outcome = "not_selected"
-			result.GeneratedAt = time.Now().UTC().Format(time.RFC3339Nano)
-			result.Steps = []validationResultStep{}
-			result.Run.FinalInputRevision = result.Run.InputRevision
-			result.Run.InputsStable = result.Run.InputRevision != ""
-			if !result.Run.InputsStable {
-				result.OK, result.Outcome = false, "incomplete"
-			}
-			for _, step := range plan.Steps {
-				result.OmittedSteps = append(result.OmittedSteps, validationOmission{ID: step.ID, Outcome: "not_selected", Reason: "dry run"})
-			}
-			if opts.Write {
+			var resp validationPlanResponse
+			if !opts.Write {
+				// A preview returns just the plan. Only archived runs need evidence of workspace bytes.
+				resp = newValidationPlanResponse(appRoot, cfg, plan, opts, artifactCtx)
+			} else {
+				result := newValidationObservation(appRoot, cfg, plan, opts, artifactCtx)
+				result.OK = len(plan.Diagnostics) == 0
+				result.Outcome = "not_selected"
+				result.GeneratedAt = time.Now().UTC().Format(time.RFC3339Nano)
+				result.Steps = []validationResultStep{}
+				result.Run.FinalInputRevision = result.Run.InputRevision
+				result.Run.InputsStable = result.Run.InputRevision != ""
+				if !result.Run.InputsStable {
+					result.OK, result.Outcome = false, "incomplete"
+				}
+				for _, step := range plan.Steps {
+					result.OmittedSteps = append(result.OmittedSteps, validationOmission{ID: step.ID, Outcome: "not_selected", Reason: "dry run"})
+				}
 				if err := writeValidationResult(appRoot, &result); err != nil {
 					return err
 				}
+				resp = result.Plan
 			}
-			resp := result.Plan
 			if opts.JSON {
 				return writeInspectJSON(stdout, resp)
 			}

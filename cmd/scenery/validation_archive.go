@@ -120,6 +120,12 @@ func validationSourceCommit(root string) *string {
 	}
 }
 
+func newValidationPlanResponse(root string, cfg appcfg.Config, plan validation.ResolvedPlan, opts validateOptions, artifacts validationArtifactContext) validationPlanResponse {
+	provenance := harnessreport.CurrentProvenance()
+	provenance.Producer = cliProducer()
+	return validationPlanResponse{cliPayloadIdentity: newCLIPayloadIdentity(validationPlanKind), Provenance: provenance, RunID: artifacts.RunID, DryRun: opts.DryRun, Source: filepath.Join(root, ".scenery.json"), OK: len(plan.Diagnostics) == 0, App: plan.App, Profile: plan.Profile, Selection: plan.Selection, Steps: plan.Steps, Diagnostics: plan.Diagnostics, Profiles: validationProfileRecords(cfg)}
+}
+
 func newValidationObservation(root string, cfg appcfg.Config, plan validation.ResolvedPlan, opts validateOptions, artifacts validationArtifactContext) validationResultResponse {
 	dirs := plan.ExcludedInputDirs(cfg.Validation)
 	input, err := validationInputRevision(root, dirs...)
@@ -127,14 +133,13 @@ func newValidationObservation(root string, cfg appcfg.Config, plan validation.Re
 	if len(dirs) > 0 {
 		scope += "; excluded app-relative directories: " + strings.Join(dirs, ", ")
 	}
-	provenance := harnessreport.CurrentProvenance()
-	provenance.Producer = cliProducer()
+	resp := newValidationPlanResponse(root, cfg, plan, opts, artifacts)
 	result := validationResultResponse{cliPayloadIdentity: newCLIPayloadIdentity(validationResultKind), App: plan.App, Profile: plan.Profile, Selection: plan.Selection,
-		Provenance: provenance,
+		Provenance: resp.Provenance,
 		Run:        validationRunIdentity{ID: artifacts.RunID, SourceCommit: validationSourceCommit(root), InputRevision: input, InputScope: scope, excludedDirs: dirs},
 		DryRun:     opts.DryRun, SelectedSteps: len(plan.Steps), OmittedSteps: []validationOmission{},
 		UnknownStages: []string{"per-case execution, setup, cleanup and result replay for arbitrary application commands"},
-		Plan:          validationPlanResponse{cliPayloadIdentity: newCLIPayloadIdentity(validationPlanKind), Provenance: provenance, RunID: artifacts.RunID, DryRun: opts.DryRun, Source: filepath.Join(root, ".scenery.json"), OK: len(plan.Diagnostics) == 0, App: plan.App, Profile: plan.Profile, Selection: plan.Selection, Steps: plan.Steps, Diagnostics: plan.Diagnostics, Profiles: validationProfileRecords(cfg)},
+		Plan:          resp,
 	}
 	if err != nil {
 		result.Run.IdentityError = err.Error()
