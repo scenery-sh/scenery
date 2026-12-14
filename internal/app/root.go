@@ -373,6 +373,8 @@ type ValidationProfileConfig struct {
 	Commands    []ValidationCommandConfig `json:"commands,omitempty"`
 	Env         map[string]string         `json:"env"`
 	Artifacts   []string                  `json:"artifacts"`
+
+	ExcludeInputDirs []string `json:"exclude_input_dirs,omitempty"`
 }
 
 // ValidationCommandConfig executes literal arguments without a shell, at the app root.

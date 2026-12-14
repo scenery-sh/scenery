@@ -164,3 +164,42 @@ func assertValidationGoTaskCommand(t *testing.T, cmd *exec.Cmd, root, taskPath s
 		t.Fatalf("validation task command = %+v, want go run %s from %s", cmd, taskPath, root)
 	}
 }
+
+func TestValidateInputExclusionsAreExactAndSharedByAllProfiles(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		profile, path string
+		stable        bool
+	}{
+		{"quick", "training/datasets/chunk.bin", true},
+		{"quick", "training/.venv/lib/package.py", true},
+		{"quick", "training/datasets-next/source.py", false},
+		{"quick", "other/datasets/input.bin", false},
+		{"quick", "training/train.py", false},
+		{"full", "training/datasets/chunk.bin", false},
+		{"full", "training/.venv/lib/package.py", true},
+	} {
+		t.Run(tc.profile+"/"+tc.path, func(t *testing.T) {
+			root := validationFixtureRoot(t, `{"name":"demo","validation":{"profiles":{
+ "quick":{"exclude_input_dirs":["training/.venv","training/datasets"],"commands":[{"command":"check"}]},
+ "full":{"exclude_input_dirs":["training/.venv"],"steps":["profile:quick"]}
+ }}}`)
+			writeTestAppFile(t, root, tc.path, "before")
+			var out bytes.Buffer
+			err := runSceneryValidateWithTaskCommandRunner(t.Context(), &out, []string{tc.profile, "--app-root", root, "-o", "json"}, func(*exec.Cmd) error {
+				writeTestAppFile(t, root, tc.path, "after")
+				return nil
+			})
+			var result validationResultResponse
+			if decodeErr := decodeCLIJSON(out.Bytes(), &result); decodeErr != nil {
+				t.Fatalf("%v: %s", decodeErr, out.String())
+			}
+			if result.Run.InputsStable != tc.stable || result.OK != tc.stable || (err == nil) != tc.stable || result.ExecutedSteps != 1 {
+				t.Fatalf("err=%v run=%+v", err, result.Run)
+			}
+			if !strings.Contains(result.Run.InputScope, "training/.venv") || strings.Contains(result.Run.InputScope, "training/datasets") != (tc.profile == "quick") {
+				t.Fatal(result.Run.InputScope)
+			}
+		})
+	}
+}

@@ -46,6 +46,8 @@ type validationProfileRecord struct {
 	Artifacts   []string                         `json:"artifacts"`
 	Default     bool                             `json:"default,omitempty"`
 	StepCount   int                              `json:"step_count,omitempty"`
+
+	ExcludeInputDirs []string `json:"exclude_input_dirs,omitempty"`
 }
 
 type validationPlanResponse struct {
@@ -269,6 +271,8 @@ func validationProfileRecordFor(cfg appcfg.Config, name string) (validationProfi
 		Artifacts:   nonNilStrings(prof.Artifacts),
 		Default:     name == cfg.Validation.Default || cfg.Validation.Default == "" && name == "quick",
 		StepCount:   len(prof.Steps) + len(prof.Commands),
+
+		ExcludeInputDirs: prof.ExcludeInputDirs,
 	}, true
 }
 

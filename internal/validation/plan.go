@@ -8,6 +8,7 @@ package validation
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"maps"
 	"slices"
 	"sort"
@@ -69,6 +70,20 @@ type ResolvedPlan struct {
 	Profiles    []string
 	Steps       []PlanStep
 	Diagnostics []Diagnostic
+}
+
+// ExcludedInputDirs returns the intersection, so adding a profile (including
+// an automatic Go check) can never narrow another profile's evidence.
+func (plan ResolvedPlan) ExcludedInputDirs(cfg appcfg.ValidationConfig) []string {
+	if len(plan.Profiles) == 0 || len(plan.Diagnostics) != 0 {
+		return nil
+	}
+	dirs := slices.Clone(cfg.Profiles[plan.Profiles[0]].ExcludeInputDirs)
+	for _, name := range plan.Profiles[1:] {
+		dirs = slices.DeleteFunc(dirs, func(dir string) bool { return !slices.Contains(cfg.Profiles[name].ExcludeInputDirs, dir) })
+	}
+	slices.Sort(dirs)
+	return slices.Compact(dirs)
 }
 
 // StepRef is one parsed validation step reference.
@@ -263,6 +278,11 @@ func (p Planner) ValidateConfig() []Diagnostic {
 				if strings.ContainsRune(arg, '\x00') {
 					diags = append(diags, errorDiagnostic(fmt.Sprintf("validation profile %s command %d has a NUL argument", name, idx+1)))
 				}
+			}
+		}
+		for _, dir := range prof.ExcludeInputDirs {
+			if dir == "." || !fs.ValidPath(dir) || strings.ContainsAny(dir, "\\:*?[]\x00") || strings.TrimSpace(dir) != dir {
+				diags = append(diags, errorDiagnostic(fmt.Sprintf("validation profile %s requires an exact app-relative directory in exclude_input_dirs, got %q", name, dir)))
 			}
 		}
 		for _, glob := range prof.Paths {

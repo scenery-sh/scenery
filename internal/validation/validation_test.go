@@ -173,3 +173,15 @@ func TestCollectChangedFilesPlansAppRelativeGitDiffInProcess(t *testing.T) {
 		t.Fatalf("git calls = %#v, want %#v", calls, want)
 	}
 }
+
+func TestRejectInvalidExcludedInputDirectories(t *testing.T) {
+	t.Parallel()
+	for _, dir := range []string{"", ".", "/data", "../local", "foo/../data", "data/", "x/*", "C:/data", `x\data`, "data\x00"} {
+		cfg := appcfg.Config{}
+		cfg.Validation.Profiles = map[string]appcfg.ValidationProfileConfig{"quick": {Steps: []string{"check"}, ExcludeInputDirs: []string{dir}}}
+		diagnostics := (Planner{Config: cfg}).ValidateConfig()
+		if len(diagnostics) != 1 || !strings.Contains(diagnostics[0].Message, "exclude_input_dirs") {
+			t.Errorf("%q: %+v", dir, diagnostics)
+		}
+	}
+}

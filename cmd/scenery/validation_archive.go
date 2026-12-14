@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	appcfg "scenery.sh/internal/app"
@@ -26,6 +27,8 @@ type validationRunIdentity struct {
 	InputsStable       bool    `json:"inputs_stable"`
 	ArchivePath        string  `json:"archive_path,omitempty"`
 	IdentityError      string  `json:"identity_error,omitempty"`
+
+	excludedDirs []string // Freeze the same scope for both reads, even if a command edits configuration.
 }
 
 type validationOmission struct {
@@ -38,7 +41,7 @@ type validationOmission struct {
 // Bind their workspace bytes, including the configuration, without executing a
 // hidden Git process during in-process validation. Managed caches/dependencies
 // have independent identities and are outside this explicitly recorded scope.
-func validationInputRevision(root string) (string, error) {
+func validationInputRevision(root string, excludedDirs ...string) (string, error) {
 	var paths []string
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -48,6 +51,15 @@ func validationInputRevision(root string) (string, error) {
 			switch entry.Name() {
 			case ".git", ".scenery", "node_modules", ".next", "target":
 				return filepath.SkipDir
+			}
+			if len(excludedDirs) > 0 {
+				rel, err := filepath.Rel(root, path)
+				if err != nil {
+					return err
+				}
+				if slices.Contains(excludedDirs, filepath.ToSlash(rel)) {
+					return filepath.SkipDir
+				}
 			}
 			return nil
 		}
@@ -109,12 +121,17 @@ func validationSourceCommit(root string) *string {
 }
 
 func newValidationObservation(root string, cfg appcfg.Config, plan validation.ResolvedPlan, opts validateOptions, artifacts validationArtifactContext) validationResultResponse {
-	input, err := validationInputRevision(root)
+	dirs := plan.ExcludedInputDirs(cfg.Validation)
+	input, err := validationInputRevision(root, dirs...)
+	scope := "application workspace files excluding .git, .scenery, node_modules, .next and target"
+	if len(dirs) > 0 {
+		scope += "; excluded app-relative directories: " + strings.Join(dirs, ", ")
+	}
 	provenance := harnessreport.CurrentProvenance()
 	provenance.Producer = cliProducer()
 	result := validationResultResponse{cliPayloadIdentity: newCLIPayloadIdentity(validationResultKind), App: plan.App, Profile: plan.Profile, Selection: plan.Selection,
 		Provenance: provenance,
-		Run:        validationRunIdentity{ID: artifacts.RunID, SourceCommit: validationSourceCommit(root), InputRevision: input, InputScope: "application workspace files excluding .git, .scenery, node_modules, .next and target"},
+		Run:        validationRunIdentity{ID: artifacts.RunID, SourceCommit: validationSourceCommit(root), InputRevision: input, InputScope: scope, excludedDirs: dirs},
 		DryRun:     opts.DryRun, SelectedSteps: len(plan.Steps), OmittedSteps: []validationOmission{},
 		UnknownStages: []string{"per-case execution, setup, cleanup and result replay for arbitrary application commands"},
 		Plan:          validationPlanResponse{cliPayloadIdentity: newCLIPayloadIdentity(validationPlanKind), Provenance: provenance, RunID: artifacts.RunID, DryRun: opts.DryRun, Source: filepath.Join(root, ".scenery.json"), OK: len(plan.Diagnostics) == 0, App: plan.App, Profile: plan.Profile, Selection: plan.Selection, Steps: plan.Steps, Diagnostics: plan.Diagnostics, Profiles: validationProfileRecords(cfg)},
@@ -126,7 +143,7 @@ func newValidationObservation(root string, cfg appcfg.Config, plan validation.Re
 }
 
 func completeValidationObservation(root string, result *validationResultResponse) {
-	result.Run.FinalInputRevision, _ = validationInputRevision(root)
+	result.Run.FinalInputRevision, _ = validationInputRevision(root, result.Run.excludedDirs...)
 	result.Run.InputsStable = result.Run.InputRevision != "" && result.Run.InputRevision == result.Run.FinalInputRevision
 	result.ExecutedSteps = len(result.Steps)
 	result.Outcome = "passed"

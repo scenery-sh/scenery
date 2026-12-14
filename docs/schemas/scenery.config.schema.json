@@ -606,6 +606,11 @@
     "validationProfile": {
       "type": "object",
       "properties": {
+        "exclude_input_dirs": {
+          "description": "Exact app-relative directories unused by this profile. Input hashing skips a directory only when all resolved profiles exclude it. Does not affect command execution or changed-file selection.",
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
         "commands": {
           "type": "array",
           "items": {
