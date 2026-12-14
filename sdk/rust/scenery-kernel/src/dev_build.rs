@@ -36,6 +36,32 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    pub(crate) fn requires_refresh(&self, path: &Path) -> bool {
+        if self
+            .declarations
+            .as_ref()
+            .is_some_and(|set| set.contains_key(path))
+        {
+            return true;
+        }
+        if !dev_inputs::declaration(path) {
+            return false;
+        }
+        // A Go-only application can share its root with a separately served
+        // frontend. Keep manifests in the snapshot, but skip an unrelated CLI refresh.
+        let frontend_only = path.parent() == Some(Path::new(""))
+            && dev_inputs::frontend_manifest(path)
+            && self.declarations.is_some()
+            && !self.commands.is_empty()
+            && self.js_dependencies.is_empty()
+            && !self.go_inputs.contains(path)
+            && self
+                .commands
+                .iter()
+                .all(|build| build.tool() == "go" && !build.matches_embed(path));
+        !frontend_only
+    }
+
     pub(crate) fn explicit_js_dependencies(&self) -> BTreeSet<PathBuf> {
         let mut all = self.js_dependencies.clone();
         for build in &self.commands {
@@ -207,7 +233,7 @@ impl Build {
                 go_source(path) && self.in_roots(path)
                     || appeared && self.in_roots(path)
                     || !go_source(path)
-                        && !dev_inputs::declaration(path)
+                        && (!dev_inputs::declaration(path) || dev_inputs::frontend_manifest(path))
                         && self.matches_embed(path)
                     || !self.embeds_discovered
                         && (plan.go_inputs.contains(path) && self.in_roots(path)
@@ -870,6 +896,37 @@ mod tests {
                 "web/templates/mail/_hidden.txt"
             ]
         );
+    }
+
+    #[test]
+    fn only_unowned_root_frontend_manifests_skip_the_go_plan_refresh() -> Result<()> {
+        let mut plan: Plan = serde_json::from_value(json!({
+            "commands":[{"process":"api","module":"api","directory":"/work","program":"go",
+                         "args":[], "roots":["api"], "embeds_discovered":true}],
+            "programs":[], "source_digest":"", "host_config":{},
+            "declarations":{"tsconfig.json":true}, "go_inputs":["bunfig.toml"]
+        }))?;
+        for file in ["package.json", "bun.lock", "bun.lockb", "package-lock.json"] {
+            assert!(!plan.requires_refresh(Path::new(file)), "{file}");
+        }
+        for file in [
+            "app.scn",
+            ".scenery.json",
+            "go.mod",
+            "go.sum",
+            "assistant/package.json",
+            "tsconfig.json",
+            "bunfig.toml",
+        ] {
+            assert!(plan.requires_refresh(Path::new(file)), "{file}");
+        }
+        let manifest = Path::new("package.json");
+        plan.commands[0].embed_patterns.push("*.json".into());
+        assert!(plan.requires_refresh(manifest));
+        assert!(plan.commands[0].affected(&plan, manifest, false));
+        plan.commands[0].program = "bun".into();
+        assert!(plan.requires_refresh(Path::new("bun.lock")));
+        Ok(())
     }
 
     #[test]

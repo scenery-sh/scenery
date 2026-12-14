@@ -444,15 +444,9 @@ impl WatcherLoop {
             .collect();
         let rebuild_started = Instant::now();
         let declarations = self.declarations_dirty
-            || paths.iter().any(|(path, _)| {
-                dev_inputs::declaration(path)
-                    || self
-                        .config
-                        .rebuild
-                        .declarations
-                        .as_ref()
-                        .is_some_and(|set| set.contains_key(path))
-            });
+            || paths
+                .iter()
+                .any(|(path, _)| self.config.rebuild.requires_refresh(path));
         let any_worker_affected = self.config.rebuild.commands.iter().any(|build| {
             paths
                 .iter()

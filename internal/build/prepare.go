@@ -21,6 +21,17 @@ import (
 // miss from recompiling the same graph while retaining the ordinary public
 // generation transaction and target checks.
 func PrepareForCompileWithContractSnapshotContext(ctx context.Context, appRoot string, cfg app.Config, snapshot *SourceSnapshot, contract *compiler.Result) (*Result, error) {
+	// A declaration edit can leave the contract and configuration unchanged.
+	// Recheck the startup projections and sync sources before rediscovering imports.
+	if prior, ok, err := LoadPrimedWorkspace(appRoot, cfg, contract); err == nil && ok {
+		current, err := prepareCachedWorkspace(ctx, appRoot, cfg, prior, snapshot, false)
+		if err != nil {
+			return nil, err
+		}
+		if current {
+			return prior, nil
+		}
+	}
 	return PrepareForTargetWithContractSnapshotContext(ctx, appRoot, cfg, snapshot, contract, "", "development")
 }
 

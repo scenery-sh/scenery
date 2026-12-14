@@ -360,6 +360,12 @@ func workerCompilerInputs(result *compiler.Result) (map[string]bool, error) {
 	}
 	declarations := make(map[string]bool)
 	for _, input := range inputs {
+		// A root frontend manifest explicitly selected by the application is
+		// still a plan input, even if the workspace classifies it as implementation.
+		switch input.Path {
+		case "package.json", "package-lock.json", "bun.lock", "bun.lockb", "bunfig.toml", "tsconfig.json":
+			declarations[input.Path] = true
+		}
 		if !input.Implementation {
 			declarations[filepath.FromSlash(input.Path)] = true
 		}

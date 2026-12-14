@@ -255,6 +255,34 @@ func editedDuringAnotherBuild() {}
 	release()
 }
 
+func TestWorkerRefreshReusesOnlyCurrentProjections(t *testing.T) {
+	t.Parallel()
+	root, primed := newCachedBuildTestWorkspace(t, "primed")
+	cfg := appcfg.Config{Name: "buildtest"}
+	const edit = "package svc\nconst Edited = true\n"
+	writeBuildTestFile(t, root, "svc/api.go", edit)
+	var cache string
+	ctx := WithTrace(t.Context(), func(step Step) {
+		if step.Name == "workspace.cache" {
+			cache = step.Cache
+		}
+	})
+	result, err := PrepareForCompileWithContractSnapshotContext(ctx, root, cfg, nil, primed.Contract)
+	if err != nil || cache != "hit" {
+		t.Fatalf("refresh cache = %q, err = %v", cache, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(result.Dir, "svc/api.go")); err != nil || string(data) != edit {
+		t.Fatalf("refreshed source = %q, err = %v", data, err)
+	}
+	writeBuildTestFile(t, result.Dir, "svc/scenery.gen.go", "package stale\n")
+	cache = ""
+	// This fixture has no production generator. The cache must still decline it.
+	_, _ = PrepareForCompileWithContractSnapshotContext(ctx, root, cfg, nil, primed.Contract)
+	if cache != "miss" {
+		t.Fatalf("changed generated file: cache = %q", cache)
+	}
+}
+
 func TestLoadPrimedWorkspaceReusesBuildStateAndVerification(t *testing.T) {
 	appDir, original := newCachedBuildTestWorkspace(t, "graph-primed")
 	cfg := appcfg.Config{Name: "buildtest"}

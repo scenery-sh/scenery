@@ -471,6 +471,20 @@ pub(crate) fn extension(path: &Path) -> &str {
         .unwrap_or("")
 }
 
+pub(crate) fn frontend_manifest(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|name| name.to_str()),
+        Some(
+            "package.json"
+                | "bun.lock"
+                | "bun.lockb"
+                | "package-lock.json"
+                | "tsconfig.json"
+                | "bunfig.toml"
+        )
+    )
+}
+
 pub(crate) fn declaration(path: &Path) -> bool {
     if ignored(path, &[]) {
         return false;
@@ -488,16 +502,11 @@ pub(crate) fn declaration(path: &Path) -> bool {
             | "Cargo.lock"
             | "rust-toolchain"
             | "rust-toolchain.toml"
-            | "package.json"
-            | "bun.lock"
-            | "bun.lockb"
-            | "package-lock.json"
-            | "tsconfig.json"
-            | "bunfig.toml"
             | "pyproject.toml"
             | "uv.lock"
             | ".python-version"
-    ) || extension(path) == "scn"
+    ) || frontend_manifest(path)
+        || extension(path) == "scn"
         || path.parent().is_some_and(|dir| dir.ends_with(".cargo"))
 }
 
