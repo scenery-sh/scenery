@@ -26,6 +26,7 @@ func javascriptTestOwners() []javascriptTestOwner {
 		{"internal/generate/testdata/assistant_react.test.tsx", "ui", "client", "tools/typescript dependencies"},
 		{"internal/generate/testdata/dev_runtime_client.test.ts", "ui", "client", "tools/typescript dependencies"},
 		{"internal/build/runtime_identity.test.ts", "ui", "identity", "Bun"},
+		{"scripts/wasm-validator/validator.test.mjs", "ci/wasm-validator", "wire", "compiled rust-only contract, wasm32-unknown-unknown and Bun"},
 		{"internal/assistantadapter/eve/testdata/helper-protocol.test.mjs", "assistant-helper", "helper", "generated Eve overlay and Bun"},
 		{"internal/compiler/testdata/native/typescript_reference_server.test.ts", "native-contract", "reference-server", "prepared live native application"},
 		{"testdata/apps/polyglot/mirror/service.test.ts", "polyglot-tests", "native-tests", "generated polyglot contracts and Bun"},

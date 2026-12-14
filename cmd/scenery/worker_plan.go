@@ -158,12 +158,12 @@ func projectWorkerServicesForMode(manifest *graph.Manifest, goWorkerMode string)
 		outcomes := make(map[string]string)
 		for _, kind := range []string{"result", "error"} {
 			for _, variant := range cp.NamedChildren(operation.Spec, kind) {
-				outcomes[kind+"."+cp.StringValue(variant["name"])] = workerTypeExpression(projection.resources, operation.Module, variant["type"])
+				outcomes[kind+"."+cp.StringValue(variant["name"])] = workerplan.TypeExpression(projection.resources, operation.Module, variant["type"])
 			}
 		}
 		audit, _ := operation.Spec["audit"].(bool)
 		service.Operations[operation.Address] = workerplan.WorkerOperationPlan{
-			Input: workerTypeExpression(projection.resources, operation.Module, operation.Spec["input"]), Outcomes: outcomes, Audit: audit,
+			Input: workerplan.TypeExpression(projection.resources, operation.Module, operation.Spec["input"]), Outcomes: outcomes, Audit: audit,
 		}
 	}
 	for _, execution := range manifest.Resources {
@@ -247,41 +247,6 @@ func workerRefText(value any) string {
 		return reference
 	}
 	return cp.StringValue(value)
-}
-
-func workerTypeExpression(resources map[string]graph.Resource, module string, value any) string {
-	expression := cp.TypeExpression(value)
-	return qualifyWorkerType(resources, module, expression)
-}
-
-func qualifyWorkerType(resources map[string]graph.Resource, module, expression string) string {
-	var out strings.Builder
-	for index := 0; index < len(expression); {
-		start := index
-		for index < len(expression) && !strings.ContainsRune("(), \t", rune(expression[index])) {
-			index++
-		}
-		word := expression[start:index]
-		kind, name, local := strings.Cut(word, ".")
-		if local && (kind == "record" || kind == "enum" || kind == "union") {
-			candidate := graph.ResourceAddress(module, kind, name)
-			if _, exists := resources[candidate]; !exists {
-				if global := graph.ResourceAddress("app", kind, name); resources[global].Address != "" {
-					candidate = global
-				}
-			}
-			out.WriteString(candidate)
-		} else if parts := strings.Split(word, "."); len(parts) == 4 && parts[0] == "module" && (parts[2] == "record" || parts[2] == "enum" || parts[2] == "union") {
-			out.WriteString(graph.ResourceAddress(parts[1], parts[2], parts[3]))
-		} else {
-			out.WriteString(word)
-		}
-		if index < len(expression) {
-			out.WriteByte(expression[index])
-			index++
-		}
-	}
-	return out.String()
 }
 
 func (p workerPlanProjection) binding(service workerplan.WorkerServicePlan, binding, operation graph.Resource) (workerplan.WorkerBindingPlan, error) {

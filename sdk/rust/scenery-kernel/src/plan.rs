@@ -8,6 +8,7 @@ use serde_json::{Value, json, value::to_raw_value};
 use crate::config::Role;
 use crate::process::{BuildIdentity, Program};
 use crate::values::Types;
+pub(crate) use crate::values::nullable;
 
 #[derive(Deserialize)]
 pub(crate) struct Bundle {
@@ -832,14 +833,6 @@ pub(crate) struct Selection {
     pub path: Vec<String>,
     pub optional: bool,
     pub default_empty: bool,
-}
-
-pub(crate) fn nullable<'de, D, T>(d: D) -> Result<T, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de> + Default,
-{
-    Ok(Option::deserialize(d)?.unwrap_or_default())
 }
 
 impl Bundle {

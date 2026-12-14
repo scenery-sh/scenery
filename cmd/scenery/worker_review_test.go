@@ -27,7 +27,7 @@ func TestWorkerFieldDefaultsUseDeclaredWireTypes(t *testing.T) {
 		map[string]any{"name": "options", "type": "json", "default": map[string]any{"retries": integer}},
 	}
 	const address = "pricing/record/Request"
-	types, err := projectWorkerTypes(&graph.Manifest{Resources: []graph.Resource{{
+	types, err := workerplan.ProjectTypes(&graph.Manifest{Resources: []graph.Resource{{
 		Address: address, Module: "pricing", Kind: "scenery.record", Spec: map[string]any{"field": fields},
 	}}})
 	if err != nil {

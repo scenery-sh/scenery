@@ -1,0 +1,19 @@
+[package]
+name = "scenery-validator"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+regex = "1"
+scenery-wire = { path = "../scenery-sdk/scenery-wire" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value", "arbitrary_precision"] }
+time = { version = "0.3", features = ["formatting", "parsing", "macros", "serde"] }
+unicode-normalization = "0.1"
+url = "2"

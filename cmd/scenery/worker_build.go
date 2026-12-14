@@ -368,7 +368,7 @@ func prepareWorkerBundle(ctx context.Context, result *compiler.Result, role stri
 			services = append(services, selected)
 		}
 	}
-	types, err := projectWorkerTypes(result.Manifest)
+	types, err := workerplan.ProjectTypes(result.Manifest)
 	if err != nil {
 		return workerBundle{}, nil, nil, err
 	}
@@ -565,70 +565,6 @@ func (bundle *workerBundle) addGoWorkers(ctx context.Context, compiled *compiler
 		}
 	}
 	return preparation, nil
-}
-
-func projectWorkerTypes(manifest *graph.Manifest) (contract.ManifestTypes, error) {
-	types := make(contract.ManifestTypes)
-	resources := cp.ResourcesByAddress(manifest)
-	for _, resource := range manifest.Resources {
-		shape := contract.ManifestShape{Open: resource.Spec["open"] == true}
-		switch resource.Kind {
-		case "scenery.record":
-			shape.Kind = "record"
-			shape.UnknownFields = cp.StringValue(resource.Spec["unknown_fields"])
-			for _, field := range cp.NamedChildren(resource.Spec, "field") {
-				projected := projectWorkerField(resources, resource, field)
-				if _, exists := field["default"]; exists {
-					wire, err := compiler.StaticFieldDefaultJSON(resources, resource, field)
-					if err != nil {
-						return nil, fmt.Errorf("record %s field %s default: %w", resource.Address, projected.Name, err)
-					}
-					projected.Default = wire
-				}
-				shape.Fields = append(shape.Fields, projected)
-			}
-		case "scenery.enum":
-			shape.Kind = "enum"
-			for _, value := range cp.NamedChildren(resource.Spec, "value") {
-				shape.Values = append(shape.Values, cp.WireName(value, cp.StringValue(value["name"])))
-			}
-		case "scenery.union":
-			shape.Kind = "union"
-			shape.Discriminator = cp.StringValue(resource.Spec["discriminator"])
-			shape.Variants = make(map[string]string)
-			for _, variant := range cp.NamedChildren(resource.Spec, "variant") {
-				shape.Variants[cp.WireName(variant, cp.StringValue(variant["name"]))] = workerTypeExpression(resources, resource.Module, variant["type"])
-			}
-		default:
-			continue
-		}
-		types[resource.Address] = shape
-	}
-	return types, nil
-}
-
-func projectWorkerField(resources map[string]graph.Resource, resource graph.Resource, field map[string]any) contract.ManifestField {
-	constraints := contract.ContractConstraints{
-		Pattern: cp.StringValue(field["pattern"]), Format: cp.StringValue(field["format"]), UniqueItems: field["unique_items"] == true,
-	}
-	for key, target := range map[string]**int64{
-		"min_length": &constraints.MinLength, "max_length": &constraints.MaxLength,
-		"min_items": &constraints.MinItems, "max_items": &constraints.MaxItems,
-	} {
-		if value, ok := cp.IntegerValue(field[key]); ok {
-			*target = new(int64(value))
-		}
-	}
-	if value := cp.StringValue(field["minimum"]); value != "" {
-		constraints.Minimum = new(value)
-	}
-	if value := cp.StringValue(field["maximum"]); value != "" {
-		constraints.Maximum = new(value)
-	}
-	return contract.ManifestField{
-		Name: cp.WireName(field, cp.StringValue(field["name"])), Type: workerTypeExpression(resources, resource.Module, field["type"]),
-		Constraints: constraints,
-	}
 }
 
 func writeWorkerBundle(ctx context.Context, bundle workerBundle, destination string) error {

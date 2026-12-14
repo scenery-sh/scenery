@@ -2,6 +2,14 @@
 resolver = "2"
 members = [
   "scenery-kernel",
+  "scenery-validator",
   "scenery-sdk",
   "scenery-sdk/scenery-wire",
 ]
+
+[profile.validator]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = "symbols"

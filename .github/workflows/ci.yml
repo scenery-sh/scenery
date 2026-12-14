@@ -76,6 +76,12 @@ jobs:
         if: ${{ !cancelled() }}
         run: go run ./scripts/verify --probe ui --probe assistant-helper --summary --write
 
+      - name: Verify offline Wasm validator
+        run: |
+          rustup target add wasm32-unknown-unknown
+          ./scripts/wasm-validator/build.sh testdata/apps/rust-only
+          bun test ./scripts/wasm-validator/validator.test.mjs
+
       - name: Verify prepared native reference lane
         if: ${{ !cancelled() }}
         run: go run ./scripts/verify --probe native-contract --summary --write

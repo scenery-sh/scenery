@@ -1484,6 +1484,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "scenery-validator"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "regex",
+ "scenery-wire",
+ "serde",
+ "serde_json",
+ "time",
+ "unicode-normalization",
+ "url",
+]
+
+[[package]]
 name = "scenery-wire"
 version = "0.1.0"
 dependencies = [
