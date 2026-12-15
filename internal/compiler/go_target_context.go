@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"go/build"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -268,13 +269,17 @@ func resolveGoToolIdentities(target *gotarget.Context) error {
 	}
 	goBinary := goToolchainBinaryPath(environment.GOROOT)
 	compiler := filepath.Join(environment.GOROOT, "pkg", "tool", runtime.GOOS+"_"+runtime.GOARCH, "compile")
+	var compilerDigest, compilerPath string
+	var compilerErr error
+	var wg sync.WaitGroup
+	wg.Go(func() { compilerDigest, compilerPath, compilerErr = digestExecutable(compiler) })
 	goDigest, goPath, err := digestExecutable(goBinary)
+	wg.Wait()
 	if err != nil {
 		return fmt.Errorf("resolve selected Go command: %w", err)
 	}
-	compilerDigest, compilerPath, err := digestExecutable(compiler)
-	if err != nil {
-		return fmt.Errorf("resolve selected Go compiler: %w", err)
+	if compilerErr != nil {
+		return fmt.Errorf("resolve selected Go compiler: %w", compilerErr)
 	}
 	identityBytes := []byte(goDigest + "\x00" + compilerDigest)
 	identityDigest := sha256.Sum256(identityBytes)
@@ -355,12 +360,20 @@ func digestExecutable(path string) (string, string, error) {
 			return digest, resolved, nil
 		}
 	}
-	data, err := os.ReadFile(resolved)
+	file, err := os.Open(resolved)
 	if err != nil {
 		return "", "", err
 	}
-	digest := sha256.Sum256(data)
-	encoded := "sha256:" + hex.EncodeToString(digest[:])
+	h := sha256.New()
+	_, readErr := io.Copy(h, file)
+	closeErr := file.Close()
+	if readErr != nil {
+		return "", "", readErr
+	}
+	if closeErr != nil {
+		return "", "", closeErr
+	}
+	encoded := "sha256:" + hex.EncodeToString(h.Sum(nil))
 	executableDigestCache.Store(key, encoded)
 	return encoded, resolved, nil
 }
