@@ -8,8 +8,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 
 	appcfg "scenery.sh/internal/app"
 	"scenery.sh/internal/atomicfile"
@@ -47,36 +49,62 @@ func validationInputRevision(root string, excludedDirs ...string) (string, error
 }
 
 func scanValidationInputs(root string, cache *repoinfo.InputDigests, excludedDirs ...string) (string, error) {
-	var paths []string
-	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if entry.IsDir() {
+	// Enumerate independent top-level directories concurrently. HashInputs
+	// still receives the complete inventory for the selected validation mode.
+	var branches []string
+	list := func(dir string) ([]string, error) {
+		var paths []string
+		err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			rel, err := filepath.Rel(root, path)
+			if err != nil {
+				return err
+			}
+			if !entry.IsDir() {
+				paths = append(paths, rel)
+				return nil
+			}
 			switch entry.Name() {
 			case ".git", ".scenery", "node_modules", ".next", "target":
 				return filepath.SkipDir
 			}
-			if len(excludedDirs) > 0 {
-				rel, err := filepath.Rel(root, path)
-				if err != nil {
-					return err
-				}
-				if slices.Contains(excludedDirs, filepath.ToSlash(rel)) {
-					return filepath.SkipDir
-				}
+			if slices.Contains(excludedDirs, filepath.ToSlash(rel)) {
+				return filepath.SkipDir
+			}
+			if dir == root && path != root {
+				branches = append(branches, path)
+				return filepath.SkipDir
 			}
 			return nil
-		}
-		rel, err := filepath.Rel(root, path)
-		if err != nil {
-			return err
-		}
-		paths = append(paths, rel)
-		return nil
-	})
+		})
+		return paths, err
+	}
+	paths, err := list(root)
 	if err != nil {
 		return "", err
+	}
+	type branch struct {
+		paths []string
+		err   error
+	}
+	results := make([]branch, len(branches))
+	workers := min(8, runtime.GOMAXPROCS(0), len(branches))
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Go(func() {
+			for j := i; j < len(branches); j += workers {
+				results[j].paths, results[j].err = list(branches[j])
+			}
+		})
+	}
+	wg.Wait()
+	for _, result := range results {
+		if result.err != nil {
+			return "", result.err
+		}
+		paths = append(paths, result.paths...)
 	}
 	return cache.HashInputs(root, paths)
 }

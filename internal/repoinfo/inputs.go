@@ -33,7 +33,7 @@ func (c *InputDigests) HashInputs(root string, paths []string) (string, error) {
 	var wg sync.WaitGroup
 	for start := range workers {
 		wg.Go(func() {
-			buf := make([]byte, 64*1024)
+			buf := make([]byte, 256*1024)
 			for i := start; i < len(paths); i += workers {
 				records[i].value, records[i].err = c.inputRecord(root, paths[i], buf, &records[i].key, &records[i].sum)
 				if records[i].err != nil {
