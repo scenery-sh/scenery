@@ -137,3 +137,30 @@ func TestWorkerInputScopeRootsFiltersUnrelatedDirectories(t *testing.T) {
 		t.Fatalf("inputs = %q, want %q", got, want)
 	}
 }
+
+func TestWorkerInputScanPrunesGeneratedRootsAtAnyStartingDepth(t *testing.T) {
+	root := t.TempDir()
+	for _, rel := range []string{"pkg/gen/sub/a.go", "pkg/generator/b.go"} {
+		path := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("package example"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	watch := workerInputScope{root: root, generated: []string{"pkg/./gen/"}}
+	for _, start := range []string{"pkg", "pkg/gen", "pkg/gen/sub"} {
+		inputs := workerInputs{}
+		if err := watch.scan(filepath.Join(root, start), inputs); err != nil {
+			t.Fatal(err)
+		}
+		var want []string
+		if start == "pkg" {
+			want = []string{filepath.FromSlash("pkg/generator/b.go")}
+		}
+		if got := slices.Sorted(maps.Keys(inputs)); !slices.Equal(got, want) {
+			t.Errorf("scan %s: got %v, want %v", start, got, want)
+		}
+	}
+}

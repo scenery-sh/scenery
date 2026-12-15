@@ -148,6 +148,18 @@ func (watch *workerInputScope) scan(start string, inputs workerInputs) error {
 	if watch.skip(start) {
 		return nil
 	}
+	// The start path was checked against every generated ancestor. WalkDir
+	// prunes whole subtrees, so only exact root matches remain. Keep Rel's
+	// case-insensitive comparison on Windows.
+	scope := *watch
+	var generated map[string]bool
+	if runtime.GOOS != "windows" {
+		generated = make(map[string]bool, len(watch.generated))
+		for _, root := range watch.generated {
+			generated[filepath.Clean(root)] = true
+		}
+		scope.generated = nil
+	}
 	type candidate struct {
 		path   string
 		rel    string
@@ -164,15 +176,12 @@ func (watch *workerInputScope) scan(start string, inputs workerInputs) error {
 		if err != nil {
 			return err
 		}
-		if watch.skip(path) || entry.IsDir() && appwalk.SkipDir(watch.root, path) {
+		rel, err := filepath.Rel(watch.root, path)
+		if err != nil || generated[rel] || scope.excluded(rel, false) || entry.IsDir() && appwalk.SkipDir(watch.root, path) {
 			if entry.IsDir() {
 				return filepath.SkipDir
 			}
 			return nil
-		}
-		rel, err := filepath.Rel(watch.root, path)
-		if err != nil {
-			return err
 		}
 		if rel != "." && ignore.IgnoredEntry(rel, entry.IsDir()) {
 			if entry.IsDir() {
