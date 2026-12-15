@@ -16,11 +16,10 @@ type tsClientMethod struct {
 }
 
 func tsClientMethods(bindings, resources []Resource) []tsClientMethod {
-	opsByAddr := map[string]Resource{}
+	byAddress := resourcesByAddress(&Manifest{Resources: resources})
 	ops := map[string]Resource{}
 	for _, resource := range resources {
 		if resource.Kind == "scenery.operation" {
-			opsByAddr[resource.Address] = resource
 			ops[resource.Name] = resource
 		}
 	}
@@ -32,8 +31,8 @@ func tsClientMethods(bindings, resources []Resource) []tsClientMethod {
 	for _, binding := range bindings {
 		opRef := refString(binding.Spec["operation"])
 		opName := lastRef(opRef)
-		operation, ok := opsByAddr[resolveResourceRef(binding, opRef, "operation")]
-		if !ok {
+		operation, ok := byAddress[resolveResourceRef(binding, opRef, "operation")]
+		if !ok || operation.Kind != "scenery.operation" {
 			operation = ops[opName]
 		}
 		methodName := tsName(opName)
@@ -48,7 +47,7 @@ func tsClientMethods(bindings, resources []Resource) []tsClientMethod {
 			name:          methodName,
 			inputName:     inputName,
 			operationName: goName(opName),
-			descriptor:    tsBindingCall(binding, operation, resources),
+			descriptor:    tsBindingCall(binding, operation, resources, byAddress),
 		})
 	}
 	return methods
@@ -311,7 +310,7 @@ func injectJSONField(objectJSON, fieldJS string) string {
 	return "{" + inner + "," + fieldJS + "}"
 }
 
-func tsBindingCall(binding, operation Resource, resources []Resource) map[string]any {
+func tsBindingCall(binding, operation Resource, resources []Resource, byAddress map[string]Resource) map[string]any {
 	httpSpec, _ := binding.Spec["http"].(map[string]any)
 	method, _ := httpSpec["method"].(string)
 	path, _ := httpSpec["path"].(string)
@@ -325,7 +324,7 @@ func tsBindingCall(binding, operation Resource, resources []Resource) map[string
 		"method":             method,
 		"path":               path,
 		"responseLimitBytes": tsResponseLimitBytes(httpSpec),
-		"responses":          tsBindingResponses(operation, httpSpec, resources),
+		"responses":          tsBindingResponses(operation, httpSpec, byAddress),
 	}
 	if parameters := tsBindingFieldMappings(httpSpec, "path_parameter", operation, resources, false); len(parameters) > 0 {
 		call["pathParameters"] = parameters
@@ -422,7 +421,7 @@ func tsBindingRequestBody(httpSpec map[string]any, operation Resource, resources
 	return result
 }
 
-func tsBindingResponses(operation Resource, httpSpec map[string]any, resources []Resource) []any {
+func tsBindingResponses(operation Resource, httpSpec map[string]any, resources map[string]Resource) []any {
 	groups := map[int][]map[string]any{}
 	seen := map[int]bool{}
 	var statuses []int
@@ -456,7 +455,7 @@ func tsBindingResponses(operation Resource, httpSpec map[string]any, resources [
 	return out
 }
 
-func tsBindingResponseCase(operation Resource, response map[string]any, resources []Resource, status int, role string) map[string]any {
+func tsBindingResponseCase(operation Resource, response map[string]any, resources map[string]Resource, status int, role string) map[string]any {
 	when := refString(response["when"])
 	name := stringValue(response["name"])
 	if name == "" {
@@ -495,7 +494,7 @@ func tsBindingResponseCase(operation Resource, response map[string]any, resource
 	return item
 }
 
-func tsBindingResponseBody(operation Resource, response map[string]any, resources []Resource) map[string]any {
+func tsBindingResponseBody(operation Resource, response map[string]any, resources map[string]Resource) map[string]any {
 	body, _ := response["body"].(map[string]any)
 	if body == nil {
 		return nil
@@ -515,7 +514,7 @@ func tsBindingResponseBody(operation Resource, response map[string]any, resource
 	}
 }
 
-func tsBindingResponseHeaders(operation Resource, response map[string]any, resources []Resource) []map[string]any {
+func tsBindingResponseHeaders(operation Resource, response map[string]any, resources map[string]Resource) []map[string]any {
 	when := refString(response["when"])
 	children := namedChildren(response, "header")
 	if len(children) == 0 {
@@ -534,7 +533,7 @@ func tsBindingResponseHeaders(operation Resource, response map[string]any, resou
 	return headers
 }
 
-func tsBindingResponseCookies(operation Resource, response map[string]any, resources []Resource) []map[string]any {
+func tsBindingResponseCookies(operation Resource, response map[string]any, resources map[string]Resource) []map[string]any {
 	when := refString(response["when"])
 	children := namedChildren(response, "cookie")
 	if len(children) == 0 {
@@ -580,7 +579,7 @@ func tsResponseLimitBytes(httpSpec map[string]any) int {
 	return maximum
 }
 
-func tsResponseMappedValue(operation Resource, when, from string, resources []Resource) (any, []string) {
+func tsResponseMappedValue(operation Resource, when, from string, resources map[string]Resource) (any, []string) {
 	valueType := tsResponseValueType(operation, when)
 	parts := strings.Split(from, ".")
 	if len(parts) <= 2 {
@@ -603,12 +602,11 @@ func tsResponseMappedValue(operation Resource, when, from string, resources []Re
 		}
 		return fieldType, []string{property}
 	}
-	resourceMap := resourcesByAddress(&Manifest{Resources: resources})
-	fieldType := recordFieldType(resourceMap, operation.Module, valueType, semanticPath)
+	fieldType := recordFieldType(resources, operation.Module, valueType, semanticPath)
 	if fieldType == nil {
 		return valueType, nil
 	}
-	return fieldType, tsRecordPropertyPath(resourceMap, operation.Module, valueType, semanticPath)
+	return fieldType, tsRecordPropertyPath(resources, operation.Module, valueType, semanticPath)
 }
 
 func tsRecordPropertyPath(resources map[string]Resource, module string, value any, path []string) []string {

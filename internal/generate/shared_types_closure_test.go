@@ -23,7 +23,7 @@ func TestGoContractClosureEmbedsAppSharedTypes(t *testing.T) {
 	}
 	all := []Resource{appRecord, op}
 	local := []Resource{op}
-	closure, embedded, err := goContractTypeClosure("orders", local, all, nil)
+	closure, embedded, err := goContractTypeClosure("orders", local, newResourceIndex(all), nil)
 	if err != nil {
 		t.Fatalf("goContractTypeClosure failed: %v", err)
 	}

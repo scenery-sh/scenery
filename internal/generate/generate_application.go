@@ -47,11 +47,11 @@ func BuildRuntimeIntegrationPlan(result *Result) (RuntimeIntegrationPlan, error)
 	if err != nil {
 		return RuntimeIntegrationPlan{}, err
 	}
-	adapters, err := planApplicationAdapters(result, generatedImport)
+	resources := resourcesByAddress(result.Manifest)
+	adapters, err := planApplicationAdapters(result, resources, generatedImport)
 	if err != nil {
 		return RuntimeIntegrationPlan{}, err
 	}
-	resources := resourcesByAddress(&Manifest{Resources: result.Manifest.Resources})
 	grouped := map[string][]applicationAdapterPlan{}
 	var groupOrder []string
 	for _, adapter := range adapters {
@@ -65,7 +65,7 @@ func BuildRuntimeIntegrationPlan(result *Result) (RuntimeIntegrationPlan, error)
 		}
 		plan.Services = append(plan.Services, generateapi.ServiceProcessPlan{
 			Address: adapter.Address, Name: strings.TrimSuffix(adapter.RelativeDir, "_adapter"),
-			ContractRevision: compiler.ServiceContractRevision(result.Manifest, resources[adapter.Address], adapter.Covered),
+			ContractRevision: adapter.ContractRevision,
 			AdapterImport:    adapter.ImportPath, RequiredAddresses: append([]string(nil), adapter.Covered...),
 			Isolated: strings.TrimSpace(stringValue(resources[adapter.Address].Spec["isolation"])) == "process",
 		})
@@ -78,7 +78,7 @@ func BuildRuntimeIntegrationPlan(result *Result) (RuntimeIntegrationPlan, error)
 		var adaptersPlan []generateapi.ServiceAdapterPlan
 		coveredSet := map[string]bool{}
 		for _, member := range members {
-			rev := compiler.ServiceContractRevision(result.Manifest, resources[member.Address], member.Covered)
+			rev := member.ContractRevision
 			hosted = append(hosted, member.Address)
 			adaptersPlan = append(adaptersPlan, generateapi.ServiceAdapterPlan{
 				Address:           member.Address,
@@ -221,6 +221,7 @@ func resolveApplicationGeneratedRoot(result *Result) (string, string, error) {
 // applicationAdapterPlan is the rendering-independent identity of one native
 // service adapter: its generated import and the contract resources it covers.
 type applicationAdapterPlan struct {
+	ContractRevision     string
 	Address              string
 	ImportPath           string
 	PackageName          string
@@ -276,10 +277,12 @@ func planApplicationAdapter(result *Result, byAddress map[string]Resource, modul
 	covered = append(covered, resourceAddresses(schedulesForOperations(resources, operations))...)
 	covered = append(covered, referencedExecutions(byAddress, allBindings)...)
 	dirName := semanticPathName(moduleInstancePath(module) + "_" + service.Name + "_adapter")
+	covered = canonicalStrings(covered)
 	return applicationAdapterPlan{
-		Address: service.Address, ImportPath: generatedImport + "/" + dirName,
+		ContractRevision: compiler.ServiceContractRevision(result.Manifest, service, covered),
+		Address:          service.Address, ImportPath: generatedImport + "/" + dirName,
 		PackageName: goPackageName(moduleInstancePath(module) + "_" + service.Name + "_adapter"), RelativeDir: dirName,
-		Covered: canonicalStrings(covered), PackageIdentity: packageIdentity, ImplementationImport: implementationImport,
+		Covered: covered, PackageIdentity: packageIdentity, ImplementationImport: implementationImport,
 		ContractImport: implementationImport + "/scenerycontract", Operations: operations, Bindings: bindings, MCPBindings: mcpBindings,
 	}, nil
 }
@@ -295,7 +298,7 @@ func renderApplicationAdapter(result *Result, idx *resourceIndex, module, servic
 		return applicationAdapter{}, err
 	}
 	adapter := applicationAdapter{
-		Address: plan.Address, ContractRevision: compiler.ServiceContractRevision(result.Manifest, service, plan.Covered),
+		Address: plan.Address, ContractRevision: plan.ContractRevision,
 		ImportPath: plan.ImportPath, PackageName: plan.PackageName, RelativeDir: plan.RelativeDir,
 		Covered: plan.Covered, PackageABI: packageABI, Implementation: plan.ImplementationImport, Contract: plan.ContractImport,
 	}

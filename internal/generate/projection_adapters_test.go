@@ -222,7 +222,7 @@ func TestProjectedGoClientReservesAllGeneratedOperationIdentifiers(t *testing.T)
 		t.Fatal(err)
 	}
 	moduleResources := idx.moduleResources("consumer")
-	closureResources, embedded, err := goContractTypeClosure("consumer", moduleResources, resources, projected)
+	closureResources, embedded, err := goContractTypeClosure("consumer", moduleResources, idx, projected)
 	if err != nil {
 		t.Fatal(err)
 	}

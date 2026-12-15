@@ -9,10 +9,10 @@ import (
 	"fmt"
 	"go/format"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -426,17 +426,22 @@ func generateModuleContract(result *Result, idx *resourceIndex, module Resource)
 	if err != nil {
 		return nil, err
 	}
-	contractResources, embeddedTypes, err := goContractTypeClosure(moduleInstancePath(module), resources, result.Manifest.Resources, clientOperations)
+	contractResources, embeddedTypes, err := goContractTypeClosure(moduleInstancePath(module), resources, idx, clientOperations)
 	if err != nil {
 		return nil, err
 	}
-	typeUniverse := slices.Clone(result.Manifest.Resources)
-	for _, resource := range contractResources {
-		if embeddedTypes[resource.Address] {
-			typeUniverse = append(typeUniverse, resource)
+	// Embedded client types can have module-specific names. Keep the shared
+	// index immutable while sibling modules render concurrently.
+	typeUniverse := idx.byAddress
+	if len(embeddedTypes) > 0 {
+		typeUniverse = maps.Clone(typeUniverse)
+		for _, resource := range contractResources {
+			if embeddedTypes[resource.Address] {
+				typeUniverse[resource.Address] = resource
+			}
 		}
 	}
-	typeResolver := newGoContractTypeResolver(moduleInstancePath(module), typeUniverse, embeddedTypes)
+	typeResolver := indexedGoContractTypeResolver(moduleInstancePath(module), typeUniverse, embeddedTypes)
 	typesSource := renderContractTypesResolved(contractResources, typeResolver)
 	if err := typeResolver.Err(); err != nil {
 		return nil, err
@@ -447,7 +452,7 @@ func generateModuleContract(result *Result, idx *resourceIndex, module Resource)
 			packageIdentity = packageBlock.Labels[0]
 		}
 	}
-	apiResolver := newGoContractTypeResolver(moduleInstancePath(module), typeUniverse, embeddedTypes)
+	apiResolver := indexedGoContractTypeResolver(moduleInstancePath(module), typeUniverse, embeddedTypes)
 	contractSource, err := renderContractAPI(packageIdentity, importPath, abiRevision, resources, idx, apiResolver)
 	if err != nil {
 		return nil, err

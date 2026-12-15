@@ -162,11 +162,7 @@ func moduleGoClients(idx *resourceIndex, targetService Resource) (map[string][]g
 		byService[service.Address] = result
 	}
 	if len(rawProjectedOps) > 0 || len(localResources) > 0 {
-		allResources := idx.all
-		if len(allResources) == 0 {
-			allResources = localResources
-		}
-		closureResources, _, err := goContractTypeClosure(module, localResources, allResources, rawProjectedOps)
+		closureResources, _, err := goContractTypeClosure(module, localResources, idx, rawProjectedOps)
 		if err != nil {
 			return nil, err
 		}

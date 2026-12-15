@@ -11,11 +11,12 @@ import (
 )
 
 func ResourcesByAddress(manifest *Manifest) map[string]Resource {
-	result := map[string]Resource{}
-	if manifest != nil {
-		for _, resource := range manifest.Resources {
-			result[resource.Address] = resource
-		}
+	if manifest == nil {
+		return map[string]Resource{}
+	}
+	result := make(map[string]Resource, len(manifest.Resources))
+	for _, resource := range manifest.Resources {
+		result[resource.Address] = resource
 	}
 	return result
 }

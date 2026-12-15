@@ -16,8 +16,12 @@ type goContractTypeResolver struct {
 }
 
 func newGoContractTypeResolver(module string, resources []Resource, embedded ...map[string]bool) *goContractTypeResolver {
+	return indexedGoContractTypeResolver(module, resourcesByAddress(&Manifest{Resources: resources}), embedded...)
+}
+
+func indexedGoContractTypeResolver(module string, resources map[string]Resource, embedded ...map[string]bool) *goContractTypeResolver {
 	resolver := &goContractTypeResolver{
-		module: module, resources: resourcesByAddress(&Manifest{Resources: resources}), imports: map[string]string{}, embedded: map[string]bool{},
+		module: module, resources: resources, imports: map[string]string{}, embedded: map[string]bool{},
 	}
 	if len(embedded) > 0 {
 		maps.Copy(resolver.embedded, embedded[0])
@@ -194,8 +198,8 @@ func resourceValues(resources map[string]Resource) []Resource {
 	return result
 }
 
-func goContractTypeClosure(module string, local, all, clientOperations []Resource) ([]Resource, map[string]bool, error) {
-	byAddress := resourcesByAddress(&Manifest{Resources: all})
+func goContractTypeClosure(module string, local []Resource, idx *resourceIndex, clientOperations []Resource) ([]Resource, map[string]bool, error) {
+	byAddress := idx.byAddress
 	needed := map[string]bool{}
 	for _, resource := range local {
 		if isNamedContractType(resource) {
@@ -205,10 +209,7 @@ func goContractTypeClosure(module string, local, all, clientOperations []Resourc
 			collectABITypeReferences(value, resource.Module, byAddress, needed)
 		}
 	}
-	for _, resource := range all {
-		if resource.Kind != "scenery.module" || moduleInstancePath(resource) != module {
-			continue
-		}
+	for _, resource := range idx.moduleDecls(module) {
 		if exports, ok := resource.Spec["exports"].(map[string]any); ok {
 			for _, value := range exports {
 				collectABITypeReferences(value, module, byAddress, needed)
@@ -259,7 +260,7 @@ func goContractTypeClosure(module string, local, all, clientOperations []Resourc
 				continue
 			}
 			if resource.Module != module {
-				if _, hasContract := moduleContractImportPath(all, resource.Module); (!hasContract || clientTypes[address]) && !embedded[address] {
+				if _, hasContract := idx.contractImport(resource.Module); (!hasContract || clientTypes[address]) && !embedded[address] {
 					embedded[address] = true
 					changed = true
 				}

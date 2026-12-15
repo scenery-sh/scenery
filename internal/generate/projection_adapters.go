@@ -68,6 +68,35 @@ func cloneApplicationAdapters(adapters []applicationAdapter) []applicationAdapte
 }
 
 func renderApplicationAdapters(result *Result, idx *resourceIndex, generatedImport string) ([]applicationAdapter, error) {
+	adapters, err := projectNativeServices(result, func(module, service Resource) (applicationAdapter, error) {
+		return renderApplicationAdapter(result, idx, module, service, generatedImport)
+	})
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(adapters, func(a, b applicationAdapter) int {
+		return cmp.Compare(a.Address, b.Address)
+	})
+	return adapters, nil
+}
+
+// planApplicationAdapters returns adapter identities without rendering sources,
+// so build preparation can list service processes on every rebuild cheaply.
+func planApplicationAdapters(result *Result, byAddress map[string]Resource, generatedImport string) ([]applicationAdapterPlan, error) {
+	plans, err := projectNativeServices(result, func(module, service Resource) (applicationAdapterPlan, error) {
+		return planApplicationAdapter(result, byAddress, module, service, generatedImport)
+	})
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(plans, func(a, b applicationAdapterPlan) int {
+		return cmp.Compare(a.Address, b.Address)
+	})
+	return plans, nil
+}
+
+// Plan and render independent services concurrently, reporting errors in service order.
+func projectNativeServices[T any](result *Result, project func(module, service Resource) (T, error)) ([]T, error) {
 	type target struct {
 		module  Resource
 		service Resource
@@ -82,7 +111,7 @@ func renderApplicationAdapters(result *Result, idx *resourceIndex, generatedImpo
 	if len(targets) == 0 {
 		return nil, nil
 	}
-	adapters := make([]applicationAdapter, len(targets))
+	adapters := make([]T, len(targets))
 	errs := make([]error, len(targets))
 	workers := min(16, max(4, runtime.GOMAXPROCS(0)), len(targets))
 	var next atomic.Int64
@@ -94,7 +123,7 @@ func renderApplicationAdapters(result *Result, idx *resourceIndex, generatedImpo
 				if i >= len(targets) {
 					return
 				}
-				adapters[i], errs[i] = renderApplicationAdapter(result, idx, targets[i].module, targets[i].service, generatedImport)
+				adapters[i], errs[i] = project(targets[i].module, targets[i].service)
 			}
 		})
 	}
@@ -104,31 +133,7 @@ func renderApplicationAdapters(result *Result, idx *resourceIndex, generatedImpo
 			return nil, err
 		}
 	}
-	slices.SortFunc(adapters, func(a, b applicationAdapter) int {
-		return cmp.Compare(a.Address, b.Address)
-	})
 	return adapters, nil
-}
-
-// planApplicationAdapters returns adapter identities without rendering sources,
-// so build preparation can list service processes on every rebuild cheaply.
-func planApplicationAdapters(result *Result, generatedImport string) ([]applicationAdapterPlan, error) {
-	var plans []applicationAdapterPlan
-	byAddress := resourcesByAddress(result.Manifest)
-	err := forEachNativeServiceModule(result, func(module, service Resource) error {
-		plan, err := planApplicationAdapter(result, byAddress, module, service, generatedImport)
-		if err == nil {
-			plans = append(plans, plan)
-		}
-		return err
-	})
-	if err != nil {
-		return nil, err
-	}
-	slices.SortFunc(plans, func(a, b applicationAdapterPlan) int {
-		return cmp.Compare(a.Address, b.Address)
-	})
-	return plans, nil
 }
 
 func forEachNativeServiceModule(result *Result, visit func(module, service Resource) error) error {
