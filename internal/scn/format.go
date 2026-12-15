@@ -1,12 +1,17 @@
 package scn
 
 import (
+	"bytes"
 	"fmt"
 	"math/big"
 	"os"
 	"path/filepath"
+	"regexp"
+	"runtime"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hashicorp/hcl/v2"
@@ -86,43 +91,46 @@ func formattingPaths(root string, selected []string) ([]string, error) {
 }
 
 func formatSourcePaths(root string, paths []string, check bool) (FormatResult, error) {
-	seen := map[string]bool{}
-	result := FormatResult{Changed: []string{}}
-	for _, path := range paths {
-		if seen[path] {
-			continue
-		}
+	seen := make(map[string]bool, len(paths))
+	paths = slices.DeleteFunc(paths, func(path string) bool {
+		duplicate := seen[path]
 		seen[path] = true
-		if err := RejectPathSymlinks(root, path); err != nil {
-			return result, fmt.Errorf("format source: %w", err)
+		return duplicate
+	})
+	result := FormatResult{Changed: []string{}}
+	type outcome struct {
+		changed bool
+		err     error
+	}
+	// Read-only checks are independent. Apply their findings in discovery
+	// order, stopping at the same error as the sequential writer.
+	var checked []outcome
+	if check && len(paths) > 1 {
+		checked = make([]outcome, len(paths))
+		workers := min(8, runtime.GOMAXPROCS(0), len(paths))
+		var wg sync.WaitGroup
+		for i := range workers {
+			wg.Go(func() {
+				for j := i; j < len(paths); j += workers {
+					checked[j].changed, checked[j].err = formatSourceFile(root, paths[j], true)
+				}
+			})
 		}
-		info, err := os.Stat(path)
-		if err != nil {
-			return result, err
+		wg.Wait()
+	}
+	for i, path := range paths {
+		var out outcome
+		if checked != nil {
+			out = checked[i]
+		} else {
+			out.changed, out.err = formatSourceFile(root, path, check)
 		}
-		before, err := os.ReadFile(path)
-		if err != nil {
-			return result, err
+		if out.changed {
+			rel, _ := filepath.Rel(root, path)
+			result.Changed = append(result.Changed, filepath.ToSlash(rel))
 		}
-		after, err := CanonicalFormat(before, filepath.ToSlash(path))
-		if err != nil {
-			return result, err
-		}
-		if string(before) == string(after) {
-			continue
-		}
-		rel, _ := filepath.Rel(root, path)
-		result.Changed = append(result.Changed, filepath.ToSlash(rel))
-		if check {
-			continue
-		}
-		tmp := path + ".scenery-fmt-tmp"
-		if err := os.WriteFile(tmp, after, info.Mode().Perm()); err != nil {
-			return result, err
-		}
-		if err := os.Rename(tmp, path); err != nil {
-			_ = os.Remove(tmp)
-			return result, err
+		if out.err != nil {
+			return result, out.err
 		}
 	}
 	if check && len(result.Changed) > 0 {
@@ -131,6 +139,43 @@ func formatSourcePaths(root string, paths []string, check bool) (FormatResult, e
 	return result, nil
 }
 
+func formatSourceFile(root, path string, check bool) (bool, error) {
+	if err := RejectPathSymlinks(root, path); err != nil {
+		return false, fmt.Errorf("format source: %w", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return false, err
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		return false, err
+	}
+	after, err := CanonicalFormat(before, filepath.ToSlash(path))
+	if err != nil {
+		return false, err
+	}
+	if bytes.Equal(before, after) {
+		return false, nil
+	}
+	if check {
+		return true, nil
+	}
+	tmp := path + ".scenery-fmt-tmp"
+	if err := os.WriteFile(tmp, after, info.Mode().Perm()); err != nil {
+		return true, err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return true, err
+	}
+	return true, nil
+}
+
+// Module references such as module.name cannot introduce another directory.
+// Only skip parsing files that cannot contain a module block.
+var possibleModuleBlock = regexp.MustCompile(`module[^.a-zA-Z0-9_-]`)
+
 func localModuleFormattingPaths(root string, rootPaths []string) ([]string, error) {
 	queue := append([]string(nil), rootPaths...)
 	seenDirectories := map[string]bool{filepath.Clean(root): true}
@@ -138,7 +183,15 @@ func localModuleFormattingPaths(root string, rootPaths []string) ([]string, erro
 	for len(queue) > 0 {
 		path := queue[0]
 		queue = queue[1:]
-		source, diagnostics := Parse(root, path)
+		if err := RejectPathSymlinks(root, path); err != nil {
+			continue
+		}
+		data, err := os.ReadFile(path)
+		if err != nil || !possibleModuleBlock.Match(data) {
+			continue
+		}
+		rel, _ := filepath.Rel(root, path)
+		source, diagnostics := parseSourceBytes(path, filepath.ToSlash(rel), data)
 		if syntaxHasErrors(diagnostics) || source == nil {
 			continue
 		}
@@ -199,7 +252,10 @@ type formatReplacement struct {
 }
 
 func CanonicalFormat(source []byte, filename string) ([]byte, error) {
-	source = canonicalizeCommentTokens(source, filename)
+	source, err := canonicalizeCommentTokens(source, filename)
+	if err != nil {
+		return nil, err
+	}
 	formatted := hclwrite.Format(source)
 	file, diagnostics := hclsyntax.ParseConfig(formatted, filename, hcl.Pos{Line: 1, Column: 1})
 	if diagnostics.HasErrors() || file == nil {
@@ -211,14 +267,36 @@ func CanonicalFormat(source []byte, filename string) ([]byte, error) {
 	}
 	var replacements []formatReplacement
 	collectContextualFormatReplacements(formatted, NewPositionIndex(formatted), body, nil, &replacements)
-	sort.Slice(replacements, func(i, j int) bool { return replacements[i].start > replacements[j].start })
-	for _, replacement := range replacements {
-		if replacement.start < 0 || replacement.end < replacement.start || replacement.end > len(formatted) {
-			return nil, fmt.Errorf("formatter replacement is outside source")
-		}
-		formatted = append(append(append([]byte(nil), formatted[:replacement.start]...), replacement.value...), formatted[replacement.end:]...)
+	formatted, err = applyFormatReplacements(formatted, replacements)
+	if err != nil {
+		return nil, err
 	}
 	return hclwrite.Format(formatted), nil
+}
+
+// Copy each unchanged span once, even when many literals need normalization.
+func applyFormatReplacements(source []byte, replacements []formatReplacement) ([]byte, error) {
+	sort.Slice(replacements, func(i, j int) bool { return replacements[i].start < replacements[j].start })
+	var result []byte
+	cursor := 0
+	for _, r := range replacements {
+		if r.start < cursor || r.end < r.start || r.end > len(source) {
+			return nil, fmt.Errorf("formatter replacement is outside source")
+		}
+		if bytes.Equal(source[r.start:r.end], r.value) {
+			continue
+		}
+		if result == nil {
+			result = make([]byte, 0, len(source))
+		}
+		result = append(result, source[cursor:r.start]...)
+		result = append(result, r.value...)
+		cursor = r.end
+	}
+	if result == nil {
+		return source, nil
+	}
+	return append(result, source[cursor:]...), nil
 }
 
 func validateFormatterBlockLabels(body *hclsyntax.Body, parent string) error {
@@ -237,7 +315,10 @@ func validateFormatterBlockLabels(body *hclsyntax.Body, parent string) error {
 	return nil
 }
 
-func canonicalizeCommentTokens(source []byte, filename string) []byte {
+func canonicalizeCommentTokens(source []byte, filename string) ([]byte, error) {
+	if !bytes.Contains(source, []byte("//")) && !bytes.Contains(source, []byte("/*")) {
+		return source, nil
+	}
 	tokens, _ := hclsyntax.LexConfig(source, filename, hcl.Pos{Line: 1, Column: 1})
 	var replacements []formatReplacement
 	for _, token := range tokens {
@@ -251,11 +332,7 @@ func canonicalizeCommentTokens(source []byte, filename string) []byte {
 		value := canonicalComment(string(token.Bytes), token.Range.Start.Column-1)
 		replacements = append(replacements, formatReplacement{start: token.Range.Start.Byte, end: token.Range.Start.Byte + len(token.Bytes), value: []byte(value)})
 	}
-	sort.Slice(replacements, func(i, j int) bool { return replacements[i].start > replacements[j].start })
-	for _, replacement := range replacements {
-		source = append(append(append([]byte(nil), source[:replacement.start]...), replacement.value...), source[replacement.end:]...)
-	}
-	return source
+	return applyFormatReplacements(source, replacements)
 }
 
 func canonicalComment(comment string, indentation int) string {

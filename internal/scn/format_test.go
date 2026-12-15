@@ -194,3 +194,22 @@ func writeNestedModuleFile(t *testing.T, path, content string) {
 		t.Fatal(err)
 	}
 }
+
+func TestFormatCheckPreservesOrderThroughFirstInvalidFile(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"z.scn", "a.scn", "later.scn"} {
+		writeNestedModuleFile(t, filepath.Join(root, name), "record \"item\" { }\n")
+	}
+	writeNestedModuleFile(t, filepath.Join(root, "bad.scn"), "record \"broken\" {\n")
+	selected := []string{"z.scn", "a.scn", "z.scn", "bad.scn", "later.scn"}
+	result, err := FormatPaths(root, selected, true)
+	if err == nil || !strings.Contains(err.Error(), "bad.scn") || strings.Join(result.Changed, ",") != "z.scn,a.scn" {
+		t.Fatalf("check = %+v, err = %v", result, err)
+	}
+	for _, name := range []string{"z.scn", "a.scn", "later.scn"} {
+		got, err := os.ReadFile(filepath.Join(root, name))
+		if err != nil || string(got) != "record \"item\" { }\n" {
+			t.Fatalf("check changed %s: %q, err = %v", name, got, err)
+		}
+	}
+}
