@@ -15,13 +15,18 @@ import (
 // HashInputs binds an explicit inventory, file contents, modes, deletions and
 // symlink targets. It never follows symlinks or executes an inventory command.
 func HashInputs(root string, paths []string) (string, error) {
+	return (*InputDigests)(nil).HashInputs(root, paths)
+}
+
+func (c *InputDigests) HashInputs(root string, paths []string) (string, error) {
 	paths = slices.Clone(paths)
 	slices.Sort(paths)
 	paths = slices.Compact(paths)
 	// Read files concurrently, but fold records and report errors in path order.
 	type record struct {
-		value string
-		err   error
+		key, sum digest
+		value    string
+		err      error
 	}
 	records := make([]record, len(paths))
 	workers := min(8, runtime.GOMAXPROCS(0), len(paths))
@@ -30,7 +35,7 @@ func HashInputs(root string, paths []string) (string, error) {
 		wg.Go(func() {
 			buf := make([]byte, 64*1024)
 			for i := start; i < len(paths); i += workers {
-				records[i].value, records[i].err = inputRecord(root, paths[i], buf)
+				records[i].value, records[i].err = c.inputRecord(root, paths[i], buf, &records[i].key, &records[i].sum)
 				if records[i].err != nil {
 					return
 				}
@@ -38,17 +43,27 @@ func HashInputs(root string, paths []string) (string, error) {
 		})
 	}
 	wg.Wait()
+	var next map[digest]digest
+	if c != nil {
+		next = make(map[digest]digest, len(records))
+	}
 	hash := sha256.New()
 	for _, r := range records {
 		if r.err != nil {
 			return "", r.err
 		}
+		if r.key != (digest{}) {
+			next[r.key] = r.sum
+		}
 		_, _ = io.WriteString(hash, r.value)
+	}
+	if c != nil {
+		c.entries = next
 	}
 	return "sha256:" + hex.EncodeToString(hash.Sum(nil)), nil
 }
 
-func inputRecord(root, path string, buf []byte) (string, error) {
+func (c *InputDigests) inputRecord(root, path string, buf []byte, key, sum *digest) (string, error) {
 	if path == "" {
 		return "", nil
 	}
@@ -71,6 +86,14 @@ func inputRecord(root, path string, buf []byte) (string, error) {
 			return "", err
 		}
 	case info.Mode().IsRegular():
+		if c != nil {
+			*key = c.inputKey(path, info)
+			if hit, ok := c.entries[*key]; ok && *key != (digest{}) {
+				*sum = hit
+				value = hex.EncodeToString(hit[:])
+				break
+			}
+		}
 		file, err := os.Open(abs)
 		if err != nil {
 			return "", err
@@ -85,7 +108,14 @@ func inputRecord(root, path string, buf []byte) (string, error) {
 		if closeErr != nil {
 			return "", closeErr
 		}
-		value = hex.EncodeToString(content.Sum(nil))
+		*sum = digest(content.Sum(nil))
+		if *key != (digest{}) {
+			after, err := os.Lstat(abs)
+			if err != nil || c.inputKey(path, after) != *key {
+				return "", fmt.Errorf("validation input changed while reading: %s", path)
+			}
+		}
+		value = hex.EncodeToString(sum[:])
 	default:
 		return "", fmt.Errorf("unsupported validation input: %s", path)
 	}

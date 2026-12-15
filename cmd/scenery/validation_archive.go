@@ -28,6 +28,7 @@ type validationRunIdentity struct {
 	ArchivePath        string  `json:"archive_path,omitempty"`
 	IdentityError      string  `json:"identity_error,omitempty"`
 
+	digests      *repoinfo.InputDigests
 	excludedDirs []string // Freeze the same scope for both reads, even if a command edits configuration.
 }
 
@@ -42,6 +43,10 @@ type validationOmission struct {
 // hidden Git process during in-process validation. Managed caches/dependencies
 // have independent identities and are outside this explicitly recorded scope.
 func validationInputRevision(root string, excludedDirs ...string) (string, error) {
+	return scanValidationInputs(root, nil, excludedDirs...)
+}
+
+func scanValidationInputs(root string, cache *repoinfo.InputDigests, excludedDirs ...string) (string, error) {
 	var paths []string
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -73,7 +78,7 @@ func validationInputRevision(root string, excludedDirs ...string) (string, error
 	if err != nil {
 		return "", err
 	}
-	return repoinfo.HashInputs(root, paths)
+	return cache.HashInputs(root, paths)
 }
 
 // A commit is optional for an application outside Git. This read handles both
@@ -128,7 +133,12 @@ func newValidationPlanResponse(root string, cfg appcfg.Config, plan validation.R
 
 func newValidationObservation(root string, cfg appcfg.Config, plan validation.ResolvedPlan, opts validateOptions, artifacts validationArtifactContext) validationResultResponse {
 	dirs := plan.ExcludedInputDirs(cfg.Validation)
-	input, err := validationInputRevision(root, dirs...)
+	var cache *repoinfo.InputDigests
+	// Keep archived evidence and broader plans independent of the local cache.
+	if !opts.DryRun && !opts.Write && slices.Equal(plan.Selection.ResolvedProfiles, []string{"quick"}) {
+		cache = repoinfo.LoadInputDigests(root)
+	}
+	input, err := scanValidationInputs(root, cache, dirs...)
 	scope := "application workspace files excluding .git, .scenery, node_modules, .next and target"
 	if len(dirs) > 0 {
 		scope += "; excluded app-relative directories: " + strings.Join(dirs, ", ")
@@ -136,7 +146,7 @@ func newValidationObservation(root string, cfg appcfg.Config, plan validation.Re
 	resp := newValidationPlanResponse(root, cfg, plan, opts, artifacts)
 	result := validationResultResponse{cliPayloadIdentity: newCLIPayloadIdentity(validationResultKind), App: plan.App, Profile: plan.Profile, Selection: plan.Selection,
 		Provenance: resp.Provenance,
-		Run:        validationRunIdentity{ID: artifacts.RunID, SourceCommit: validationSourceCommit(root), InputRevision: input, InputScope: scope, excludedDirs: dirs},
+		Run:        validationRunIdentity{ID: artifacts.RunID, SourceCommit: validationSourceCommit(root), InputRevision: input, InputScope: scope, digests: cache, excludedDirs: dirs},
 		DryRun:     opts.DryRun, SelectedSteps: len(plan.Steps), OmittedSteps: []validationOmission{},
 		UnknownStages: []string{"per-case execution, setup, cleanup and result replay for arbitrary application commands"},
 		Plan:          resp,
@@ -148,7 +158,9 @@ func newValidationObservation(root string, cfg appcfg.Config, plan validation.Re
 }
 
 func completeValidationObservation(root string, result *validationResultResponse) {
-	result.Run.FinalInputRevision, _ = validationInputRevision(root, result.Run.excludedDirs...)
+	result.Run.FinalInputRevision, _ = scanValidationInputs(root, result.Run.digests, result.Run.excludedDirs...)
+	result.Run.digests.Save()
+	result.Run.digests = nil
 	result.Run.InputsStable = result.Run.InputRevision != "" && result.Run.InputRevision == result.Run.FinalInputRevision
 	result.ExecutedSteps = len(result.Steps)
 	result.Outcome = "passed"
