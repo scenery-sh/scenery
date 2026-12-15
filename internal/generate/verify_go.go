@@ -14,6 +14,11 @@ import (
 // VerifyImplementation checks native Go services against artifacts rendered
 // from the same immutable compiler result without writing them.
 func VerifyImplementation(result *compiler.Result) []Diagnostic {
+	var check CheckResult
+	return check.verifyImplementation(result)
+}
+
+func (check *CheckResult) verifyImplementation(result *compiler.Result) []Diagnostic {
 	if result == nil || result.Manifest == nil {
 		return nil
 	}
@@ -38,11 +43,12 @@ func VerifyImplementation(result *compiler.Result) []Diagnostic {
 	// An analysis that reported nothing leaves a proof named by everything it
 	// consumed, so a later check of exactly those inputs, usually another
 	// process, does not load and type-check the application again.
-	proof := implementationProofPath(result, overlay, targets)
+	proof, inputs := captureImplementationProof(result, overlay, targets)
+	check.VerifiedGoInputs = inputs
 	if implementationProven(proof) {
 		return nil
 	}
-	diagnostics := verifyGoTargetsIncremental(context.Background(), result, result.Root, overlay, targets)
+	diagnostics := verifyGoTargetsIncremental(context.Background(), result, result.Root, overlay, targets, inputs)
 	if len(diagnostics) == 0 {
 		recordImplementationProof(proof)
 	}

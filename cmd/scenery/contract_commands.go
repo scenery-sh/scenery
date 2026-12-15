@@ -301,13 +301,12 @@ func runContractCheckContext(ctx context.Context, stdout io.Writer, args []strin
 			}
 		}
 	}
-	var verifiedOutputs map[string]string
+	var check generate.CheckResult
 	if result.Valid() {
 		done := rec.phase("implementation_check")
 		stats := generate.TrackGoVerify(result)
-		check := generate.Check(result)
+		check = generate.Check(result)
 		generate.ApplyCheck(result, check)
-		verifiedOutputs = check.VerifiedOutputs
 		rec.goVerification(stats())
 		done()
 	}
@@ -362,7 +361,7 @@ func runContractCheckContext(ctx context.Context, stdout io.Writer, args []strin
 	}
 	if result.Valid() && against == "" {
 		done := rec.phase("cache_record")
-		recordCheckCache(root, pinned, result, verifiedOutputs)
+		recordCheckCache(root, pinned, result, check)
 		done()
 	}
 	return nil

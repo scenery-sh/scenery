@@ -5,12 +5,14 @@ import (
 	"slices"
 
 	"scenery.sh/internal/compiler"
+	"scenery.sh/internal/parse"
 )
 
 type CheckResult struct {
 	// VerifiedOutputs holds the digests from artifact comparisons and SQLC
 	// ownership receipts. A cache writer must match every path and digest.
-	VerifiedOutputs       map[string]string `json:"-"`
+	VerifiedOutputs       map[string]string              `json:"-"`
+	VerifiedGoInputs      map[string]parse.AnalysisInput `json:"-"`
 	Diagnostics           []Diagnostic
 	ImplementationStatus  string
 	ImplementationChecked bool
@@ -24,7 +26,7 @@ func Check(result *compiler.Result) CheckResult {
 	}
 	check := checkGeneratedArtifacts(result)
 	if result != nil && result.Valid() {
-		finishImplementationCheck(&check, VerifyImplementation(result))
+		finishImplementationCheck(&check, check.verifyImplementation(result))
 	}
 	return check
 }

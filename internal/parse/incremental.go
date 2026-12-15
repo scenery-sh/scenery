@@ -25,7 +25,7 @@ type PackageSnapshot struct {
 }
 
 // CaptureTargetAnalysisStamp returns the target identity digest and per-dir
-// Go source digests for target, matching AnalysisInputDigests.
+// Go source digests for target, matching CaptureAnalysisInputs.
 func CaptureTargetAnalysisStamp(target gotarget.Context) (string, map[string]string, error) {
 	return CaptureTargetAnalysisStampReading(target, os.ReadDir)
 }

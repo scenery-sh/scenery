@@ -32,7 +32,7 @@ func TestTrackGoVerifyCountsReusedIncrementalAndFullTargets(t *testing.T) {
 	verify := func() (GoVerifyStats, bool) {
 		t.Helper()
 		stop := TrackGoVerify(result)
-		if diags := verifyGoTargetsIncremental(context.Background(), result, root, nil, targets); len(diags) != 0 {
+		if diags := verifyGoTargetsIncremental(context.Background(), result, root, nil, targets, nil); len(diags) != 0 {
 			t.Fatalf("verify: %+v", diags)
 		}
 		return stop()
@@ -73,7 +73,7 @@ func TestTrackGoVerifyCountsReusedIncrementalAndFullTargets(t *testing.T) {
 		t.Fatal(err)
 	}
 	stop := TrackGoVerify(result)
-	_ = verifyGoTargetsIncremental(context.Background(), result, root, nil, targets)
+	_ = verifyGoTargetsIncremental(context.Background(), result, root, nil, targets, nil)
 	if _, ok := stop(); ok {
 		t.Fatal("failed verification reported known counts")
 	}

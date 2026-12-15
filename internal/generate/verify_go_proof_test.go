@@ -12,6 +12,10 @@ import (
 )
 
 func TestImplementationProofNamesProducerContractAndAnalysisInputs(t *testing.T) {
+	implementationProofPath := func(result *compiler.Result, overlay map[string][]byte, targets []compiler.GoBuildTarget) string {
+		path, _ := captureImplementationProof(result, overlay, targets)
+		return path
+	}
 	previous := implementationProofProducer.Load()
 	t.Cleanup(func() { implementationProofProducer.Store(previous) })
 	root := t.TempDir()

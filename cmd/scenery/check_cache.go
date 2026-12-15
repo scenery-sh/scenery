@@ -22,6 +22,7 @@ import (
 	"scenery.sh/internal/build"
 	cp "scenery.sh/internal/clientprojection"
 	"scenery.sh/internal/compiler"
+	"scenery.sh/internal/generate"
 	"scenery.sh/internal/gotarget"
 	"scenery.sh/internal/graph"
 	"scenery.sh/internal/parse"
@@ -287,7 +288,8 @@ func tryCheckCacheHitDetailed(root, pinned string) (checkCacheState, bool, strin
 
 	// 5. Verify exact file digests in parallel; "" records a relevant absence.
 	filePaths := slices.Collect(maps.Keys(state.Files))
-	workers := min(16, max(4, runtime.GOMAXPROCS(0)), len(filePaths))
+	// Leave I/O capacity for the concurrent membership and Go target walks.
+	workers := min(4, runtime.GOMAXPROCS(0), len(filePaths))
 	var next atomic.Int64
 	for range workers {
 		wg.Go(func() {
@@ -352,8 +354,7 @@ type checkCacheWorkspaceView struct {
 	membership []string
 }
 
-func observeCheckCacheWorkspace(root string, roots []compiler.WorkspaceImplementationRoot) (checkCacheWorkspaceView, error) {
-	readDir := checkDirectoryReader()
+func observeCheckCacheWorkspace(root string, roots []compiler.WorkspaceImplementationRoot, readDir compiler.DirectoryReader) (checkCacheWorkspaceView, error) {
 	var view checkCacheWorkspaceView
 	var genErr, walkErr error
 	var wg sync.WaitGroup
@@ -372,7 +373,8 @@ func (v checkCacheWorkspaceView) equal(other checkCacheWorkspaceView) bool {
 // bytes equal the parsed bytes, the revision inputs rehash to the compiled
 // workspace revision, and the membership and generated paths are unchanged
 // across the whole capture, so edits racing the check cannot be cached.
-func recordCheckCache(root, pinned string, result *compiler.Result, verifiedOutputs map[string]string) {
+func recordCheckCache(root, pinned string, result *compiler.Result, check generate.CheckResult) {
+	verifiedOutputs := check.VerifiedOutputs
 	if verifiedOutputs == nil || !checkCacheEligible(result) {
 		return
 	}
@@ -384,7 +386,8 @@ func recordCheckCache(root, pinned string, result *compiler.Result, verifiedOutp
 	if err != nil {
 		return
 	}
-	before, err := observeCheckCacheWorkspace(root, implementationRoots)
+	readDir := checkDirectoryReader()
+	before, err := observeCheckCacheWorkspace(root, implementationRoots, readDir)
 	// Discovery may reject a verification, but it cannot certify new files.
 	// Only the paths and bytes checked together can enter the cache.
 	genPaths := slices.Sorted(maps.Keys(verifiedOutputs))
@@ -414,7 +417,7 @@ func recordCheckCache(root, pinned string, result *compiler.Result, verifiedOutp
 		sourceDirs[relDir] = names
 	}
 
-	inputs, err := compiler.WorkspaceRevisionInputsWithGenerated(result, before.generated)
+	inputs, err := compiler.WorkspaceRevisionInputsReading(result, before.generated, readDir)
 	if err != nil {
 		return
 	}
@@ -529,7 +532,6 @@ func recordCheckCache(root, pinned string, result *compiler.Result, verifiedOutp
 	if err != nil {
 		return
 	}
-	verified := readCheckCacheGoVerifyStamps(root)
 	for _, target := range targets {
 		relMod, err := filepath.Rel(root, target.Context.ModuleRoot)
 		if err != nil || relMod == ".." || strings.HasPrefix(relMod, ".."+string(filepath.Separator)) {
@@ -539,10 +541,13 @@ func recordCheckCache(root, pinned string, result *compiler.Result, verifiedOutp
 		if err != nil {
 			return
 		}
-		// Go verification stamps its inputs before analyzing them; a newer
-		// stamp here means Go sources changed after they were verified.
-		if prior, ok := verified[target.Address]; ok && (prior.Identity != identity || !maps.Equal(prior.Dirs, dirs)) {
-			return
+		// A proof hit can follow an edit and revert. The incremental cache
+		// may still describe the edit, so compare with this check's inputs.
+		if check.ImplementationChecked {
+			prior, ok := check.VerifiedGoInputs[target.Address]
+			if !ok || prior.Identity != identity || !maps.Equal(prior.Dirs, dirs) {
+				return
+			}
 		}
 		goTargets[target.Address] = checkCacheGoTarget{
 			Context:  target.Context,
@@ -551,7 +556,7 @@ func recordCheckCache(root, pinned string, result *compiler.Result, verifiedOutp
 		}
 	}
 
-	after, err := observeCheckCacheWorkspace(root, implementationRoots)
+	after, err := observeCheckCacheWorkspace(root, implementationRoots, checkDirectoryReader())
 	if err != nil || !before.equal(after) {
 		return
 	}
@@ -588,23 +593,6 @@ func recordCheckCache(root, pinned string, result *compiler.Result, verifiedOutp
 		return
 	}
 	_ = atomicfile.Write(checkCachePath(root), encoded, 0o644, atomicfile.Options{})
-}
-
-// readCheckCacheGoVerifyStamps reads the per-target input stamps Go
-// verification wrote for this workspace, keyed by target address. Absent or
-// unreadable state yields nil: the stamp cross-check is then skipped.
-func readCheckCacheGoVerifyStamps(root string) map[string]checkCacheGoTarget {
-	data, err := os.ReadFile(filepath.Join(root, ".scenery", "cache", "go-verify-state.json"))
-	if err != nil {
-		return nil
-	}
-	var state struct {
-		Targets map[string]checkCacheGoTarget `json:"targets"`
-	}
-	if json.Unmarshal(data, &state) != nil {
-		return nil
-	}
-	return state.Targets
 }
 
 func readRegularFileOrAbsent(path string) ([]byte, bool, bool) {

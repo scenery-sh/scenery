@@ -68,7 +68,7 @@ func writeGoVerifyCache(root string, state goVerifyCacheState) {
 	_ = atomicfile.Write(goVerifyCachePath(root), encoded, 0o644, atomicfile.Options{})
 }
 
-func verifyGoTargetsIncremental(ctx context.Context, result *compiler.Result, root string, overlay map[string][]byte, targets []compiler.GoBuildTarget) []Diagnostic {
+func verifyGoTargetsIncremental(ctx context.Context, result *compiler.Result, root string, overlay map[string][]byte, targets []compiler.GoBuildTarget, inputs map[string]parse.AnalysisInput) []Diagnostic {
 	producerPtr := implementationProofProducer.Load()
 	if producerPtr == nil || *producerPtr == "" {
 		return verifyGoTargets(ctx, result, root, overlay, targets)
@@ -90,7 +90,7 @@ func verifyGoTargetsIncremental(ctx context.Context, result *compiler.Result, ro
 	updated := make(map[string]goVerifyTargetRecord, len(targets))
 	var diagnostics []Diagnostic
 	for _, target := range targets {
-		record, diags := verifySingleGoTargetIncremental(ctx, result, root, overlay, target, producer, moduleContracts, state.Targets[target.Address])
+		record, diags := verifySingleGoTargetIncremental(ctx, result, root, overlay, target, producer, moduleContracts, state.Targets[target.Address], inputs[target.Address])
 		diagnostics = append(diagnostics, diags...)
 		if record != nil {
 			updated[target.Address] = *record
@@ -114,8 +114,13 @@ func verifySingleGoTargetIncremental(
 	producer string,
 	moduleContracts map[string]string,
 	cached goVerifyTargetRecord,
+	input parse.AnalysisInput,
 ) (*goVerifyTargetRecord, []Diagnostic) {
-	identity, dirs, stampErr := parse.CaptureTargetAnalysisStamp(target.Context)
+	identity, dirs := input.Identity, input.Dirs
+	var stampErr error
+	if input.Digest == "" {
+		identity, dirs, stampErr = parse.CaptureTargetAnalysisStamp(target.Context)
+	}
 	overlayDirs := overlayDirDigests(target.Context.ModuleRoot, overlay)
 	if stampErr == nil && cached.Producer == producer && cached.AppName == result.Manifest.Application.Name && cached.Role == target.Role && cached.Identity == identity && len(cached.Packages) > 0 {
 		if changedDirs, ok := planIncrementalGoVerifyDirs(result, target.Context.ModuleRoot, dirs, overlayDirs, moduleContracts, cached); ok {

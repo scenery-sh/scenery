@@ -117,7 +117,7 @@ func BenchmarkCheckCacheLargeMonorepo(b *testing.B) {
 		if err != nil || !result.Valid() {
 			b.Fatalf("compile: %v", err)
 		}
-		verified := generate.Check(result).VerifiedOutputs
+		verified := generate.Check(result)
 		for b.Loop() {
 			recordCheckCache(root, pinned, result, verified)
 		}

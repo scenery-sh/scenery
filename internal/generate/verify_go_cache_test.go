@@ -55,7 +55,7 @@ func TestGoVerifyIncrementalCacheReloadsOnlyChangedPackage(t *testing.T) {
 	}}
 
 	// 1. Cold run loads full target (nil patterns).
-	if diags := verifyGoTargetsIncremental(context.Background(), result, root, nil, targets); len(diags) != 0 {
+	if diags := verifyGoTargetsIncremental(context.Background(), result, root, nil, targets, nil); len(diags) != 0 {
 		t.Fatalf("cold verify failed: %+v", diags)
 	}
 	if len(calls) != 1 || calls[0] != nil {
@@ -67,7 +67,7 @@ func TestGoVerifyIncrementalCacheReloadsOnlyChangedPackage(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls = nil
-	if diags := verifyGoTargetsIncremental(context.Background(), result, root, nil, targets); len(diags) != 0 {
+	if diags := verifyGoTargetsIncremental(context.Background(), result, root, nil, targets, nil); len(diags) != 0 {
 		t.Fatalf("body-only verify failed: %+v", diags)
 	}
 	if len(calls) != 1 || !slices.Equal(calls[0], []string{"./a"}) {
@@ -79,7 +79,7 @@ func TestGoVerifyIncrementalCacheReloadsOnlyChangedPackage(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls = nil
-	if diags := verifyGoTargetsIncremental(context.Background(), result, root, nil, targets); len(diags) != 0 {
+	if diags := verifyGoTargetsIncremental(context.Background(), result, root, nil, targets, nil); len(diags) != 0 {
 		t.Fatalf("api-change verify failed: %+v", diags)
 	}
 	if len(calls) != 2 || !slices.Equal(calls[0], []string{"./a"}) || !slices.Equal(calls[1], []string{"./b"}) {
@@ -90,7 +90,7 @@ func TestGoVerifyIncrementalCacheReloadsOnlyChangedPackage(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "a", "a.go"), []byte("package a\nfunc Broken(\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	diags := verifyGoTargetsIncremental(context.Background(), result, root, nil, targets)
+	diags := verifyGoTargetsIncremental(context.Background(), result, root, nil, targets, nil)
 	if len(diags) == 0 || diags[0].Code != "SCN6202" {
 		t.Fatalf("broken syntax diags = %+v, want SCN6202", diags)
 	}

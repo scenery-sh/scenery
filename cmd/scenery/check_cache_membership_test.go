@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"scenery.sh/internal/app"
+	"scenery.sh/internal/build"
 	"scenery.sh/internal/compiler"
 	"scenery.sh/internal/generate"
 )
@@ -174,7 +175,7 @@ func TestRecordCheckCacheRejectsEditsAfterCompile(t *testing.T) {
 			if err != nil || !result.Valid() {
 				t.Fatalf("compile: %v", err)
 			}
-			verified := generate.Check(result).VerifiedOutputs
+			verified := generate.Check(result)
 			mutate(t, root)
 			recordCheckCache(root, pinned, result, verified)
 			if _, err := os.Stat(checkCachePath(root)); !os.IsNotExist(err) {
@@ -209,7 +210,7 @@ func TestCheckCachePinsSQLCOutputToPublishedDigest(t *testing.T) {
 	must(t, err)
 	result, err := compiler.CompileUnvalidatedContext(t.Context(), root)
 	must(t, err)
-	verified := generate.Check(result).VerifiedOutputs
+	verified := generate.Check(result)
 	recordCheckCache(root, pinned, result, verified)
 	if _, ok, reason := tryCheckCacheHitDetailed(root, pinned); !ok {
 		t.Fatalf("verified SQLC output missed: %s", reason)
@@ -278,7 +279,7 @@ func TestCheckCacheRequiresAssistantPackagesAndGeneratedOutputs(t *testing.T) {
 		t.Fatalf("generated client and descriptor were not verified: %v", checkResult.Diagnostics)
 	}
 	must(t, os.Remove(checkCachePath(root)))
-	recordCheckCache(root, pinned, result, verified)
+	recordCheckCache(root, pinned, result, checkResult)
 	if _, ok, reason := tryCheckCacheHitDetailed(root, pinned); !ok {
 		t.Fatalf("control capture missed: %s", reason)
 	}
@@ -288,7 +289,7 @@ func TestCheckCacheRequiresAssistantPackagesAndGeneratedOutputs(t *testing.T) {
 	// A strict check must still discover and reject the extra output.
 	extra := filepath.Join(root, "unverified")
 	must(t, os.CopyFS(extra, os.DirFS(filepath.Dir(clientPath))))
-	recordCheckCache(root, pinned, result, verified)
+	recordCheckCache(root, pinned, result, checkResult)
 	if err := check(); err == nil || !strings.Contains(out.String(), "SCN6204") {
 		t.Fatalf("strict check accepted a late copy of the client: %v", err)
 	}
@@ -302,9 +303,42 @@ func TestCheckCacheRequiresAssistantPackagesAndGeneratedOutputs(t *testing.T) {
 		case "both missing":
 			must(t, os.Remove(filepath.Join(root, descriptor)))
 		}
-		recordCheckCache(root, pinned, result, verified)
+		recordCheckCache(root, pinned, result, checkResult)
 		if _, err := os.Stat(checkCachePath(root)); !os.IsNotExist(err) {
 			t.Fatalf("%s generated artifacts were cached: %v", change, err)
 		}
+	}
+}
+
+func TestCheckCacheFollowsVerifiedGoInputsAfterRevert(t *testing.T) {
+	root := copyFixtureRoot(t, "../../../testdata/apps/basic")
+	generate.SetImplementationProofProducer("test-revert")
+	t.Cleanup(func() { generate.SetImplementationProofProducer(build.LinkedFrameworkDigest()) })
+	pinned, err := app.ReadFrameworkVersion(root)
+	must(t, err)
+	path := filepath.Join(root, "service", "api.go")
+	original, err := os.ReadFile(path)
+	must(t, err)
+	for _, data := range [][]byte{original, append(slices.Clone(original), "\n// edit\n"...), original} {
+		must(t, os.WriteFile(path, data, 0o644))
+		var out bytes.Buffer
+		if err := runContractCheck(&out, []string{"--app-root", root, "-o", "json"}); err != nil {
+			t.Fatalf("check: %v\n%s", err, out.String())
+		}
+		if _, ok, reason := tryCheckCacheHitDetailed(root, pinned); !ok {
+			t.Fatalf("verified inputs did not hit: %s", reason)
+		}
+	}
+
+	// An embed candidate affects Go analysis even though this workspace
+	// selects only Go files and go.mod for the workspace revision.
+	result, err := compiler.Compile(root)
+	must(t, err)
+	check := generate.Check(result)
+	must(t, os.Remove(checkCachePath(root)))
+	must(t, os.WriteFile(filepath.Join(root, "service", "new.txt"), []byte("late"), 0o644))
+	recordCheckCache(root, pinned, result, check)
+	if _, _, reason := tryCheckCacheHitDetailed(root, pinned); reason != checkCacheMissAbsent {
+		t.Fatalf("cached a late Go input: %s", reason)
 	}
 }

@@ -29,16 +29,31 @@ func SetImplementationProofProducer(identity string) {
 	implementationProofProducer.Store(&identity)
 }
 
-// implementationProofPath names the proof that the Go analysis of result's
+// captureImplementationProof names the proof that the Go analysis of result's
 // targets with overlay reported nothing. Its name digests the producer, the
 // compiled workspace and contract, and, for every target, everything its
 // analysis consumes (parse.AnalysisInputDigest). It is empty when any of those
 // cannot be named, which makes the check analyze.
-func implementationProofPath(result *compiler.Result, overlay map[string][]byte, targets []compiler.GoBuildTarget) string {
+func captureImplementationProof(result *compiler.Result, overlay map[string][]byte, targets []compiler.GoBuildTarget) (string, map[string]parse.AnalysisInput) {
 	producer := implementationProofProducer.Load()
-	if producer == nil || *producer == "" || result == nil || result.Manifest == nil ||
+	if result == nil || result.Manifest == nil ||
 		result.WorkspaceRevision == "" || result.Manifest.ContractRevision == "" || len(targets) == 0 {
-		return ""
+		return "", nil
+	}
+	contexts := make([]gotarget.Context, len(targets))
+	for i, target := range targets {
+		contexts[i] = target.Context
+	}
+	inputs, err := parse.CaptureAnalysisInputs(result.Root, overlay, contexts)
+	if err != nil {
+		return "", nil
+	}
+	byAddress := make(map[string]parse.AnalysisInput, len(targets))
+	for i, target := range targets {
+		byAddress[target.Address] = inputs[i]
+	}
+	if producer == nil || *producer == "" {
+		return "", byAddress
 	}
 	hash := sha256.New()
 	write := func(parts ...string) {
@@ -47,18 +62,10 @@ func implementationProofPath(result *compiler.Result, overlay map[string][]byte,
 		}
 	}
 	write("scenery.implementation-proof/1", *producer, result.WorkspaceRevision, result.Manifest.ContractRevision, result.Manifest.Application.Name)
-	contexts := make([]gotarget.Context, len(targets))
 	for i, target := range targets {
-		contexts[i] = target.Context
+		write(target.Address, target.Role, inputs[i].Digest)
 	}
-	digests, err := parse.AnalysisInputDigests(result.Root, overlay, contexts)
-	if err != nil {
-		return ""
-	}
-	for i, target := range targets {
-		write(target.Address, target.Role, digests[i])
-	}
-	return filepath.Join(result.Root, ".scenery", "build", "implementation-check", hex.EncodeToString(hash.Sum(nil)))
+	return filepath.Join(result.Root, ".scenery", "build", "implementation-check", hex.EncodeToString(hash.Sum(nil))), byAddress
 }
 
 func implementationProven(path string) bool {

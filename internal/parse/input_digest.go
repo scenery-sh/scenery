@@ -21,17 +21,25 @@ import (
 // when those inputs cannot be named completely, such as a vendored module or
 // an environment that selects no go command.
 func AnalysisInputDigest(root string, overlay map[string][]byte, target gotarget.Context) (string, error) {
-	digests, err := AnalysisInputDigests(root, overlay, []gotarget.Context{target})
+	inputs, err := CaptureAnalysisInputs(root, overlay, []gotarget.Context{target})
 	if err != nil {
 		return "", err
 	}
-	return digests[0], nil
+	return inputs[0].Digest, nil
 }
 
-// AnalysisInputDigests computes AnalysisInputDigest for each target, reusing
+// AnalysisInput binds a proof digest to the exact source observation that
+// produced it. Targets sharing a module may share the read-only Dirs map.
+type AnalysisInput struct {
+	Digest   string
+	Identity string
+	Dirs     map[string]string
+}
+
+// CaptureAnalysisInputs computes AnalysisInputDigest for each target, reusing
 // overlay canonicalization and analysisSourceDirs across targets that share a
 // canonical module root.
-func AnalysisInputDigests(root string, overlay map[string][]byte, targets []gotarget.Context) ([]string, error) {
+func CaptureAnalysisInputs(root string, overlay map[string][]byte, targets []gotarget.Context) ([]AnalysisInput, error) {
 	if len(targets) == 0 {
 		return nil, nil
 	}
@@ -58,7 +66,7 @@ func AnalysisInputDigests(root string, overlay map[string][]byte, targets []gota
 	overlayDigest := overlayHash.Sum(nil)
 
 	dirCache := map[string]map[string]string{}
-	out := make([]string, len(targets))
+	out := make([]AnalysisInput, len(targets))
 	for i, target := range targets {
 		if len(target.Patterns) == 0 {
 			return nil, errors.New("go target has no package patterns")
@@ -91,7 +99,7 @@ func AnalysisInputDigests(root string, overlay map[string][]byte, targets []gota
 		}
 		write("scenery.analysis-input/1", physicalRoot, moduleRoot, stamp.identity, digestAnalysisDirs(stamp.dirs))
 		_, _ = hash.Write(overlayDigest)
-		out[i] = hex.EncodeToString(hash.Sum(nil))
+		out[i] = AnalysisInput{Digest: hex.EncodeToString(hash.Sum(nil)), Identity: stamp.identity, Dirs: stamp.dirs}
 	}
 	return out, nil
 }
