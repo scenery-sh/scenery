@@ -7,22 +7,22 @@ import (
 )
 
 func applyHTTPEffectiveDefaults(resources []Resource) {
-	byAddress := map[string]*Resource{}
+	byAddress := make(map[string]Resource, len(resources))
 	for index := range resources {
-		byAddress[resources[index].Address] = &resources[index]
 		if resources[index].Kind == "scenery.http-gateway" {
 			applyHTTPGatewayDefaults(&resources[index])
 		}
+		byAddress[resources[index].Address] = resources[index]
 	}
 	for index := range resources {
 		binding := &resources[index]
 		if binding.Kind != "scenery.binding" || binding.Spec["protocol"] != "http" {
 			continue
 		}
-		gateway := byAddress[resolveResourceRef(*binding, refString(binding.Spec["gateway"]), "http_gateway")]
-		if gateway != nil && stringValue(binding.Spec["exposure"]) == "" {
+		gateway, hasGateway := byAddress[resolveResourceRef(*binding, refString(binding.Spec["gateway"]), "http_gateway")]
+		if hasGateway && stringValue(binding.Spec["exposure"]) == "" {
 			binding.Spec["exposure"] = gateway.Spec["exposure"]
-			setFieldProvenance(&binding.Origin, "/spec/exposure", binding.Spec["exposure"], inheritedHTTPField(gateway, "/spec/exposure"))
+			setFieldProvenance(&binding.Origin, "/spec/exposure", binding.Spec["exposure"], inheritedHTTPField(&gateway, "/spec/exposure"))
 		}
 		httpSpec, _ := binding.Spec["http"].(map[string]any)
 		if httpSpec == nil {
@@ -34,15 +34,15 @@ func applyHTTPEffectiveDefaults(resources []Resource) {
 			httpSpec["guarantee"] = "framework_enforced"
 			setFieldProvenance(&binding.Origin, "/spec/http/guarantee", httpSpec["guarantee"], httpDefaultField())
 		}
-		if gateway != nil {
+		if hasGateway {
 			for _, key := range []string{"request_limit", "response_limit", "timeouts"} {
 				path := "/spec/http/" + key
 				if httpSpec[key] == nil {
 					httpSpec[key] = cloneSemanticValue(gateway.Spec[key])
-					setFieldProvenance(&binding.Origin, path, httpSpec[key], inheritedHTTPField(gateway, "/spec/"+key))
+					setFieldProvenance(&binding.Origin, path, httpSpec[key], inheritedHTTPField(&gateway, "/spec/"+key))
 				} else if inherited, ok := gateway.Spec[key].(map[string]any); ok {
 					mergeHTTPDefaultsWithProvenance(binding, httpSpec[key], path, inherited, func(name string) FieldProvenance {
-						return inheritedHTTPField(gateway, "/spec/"+key+"/"+escapeJSONPointer(name))
+						return inheritedHTTPField(&gateway, "/spec/"+key+"/"+escapeJSONPointer(name))
 					})
 				}
 			}
@@ -151,9 +151,9 @@ func durationSemanticScalar(nanoseconds int64) map[string]any {
 	return map[string]any{"$scalar": "duration", "nanoseconds": strconv.FormatInt(nanoseconds, 10)}
 }
 
-func applyHTTPOperationOutcomeDefaults(binding *Resource, httpSpec map[string]any, byAddress map[string]*Resource) {
-	operation := byAddress[resolveResourceRef(*binding, refString(binding.Spec["operation"]), "operation")]
-	if operation == nil {
+func applyHTTPOperationOutcomeDefaults(binding *Resource, httpSpec map[string]any, byAddress map[string]Resource) {
+	operation, ok := byAddress[resolveResourceRef(*binding, refString(binding.Spec["operation"]), "operation")]
+	if !ok {
 		return
 	}
 	delivery := stringValue(binding.Spec["delivery"])

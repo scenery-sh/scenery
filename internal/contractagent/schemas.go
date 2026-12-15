@@ -23,12 +23,12 @@ func AgentSchema(name string) (map[string]any, bool) {
 	if schema, ok := spec.AuthoredPublicSchema(name); ok {
 		return schema, true
 	}
-	if name == graph.DiagnosticCatalog {
-		return map[string]any{"schema_revision": graph.DiagnosticCatalog, "type": "diagnostic_catalog", "definitions": spec.DiagnosticDefinitions()}, true
+	if name == graph.DiagnosticCatalog() {
+		return map[string]any{"schema_revision": graph.DiagnosticCatalog(), "type": "diagnostic_catalog", "definitions": spec.DiagnosticDefinitions()}, true
 	}
 	if definition, ok := spec.DiagnosticDefinitionFor(name); ok {
 		return map[string]any{
-			"schema_revision": graph.DiagnosticCatalog, "type": "diagnostic_definition", "code": definition.Code, "category": definition.Category,
+			"schema_revision": graph.DiagnosticCatalog(), "type": "diagnostic_definition", "code": definition.Code, "category": definition.Category,
 			"identity": definition.Identity, "meaning": definition.Meaning, "default_severity": definition.DefaultSeverity,
 			"structured_fields": definition.StructuredFields, "documentation": definition.Documentation,
 		}, true

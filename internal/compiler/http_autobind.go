@@ -22,17 +22,16 @@ func httpAutoBindField() FieldProvenance {
 // Bindings without `auto_bind = true` are left completely untouched so existing
 // routes with unmapped optional fields keep their exact wire contract.
 // Authored mappings always take precedence; idempotent across repeated passes.
-func applyHTTPInputAutoBindings(binding *Resource, httpSpec map[string]any, byAddress map[string]*Resource) {
+func applyHTTPInputAutoBindings(binding *Resource, httpSpec map[string]any, byAddress map[string]Resource) {
 	enabled, _ := httpSpec["auto_bind"].(bool)
 	if !enabled {
 		return
 	}
-	operation := byAddress[resolveResourceRef(*binding, refString(binding.Spec["operation"]), "operation")]
-	if operation == nil {
+	operation, ok := byAddress[resolveResourceRef(*binding, refString(binding.Spec["operation"]), "operation")]
+	if !ok {
 		return
 	}
-	resMap := pointerResourcesByAddress(byAddress)
-	shape := resolveOperationInputShape(resMap, *operation)
+	shape := resolveOperationInputShape(byAddress, operation)
 	if shape.Record == nil || len(shape.Fields) == 0 {
 		return
 	}
@@ -52,7 +51,7 @@ func applyHTTPInputAutoBindings(binding *Resource, httpSpec map[string]any, byAd
 					boundQueryNames[name] = true
 				}
 			}
-			field, whole, ok := resolveOperationInputTarget(*operation, shape, refOrString(mapping["to"]))
+			field, whole, ok := resolveOperationInputTarget(operation, shape, refOrString(mapping["to"]))
 			if ok && !whole {
 				boundFields[field.Name] = true
 			}
@@ -64,13 +63,13 @@ func applyHTTPInputAutoBindings(binding *Resource, httpSpec map[string]any, byAd
 
 	body, hasExplicitBody := httpSpec["body"].(map[string]any)
 	if hasExplicitBody && body != nil {
-		field, whole, ok := resolveOperationInputTarget(*operation, shape, refOrString(body["to"]))
+		field, whole, ok := resolveOperationInputTarget(operation, shape, refOrString(body["to"]))
 		if ok {
 			if !whole {
 				boundFields[field.Name] = true
 			} else {
-				include := httpBodyFieldSelection(body, "include", *operation, shape)
-				except := httpBodyFieldSelection(body, "except", *operation, shape)
+				include := httpBodyFieldSelection(body, "include", operation, shape)
+				except := httpBodyFieldSelection(body, "except", operation, shape)
 				for name := range shape.Fields {
 					selected := true
 					if include.present {
@@ -98,7 +97,7 @@ func applyHTTPInputAutoBindings(binding *Resource, httpSpec map[string]any, byAd
 			}
 			switch segment.kind {
 			case httpTemplateParameter:
-				if !httpPathScalarType(field.Type, resMap, operation.Module) {
+				if !httpPathScalarType(field.Type, byAddress, operation.Module) {
 					continue
 				}
 				entry := map[string]any{
@@ -159,7 +158,7 @@ func applyHTTPInputAutoBindings(binding *Resource, httpSpec map[string]any, byAd
 		setFieldProvenance(&binding.Origin, "/spec/http/body", autoBody, httpAutoBindField())
 	case "GET", "DELETE", "HEAD":
 		for _, field := range remaining {
-			if !httpMappedTypeSupported(field.Type, "", resMap, operation.Module) {
+			if !httpMappedTypeSupported(field.Type, "", byAddress, operation.Module) {
 				continue
 			}
 			queryName := field.WireName

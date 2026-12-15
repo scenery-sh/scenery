@@ -104,7 +104,7 @@ type sourceSchemaCatalogIndex struct {
 	dynamicFields map[authoredFieldKey]dynamicRevisionDomain
 }
 
-var sourceSchemaIndex = buildSourceSchemaCatalogIndex()
+var sourceSchemaIndex = sync.OnceValue(buildSourceSchemaCatalogIndex)
 
 func buildSourceSchemaCatalogIndex() sourceSchemaCatalogIndex {
 	index := sourceSchemaCatalogIndex{
@@ -270,19 +270,21 @@ func resourceFieldRevisionDomain(kind, name string) (string, bool) {
 }
 
 func authoredPublicSchema(revision string) (map[string]any, bool) {
-	schema, ok := sourceSchemaIndex.byRevision[revision]
+	index := sourceSchemaIndex()
+	schema, ok := index.byRevision[revision]
 	if !ok {
 		return nil, false
 	}
-	return publicAuthoredBlockSchemaWithIndex(schema, sourceSchemaIndex.revisions, sourceSchemaIndex.dynamicFields), true
+	return publicAuthoredBlockSchemaWithIndex(schema, index.revisions, index.dynamicFields), true
 }
 
 func publicAuthoredBlockSchema(schema *authoredBlockSchema) map[string]any {
-	revisions := sourceSchemaIndex.revisions
+	index := sourceSchemaIndex()
+	revisions := index.revisions
 	if _, canonical := revisions[schema]; !canonical {
-		revisions = sourceSchemaRevisions(schema, sourceSchemaIndex.dynamicFields)
+		revisions = sourceSchemaRevisions(schema, index.dynamicFields)
 	}
-	return publicAuthoredBlockSchemaWithIndex(schema, revisions, sourceSchemaIndex.dynamicFields)
+	return publicAuthoredBlockSchemaWithIndex(schema, revisions, index.dynamicFields)
 }
 
 func publicAuthoredBlockSchemaWithIndex(
@@ -380,10 +382,11 @@ func SourceSchemaRevision(schema *SourceBlockSchema) Revision {
 	if schema == nil {
 		return ""
 	}
-	if revision, ok := sourceSchemaIndex.revisions[schema]; ok {
+	index := sourceSchemaIndex()
+	if revision, ok := index.revisions[schema]; ok {
 		return revision
 	}
-	return sourceSchemaRevisions(schema, sourceSchemaIndex.dynamicFields)[schema]
+	return sourceSchemaRevisions(schema, index.dynamicFields)[schema]
 }
 
 func sourceSchemaRevisions(

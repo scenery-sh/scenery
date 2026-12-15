@@ -170,7 +170,7 @@ func TestContractSchemaPublishesDiagnosticCatalog(t *testing.T) {
 	t.Parallel()
 
 	var output strings.Builder
-	if err := runContractSchema(&output, []string{graph.DiagnosticCatalog, "-o", "json"}); err != nil {
+	if err := runContractSchema(&output, []string{graph.DiagnosticCatalog(), "-o", "json"}); err != nil {
 		t.Fatal(err)
 	}
 	envelope, err := machine.Decode[graph.Diagnostic]([]byte(output.String()), currentMachineSpecRevision())

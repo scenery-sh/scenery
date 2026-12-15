@@ -7,7 +7,7 @@ import (
 	"scenery.sh/internal/spec"
 )
 
-var DiagnosticCatalog = graph.DiagnosticCatalog
+var DiagnosticCatalog = graph.DiagnosticCatalog()
 
 func CoreSchema(kind string) (map[string]any, bool) { return spec.CoreSchema(kind) }
 

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"scenery.sh/internal/machine"
 	"scenery.sh/internal/scn"
@@ -187,15 +188,37 @@ func compileResultWithMode(root string, declarationsOnly bool) (*Result, error) 
 	}
 	manifest, viewManifests, diagnostics, packageSources := compileSources(absRoot, result.Sources, lockfile)
 	result.Sources = append(result.Sources, packageSources...)
-	diagnostics = append(diagnostics, validateStaticExpressions(packageSources)...)
+	// The contract and HTTP revisions read the finished graph, independently
+	// of each other and of the source bytes used for the workspace revision.
+	var revision string
+	var revisionErr error
+	var httpRevisions, openAPIRevisions map[string]string
+	var projections sync.WaitGroup
+	projections.Go(func() {
+		revision, revisionErr = contractRevision(manifest.Resources, manifest.Application.Name)
+	})
+	staticDiagnostics := validateStaticExpressions(packageSources)
+	if !hasErrors(diagnostics) && !hasErrors(staticDiagnostics) {
+		projections.Go(func() {
+			httpRevisions, openAPIRevisions = computeHTTPProjectionRevisions(manifest)
+		})
+	}
 	var workspaceRevision string
 	if declarationsOnly {
 		workspaceRevision, err = computeDeclarationWorkspaceRevision(absRoot, result.Sources)
 	} else {
 		workspaceRevision, err = computeWorkspaceRevisionWalked(absRoot, result.Sources, walk)
 	}
+	projections.Wait()
 	if err != nil {
 		return nil, err
+	}
+	if revisionErr != nil {
+		diagnostics = append(diagnostics, internalDiagnostic("SCN9002", revisionErr.Error()))
+	}
+	diagnostics = append(diagnostics, staticDiagnostics...)
+	for _, view := range viewManifests {
+		view.ContractRevision = revision
 	}
 	result.WorkspaceRevision = workspaceRevision
 	result.Diagnostics = append(result.Diagnostics, diagnostics...)
@@ -219,7 +242,7 @@ func compileResultWithMode(root string, declarationsOnly bool) (*Result, error) 
 			return result, nil
 		}
 		result.ContractStatus = "valid"
-		result.HTTPSurfaceRevisions, result.OpenAPIRevisions = computeHTTPProjectionRevisions(manifest)
+		result.HTTPSurfaceRevisions, result.OpenAPIRevisions = httpRevisions, openAPIRevisions
 		// The language compiler never approximates the Go build graph.
 		// implementation_revision is produced only when a build supplies an
 		// exact content-addressed input manifest for a verified target.
@@ -498,18 +521,14 @@ func compileSources(root string, sources []*Source, lockfile *Lockfile) (*Manife
 	diagnostics = append(diagnostics, applyHTTPDirectoryGroups(resources)...)
 	completeFieldProvenance(sourceNative, "source")
 	completeFieldProvenance(resources, "effective")
+	// Cloning preserves all provenance and leaves the expanded view intact.
 	effectiveNative := cloneResourceView(resources)
-	completeFieldProvenance(resources, "expanded")
 	diagnostics = append(diagnostics, validateResources(root, resources)...)
 	sort.Slice(resources, func(i, j int) bool { return resources[i].Address < resources[j].Address })
 	if usesGoImplementation(resources) {
 		diagnostics = append(diagnostics, validateGoContractOwnership(application, effectiveNative)...)
 	}
-	revision, err := contractRevision(resources, appName)
-	if err != nil {
-		diagnostics = append(diagnostics, internalDiagnostic("SCN9002", err.Error()))
-	}
-	manifest := &Manifest{Kind: ManifestKind, SchemaRevision: ManifestSchemaRevision, SpecRevision: string(spec.CurrentRevision()), Producer: machine.RuntimeProducer(), DiagnosticCatalog: DiagnosticCatalog, Application: ApplicationIdentity{Name: appName}, ContractRevision: revision, Resources: resources, SourceMap: sourceMap, Diagnostics: []Diagnostic{}}
+	manifest := &Manifest{Kind: ManifestKind, SchemaRevision: ManifestSchemaRevision, SpecRevision: string(spec.CurrentRevision()), Producer: machine.RuntimeProducer(), DiagnosticCatalog: DiagnosticCatalog(), Application: ApplicationIdentity{Name: appName}, Resources: resources, SourceMap: sourceMap, Diagnostics: []Diagnostic{}}
 	views := map[string]*Manifest{
 		"source":    viewManifest(manifest, sourceNative),
 		"effective": viewManifest(manifest, effectiveNative),

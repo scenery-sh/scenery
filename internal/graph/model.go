@@ -2,6 +2,7 @@ package graph
 
 import (
 	"fmt"
+	"sync"
 
 	"scenery.sh/internal/machine"
 	"scenery.sh/internal/scn"
@@ -12,7 +13,7 @@ const ManifestKind = "scenery.manifest"
 
 var (
 	ManifestSchemaRevision = "sha256:d5b3c19523c452c5fafe25bceac20c42ab1d6de2d285a11615c7d24f21c2c3c7"
-	DiagnosticCatalog      = string(spec.SchemaRevision(spec.DiagnosticDefinitions()))
+	DiagnosticCatalog      = sync.OnceValue(func() string { return string(spec.SchemaRevision(spec.DiagnosticDefinitions())) })
 )
 
 type Diagnostic struct {

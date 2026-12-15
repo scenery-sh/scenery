@@ -59,18 +59,18 @@ func httpSpecUsesPathTail(httpSpec map[string]any) bool {
 	return len(namedChildren(httpSpec, "path_tail")) > 0
 }
 
-func applyHTTPPathTailEffective(binding *Resource, httpSpec map[string]any, resources map[string]*Resource) {
+func applyHTTPPathTailEffective(binding *Resource, httpSpec map[string]any, resources map[string]Resource) {
 	tails := provenanceNamedChildren(httpSpec, "path_tail", "/spec/http")
 	if len(tails) == 0 {
 		return
 	}
-	operation := resources[resolveResourceRef(*binding, refString(binding.Spec["operation"]), "operation")]
-	if operation == nil {
+	operation, ok := resources[resolveResourceRef(*binding, refString(binding.Spec["operation"]), "operation")]
+	if !ok {
 		return
 	}
-	shape := resolveOperationInputShape(pointerResourcesByAddress(resources), *operation)
+	shape := resolveOperationInputShape(resources, operation)
 	for _, tail := range tails {
-		field, whole, ok := resolveOperationInputTarget(*operation, shape, refOrString(tail.Value["to"]))
+		field, whole, ok := resolveOperationInputTarget(operation, shape, refOrString(tail.Value["to"]))
 		if !ok || whole {
 			continue
 		}
@@ -94,14 +94,6 @@ func applyHTTPPathTailEffective(binding *Resource, httpSpec map[string]any, reso
 			setFieldProvenance(&binding.Origin, provenanceChildPath(tail.Path, name), value, httpPathTailDefaultField())
 		}
 	}
-}
-
-func pointerResourcesByAddress(resources map[string]*Resource) map[string]Resource {
-	result := make(map[string]Resource, len(resources))
-	for address, resource := range resources {
-		result[address] = *resource
-	}
-	return result
 }
 
 func httpPathTailDefaultField() FieldProvenance {

@@ -6,7 +6,7 @@ func BenchmarkSourceSchemaCatalogIndex(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		index := buildSourceSchemaCatalogIndex()
-		if len(index.revisions) != len(sourceSchemaIndex.revisions) {
+		if len(index.revisions) != len(sourceSchemaIndex().revisions) {
 			b.Fatal("source schema catalog changed")
 		}
 	}
