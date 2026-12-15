@@ -22,28 +22,6 @@ import (
 	"scenery.sh/internal/machine"
 )
 
-const harnessProcessModelProbeName = "process model replacement probe"
-
-// The process-model probe runs testdata/apps/multiservice through the public
-// `scenery up` lifecycle. Every response is attributed to its answering service
-// process, and to the host and build that attest it, through its headers.
-func runHarnessProcessModelProbeStep(ctx context.Context, repoRoot string) harnessStep {
-	started := time.Now()
-	step := harnessStep{Name: harnessProcessModelProbeName, Command: []string{"go", "run", "./scripts/verify", "--probe", "process-model", "--summary"}}
-	summary, err := runHarnessProcessModelProbe(ctx, repoRoot)
-	step.Summary, step.DurationMS = summary, time.Since(started).Milliseconds()
-	if err != nil {
-		step.Error = strings.TrimSpace(err.Error())
-		step.Diagnostics = []checkDiagnostic{{
-			Stage: step.Name, Severity: "error", Message: step.Error,
-			SuggestedAction: "Fix process-model generation, dispatch or supervisor replacement, then rerun `go run ./scripts/verify --probe process-model --summary --write`.",
-		}}
-		return step
-	}
-	step.OK = true
-	return step
-}
-
 type harnessProcessModelResponse struct {
 	Message        string
 	PID            int
@@ -53,7 +31,9 @@ type harnessProcessModelResponse struct {
 	Generation     int
 }
 
-func runHarnessProcessModelProbe(parent context.Context, repoRoot string) (summary map[string]any, returnErr error) {
+// Exercise the public scenery up lifecycle and attest the answering processes
+// through the Host's HTTP response headers.
+func runHarnessProcessModelProbe(parent context.Context, repoRoot string, mode workerProbeMode) (summary map[string]any, returnErr error) {
 	ctx, cancel := context.WithTimeout(parent, 6*time.Minute)
 	defer cancel()
 	root, err := os.MkdirTemp("", "scenery-process-model-")
@@ -62,7 +42,7 @@ func runHarnessProcessModelProbe(parent context.Context, repoRoot string) (summa
 	}
 	defer func() { returnErr = errors.Join(returnErr, os.RemoveAll(root)) }()
 	appRoot, home := filepath.Join(root, "app"), filepath.Join(root, "agent")
-	if err := copyHarnessMultiserviceFixture(repoRoot, appRoot); err != nil {
+	if err := copyHarnessMultiserviceFixture(repoRoot, appRoot, mode); err != nil {
 		return nil, err
 	}
 	env := harnessAppEnv(home)
@@ -155,11 +135,19 @@ func runHarnessProcessModelProbe(parent context.Context, repoRoot string) (summa
 	if err != nil || greeterOne.Message != "greeter:echo:hello probe" {
 		return nil, fmt.Errorf("initial greet = %#v, %v", greeterOne, err)
 	}
-	if echoOne.PID <= 0 || greeterOne.PID <= 0 || len(map[int]bool{host: true, echoOne.PID: true, greeterOne.PID: true}) != 3 {
-		return nil, fmt.Errorf("host %d, echo %d and greeter %d are not three processes", host, echoOne.PID, greeterOne.PID)
+	responses := map[string]map[string]harnessProcessModelResponse{}
+	record := func(stage string, wantHost int, echo, greet harnessProcessModelResponse) error {
+		if echo.PID <= 1 || greet.PID <= 1 || echo.PID == wantHost || greet.PID == wantHost ||
+			(echo.PID == greet.PID) != (mode == packedWorkers) ||
+			echo.Host != wantHost || greet.Host != wantHost || echo.Build == "" || echo.Build != greet.Build ||
+			echo.Generation <= 0 || echo.Generation != greet.Generation {
+			return fmt.Errorf("%s: inconsistent %s processes under host %d: echo=%+v greet=%+v", stage, mode, wantHost, echo, greet)
+		}
+		responses[stage] = map[string]harnessProcessModelResponse{"/echo": echo, "/greet": greet}
+		return nil
 	}
-	if echoOne.Host != host || greeterOne.Host != host || echoOne.Build == "" || echoOne.Build != greeterOne.Build || echoOne.Generation != greeterOne.Generation {
-		return nil, fmt.Errorf("answers of one generation attest hosts %d and %d with builds %q and %q (session host %d)", echoOne.Host, greeterOne.Host, echoOne.Build, greeterOne.Build, host)
+	if err := record("initial", host, echoOne, greeterOne); err != nil {
+		return nil, err
 	}
 
 	// A worker that stops on its own restarts from its own executable, without
@@ -174,15 +162,18 @@ func runHarnessProcessModelProbe(parent context.Context, repoRoot string) (summa
 	if restarted.PID == echoOne.PID || restarted.Build != echoOne.Build || restarted.Host != host {
 		return nil, fmt.Errorf("restarted echo = %#v; want a new worker of the same build as %#v", restarted, echoOne)
 	}
-	if greet, err := call(ctx, "/greet", `{"name":"probe"}`); err != nil || greet.Message != "greeter:echo:hello probe" || greet.PID != greeterOne.PID {
-		return nil, fmt.Errorf("after a restart greet = %#v, %v; want the unchanged greeter %d", greet, err, greeterOne.PID)
+	greetRestarted, err := call(ctx, "/greet", `{"name":"probe"}`)
+	if err != nil || greetRestarted.Message != greeterOne.Message || (mode == isolatedWorkers && greetRestarted.PID != greeterOne.PID) {
+		return nil, fmt.Errorf("after a restart greet = %#v, %v", greetRestarted, err)
+	}
+	if err := record("restart", host, restarted, greetRestarted); err != nil {
+		return nil, err
 	}
 	if !harnessWaitProcessExit(echoOne.PID, 15*time.Second) {
 		return nil, fmt.Errorf("killed echo worker %d did not exit", echoOne.PID)
 	}
-	echoOne = restarted
 
-	// An implementation edit replaces only the edited service's worker.
+	// An implementation edit replaces the entire process containing echo.
 	echoSource := filepath.Join(appRoot, "echo", "api.go")
 	original, err := os.ReadFile(echoSource)
 	if err != nil {
@@ -196,8 +187,13 @@ func runHarnessProcessModelProbe(parent context.Context, repoRoot string) (summa
 		return nil, err
 	}
 	greeterTwo, err := call(ctx, "/greet", `{"name":"probe"}`)
-	if err != nil || greeterTwo.Message != "greeter:echo-two:hello probe" || greeterTwo.PID != greeterOne.PID || echoTwo.PID == echoOne.PID || echoTwo.Host != host || echoTwo.Generation <= echoOne.Generation {
-		return nil, fmt.Errorf("after the echo edit greet = %#v (%v), echo = %#v; want greeter %d and a new echo worker of host %d", greeterTwo, err, echoTwo, greeterOne.PID, host)
+	if err != nil || greeterTwo.Message != "greeter:echo-two:hello probe" ||
+		(mode == isolatedWorkers && greeterTwo.PID != greeterOne.PID) ||
+		echoTwo.PID == restarted.PID || echoTwo.Generation <= restarted.Generation {
+		return nil, fmt.Errorf("after the echo edit greet = %#v (%v), echo = %#v", greeterTwo, err, echoTwo)
+	}
+	if err := record("implementation_edit", host, echoTwo, greeterTwo); err != nil {
+		return nil, err
 	}
 
 	// A failing build leaves the published generation serving.
@@ -212,14 +208,16 @@ func runHarnessProcessModelProbe(parent context.Context, repoRoot string) (summa
 	if err := harnessWaitBuildRequest(ctx, started.LogPath, failedOffset, false); err != nil {
 		return nil, fmt.Errorf("a broken echo edit did not fail its build: %w", err)
 	}
-	if served, err := call(ctx, "/echo", `{"message":"hi"}`); err != nil || served.Message != "echo-two:hi" || served.PID != echoTwo.PID {
+	served, err := call(ctx, "/echo", `{"message":"hi"}`)
+	if err != nil || served != echoTwo {
 		return nil, fmt.Errorf("after a failed build echo = %#v, %v", served, err)
 	}
+	responses["failed_build"] = map[string]harnessProcessModelResponse{"/echo": served}
 	if err := os.WriteFile(echoSource, edited, 0o600); err != nil {
 		return nil, err
 	}
 
-	// A package compiled into both services replaces both workers.
+	// Both routes move to the new build when their shared package changes.
 	if err := harnessReplaceInFile(filepath.Join(appRoot, "internal/text/text.go"), `service + ":" + message`, `service + "|" + message`); err != nil {
 		return nil, err
 	}
@@ -228,8 +226,11 @@ func runHarnessProcessModelProbe(parent context.Context, repoRoot string) (summa
 		return nil, err
 	}
 	echoThree, err := call(ctx, "/echo", `{"message":"hi"}`)
-	if err != nil || echoThree.Message != "echo-two|hi" || echoThree.PID == echoTwo.PID || greeterThree.PID == greeterTwo.PID || greeterThree.Host != host {
-		return nil, fmt.Errorf("shared edit answered greet %#v and echo %#v (%v); want both workers replaced under host %d", greeterThree, echoThree, err, host)
+	if err != nil || echoThree.Message != "echo-two|hi" || echoThree.PID == echoTwo.PID || greeterThree.PID == greeterTwo.PID {
+		return nil, fmt.Errorf("shared edit did not replace both routes under host %d: greet=%#v echo=%#v (%v)", host, greeterThree, echoThree, err)
+	}
+	if err := record("shared_edit", host, echoThree, greeterThree); err != nil {
+		return nil, err
 	}
 
 	// A contract change starts a new host serving every worker.
@@ -244,8 +245,11 @@ func runHarnessProcessModelProbe(parent context.Context, repoRoot string) (summa
 		return nil, fmt.Errorf("a contract change kept host %d: echo = %#v: %w", host, echoFour, err)
 	}
 	greeterFour, err := call(ctx, "/greet", `{"name":"probe"}`)
-	if err != nil || greeterFour.Host != echoFour.Host || greeterFour.Message != "greeter|echo-two|hello probe" {
+	if err != nil || echoFour.Message != echoThree.Message || greeterFour.Message != greeterThree.Message {
 		return nil, fmt.Errorf("after the contract change greet = %#v, %v", greeterFour, err)
+	}
+	if err := record("contract_change", echoFour.Host, echoFour, greeterFour); err != nil {
+		return nil, err
 	}
 	if !harnessWaitProcessExit(host, 15*time.Second) {
 		return nil, fmt.Errorf("host %d outlived its replacement", host)
@@ -254,6 +258,7 @@ func runHarnessProcessModelProbe(parent context.Context, repoRoot string) (summa
 		return nil, err
 	}
 	return map[string]any{
+		"responses":            responses,
 		"host_pids":            []int{host, echoFour.Host},
 		"worker_restart_ms":    restartLatency.Milliseconds(),
 		"implementation_ms":    editLatency.Milliseconds(),
@@ -281,7 +286,7 @@ func harnessProcessModelWaitLog(ctx context.Context, log string, offset int64, e
 	return fmt.Errorf("the session never reported %s", event)
 }
 
-func copyHarnessMultiserviceFixture(repoRoot, appRoot string) error {
+func copyHarnessMultiserviceFixture(repoRoot, appRoot string, mode workerProbeMode) error {
 	source := filepath.Join(repoRoot, "testdata/apps/multiservice")
 	generated := map[string]bool{".scenery": true, "echo/scenerycontract": true, "greeter/scenerycontract": true, "internal/scenerygen": true}
 	return filepath.WalkDir(source, func(path string, entry fs.DirEntry, err error) error {
@@ -301,6 +306,15 @@ func copyHarnessMultiserviceFixture(repoRoot, appRoot string) error {
 		content, err := os.ReadFile(path)
 		if err != nil {
 			return err
+		}
+		// Leave the default unconfigured so a change to the default topology is visible.
+		if relative == ".scenery.json" && mode == isolatedWorkers {
+			var config map[string]any
+			if err := json.Unmarshal(content, &config); err != nil {
+				return err
+			}
+			config["development"] = map[string]any{"worker_mode": mode}
+			return writeHarnessFixtureConfig(appRoot, config)
 		}
 		if relative == "go.mod" {
 			content = bytes.ReplaceAll(content, []byte("=> ../../.."), []byte("=> "+repoRoot))

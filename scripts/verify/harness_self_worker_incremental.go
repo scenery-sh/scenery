@@ -22,18 +22,8 @@ import (
 	"scenery.sh/internal/devtelemetry"
 )
 
-func runHarnessWorkerIncrementalStep(ctx context.Context, repo string) harnessStep {
-	started := time.Now()
-	summary, err := runHarnessWorkerIncremental(ctx, repo)
-	step := harnessStep{Name: "worker incremental replacement probe", Summary: summary, DurationMS: time.Since(started).Milliseconds(), OK: err == nil}
-	if err != nil {
-		step.Error = err.Error()
-	}
-	return step
-}
-
-func prepareHarnessWorkerIncremental(repo, app string) error {
-	if err := copyHarnessMultiserviceFixture(repo, app); err != nil {
+func prepareHarnessWorkerIncremental(repo, app string, mode workerProbeMode) error {
+	if err := copyHarnessMultiserviceFixture(repo, app, mode); err != nil {
 		return err
 	}
 	declarations := filepath.Join(app, "app.scn")
@@ -202,7 +192,7 @@ func extractWorkerBinaryFromPS(psArgs string) (string, bool) {
 	return "", false
 }
 
-func runHarnessWorkerIncremental(parent context.Context, repo string) (map[string]any, error) {
+func runHarnessWorkerIncremental(parent context.Context, repo string, mode workerProbeMode) (map[string]any, error) {
 	ctx, cancel := context.WithTimeout(parent, 4*time.Minute)
 	defer cancel()
 	root, err := os.MkdirTemp("", "scenery-worker-incremental-")
@@ -211,7 +201,7 @@ func runHarnessWorkerIncremental(parent context.Context, repo string) (map[strin
 	}
 	defer func() { _ = os.RemoveAll(root) }()
 	app := filepath.Join(root, "app")
-	if err := prepareHarnessWorkerIncremental(repo, app); err != nil {
+	if err := prepareHarnessWorkerIncremental(repo, app, mode); err != nil {
 		return nil, err
 	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -263,9 +253,16 @@ func runHarnessWorkerIncremental(parent context.Context, repo string) (map[strin
 		return reply, json.NewDecoder(io.LimitReader(res.Body, 4096)).Decode(&reply.Body)
 	}
 	routes := map[string]string{"/echo": `{"message":"probe"}`, "/greet": `{"name":"probe"}`, "/idle": `{"message":"probe"}`, "/quote": `{"amount":"7"}`, "/backup": `{"amount":"7"}`, "/echo-ts": `{"amount":"7"}`, "/echo-py": `{"amount":"7"}`}
+	// Rebuild telemetry counts programs. Packing combines the three Go
+	// routes (echo, greeter and idle) into one executable.
+	wantProcesses := len(routes)
+	if mode == packedWorkers {
+		wantProcesses -= 2
+	}
 	workerPIDs := make(map[int]bool)
 	readWorkers := func() (map[string]harnessWorkerReply, error) {
 		workers := make(map[string]harnessWorkerReply)
+		processes := map[int]bool{}
 		for route, body := range routes {
 			reply, err := call(route, body)
 			if err != nil {
@@ -280,6 +277,7 @@ func runHarnessWorkerIncremental(parent context.Context, repo string) (map[strin
 				return nil, fmt.Errorf("worker %d has no dedicated process group: %s: %v", pid, group, err)
 			}
 			workerPIDs[pid] = true
+			processes[pid] = true
 			process, err := exec.CommandContext(ctx, "ps", "-p", reply.PID, "-o", "args=").Output()
 			if err != nil {
 				return nil, err
@@ -296,6 +294,17 @@ func runHarnessWorkerIncremental(parent context.Context, repo string) (map[strin
 			}
 			reply.Binary, reply.Digest = binary, fmt.Sprintf("%x", sha256.Sum256(data))
 			workers[route] = reply
+		}
+		if len(processes) != wantProcesses {
+			return nil, fmt.Errorf("%s: got %d workers, want %d", mode, len(processes), wantProcesses)
+		}
+		for route, reply := range workers {
+			if reply.Host == "" || reply.Host == reply.PID || reply.Host != workers["/greet"].Host {
+				return nil, fmt.Errorf("inconsistent host identity for %s: %+v", route, reply)
+			}
+			if mode == packedWorkers && (route == "/echo" || route == "/renamed" || route == "/idle") && reply.PID != workers["/greet"].PID {
+				return nil, fmt.Errorf("%s and /greet do not share the packed worker", route)
+			}
 		}
 		return workers, nil
 	}
@@ -363,6 +372,10 @@ func runHarnessWorkerIncremental(parent context.Context, repo string) (map[strin
 			[]string{"/echo-py"}, nil, nil, nil, []string{"echo_py/service/echo"}, false},
 		{"declaration", "app.scn", "application \"multiservice\" {", "# declaration refresh\napplication \"multiservice\" {", "", "", "", nil, nil, nil, nil, nil, true},
 	} {
+		if mode == packedWorkers && len(trial.links) > 0 {
+			trial.links = []string{"group/packed"}
+			trial.replaced = []string{"/echo", "/greet", "/idle"}
+		}
 		stat, err := output.Stat()
 		if err != nil {
 			return nil, err
@@ -403,10 +416,11 @@ func runHarnessWorkerIncremental(parent context.Context, repo string) (map[strin
 			return nil, fmt.Errorf("%s: %w", trial.name, err)
 		}
 		slices.Sort(timing.GoLinks)
+		wantBuilds := len(trial.links) + len(trial.cargo) + len(trial.js) + len(trial.python)
 		if timing.Declarations != trial.declarations || timing.Go != (len(trial.links) != 0 || trial.declarations) ||
 			!slices.Equal(timing.GoLinks, trial.links) || !slices.Equal(timing.Cargo, trial.cargo) || !slices.Equal(timing.JS, trial.js) ||
 			!slices.Equal(timing.Python, trial.python) ||
-			timing.Skipped != len(routes)-len(trial.replaced) || len(timing.Rebuilt) != len(trial.replaced) {
+			timing.Skipped != wantProcesses-wantBuilds || len(timing.Rebuilt) != wantBuilds {
 			return nil, fmt.Errorf("%s selected unexpected builds: %+v", trial.name, timing)
 		}
 		after, err := readWorkers()
@@ -423,7 +437,7 @@ func runHarnessWorkerIncremental(parent context.Context, repo string) (map[strin
 		}
 		summary[trial.name] = map[string]any{"builds": timing, "before": before, "after": after}
 		if trial.name == "TypeScript" {
-			event, err := verifyWorkerRebuildTelemetry(ctx, repo, app, filepath.Join(root, "agent"), after[trial.route].Generation)
+			event, err := verifyWorkerRebuildTelemetry(ctx, repo, app, filepath.Join(root, "agent"), after[trial.route].Generation, wantProcesses-1)
 			if err != nil {
 				return nil, err
 			}
@@ -469,7 +483,7 @@ func runHarnessWorkerIncremental(parent context.Context, repo string) (map[strin
 	}
 	for route, worker := range after {
 		current := recovered[route]
-		if worker.Host != current.Host || (worker.PID != current.PID) != (route == "/renamed") ||
+		if worker.Host != current.Host || (worker.PID != current.PID) != (worker.PID == after["/renamed"].PID) ||
 			worker.Binary != current.Binary || worker.Digest != current.Digest {
 			return nil, fmt.Errorf("crash recovery unexpectedly changed worker %s", route)
 		}
@@ -482,12 +496,12 @@ func runHarnessWorkerIncremental(parent context.Context, repo string) (map[strin
 			return nil, fmt.Errorf("worker process group %d survived shutdown: %v", pid, err)
 		}
 	}
-	summary["crash_recovery"] = map[string]any{"before": after["/renamed"], "after": recovered["/renamed"]}
+	summary["crash_recovery"] = map[string]any{"before": after, "after": recovered}
 	summary["worker_groups_checked_after_shutdown"] = len(workerPIDs)
 	return summary, nil
 }
 
-func verifyWorkerRebuildTelemetry(ctx context.Context, repo, app, home, generation string) (devtelemetry.Event, error) {
+func verifyWorkerRebuildTelemetry(ctx context.Context, repo, app, home, generation string, wantSkipped int) (devtelemetry.Event, error) {
 	command := commandTreeContext(ctx, harnessLocalSceneryBinaryPath(repo), "telemetry", "-o", "json")
 	command.Dir, command.Env = app, harnessAppEnv(home)
 	output, err := command.Output()
@@ -506,7 +520,7 @@ func verifyWorkerRebuildTelemetry(ctx context.Context, repo, app, home, generati
 		}
 		build := event.Rebuild
 		if build.OK && build.TriggerKind == "body_only" && slices.Equal(build.RebuiltModules, []string{"echo_ts"}) &&
-			len(build.SkippedModules) == 6 && build.EditToReadyMS != nil && *build.EditToReadyMS >= build.ReadyMS {
+			len(build.SkippedModules) == wantSkipped && build.EditToReadyMS != nil && *build.EditToReadyMS >= build.ReadyMS {
 			return event, nil
 		}
 	}

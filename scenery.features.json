@@ -117,6 +117,48 @@
       ]
     },
     {
+      "id": "worker-runtime",
+      "command": "go",
+      "args": [
+        "run",
+        "./scripts/verify",
+        "--probe",
+        "process-model",
+        "--probe",
+        "worker-incremental",
+        "--base",
+        "{base}",
+        "--summary",
+        "--write"
+      ],
+      "expensive": true,
+      "when_paths": [
+        "cmd/scenery/worker",
+        "cmd/scenery/dev_host",
+        "cmd/scenery/dev_supervisor",
+        "cmd/scenery/watch",
+        "internal/app/root.go",
+        "internal/build/development_process",
+        "internal/jsbuild/",
+        "internal/pythonbuild/",
+        "internal/rustbuild/",
+        "internal/workerplan/",
+        "sdk/rust/scenery-kernel/src/dev.rs",
+        "sdk/rust/scenery-kernel/src/dev_build.rs",
+        "sdk/rust/scenery-kernel/src/dev_inputs.rs",
+        "sdk/rust/scenery-kernel/src/dev_runtime.rs",
+        "sdk/rust/scenery-kernel/src/host.rs",
+        "sdk/rust/scenery-kernel/src/supervisor.rs",
+        "scripts/verify/harness_probes.go",
+        "scripts/verify/harness_self_process_model.go",
+        "scripts/verify/harness_self_worker_incremental.go",
+        "testdata/apps/multiservice/",
+        "testdata/apps/python-only/",
+        "testdata/apps/rust-only/",
+        "testdata/apps/ts-only/"
+      ]
+    },
+    {
       "id": "observability",
       "command": "go",
       "args": [

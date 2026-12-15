@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // One inventory owns explicit external proof and the functional release set.
@@ -44,6 +45,31 @@ func harnessSingleProbe(id string, run func(context.Context, string) harnessStep
 	}}
 }
 
+type workerProbeMode string
+
+const (
+	packedWorkers   workerProbeMode = "packed"
+	isolatedWorkers workerProbeMode = "isolated"
+)
+
+func harnessWorkerProbe(id, name string, run func(context.Context, string, workerProbeMode) (map[string]any, error)) harnessProbe {
+	return harnessProbe{id: id, run: func(ctx context.Context, root string, resp *harnessSelfResponse, _ harnessArtifactContext) {
+		for _, mode := range []workerProbeMode{packedWorkers, isolatedWorkers} {
+			started := time.Now()
+			summary, err := run(ctx, root, mode)
+			step := harnessStep{Name: name + " (" + string(mode) + ")", Summary: summary, DurationMS: time.Since(started).Milliseconds(), OK: err == nil}
+			if err != nil {
+				step.Error = err.Error()
+				step.Diagnostics = []checkDiagnostic{{
+					Stage: step.Name, Severity: "error", Message: step.Error,
+					SuggestedAction: "Check worker grouping and replacement, then rerun `go run ./scripts/verify --probe " + id + " --summary --write`.",
+				}}
+			}
+			resp.Steps = append(resp.Steps, step)
+		}
+	}}
+}
+
 func harnessProbeCatalog() []harnessProbe {
 	return []harnessProbe{
 		harnessSingleProbe("parallel-runtime", runHarnessParallelDevStep),
@@ -75,8 +101,8 @@ func harnessProbeCatalog() []harnessProbe {
 		harnessSingleProbe("cli-grammar", runHarnessCLIGrammarProbeStep),
 		harnessSingleProbe("dev-follower", runHarnessDevFollowProbeStep),
 		harnessSingleProbe("dev-process", runHarnessDevManagedProcessProbeStep),
-		harnessSingleProbe("process-model", runHarnessProcessModelProbeStep),
-		harnessSingleProbe("worker-incremental", runHarnessWorkerIncrementalStep),
+		harnessWorkerProbe("process-model", "process model replacement probe", runHarnessProcessModelProbe),
+		harnessWorkerProbe("worker-incremental", "worker incremental replacement probe", runHarnessWorkerIncremental),
 		harnessSingleProbe("polyglot-tests", runHarnessPolyglotTests),
 		harnessSingleProbe("software-factory", runHarnessSoftwareFactoryStep),
 		harnessSingleProbe("domain-events", runHarnessDomainEventsStep),
