@@ -16,19 +16,12 @@ const (
 	ValidationRepositoryFallback = "repository-fallback"
 
 	ValidationQuickCommand = "go run ./scripts/verify --quick --summary --write"
+	ValidationLintCommand  = "golangci-lint run ./..."
 	ValidationFullCommand  = "go run ./scripts/verify --summary --write"
 	// ValidationCatalogTypecheckCommand typechecks the ui/ catalog with the
 	// TypeScript tooling dependencies under tools/typescript.
 	ValidationCatalogTypecheckCommand = "tools/typescript/node_modules/.bin/tsc -p internal/generate/testdata/tsconfig.catalog.json"
 )
-
-var FixtureRegenerationCommands = []string{
-	"go run ./cmd/scenery generate --target typescript_client.public_api --app-root internal/compiler/testdata/native -o json",
-	"go run ./cmd/scenery generate --target typescript_client.public_api --app-root internal/compiler/testdata/house -o json",
-	"go run ./cmd/scenery generate --target typescript_client.public_api --app-root examples/webhook-inbox -o json",
-	"go run ./cmd/scenery generate --target typescript_client.public_api --app-root testdata/apps/worktree-postgres -o json",
-	"go run ./cmd/scenery generate --target typescript_client.public_api --app-root testdata/assistant -o json",
-}
 
 // addHarnessChangedAreaValidation turns path and contract matches into the
 // minimum command union for the current change. The classes are deliberately
@@ -38,6 +31,7 @@ func addHarnessChangedAreaValidation(report *harnessreport.ChangedAreaReport, co
 		return []string{}
 	}
 
+	commands[ValidationLintCommand] = true
 	classes := map[string]bool{}
 	if harnessDocumentationOnlyChange(report.ChangedFiles) {
 		classes[ValidationDocumentation] = true
@@ -79,22 +73,19 @@ func addHarnessChangedAreaValidation(report *harnessreport.ChangedAreaReport, co
 		}
 	}
 
-	if classes[ValidationCLIJSONContract] {
-		commands["go test ./cmd/scenery"] = true
+	// Both verifier modes check every discovered TypeScript client without writing.
+	if classes[ValidationCLIJSONContract] || classes[ValidationCompilerGenerator] || classes[ValidationUICatalog] {
 		commands[ValidationQuickCommand] = true
 	}
+	if classes[ValidationCLIJSONContract] {
+		commands["go test ./cmd/scenery"] = true
+	}
 	if classes[ValidationCompilerGenerator] {
-		for _, command := range FixtureRegenerationCommands {
-			commands[command] = true
-		}
 		commands["go test ./..."] = true
 	}
 	if classes[ValidationUICatalog] {
 		commands[ValidationCatalogTypecheckCommand] = true
 		commands["go test ./internal/generate"] = true
-		for _, command := range FixtureRegenerationCommands {
-			commands[command] = true
-		}
 	}
 	if classes[ValidationReleaseRuntime] {
 		commands[ValidationFullCommand] = true

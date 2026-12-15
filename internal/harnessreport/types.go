@@ -232,6 +232,17 @@ type ValidationRun struct {
 	ArchivePath        string `json:"archive_path,omitempty"`
 }
 
+func (run *ValidationRun) Stable() bool {
+	return run != nil && run.ID != "" && run.InputsStable && run.InputRevision != "" && run.InputRevision == run.FinalInputRevision
+}
+
+type AgentCheck struct {
+	Command      string `json:"command"`
+	Status       string `json:"status"`
+	EvidenceStep string `json:"evidence_step,omitempty"`
+	Condition    string `json:"condition,omitempty"`
+}
+
 type SelfResponse struct {
 	PayloadIdentity
 	Provenance

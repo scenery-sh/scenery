@@ -25,15 +25,11 @@ import (
 type contextSummary struct {
 	Run              *harnessreport.ValidationRun `json:"run"`
 	RepoChecksPassed bool                         `json:"repo_checks_passed"`
-	FullContextPath  string                       `json:"full_context_path"`
-	Checks           []contextCheck               `json:"checks"`
-}
-type contextCheck struct {
-	Command string `json:"command"`
-	Status  string `json:"status"`
+	Checks           []harnessreport.AgentCheck   `json:"checks"`
 }
 type fullContext struct {
-	Commands []string `json:"changed_area_recommended_commands"`
+	Run      *harnessreport.ValidationRun `json:"run"`
+	Commands []string                     `json:"changed_area_recommended_commands"`
 }
 
 func main() {
@@ -81,8 +77,8 @@ func run(ctx context.Context, args []string) error {
 		}
 		return fmt.Errorf("repository verifier: %w: %s", errors.Join(runErr, err), output)
 	}
-	if report.Run == nil || report.Run.ArchivePath == "" {
-		return errors.New("verifier did not archive evidence")
+	if !report.Run.Stable() || report.Run.ArchivePath == "" {
+		return errors.New("verifier did not archive stable evidence")
 	}
 	// Read compact context first; only its exact immutable run selects work.
 	var summary contextSummary
@@ -97,10 +93,10 @@ func run(ctx context.Context, args []string) error {
 		return nil
 	}
 	var full fullContext
-	if err := readJSON(summary.FullContextPath, &full); err != nil {
+	if err := readJSON(filepath.Join(report.Run.ArchivePath, "agent-context.json"), &full); err != nil {
 		return err
 	}
-	remaining, err := remainingCommands(summary, full.Commands)
+	remaining, err := remainingCommands(summary, full)
 	if err != nil {
 		return err
 	}
@@ -175,26 +171,33 @@ func selectedMode(changes []harnessreport.ChangedFile, development bool) string 
 	return "default"
 }
 
-func remainingCommands(summary contextSummary, commands []string) ([]string, error) {
-	result := []string{}
-	for _, command := range append(slices.Clone(commands), "golangci-lint run ./...") {
-		if slices.Contains(result, command) {
-			continue
+func remainingCommands(summary contextSummary, full fullContext) ([]string, error) {
+	if !full.Run.Stable() || summary.Run == nil || *full.Run != *summary.Run {
+		return nil, errors.New("check plan and evidence must belong to the same stable run")
+	}
+	commands := full.Commands
+	// The classifier owns the complete plan. Require a matching receipt slot
+	// for every command in the same archive, including checks still pending.
+	if commands == nil || summary.Checks == nil || len(summary.Checks) != len(commands) {
+		return nil, errors.New("verifier check list does not match the selected commands")
+	}
+	var result []string
+	for i, check := range summary.Checks {
+		if check.Command == "" || check.Command != commands[i] {
+			return nil, fmt.Errorf("verifier check mismatch for %q", commands[i])
 		}
-		status := "remaining"
-		for _, check := range summary.Checks {
-			if check.Command == command {
-				status = check.Status
-				break
+		switch check.Status {
+		case "covered":
+			if check.EvidenceStep == "" {
+				return nil, fmt.Errorf("missing evidence step for %s", check.Command)
 			}
+		case "remaining":
+			result = append(result, check.Command)
+		case "conditional":
+			return nil, fmt.Errorf("required owner acceptance remains: %s; record that scenario before landing", check.Command)
+		default:
+			return nil, fmt.Errorf("unknown check status %q for %s", check.Status, check.Command)
 		}
-		if status == "covered" {
-			continue
-		}
-		if status == "conditional" {
-			return nil, fmt.Errorf("required owner acceptance remains: %s; record that scenario before landing", command)
-		}
-		result = append(result, command)
 	}
 	return result, nil
 }
@@ -208,9 +211,6 @@ func commandArgs(command string) ([]string, error) {
 	args := strings.Fields(command)
 	if len(args) == 0 {
 		return nil, errors.New("empty required command")
-	}
-	if len(args) >= 3 && args[0] == "go" && args[1] == "run" && args[2] == "./cmd/scenery" {
-		args = append([]string{".scenery/harness/bin/scenery"}, args[3:]...)
 	}
 	return args, nil
 }

@@ -139,24 +139,22 @@ func TestChangedAreaSelectsDeterministicValidationByPath(t *testing.T) {
 			forbidCommands: []string{harnessValidationFullCommand},
 		},
 		{
-			name:         "compiler",
-			paths:        []string{"internal/compiler/compiler.go"},
-			packageDirs:  []string{"internal/compiler"},
-			wantClasses:  []string{harnessValidationCompilerGenerator, harnessValidationGoPackage},
-			wantCommands: append([]string{"go test ./internal/compiler", "go test ./..."}, harnessFixtureRegenerationCommands...),
-			forbidCommands: []string{
-				harnessValidationQuickCommand,
-				harnessValidationFullCommand,
-			},
+			name:           "compiler",
+			paths:          []string{"internal/compiler/compiler.go"},
+			packageDirs:    []string{"internal/compiler"},
+			wantClasses:    []string{harnessValidationCompilerGenerator, harnessValidationGoPackage},
+			wantCommands:   []string{"go test ./internal/compiler", "go test ./...", harnessValidationQuickCommand},
+			forbidCommands: []string{harnessValidationFullCommand},
 		},
 		{
 			name:        "ui catalog",
 			paths:       []string{"ui/src/button.tsx"},
 			wantClasses: []string{harnessValidationUICatalog},
-			wantCommands: append([]string{
+			wantCommands: []string{
+				harnessValidationQuickCommand,
 				"tools/typescript/node_modules/.bin/tsc -p internal/generate/testdata/tsconfig.catalog.json",
 				"go test ./internal/generate",
-			}, harnessFixtureRegenerationCommands...),
+			},
 			forbidCommands: []string{harnessValidationFullCommand},
 		},
 		{
@@ -164,7 +162,7 @@ func TestChangedAreaSelectsDeterministicValidationByPath(t *testing.T) {
 			paths:          []string{"internal/uigen/generate_typescript_react.go", "internal/clientprojection/typescript.go"},
 			packageDirs:    []string{"internal/uigen", "internal/clientprojection"},
 			wantClasses:    []string{harnessValidationCompilerGenerator, harnessValidationGoPackage},
-			wantCommands:   append([]string{"go test ./internal/generate ./internal/uigen", "go test ./..."}, harnessFixtureRegenerationCommands...),
+			wantCommands:   []string{"go test ./internal/generate ./internal/uigen", "go test ./...", harnessValidationQuickCommand},
 			forbidCommands: []string{harnessValidationFullCommand},
 		},
 		{
@@ -183,10 +181,11 @@ func TestChangedAreaSelectsDeterministicValidationByPath(t *testing.T) {
 			name:        "typescript tooling",
 			paths:       []string{"tools/typescript/package.json"},
 			wantClasses: []string{harnessValidationUICatalog},
-			wantCommands: append([]string{
+			wantCommands: []string{
+				harnessValidationQuickCommand,
 				"tools/typescript/node_modules/.bin/tsc -p internal/generate/testdata/tsconfig.catalog.json",
 				"go test ./internal/generate",
-			}, harnessFixtureRegenerationCommands...),
+			},
 			forbidCommands: []string{harnessValidationFullCommand},
 		},
 		{

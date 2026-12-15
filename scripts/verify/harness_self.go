@@ -47,12 +47,6 @@ func runSceneryHarnessSelf(ctx context.Context, stdout io.Writer, args []string)
 	if err != nil {
 		return err
 	}
-	if opts.FixFixtures {
-		if _, err := fixCommittedTypeScriptClientFixtures(repoRoot); err != nil {
-			return err
-		}
-	}
-
 	if opts.Base != "" {
 		opts.Base, err = runHarnessGit(ctx, repoRoot, "rev-parse", "--verify", opts.Base+"^{commit}")
 		if err != nil {
@@ -79,6 +73,14 @@ func runSceneryHarnessSelf(ctx context.Context, stdout io.Writer, args []string)
 		return err
 	}
 	defer restoreEnvironment()
+	// Repairs are inputs to verification. Never write fixtures between snapshots.
+	var repaired []string
+	if opts.FixFixtures {
+		repaired, err = fixCommittedTypeScriptClientFixtures(repoRoot)
+		if err != nil {
+			return err
+		}
+	}
 	inputRevision, err := harnessScopedInputRevision(ctx, repoRoot, opts.Base)
 	if err != nil {
 		return err
@@ -118,6 +120,9 @@ func runSceneryHarnessSelf(ctx context.Context, stdout io.Writer, args []string)
 	binaryChecks.Go(func() { docSCNStep = runHarnessDocSCNFormatStep(ctx, repoRoot, localSceneryPath) })
 	sourceChecks.Wait()
 	driftStep, drift := finishHarnessDriftStep(repoRoot, drift, driftSourceDuration)
+	if opts.FixFixtures {
+		driftStep.Summary["repaired_fixtures"] = repaired
+	}
 	binaryChecks.Wait()
 	resp.Toolchain = toolchain
 	resp.ChangedArea = changedArea

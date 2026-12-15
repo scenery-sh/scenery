@@ -20,18 +20,38 @@ func TestCombinedSelectionAndEvidence(t *testing.T) {
 	if selectedMode([]harnessreport.ChangedFile{{Path: "internal/feature/model.go"}}, true) != "quick" {
 		t.Fatal("development must retain focused feedback")
 	}
-	summary := contextSummary{Checks: []contextCheck{{Command: "go test ./...", Status: "covered"}}}
-	commands, err := remainingCommands(summary, []string{"go test ./...", "go vet ./..."})
-	if err != nil || !reflect.DeepEqual(commands, []string{"go vet ./...", "golangci-lint run ./..."}) {
-		t.Fatalf("evidence union: %v %v", commands, err)
+	plan := []string{"go test ./...", "go vet ./..."}
+	run := &harnessreport.ValidationRun{ID: "one", InputsStable: true, InputRevision: "a", FinalInputRevision: "a"}
+	full := fullContext{Run: run, Commands: plan}
+	summary := contextSummary{Run: run, Checks: []harnessreport.AgentCheck{
+		{Command: plan[0], Status: "covered", EvidenceStep: "go tests"},
+		{Command: plan[1], Status: "remaining"},
+	}}
+	commands, err := remainingCommands(summary, full)
+	if err != nil || !reflect.DeepEqual(commands, plan[1:]) {
+		t.Fatalf("remaining checks: %v %v", commands, err)
 	}
-	summary.Checks = append(summary.Checks, contextCheck{Command: "scenery logs -o jsonl", Status: "conditional"})
-	if _, err := remainingCommands(summary, []string{"scenery logs -o jsonl"}); err == nil {
-		t.Fatal("owner scenario silently waived")
+	for _, invalid := range [][]harnessreport.AgentCheck{
+		nil, summary.Checks[:1],
+		{summary.Checks[0], {Command: "other", Status: "remaining"}},
+		{summary.Checks[0], {Command: plan[1], Status: "covered"}},
+		{summary.Checks[0], {Command: plan[1], Status: "unknown"}},
+		{summary.Checks[0], {Command: plan[1], Status: "conditional"}},
+	} {
+		if _, err := remainingCommands(contextSummary{Run: run, Checks: invalid}, full); err == nil {
+			t.Fatalf("accepted invalid or incomplete checks: %+v", invalid)
+		}
 	}
-	args, err := commandArgs("go run ./cmd/scenery generate -o json")
-	if err != nil || args[0] != ".scenery/harness/bin/scenery" {
-		t.Fatal("shared installed CLI selected")
+	other := *run
+	other.ID = "two"
+	full.Run = &other
+	if _, err := remainingCommands(summary, full); err == nil {
+		t.Fatal("accepted plan from a different run")
+	}
+	full.Run = run
+	run.FinalInputRevision = "b"
+	if _, err := remainingCommands(summary, full); err == nil {
+		t.Fatal("accepted changed inputs")
 	}
 	if _, err := commandArgs("echo x; touch y"); err == nil {
 		t.Fatal("shell syntax accepted")

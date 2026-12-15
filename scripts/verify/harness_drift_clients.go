@@ -34,7 +34,7 @@ func appendCommittedTypeScriptClientDiagnostics(repoRoot string, diagnostics []c
 				Severity:        "error",
 				File:            filepath.ToSlash(target.descriptorPath),
 				Message:         fmt.Sprintf("committed TypeScript client %s in %s is stale: %v", target.selector, target.appRel, err),
-				SuggestedAction: fmt.Sprintf("Run `go run ./scripts/verify --fix-fixtures --summary --write` (or `go run ./cmd/scenery generate --target %s --app-root %s -o json`).", target.selector, target.appRel),
+				SuggestedAction: "Run `go run ./scripts/verify --fix-fixtures --summary --write`.",
 			})
 			continue
 		}
@@ -44,7 +44,7 @@ func appendCommittedTypeScriptClientDiagnostics(repoRoot string, diagnostics []c
 				Severity:        "error",
 				File:            filepath.ToSlash(target.descriptorPath),
 				Message:         fmt.Sprintf("committed TypeScript client %s in %s has stale files: %s", target.selector, target.appRel, strings.Join(res.Changed, ", ")),
-				SuggestedAction: fmt.Sprintf("Run `go run ./scripts/verify --fix-fixtures --summary --write` (or `go run ./cmd/scenery generate --target %s --app-root %s -o json`).", target.selector, target.appRel),
+				SuggestedAction: "Run `go run ./scripts/verify --fix-fixtures --summary --write`.",
 			})
 		}
 	}
@@ -60,7 +60,7 @@ func fixCommittedTypeScriptClientFixtures(repoRoot string) ([]string, error) {
 	if len(scanDiags) > 0 {
 		return nil, fmt.Errorf("discover committed TypeScript client fixtures: %s", scanDiags[0].Message)
 	}
-	var changed []string
+	changed := []string{}
 	for _, target := range targets {
 		res, err := regenerateCommittedTSClient(target.appRoot, target.selector, false)
 		if err != nil {
@@ -81,11 +81,11 @@ func discoverCommittedTypeScriptClientTargets(repoRoot string) ([]committedTSCli
 
 	err := filepath.WalkDir(repoRoot, func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
-			return nil
+			return walkErr
 		}
 		rel, relErr := filepath.Rel(repoRoot, path)
 		if relErr != nil {
-			return nil
+			return relErr
 		}
 		rel = filepath.ToSlash(rel)
 		if entry.IsDir() {

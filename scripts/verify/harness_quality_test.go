@@ -146,7 +146,7 @@ func TestAgentContextSummaryCoversGolangCILint(t *testing.T) {
 		ArchivePath:        ".scenery/harness/runs/run-1",
 	}
 	contextPack := harnessAgentContext{
-		ChangedAreaRecommendedCommands: []string{repoinfo.ValidationFullCommand},
+		ChangedAreaRecommendedCommands: []string{repoinfo.ValidationFullCommand, repoinfo.ValidationLintCommand},
 	}
 
 	resp := harnessSelfResponse{
@@ -159,7 +159,7 @@ func TestAgentContextSummaryCoversGolangCILint(t *testing.T) {
 		},
 	}
 	summary := buildHarnessAgentContextSummary(resp, contextPack)
-	checkStatus := map[string]harnessAgentCheck{}
+	checkStatus := map[string]harnessreport.AgentCheck{}
 	for _, check := range summary.Checks {
 		checkStatus[check.Command] = check
 	}
@@ -180,7 +180,7 @@ func TestAgentContextSummaryCoversGolangCILint(t *testing.T) {
 		},
 	}
 	fallbackSummary := buildHarnessAgentContextSummary(fallbackResp, contextPack)
-	fallbackStatus := map[string]harnessAgentCheck{}
+	fallbackStatus := map[string]harnessreport.AgentCheck{}
 	for _, check := range fallbackSummary.Checks {
 		fallbackStatus[check.Command] = check
 	}

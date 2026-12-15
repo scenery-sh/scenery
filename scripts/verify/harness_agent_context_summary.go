@@ -23,21 +23,14 @@ type harnessAgentContextSummary struct {
 	FailingSteps     []string                     `json:"failing_steps"`
 	AgentScopes      []string                     `json:"agent_scopes"`
 	ActivePlans      []string                     `json:"active_plans"`
-	Checks           []harnessAgentCheck          `json:"checks"`
+	Checks           []harnessreport.AgentCheck   `json:"checks"`
 	FullContextPath  string                       `json:"full_context_path"`
-}
-
-type harnessAgentCheck struct {
-	Command      string `json:"command"`
-	Status       string `json:"status"`
-	EvidenceStep string `json:"evidence_step,omitempty"`
-	Condition    string `json:"condition,omitempty"`
 }
 
 // Coverage is evidence from this exact run, never a claim about later edits or
 // an independently executed check whose receipt is absent from the archive.
 func buildHarnessAgentContextSummary(resp harnessSelfResponse, contextPack harnessAgentContext) harnessAgentContextSummary {
-	stable := resp.Run != nil && resp.Run.InputsStable && resp.Run.InputRevision != "" && resp.Run.InputRevision == resp.Run.FinalInputRevision
+	stable := resp.Run.Stable()
 	fullTests, fullVet := false, false
 	for _, step := range resp.Steps {
 		fullTests = fullTests || (step.OK && harnessStepRunsFullGoSuite(step))
@@ -48,7 +41,7 @@ func buildHarnessAgentContextSummary(resp harnessSelfResponse, contextPack harne
 		Run:                resp.Run, Mode: resp.Mode, RepoChecksPassed: resp.OK && stable,
 		CurrentBranch: contextPack.CurrentBranch, CurrentCommit: contextPack.CurrentCommit,
 		ChangedFileCount: len(contextPack.DirtyFiles),
-		FailingSteps:     []string{}, AgentScopes: []string{}, ActivePlans: []string{}, Checks: []harnessAgentCheck{},
+		FailingSteps:     []string{}, AgentScopes: []string{}, ActivePlans: []string{}, Checks: []harnessreport.AgentCheck{},
 	}
 	if resp.Run != nil {
 		summary.FullContextPath = resp.Run.ArchivePath + "/agent-context.json"
@@ -73,12 +66,8 @@ func buildHarnessAgentContextSummary(resp harnessSelfResponse, contextPack harne
 		summary.AgentScopes = append(summary.AgentScopes, "AGENTS.md")
 	}
 	summary.AgentScopes = appendUniqueSorted(nil, summary.AgentScopes...)
-	commands := appendUniqueSorted(nil, contextPack.ChangedAreaRecommendedCommands...)
-	if len(commands) > 0 {
-		commands = appendUniqueSorted(commands, "golangci-lint run ./...")
-	}
-	for _, command := range commands {
-		check := harnessAgentCheck{Command: command, Status: "remaining", Condition: "No receipt in this run; the check may have passed separately. Inspect matching-input/scope evidence before rerunning."}
+	for _, command := range contextPack.ChangedAreaRecommendedCommands {
+		check := harnessreport.AgentCheck{Command: command, Status: "remaining", Condition: "No receipt in this run; the check may have passed separately. Inspect matching-input/scope evidence before rerunning."}
 		if strings.HasPrefix(command, "scenery logs ") {
 			check.Status = "conditional"
 			check.Condition = "Requires the changed application's verified running runtime; this framework run does not prove application acceptance."
@@ -142,6 +131,6 @@ func harnessStepRunsFullGoSuite(step harnessStep) bool {
 
 func harnessStepCoversGoVet(step harnessStep) bool {
 	command := strings.Join(step.Command, " ")
-	return (step.Name == "golangci-lint" && command == "golangci-lint run ./...") ||
+	return (step.Name == "golangci-lint" && command == repoinfo.ValidationLintCommand) ||
 		(step.Name == "go vet" && command == "go vet ./...")
 }

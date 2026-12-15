@@ -416,8 +416,6 @@ const harnessValidationUICatalog = repoinfo.ValidationUICatalog
 const harnessValidationReleaseRuntime = repoinfo.ValidationReleaseRuntime
 const harnessValidationRepositoryFallback = repoinfo.ValidationRepositoryFallback
 
-var harnessFixtureRegenerationCommands = repoinfo.FixtureRegenerationCommands
-
 func readSQLCConfig(path string) (sqlcConfigFile, error) {
 	cfg, _, err := readSQLCConfigBytes(path)
 	return cfg, err

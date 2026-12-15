@@ -64,7 +64,6 @@ func buildHarnessAgentContext(repoRoot string, resp harnessSelfResponse) harness
 			"Prefer Go standard library dependencies unless the payoff is concrete.",
 			"Do not add legacy aliases or backwards-compatibility shims for renamed scenery APIs.",
 			"Do not write the shared `scenery` binary with `go install ./cmd/scenery` unless a human explicitly asks; use self-harness' worktree-local `.scenery/harness/bin/scenery` build instead.",
-			"Run the exact union in changed_area.recommended_commands for the calculated validation_classification; report an exact blocking condition for every skipped command.",
 		},
 		RecentFailures: recentFailures,
 	}

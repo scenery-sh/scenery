@@ -48,11 +48,46 @@ func TestAppendCommittedTypeScriptClientDiagnosticsDetectsStaleFile(t *testing.T
 	if !strings.Contains(diags[0].Message, "stale") {
 		t.Fatalf("unexpected diagnostic message: %q", diags[0].Message)
 	}
-	if !strings.Contains(diags[0].SuggestedAction, "typescript_client.public_api") {
-		t.Fatalf("unexpected suggested action: %q", diags[0].SuggestedAction)
+	if !strings.Contains(diags[0].Message, "typescript_client.public_api") {
+		t.Fatalf("missing client selector: %q", diags[0].Message)
 	}
 	if !strings.Contains(diags[0].SuggestedAction, "--fix-fixtures") {
 		t.Fatalf("suggested action missing --fix-fixtures: %q", diags[0].SuggestedAction)
+	}
+	if _, err := fixCommittedTypeScriptClientFixtures(tmpRoot); err == nil {
+		t.Fatal("repair accepted hand-edited output")
+	}
+	if got, err := os.ReadFile(clientPath); err != nil || !strings.HasSuffix(string(got), "// drift\n") {
+		t.Fatalf("lost hand-edited client: %v", err)
+	}
+}
+
+func TestRepairDiscoveredTypeScriptClientAfterContractChange(t *testing.T) {
+	t.Parallel()
+	tmpRoot := t.TempDir()
+	app := filepath.Join(tmpRoot, "fixtures", "new client")
+	copyTreeForDriftTest(t, filepath.Join(repoRootForTest(t), "internal/compiler/testdata/house"), app)
+	source := filepath.Join(app, "house/package.scn")
+	data, err := os.ReadFile(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated := strings.Replace(string(data), "/house/process", "/house/reprocess", 1)
+	if err := os.WriteFile(source, []byte(updated), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if diags := appendCommittedTypeScriptClientDiagnostics(tmpRoot, nil); len(diags) != 1 {
+		t.Fatalf("expected one stale client: %+v", diags)
+	}
+	changed, err := fixCommittedTypeScriptClientFixtures(tmpRoot)
+	if err != nil || !slices.Contains(changed, "fixtures/new client/clients/generated/public_api/"+tsClientDescriptorFileName) {
+		t.Fatalf("repair: %v, %v", changed, err)
+	}
+	if diags := appendCommittedTypeScriptClientDiagnostics(tmpRoot, nil); len(diags) != 0 {
+		t.Fatalf("drift after repair: %+v", diags)
+	}
+	if changed, err := fixCommittedTypeScriptClientFixtures(tmpRoot); err != nil || len(changed) != 0 {
+		t.Fatalf("second repair: %v, %v", changed, err)
 	}
 }
 

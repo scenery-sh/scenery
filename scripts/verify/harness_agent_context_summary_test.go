@@ -17,7 +17,7 @@ func TestCompactContextSeparatesCoverageRemainingAndConditionalProof(t *testing.
 		{Name: "go vet", OK: true, Command: []string{"go", "vet", "./..."}},
 		{Name: "logs", OK: true, Command: []string{"scenery", "logs", "--limit", "500", "-o", "jsonl"}},
 	}}
-	contextPack := harnessAgentContext{Run: run, ChangedAreaRecommendedCommands: []string{"go test ./...", "go test ./runtime", "go test ./../other", "go test -race ./runtime", "go run ./cmd/scenery generate --target typescript_client.public_api", "scenery logs --limit 500 -o jsonl", repoinfo.ValidationFullCommand, repoinfo.ValidationQuickCommand}}
+	contextPack := harnessAgentContext{Run: run, ChangedAreaRecommendedCommands: []string{"go test ./...", "go test ./runtime", "go test ./../other", "go test -race ./runtime", "go run ./cmd/scenery generate --target typescript_client.public_api", "scenery logs --limit 500 -o jsonl", repoinfo.ValidationFullCommand, repoinfo.ValidationQuickCommand, repoinfo.ValidationLintCommand}}
 	summary := buildHarnessAgentContextSummary(resp, contextPack)
 	if !summary.RepoChecksPassed || summary.Run != run {
 		t.Fatalf("identity/status = %+v", summary)

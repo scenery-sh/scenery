@@ -82,8 +82,8 @@ func TestPopulateChangedAreaDocsIncludesClaudeMD(t *testing.T) {
 		if !slices.Equal(report.ValidationClasses, []string{ValidationDocumentation}) {
 			t.Fatalf("%s: got validation classes %v, want [%s]", path, report.ValidationClasses, ValidationDocumentation)
 		}
-		if !slices.Equal(report.RecommendedCommands, []string{ValidationQuickCommand}) {
-			t.Fatalf("%s: got recommended commands %v, want [%s]", path, report.RecommendedCommands, ValidationQuickCommand)
+		if want := []string{ValidationQuickCommand, ValidationLintCommand}; !slices.Equal(report.RecommendedCommands, want) {
+			t.Fatalf("%s: got recommended commands %v, want %v", path, report.RecommendedCommands, want)
 		}
 	}
 }
