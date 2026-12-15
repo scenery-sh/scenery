@@ -4,9 +4,9 @@ name = "Scenery"
 
 [setup]
 script = '''
+set -e
 go mod download
 (cd tools/typescript && bun install --frozen-lockfile)
-(cd ui && bun install --frozen-lockfile)
 '''
 
 [[actions]]
