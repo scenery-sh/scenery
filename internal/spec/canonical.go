@@ -3,6 +3,7 @@ package spec
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"fmt"
 	"math"
 	"reflect"
@@ -13,6 +14,8 @@ import (
 	"unicode/utf8"
 )
 
+var maxCanonicalFloat = strconv.AppendFloat(nil, math.MaxFloat64, 'e', -1, 64)
+
 func MarshalCanonical(value any) ([]byte, error) {
 	if err := validateCanonicalStrings(reflect.ValueOf(value)); err != nil {
 		return nil, err
@@ -21,6 +24,17 @@ func MarshalCanonical(value any) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	// JCS uses the same UTF-16 key ordering and number representation.
+	// Preserve Scenery's HTML escapes. Keep the original bytes for duplicate
+	// names (last wins) and overflow (jsontext saturates instead of failing).
+	canonical := jsontext.Value(bytes.Clone(encoded))
+	if err := canonical.Canonicalize(jsontext.EscapeForHTML(true)); err == nil && !bytes.Contains(canonical, maxCanonicalFloat) {
+		return canonical, nil
+	}
+	return normalizeCanonicalJSON(encoded)
+}
+
+func normalizeCanonicalJSON(encoded []byte) ([]byte, error) {
 	decoder := json.NewDecoder(bytes.NewReader(encoded))
 	decoder.UseNumber()
 	var normalized any

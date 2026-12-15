@@ -77,3 +77,22 @@ func TestMarshalCanonicalMixedContainersPreserveJSONNormalization(t *testing.T) 
 		t.Fatalf("canonical JSON = %q, %v; want %q", encoded, err, want)
 	}
 }
+
+func TestMarshalCanonicalPreservesNumberAndObjectSemantics(t *testing.T) {
+	for _, test := range []struct{ input, want string }{
+		{`{"a":1,"a":2}`, `{"a":2}`},
+		{`{"\ue000":1,"𐀀":2,"&":3}`, "{\"\\u0026\":3,\"\U00010000\":2,\"\ue000\":1}"},
+		{`[-0,1e-7,1e-6,1e20,1e21,9007199254740993]`, `[0,1e-7,0.000001,100000000000000000000,1e+21,9007199254740992]`},
+		{`1.7976931348623157e+308`, `1.7976931348623157e+308`},
+	} {
+		got, err := MarshalCanonical(json.RawMessage(test.input))
+		if err != nil || string(got) != test.want {
+			t.Errorf("%s: got %s, %v; want %s", test.input, got, err, test.want)
+		}
+	}
+	for _, number := range []json.Number{"1e309", "-1e309"} {
+		if got, err := MarshalCanonical([]any{number}); err == nil {
+			t.Errorf("overflow %s encoded as %s", number, got)
+		}
+	}
+}
