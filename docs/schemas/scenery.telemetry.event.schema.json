@@ -6,7 +6,7 @@
   "additionalProperties": false,
   "properties": {
     "at": {"type": "string", "format": "date-time"},
-    "kind": {"enum": ["rebuild", "worker_fault", "proxy_fault", "runtime_fault"]},
+    "kind": {"enum": ["rebuild", "worker_fault", "proxy_fault", "runtime_fault", "runtime_recovered"]},
     "generation": {"type": "integer", "minimum": 0},
     "app": {
       "type": "object",
@@ -64,7 +64,11 @@
       "properties": {
         "component": {"type": "string", "minLength": 1},
         "target": {"type": "string"},
-        "error_class": {"type": "string", "minLength": 1}
+        "error_class": {"type": "string", "minLength": 1},
+        "episode_id": {"type": "string", "minLength": 1},
+        "first_at": {"type": "string", "format": "date-time"},
+        "last_at": {"type": "string", "format": "date-time"},
+        "count": {"type": "integer", "minimum": 0, "maximum": 4294967295}
       }
     }
   },
@@ -72,6 +76,26 @@
     {"properties": {"kind": {"const": "rebuild"}, "generation": {"minimum": 1}}, "required": ["generation", "rebuild"], "not": {"anyOf": [{"required": ["worker_fault"]}, {"required": ["proxy_fault"]}, {"required": ["runtime_fault"]}]}},
     {"properties": {"kind": {"const": "worker_fault"}, "generation": {"minimum": 1}}, "required": ["generation", "worker_fault"], "not": {"anyOf": [{"required": ["rebuild"]}, {"required": ["proxy_fault"]}, {"required": ["runtime_fault"]}]}},
     {"properties": {"kind": {"const": "proxy_fault"}}, "required": ["proxy_fault"], "not": {"anyOf": [{"required": ["rebuild"]}, {"required": ["worker_fault"]}, {"required": ["runtime_fault"]}]}},
-    {"properties": {"kind": {"const": "runtime_fault"}}, "required": ["runtime_fault"], "not": {"anyOf": [{"required": ["rebuild"]}, {"required": ["worker_fault"]}, {"required": ["proxy_fault"]}]}}
+    {
+      "properties": {
+        "kind": {"const": "runtime_fault"},
+        "runtime_fault": {
+          "oneOf": [
+            {"not": {"anyOf": [{"required": ["episode_id"]}, {"required": ["first_at"]}, {"required": ["last_at"]}, {"required": ["count"]}]}},
+            {"required": ["episode_id", "first_at", "last_at", "count"], "properties": {"count": {"minimum": 1}}}
+          ]
+        }
+      },
+      "required": ["runtime_fault"],
+      "not": {"anyOf": [{"required": ["rebuild"]}, {"required": ["worker_fault"]}, {"required": ["proxy_fault"]}]}
+    },
+    {
+      "properties": {
+        "kind": {"const": "runtime_recovered"},
+        "runtime_fault": {"required": ["episode_id", "first_at", "last_at"], "properties": {"count": {"const": 0}}}
+      },
+      "required": ["runtime_fault"],
+      "not": {"anyOf": [{"required": ["rebuild"]}, {"required": ["worker_fault"]}, {"required": ["proxy_fault"]}]}
+    }
   ]
 }

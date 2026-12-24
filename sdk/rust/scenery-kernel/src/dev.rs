@@ -1055,6 +1055,10 @@ pub(crate) fn write_endpoint(
 }
 
 pub(crate) async fn journal(path: &Path, event: &Value) -> Result<()> {
+    journal_batch(path, std::slice::from_ref(event)).await
+}
+
+pub(crate) async fn journal_batch(path: &Path, events: &[Value]) -> Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     let parent = path.parent().context("missing telemetry directory")?;
@@ -1062,8 +1066,11 @@ pub(crate) async fn journal(path: &Path, event: &Value) -> Result<()> {
     let lock = path.with_extension("jsonl.lock");
     let _lease =
         tokio::time::timeout(Duration::from_millis(250), dev_build::lock_file(&lock)).await??;
-    let mut record = serde_json::to_vec(event)?;
-    record.push(b'\n');
+    let mut record = Vec::new();
+    for event in events {
+        serde_json::to_writer(&mut record, event)?;
+        record.push(b'\n');
+    }
     if fs::metadata(path).is_ok_and(|file| file.len() + record.len() as u64 > 4 << 20) {
         let root = parent.join("telemetry-archive");
         let stamp = time::OffsetDateTime::now_utc().format(time::macros::format_description!(

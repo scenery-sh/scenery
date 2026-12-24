@@ -629,7 +629,7 @@ pub(crate) struct Host {
     capability_scopes: Scopes,
     control_token: String,
     dev_status: Option<Arc<crate::dev::Status>>,
-    event_target: Option<crate::supervisor::EventTarget>,
+    pub(crate) runtime_faults: Option<Arc<crate::runtime_faults::Journal>>,
     pub stop: CancellationToken,
     auth_schema: tokio::sync::OnceCell<()>,
 }
@@ -707,7 +707,7 @@ impl Host {
             ),
             control_token,
             dev_status,
-            event_target: None,
+            runtime_faults: None,
             stop,
             auth_schema: tokio::sync::OnceCell::new(),
             capability_scopes: Scopes::default(),
@@ -718,7 +718,7 @@ impl Host {
         mut self,
         target: Option<crate::supervisor::EventTarget>,
     ) -> Self {
-        self.event_target = target;
+        self.runtime_faults = target.map(crate::runtime_faults::Journal::new).map(Arc::new);
         self
     }
 
@@ -767,33 +767,20 @@ impl Host {
             .insert(id, scope);
     }
 
-    /// Records a sanitized runtime fault (such as a Postgres deadlock or lease
-    /// error) to the local telemetry journal when running in development mode.
-    pub(crate) async fn record_runtime_fault(
-        &self,
-        component: &str,
-        target: &str,
-        error_class: &str,
-    ) {
-        let Some(event_target) = &self.event_target else {
-            return;
-        };
-        let generation = self.generation().map_or(0, |current| current.number);
-        let at = time::OffsetDateTime::now_utc()
-            .format(&time::format_description::well_known::Rfc3339)
-            .unwrap_or_default();
-        let event = json!({
-            "at": at,
-            "kind": "runtime_fault",
-            "app": event_target.app,
-            "generation": generation,
-            "runtime_fault": {
-                "component": component,
-                "target": target,
-                "error_class": error_class,
-            }
-        });
-        let _ = crate::dev::journal(&event_target.path, &event).await;
+    pub(crate) fn runtime_operation<'a>(
+        &'a self,
+        component: &'static str,
+        target: &'a str,
+    ) -> crate::runtime_faults::Operation<'a> {
+        let journal = self.runtime_faults.as_deref();
+        crate::runtime_faults::Operation {
+            journal,
+            generation: journal
+                .map(|_| self.generation.borrow().as_ref().map_or(0, |g| g.number))
+                .unwrap_or_default(),
+            component,
+            target,
+        }
     }
 
     pub(crate) fn classify_runtime_error(error: &anyhow::Error) -> &'static str {

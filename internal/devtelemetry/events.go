@@ -52,9 +52,38 @@ type ProxyFault struct {
 }
 
 type RuntimeFault struct {
-	Component  string `json:"component"`
-	Target     string `json:"target,omitempty"`
-	ErrorClass string `json:"error_class"`
+	Component  string    `json:"component"`
+	Target     string    `json:"target,omitempty"`
+	ErrorClass string    `json:"error_class"`
+	EpisodeID  string    `json:"episode_id,omitempty"`
+	Count      int       `json:"count,omitempty"`
+	FirstAt    time.Time `json:"first_at,omitzero"`
+	LastAt     time.Time `json:"last_at,omitzero"`
+}
+
+// Occurrences counts failures, not journal entries. A recovery contributes
+// zero. Original individual fault records have no episode metadata.
+func (fault RuntimeFault) Occurrences() int {
+	if fault.EpisodeID == "" {
+		return 1
+	}
+	return fault.Count
+}
+
+func (fault RuntimeFault) valid(kind string, at time.Time) bool {
+	if fault.Component == "" || fault.ErrorClass == "" {
+		return false
+	}
+	if fault.EpisodeID == "" {
+		return kind == "runtime_fault" && fault.Count == 0 && fault.FirstAt.IsZero() && fault.LastAt.IsZero()
+	}
+	if fault.FirstAt.IsZero() || fault.LastAt.Before(fault.FirstAt) {
+		return false
+	}
+	if kind == "runtime_recovered" {
+		return fault.Count == 0 && !at.Before(fault.LastAt)
+	}
+	return fault.Count > 0 && fault.Count <= 1<<32-1 && at.Equal(fault.LastAt)
 }
 
 func (e Event) Valid() bool {
@@ -68,8 +97,8 @@ func (e Event) Valid() bool {
 		return e.Generation != 0 && e.WorkerFault != nil && e.Rebuild == nil && e.ProxyFault == nil && e.RuntimeFault == nil
 	case "proxy_fault":
 		return e.ProxyFault != nil && e.ProxyFault.Backend != "" && e.ProxyFault.ErrorClass != "" && e.Rebuild == nil && e.WorkerFault == nil && e.RuntimeFault == nil
-	case "runtime_fault":
-		return e.RuntimeFault != nil && e.RuntimeFault.Component != "" && e.RuntimeFault.ErrorClass != "" && e.Rebuild == nil && e.WorkerFault == nil && e.ProxyFault == nil
+	case "runtime_fault", "runtime_recovered":
+		return e.RuntimeFault != nil && e.RuntimeFault.valid(e.Kind, e.At) && e.Rebuild == nil && e.WorkerFault == nil && e.ProxyFault == nil
 	default:
 		return false
 	}

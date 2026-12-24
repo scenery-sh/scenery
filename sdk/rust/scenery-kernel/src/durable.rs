@@ -611,10 +611,12 @@ impl Engine {
                         biased;
                         () = stop.cancelled() => break,
                         _ = tick.tick() => {
-                            if let Err(error) = host.engine.purge(&retention_services).await {
+                            let operation = host.runtime_operation("durable_retention", "");
+                            let result = host.engine.purge(&retention_services).await;
+                            if let Err(error) = &result {
                                 eprintln!("durable retention: {error:#}");
-                                host.record_runtime_fault("durable_retention", "", Host::classify_runtime_error(&error)).await;
                             }
+                            operation.finish(result.as_ref().err().map(Host::classify_runtime_error)).await;
                         }
                     }
                 }
@@ -2520,22 +2522,22 @@ async fn consume(host: &Host, service: &Service, plan: &Durable, stop: &Cancella
             _ = idle.tick() => {}
             () = host.engine.wake.notified() => {}
         }
+        let operation = host.runtime_operation("durable_engine", &plan.registration.external_name);
         if let Err(error) = execute_next(host, service, plan, stop).await {
             eprintln!(
                 "durable engine {}: {error:#}",
                 plan.registration.external_name
             );
-            host.record_runtime_fault(
-                "durable_engine",
-                &plan.registration.external_name,
-                Host::classify_runtime_error(&error),
-            )
-            .await;
+            operation
+                .finish(Some(Host::classify_runtime_error(&error)))
+                .await;
             tokio::select! {
                 biased;
                 () = stop.cancelled() => break,
                 () = sleep(Duration::from_secs(1)) => {}
             }
+        } else if operation.generation != 0 && !stop.is_cancelled() {
+            operation.finish(None).await;
         }
     }
 }

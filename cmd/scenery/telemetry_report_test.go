@@ -50,6 +50,15 @@ func TestTelemetryReportOutputs(t *testing.T) {
 	}
 	fmt.Fprintf(&cli, `{"at":%q,"kind":"proxy_fault","app":{"id":"shop","name":"Shop"},"proxy_fault":{"backend":"api","status":502,"error_class":"connection_refused"}}`+"\n", base.Format(time.RFC3339Nano))
 	fmt.Fprintf(&cli, `{"at":%q,"command":"check","duration_ms":-7,"exit_code":0,"mode":"oneshot"}`+"\n", base.Format(time.RFC3339Nano))
+	for _, kind := range []string{"runtime_fault", "runtime_recovered"} {
+		count := 17
+		at := base
+		if kind == "runtime_recovered" {
+			count, at = 0, base.Add(2*time.Minute)
+		}
+		fmt.Fprintf(&cli, `{"at":%q,"kind":%q,"generation":1,"app":{"id":"shop","name":"Shop"},"runtime_fault":{"component":"engine","target":"checkout","error_class":"timeout","episode_id":"a","first_at":%q,"last_at":%q,"count":%d}}`+"\n",
+			at.Format(time.RFC3339Nano), kind, base.Add(-time.Minute).Format(time.RFC3339Nano), base.Format(time.RFC3339Nano), count)
+	}
 	cliPath := filepath.Join(root, "telemetry.jsonl")
 	if err := os.WriteFile(cliPath, []byte(cli.String()), 0o600); err != nil {
 		t.Fatal(err)
@@ -114,6 +123,9 @@ func TestTelemetryReportOutputs(t *testing.T) {
 		"5 consecutive builds failed in /work/shop",
 		"rejected flag:--tail: 3",
 		"proxy fault api connection_refused (502): 1",
+		"Failed commands by total elapsed time", "logs ×3", "Runtime issues by occurrences",
+		"17× shop generation 1", "recovered " + base.Add(2*time.Minute).Format(time.DateTime),
+		"runtime fault engine timeout (checkout): 17", "class=timeout count=17",
 		"Daily CLI trend (UTC)",
 		"caller claude: 4",
 	} {

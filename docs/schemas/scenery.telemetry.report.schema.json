@@ -18,7 +18,7 @@
       "const": "scenery.telemetry.report"
     },
     "schema_revision": {
-      "const": "sha256:2f16904242f30f3d8ecd6ebf4df3fd1ad8e8dd9219f5c8779fb3c0c97a78080d"
+      "const": "sha256:e8a759b686d4485c9b5c700a3fe5e6b74a6c45b1527d038759ccce219ef5aa39"
     },
     "window": {
       "type": "object",
@@ -194,6 +194,8 @@
         "rejected_tokens",
         "proxy_faults",
         "runtime_faults",
+        "runtime_issues",
+        "failed_commands",
         "worker_faults",
         "noop_rebuilds",
         "daily",
@@ -296,6 +298,104 @@
             "$ref": "#/$defs/count"
           },
           "type": "array"
+        },
+        "runtime_issues": {
+          "type": "array",
+          "maxItems": 10,
+          "items": {
+            "type": "object",
+            "required": [
+              "app_id",
+              "generation",
+              "component",
+              "error_class",
+              "count",
+              "first_at",
+              "last_at"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "app_id": {
+                "type": "string"
+              },
+              "generation": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "component": {
+                "type": "string",
+                "minLength": 1
+              },
+              "target": {
+                "type": "string"
+              },
+              "error_class": {
+                "type": "string",
+                "minLength": 1
+              },
+              "episode_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "count": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "first_at": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "last_at": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "recovered_at": {
+                "type": "string",
+                "format": "date-time"
+              }
+            }
+          }
+        },
+        "failed_commands": {
+          "type": "array",
+          "maxItems": 10,
+          "items": {
+            "type": "object",
+            "required": [
+              "app_id",
+              "purpose",
+              "command",
+              "cause",
+              "count",
+              "duration_ms"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "app_id": {
+                "type": "string"
+              },
+              "purpose": {
+                "type": "string",
+                "minLength": 1
+              },
+              "command": {
+                "type": "string",
+                "minLength": 1
+              },
+              "cause": {
+                "type": "string",
+                "minLength": 1
+              },
+              "count": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "duration_ms": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
         },
         "worker_faults": {
           "items": {

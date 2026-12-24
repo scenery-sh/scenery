@@ -37,6 +37,12 @@ func writeDevTelemetryEvents(w io.Writer, events []devtelemetry.Event) error {
 			} else {
 				detail = fmt.Sprintf("%s class=%s", fault.Component, fault.ErrorClass)
 			}
+			if fault.EpisodeID != "" {
+				if event.Kind == "runtime_fault" {
+					detail += fmt.Sprintf(" count=%d", fault.Count)
+				}
+				detail += fmt.Sprintf(" first=%s last=%s", fault.FirstAt.Local().Format(time.DateTime), fault.LastAt.Local().Format(time.DateTime))
+			}
 		}
 		if event.Generation > 0 {
 			if _, err := fmt.Fprintf(w, "%s %s%s generation %d: %s\n", event.At.Local().Format(time.DateTime), app, event.Kind, event.Generation, detail); err != nil {

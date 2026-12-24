@@ -57,6 +57,7 @@ pub(crate) async fn run(host: Arc<Host>, stop: CancellationToken) {
                 tokio::select! {
                     () = stop.cancelled() => break,
                     _ = tick.tick() => {
+                        let operation = host.runtime_operation("schedule_retention", "");
                         let pruned = async {
                             slots.ensure_schema().await?;
                             let client = host.engine.connection().await?;
@@ -65,14 +66,14 @@ pub(crate) async fn run(host: Arc<Host>, stop: CancellationToken) {
                         tokio::select! {
                             () = stop.cancelled() => break,
                             result = tokio::time::timeout(Duration::from_secs(10), pruned) => match result {
-                                Ok(Ok(_)) => {}
+                                Ok(Ok(_)) => operation.finish(None).await,
                                 Ok(Err(error)) => {
                                     eprintln!("schedule retention: {error:#}");
-                                    host.record_runtime_fault("schedule_retention", "", Host::classify_runtime_error(&error)).await;
+                                    operation.finish(Some(Host::classify_runtime_error(&error))).await;
                                 }
                                 Err(_) => {
                                     eprintln!("schedule retention timed out");
-                                    host.record_runtime_fault("schedule_retention", "", "timeout").await;
+                                    operation.finish(Some("timeout")).await;
                                 }
                             }
                         }
@@ -192,10 +193,12 @@ async fn tick(
                         Overlap::Skip => None,
                     },
                     Some(slots) => {
+                        let operation = host.runtime_operation("schedule_claim", &schedule.address);
                         let claimed = tokio::select! {
                             () = stop.cancelled() => break,
                             result = claim(&host, slots, &key, at, schedule) => result,
                         };
+                        operation.finish(claimed.as_ref().err().map(Host::classify_runtime_error)).await;
                         match claimed {
                             Ok(Some(run)) => {
                                 if schedule.overlap == "replace" {
@@ -208,7 +211,6 @@ async fn tick(
                                 // Without the claim no replica may assume the
                                 // slot is free; it is skipped, never run twice.
                                 eprintln!("schedule {} could not claim its slot: {error:#}", schedule.address);
-                                host.record_runtime_fault("schedule_claim", &schedule.address, Host::classify_runtime_error(&error)).await;
                                 None
                             }
                         }

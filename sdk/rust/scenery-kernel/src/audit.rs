@@ -1463,21 +1463,20 @@ pub(crate) async fn record_operation_audit_event_bounded(
     operation_address: &str,
     event: AuditEvent,
 ) {
-    let result = tokio::time::timeout(DECLARATIVE_AUDIT_TIMEOUT, async {
-        if let Err(fault) = host.audit.record(host, event).await {
+    let operation = host.runtime_operation("audit", operation_address);
+    match tokio::time::timeout(DECLARATIVE_AUDIT_TIMEOUT, host.audit.record(host, event)).await {
+        Ok(Ok(_)) => operation.finish(None).await,
+        Ok(Err(fault)) => {
             eprintln!(
                 "declarative operation audit failed for {operation_address}: {}",
                 fault.code
             );
-            host.record_runtime_fault("audit", operation_address, fault.code)
-                .await;
+            operation.finish(Some(fault.code)).await;
         }
-    })
-    .await;
-    if result.is_err() {
-        eprintln!("declarative operation audit timed out for {operation_address}");
-        host.record_runtime_fault("audit", operation_address, "timeout")
-            .await;
+        Err(_) => {
+            eprintln!("declarative operation audit timed out for {operation_address}");
+            operation.finish(Some("timeout")).await;
+        }
     }
 }
 

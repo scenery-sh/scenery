@@ -201,12 +201,29 @@ curl --json '{"amount":"42"}' http://localhost:4624/api/quote
 | `scenery logs --follow` | Stream application logs |
 | `scenery check -o json` | Validate `.scn` declarations and worker contracts across runtimes with `file:line`, expected signatures, and `used_by` blast radius |
 | `scenery change --against main -o json` | Preview contract changes and their consumers before migrating test fixtures |
-| `scenery telemetry report --since 96h -o json` | Inspect local check timings, cache outcomes, and recovery after failed checks |
+| `scenery telemetry report --since 96h -o json` | Find costly failed commands, recurring runtime issues and check recovery times |
 | `scenery generate` | Regenerate worker contracts, TypeScript clients, OpenAPI, and SQLC outputs |
 | `scenery down` | Stop the app |
 | `scenery doctor` | Verify host and app prerequisites |
 
 Discover exact command grammar with `scenery help <command> -o json`, or print the offline AI-agent guide with `scenery help --agent` ([`docs/agent-guide.md`](docs/agent-guide.md)).
+
+### Find development bottlenecks
+
+Run `scenery telemetry report --since 96h --app <app-id>`. The report lists
+the ten most expensive groups of failed command completions by elapsed time
+(`cli.failed_commands` in JSON). Overlapping commands can run concurrently.
+Startup samples and daemon lifetimes are excluded. The ten most frequent
+runtime issues (`cli.runtime_issues`) are ranked separately by occurrence count.
+
+During development the first failure is journaled immediately. Repeats for
+the same generation, component, target and error class are summed per UTC
+minute. A delta belongs to the window containing its last failure. The first
+and last timestamps describe the entire observed episode. Only a successful
+operation on that target in the same generation records recovery. An abrupt
+exit can lose pending repeats. A shutdown, reload or gap in observations
+does not establish recovery. Older individual records contribute one each
+and show a range of observations without assuming a continuous outage.
 
 ## Deploy
 

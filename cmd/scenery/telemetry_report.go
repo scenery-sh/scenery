@@ -159,6 +159,29 @@ func writeTelemetryReportHuman(stdout io.Writer, report telemetryreport.Report) 
 	for _, finding := range report.Findings {
 		line("  [%s] %s", finding.Severity, finding.Message)
 	}
+	cli := report.CLI
+	if len(cli.FailedCommands) > 0 {
+		line("")
+		line("Failed commands by total elapsed time (excludes startup and uptime)")
+		for _, failure := range cli.FailedCommands {
+			line("  %s  %s %s  %s ×%d (%s)", ms(&failure.DurationMS), firstNonEmpty(failure.AppID, "unattributed"), failure.Purpose, failure.Command, failure.Count, failure.Cause)
+		}
+	}
+	if len(cli.RuntimeIssues) > 0 {
+		line("")
+		line("Runtime issues by occurrences (UTC)")
+		for _, issue := range cli.RuntimeIssues {
+			state := "recovery unconfirmed"
+			if issue.EpisodeID == "" {
+				state = "individual observations"
+			} else if !issue.RecoveredAt.IsZero() {
+				state = "recovered " + issue.RecoveredAt.UTC().Format(time.DateTime)
+			}
+			line("  %d× %s generation %d  %s %s  %s  %s to %s  %s",
+				issue.Count, firstNonEmpty(issue.AppID, "unattributed"), issue.Generation, issue.Component, issue.Target,
+				issue.ErrorClass, issue.FirstAt.UTC().Format(time.DateTime), issue.LastAt.UTC().Format(time.DateTime), state)
+		}
+	}
 	builds := report.Builds
 	line("")
 	line("Builds of detached scenery up sessions (%d sessions)", builds.Sessions)
@@ -218,7 +241,6 @@ func writeTelemetryReportHuman(stdout io.Writer, report telemetryreport.Report) 
 			line("    %s generation %d initial=%t HTTP %d: %dms from captured source; %s", event.At.UTC().Format(time.RFC3339Nano), event.Generation, event.Initial, event.Status, event.DurationMS, event.AppRoot)
 		}
 	}
-	cli := report.CLI
 	line("")
 	if err := writeDevTelemetryEvents(out, cli.Events); err != nil {
 		return err

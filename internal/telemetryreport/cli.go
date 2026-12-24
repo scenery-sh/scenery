@@ -38,6 +38,8 @@ type CLIReport struct {
 	RejectedTokens        []Count         `json:"rejected_tokens"`
 	ProxyFaults           []Count         `json:"proxy_faults"`
 	RuntimeFaults         []Count         `json:"runtime_faults"`
+	RuntimeIssues         []RuntimeIssue  `json:"runtime_issues"`
+	FailedCommands        []FailedCommand `json:"failed_commands"`
 	WorkerFaults          []Count         `json:"worker_faults"`
 	NoOpRebuilds          int             `json:"noop_rebuilds"`
 	Daily                 []DailySummary  `json:"daily"`
@@ -166,7 +168,7 @@ type cliRecord struct {
 func readCLI(opts Options) (CLIReport, error) {
 	report := CLIReport{
 		Events: []devtelemetry.Event{}, ErrorCategories: []Count{}, ErrorSubreasons: []Count{}, Purposes: []Count{},
-		Callers: []Count{}, RejectedTokens: []Count{}, ProxyFaults: []Count{}, RuntimeFaults: []Count{}, WorkerFaults: []Count{},
+		Callers: []Count{}, RejectedTokens: []Count{}, ProxyFaults: []Count{}, RuntimeFaults: []Count{}, RuntimeIssues: []RuntimeIssue{}, FailedCommands: []FailedCommand{}, WorkerFaults: []Count{},
 		Daily: []DailySummary{}, ProducerTrends: []ProducerTrend{},
 		Cohorts: []CLICohort{}, Producers: []Count{}, Diagnostics: []Count{}, Commands: []CommandTiming{}, Apps: []AppTiming{}, Bursts: []FailureBurst{}, files: []CLIFileCoverage{},
 	}
@@ -183,6 +185,7 @@ func readCLI(opts Options) (CLIReport, error) {
 	identified := map[string]bool{}
 	cohorts := map[CLICohort]*timingAccumulator{}
 	purposes, callers, rejectedTokens := map[string]int{}, map[string]int{}, map[string]int{}
+	issues, failures := runtimeIssues{}, failedCommands{}
 	proxyFaults, runtimeFaults, workerFaults := map[string]int{}, map[string]int{}, map[string]int{}
 	producers, diagnostics, categories, subreasons := map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}
 	commands := map[string]*timingAccumulator{}
@@ -259,13 +262,15 @@ func readCLI(opts Options) (CLIReport, error) {
 							}
 							proxyFaults[label]++
 						}
-					case "runtime_fault":
-						if event.RuntimeFault != nil {
-							label := fmt.Sprintf("%s %s", event.RuntimeFault.Component, event.RuntimeFault.ErrorClass)
-							if event.RuntimeFault.Target != "" {
-								label = fmt.Sprintf("%s %s (%s)", event.RuntimeFault.Component, event.RuntimeFault.ErrorClass, event.RuntimeFault.Target)
+					case "runtime_fault", "runtime_recovered":
+						issues.add(event)
+						if event.Kind == "runtime_fault" {
+							fault := event.RuntimeFault
+							label := fmt.Sprintf("%s %s", fault.Component, fault.ErrorClass)
+							if fault.Target != "" {
+								label += " (" + fault.Target + ")"
 							}
-							runtimeFaults[label]++
+							runtimeFaults[label] += fault.Occurrences()
 						}
 					case "worker_fault":
 						if event.WorkerFault != nil {
@@ -416,6 +421,9 @@ func readCLI(opts Options) (CLIReport, error) {
 				sample(startup)
 				return
 			}
+			if !ok && !uptime {
+				failures.add(cohort, record)
+			}
 			if record.Command == "check" {
 				checks.add(record)
 			}
@@ -441,6 +449,8 @@ func readCLI(opts Options) (CLIReport, error) {
 	report.RejectedTokens = sortedCounts(rejectedTokens, 0)
 	report.ProxyFaults = sortedCounts(proxyFaults, 0)
 	report.RuntimeFaults = sortedCounts(runtimeFaults, 0)
+	report.RuntimeIssues = issues.top()
+	report.FailedCommands = failures.top()
 	report.WorkerFaults = sortedCounts(workerFaults, 0)
 	for date, acc := range daily {
 		st := acc.startup.timing()

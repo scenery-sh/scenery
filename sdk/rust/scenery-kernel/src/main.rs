@@ -54,6 +54,7 @@ mod policy;
 mod process;
 mod rate_limit;
 mod replay;
+mod runtime_faults;
 mod s3_storage;
 mod schedule;
 mod schedule_slots;
@@ -507,6 +508,10 @@ async fn run(mut input: Input) -> Result<()> {
     }
     let shutdown = private_stop.clone();
     let mut supervisor = tokio::spawn(control.serve(async move { shutdown.cancelled().await }));
+    let fault_writer = host.runtime_faults.clone().map(|journal| {
+        let stop = stop.clone();
+        tokio::spawn(async move { journal.run(&stop).await })
+    });
     let mut rebuild = None;
     let result = async {
         tokio::select! {
@@ -638,6 +643,12 @@ async fn run(mut input: Input) -> Result<()> {
     servers.shutdown().await;
     // Spans and logs of the last requests and of the shutdown itself still
     // reach the collector, within a bound that cannot delay termination.
+    if let Some(writer) = fault_writer {
+        let _ = writer.await;
+    }
+    if let Some(journal) = &host.runtime_faults {
+        journal.flush(true).await;
+    }
     host.telemetry.flush(TELEMETRY_FLUSH_TIMEOUT).await;
     signals.abort();
     result
