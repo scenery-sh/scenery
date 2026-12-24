@@ -73,7 +73,8 @@ type StepResult struct {
 	// diagnostic, overridden by the command error when one occurred.
 	Error string
 	// Artifacts lists the captured-output artifacts written for the step.
-	Artifacts []OutputArtifact
+	Artifacts  []OutputArtifact
+	rustInputs map[string]bool
 }
 
 // DefaultParallelism bounds how many independent validation steps run at once.
@@ -112,7 +113,7 @@ func ExecutePlan(ctx context.Context, plan ResolvedPlan, parallelism int, run St
 	}
 	if len(plan.Diagnostics) > 0 {
 		result.NextActions = []string{"Fix validation configuration diagnostics, then rerun: scenery validate " + plan.Profile + " -o json --write"}
-		finishCoverage(&result)
+		plan.finishCoverage(&result)
 		return result
 	}
 	results := executeSteps(ctx, plan, max(parallelism, 1), run, writeArtifacts)
@@ -139,7 +140,7 @@ func ExecutePlan(ctx context.Context, plan ResolvedPlan, parallelism int, run St
 			result.NextActions = append(result.NextActions, "Fix "+res.Name+", then rerun: scenery validate "+plan.Profile+" -o json --write")
 		}
 	}
-	finishCoverage(&result)
+	plan.finishCoverage(&result)
 	return result
 }
 
@@ -239,6 +240,9 @@ func runStep(ctx context.Context, plan ResolvedPlan, step PlanStep, run StepRunn
 		Stderr:            stderr.String(),
 		Err:               err,
 		Artifacts:         artifacts,
+	}
+	if res.OK && step.Profile == autoRustProfileName {
+		res.rustInputs = rustCompilerInputs(step, stdout.Bytes())
 	}
 	if len(diagnostics) > 0 {
 		res.Error = diagnostics[0].Message

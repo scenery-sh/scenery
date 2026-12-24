@@ -156,7 +156,7 @@ func TestValidateChangedSelectsMatchingProfiles(t *testing.T) {
 
 	oldCollect := validation.CollectChangedFiles
 	validation.CollectChangedFiles = func(context.Context, string, string) ([]string, error) {
-		return []string{"apps/pulse/src/App.tsx"}, nil
+		return []string{"apps/pulse/src/App.tsx", "shaders/draw.wgsl"}, nil
 	}
 	t.Cleanup(func() { validation.CollectChangedFiles = oldCollect })
 
@@ -173,6 +173,16 @@ func TestValidateChangedSelectsMatchingProfiles(t *testing.T) {
 	}
 	if len(resp.Selection.MatchedProfiles) != 1 || resp.Selection.MatchedProfiles[0].Profile != "pulse" {
 		t.Fatalf("matches = %+v", resp.Selection.MatchedProfiles)
+	}
+	if len(resp.Selection.SuggestedProfiles) != 1 || resp.Selection.SuggestedProfiles[0].Name != "shaders" || resp.Selection.CoverageComplete {
+		t.Fatalf("uncovered path did not get a suggestion: %+v", resp.Selection)
+	}
+	var payload any
+	if err := decodeCLIJSON(out.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if diagnostics := validateHarnessJSONSchemaFile(filepath.Join(repoRootForTest(t), "docs", "schemas", "scenery.validation.plan.schema.json"), payload); len(diagnostics) != 0 {
+		t.Fatalf("schema diagnostics = %v", diagnostics)
 	}
 }
 func assertValidationGoTaskCommand(t *testing.T, cmd *exec.Cmd, root, taskPath string) {

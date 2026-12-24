@@ -24,39 +24,10 @@ func (p Planner) attachAutoGoSteps(plan *ResolvedPlan, files []string) map[strin
 		return nil
 	}
 
-	explicitlyAccounted := map[string]bool{}
-	for _, match := range plan.Selection.MatchedProfiles {
-		for _, file := range match.MatchedFiles {
-			explicitlyAccounted[file] = true
-		}
-	}
-	for _, file := range files {
-		if explicitlyAccounted[file] {
-			continue
-		}
-		for _, exemption := range p.Config.Validation.Exemptions {
-			if strings.TrimSpace(exemption.Reason) == "" {
-				continue
-			}
-			for _, pattern := range exemption.Paths {
-				if globMatches(pattern, file) {
-					explicitlyAccounted[file] = true
-					break
-				}
-			}
-			if explicitlyAccounted[file] {
-				break
-			}
-		}
-	}
-
 	fileToPattern := map[string]string{}
 	patterns := map[string]bool{}
 	pkgCache := map[string]*listedGoPackage{}
 	for _, file := range files {
-		if explicitlyAccounted[file] {
-			continue
-		}
 		pattern := findOwningGoPackagePattern(p.AppRoot, file, pkgCache)
 		if pattern == "" {
 			continue
@@ -87,13 +58,6 @@ func (p Planner) attachAutoGoSteps(plan *ResolvedPlan, files []string) map[strin
 			CWD:     p.AppRoot,
 		})
 	}
-	if !slices.Contains(plan.Profiles, autoGoProfileName) {
-		plan.Profiles = append(plan.Profiles, autoGoProfileName)
-	}
-	if !slices.Contains(plan.Selection.ResolvedProfiles, autoGoProfileName) {
-		plan.Selection.ResolvedProfiles = append(plan.Selection.ResolvedProfiles, autoGoProfileName)
-	}
-
 	stepByFile := make(map[string]string, len(fileToPattern))
 	for file, pattern := range fileToPattern {
 		stepByFile[file] = stepByPattern[pattern]

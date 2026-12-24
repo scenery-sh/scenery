@@ -1,6 +1,7 @@
 package validation
 
 import (
+	"context"
 	"slices"
 	"strings"
 )
@@ -16,7 +17,7 @@ type PathCoverage struct {
 	Reason         string   `json:"reason,omitempty"`
 }
 
-func (p Planner) changedCoverage(files []string, plan ResolvedPlan, autoSteps map[string]string) []PathCoverage {
+func (p Planner) changedCoverage(files []string, plan ResolvedPlan) []PathCoverage {
 	coverage := make([]PathCoverage, 0, len(files))
 	for _, file := range files {
 		item := PathCoverage{Path: file, Status: "unverified", Reason: "No configured profile covers this changed path; select its owner lane or declare a reasoned exemption."}
@@ -42,12 +43,6 @@ func (p Planner) changedCoverage(files []string, plan ResolvedPlan, autoSteps ma
 		case len(item.StepIDs) > 0:
 			item.Status, item.Reason = "planned", "Selected checks have not executed."
 		case len(item.Profiles) == 0:
-			if stepID, ok := autoSteps[file]; ok && stepID != "" {
-				item.Profiles = []string{autoGoProfileName}
-				item.StepIDs = []string{stepID}
-				item.Status, item.Reason = "planned", "Selected checks have not executed."
-				break
-			}
 			for _, exemption := range p.Config.Validation.Exemptions {
 				for _, pattern := range exemption.Paths {
 					if globMatches(pattern, file) && strings.TrimSpace(exemption.Reason) != "" {
@@ -63,6 +58,35 @@ func (p Planner) changedCoverage(files []string, plan ResolvedPlan, autoSteps ma
 		coverage = append(coverage, item)
 	}
 	return coverage
+}
+
+// Explicit owners (including manual profiles) and reasoned exemptions always win.
+func (p Planner) attachAutomaticChecks(ctx context.Context, plan *ResolvedPlan) {
+	var files []string
+	for _, item := range plan.Selection.Coverage {
+		if item.Status == "unverified" && len(item.Profiles) == 0 {
+			files = append(files, item.Path)
+		}
+	}
+	attach := func(profile string, steps map[string]string) {
+		if len(steps) == 0 {
+			return
+		}
+		plan.Profiles = append(plan.Profiles, profile)
+		plan.Selection.ResolvedProfiles = append(plan.Selection.ResolvedProfiles, profile)
+		for i := range plan.Selection.Coverage {
+			item := &plan.Selection.Coverage[i]
+			if id := steps[item.Path]; id != "" {
+				item.Profiles = []string{profile}
+				item.StepIDs = []string{id}
+				item.Status, item.Reason = "planned", "Selected checks have not executed."
+			}
+		}
+	}
+	goSteps := p.attachAutoGoSteps(plan, files)
+	attach(autoGoProfileName, goSteps)
+	files = slices.DeleteFunc(files, func(path string) bool { return goSteps[path] != "" })
+	attach(autoRustProfileName, p.attachAutoRustSteps(ctx, plan, files))
 }
 
 func (p Planner) profileClosure(name string, seen map[string]bool) map[string]bool {
@@ -87,11 +111,16 @@ func coverageComplete(coverage []PathCoverage) bool {
 	return true
 }
 
-func finishCoverage(result *Result) {
+func (plan ResolvedPlan) finishCoverage(result *Result) {
+	var omittedSources []string
 	result.Selection.Coverage = slices.Clone(result.Selection.Coverage)
 	passed := map[string]bool{}
+	rustInputs := map[string]map[string]bool{}
 	for _, step := range result.Steps {
 		passed[step.ID] = step.OK
+		if step.Profile == autoRustProfileName {
+			rustInputs[step.ID] = step.rustInputs
+		}
 	}
 	for i := range result.Selection.Coverage {
 		item := &result.Selection.Coverage[i]
@@ -102,6 +131,11 @@ func finishCoverage(result *Result) {
 					item.Status, item.Reason = "unverified", "A required check failed or did not execute."
 					break
 				}
+				if inputs, rust := rustInputs[id]; rust && strings.HasSuffix(item.Path, ".rs") && !inputs[item.Path] {
+					omittedSources = append(omittedSources, item.Path)
+					item.Status, item.Reason = "unverified", "Cargo did not report this source as a compiler input. Configure a validation profile with the required features or target."
+					break
+				}
 			}
 		}
 		if item.Status == "unverified" {
@@ -110,6 +144,9 @@ func finishCoverage(result *Result) {
 				result.NextActions = append(result.NextActions, action)
 			}
 		}
+	}
+	if len(omittedSources) != 0 {
+		result.Selection.SuggestedProfiles = plan.suggestProfiles(omittedSources)
 	}
 	result.Selection.CoverageComplete = coverageComplete(result.Selection.Coverage)
 	result.OK = result.OK && result.Selection.CoverageComplete

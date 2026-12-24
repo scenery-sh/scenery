@@ -39,6 +39,16 @@ refresh behavior. Use `scenery check --check` for a read-only gate, including
 in CI. A cache hit still verifies selected inputs. Unrelated build output can
 change without invalidating the result.
 
+Preview `scenery validate changed --base main --dry-run -o json` before
+running it without `--dry-run`. Explicit profiles, manual checks and justified
+exemptions take precedence. For uncovered files Scenery can select a Go
+package or a locked Cargo package. A workspace manifest or lock change
+selects the whole Cargo workspace. Default-feature Cargo tests only verify
+Rust sources reported as compiler inputs. For other features, targets,
+shaders or build scripts, add the appropriate commands to a profile in
+`.scenery.json`. Use `selection.suggested_profiles` for names and literal
+path patterns. Suggestions never run or mark a path as checked.
+
 Run `scenery telemetry report --since 96h -o json` and inspect `cli.checks`.
 It includes cache misses by reason, phase timings, compilations, refreshed
 files and Go analysis counts. Where a previous Go verification is available,

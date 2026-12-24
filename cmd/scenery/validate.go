@@ -485,4 +485,7 @@ func writeValidationCoverage(stdout io.Writer, selection validation.Selection) {
 	for _, path := range selection.Coverage {
 		_, _ = fmt.Fprintf(stdout, "coverage %s\t%s\t%s\n", path.Status, path.Path, path.Reason)
 	}
+	for _, suggestion := range selection.SuggestedProfiles {
+		_, _ = fmt.Fprintf(stdout, "suggested profile %s for %q: %s\n", suggestion.Name, suggestion.Paths, suggestion.Guidance)
+	}
 }

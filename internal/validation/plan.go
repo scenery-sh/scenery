@@ -32,14 +32,15 @@ type Diagnostic struct {
 
 // Selection records how validation profiles were selected for a plan.
 type Selection struct {
-	Mode             string         `json:"mode"`
-	Requested        []string       `json:"requested,omitempty"`
-	Base             string         `json:"base,omitempty"`
-	ChangedFiles     []string       `json:"changed_files,omitempty"`
-	MatchedProfiles  []ProfileMatch `json:"matched_profiles,omitempty"`
-	ResolvedProfiles []string       `json:"resolved_profiles"`
-	Coverage         []PathCoverage `json:"coverage,omitempty"`
-	CoverageComplete bool           `json:"coverage_complete"`
+	Mode              string              `json:"mode"`
+	Requested         []string            `json:"requested,omitempty"`
+	Base              string              `json:"base,omitempty"`
+	ChangedFiles      []string            `json:"changed_files,omitempty"`
+	MatchedProfiles   []ProfileMatch      `json:"matched_profiles,omitempty"`
+	ResolvedProfiles  []string            `json:"resolved_profiles"`
+	Coverage          []PathCoverage      `json:"coverage,omitempty"`
+	CoverageComplete  bool                `json:"coverage_complete"`
+	SuggestedProfiles []ProfileSuggestion `json:"suggested_profiles,omitempty"`
 }
 
 // ProfileMatch records one profile selected by changed-file path globs.
@@ -51,29 +52,31 @@ type ProfileMatch struct {
 
 // PlanStep is one resolved, executable validation step.
 type PlanStep struct {
-	ID       string            `json:"id"`
-	Name     string            `json:"name"`
-	Kind     string            `json:"kind"`
-	Profile  string            `json:"profile,omitempty"`
-	Command  []string          `json:"command,omitempty"`
-	CWD      string            `json:"cwd,omitempty"`
-	Artifact []string          `json:"artifacts,omitempty"`
-	Env      map[string]string `json:"-"`
+	ID            string            `json:"id"`
+	Name          string            `json:"name"`
+	Kind          string            `json:"kind"`
+	Profile       string            `json:"profile,omitempty"`
+	Command       []string          `json:"command,omitempty"`
+	CWD           string            `json:"cwd,omitempty"`
+	Artifact      []string          `json:"artifacts,omitempty"`
+	Env           map[string]string `json:"-"`
+	rustWorkspace string
 }
 
 // ResolvedPlan is the ordered result of resolving one or more validation
 // profiles, including every diagnostic found while resolving.
 type ResolvedPlan struct {
-	App         inspectdata.AppRef
-	Profile     string
-	Selection   Selection
-	Profiles    []string
-	Steps       []PlanStep
-	Diagnostics []Diagnostic
+	App             inspectdata.AppRef
+	Profile         string
+	Selection       Selection
+	Profiles        []string
+	Steps           []PlanStep
+	Diagnostics     []Diagnostic
+	configuredNames []string
 }
 
 // ExcludedInputDirs returns the intersection, so adding a profile (including
-// an automatic Go check) can never narrow another profile's evidence.
+// an automatic check) can never narrow another profile's evidence.
 func (plan ResolvedPlan) ExcludedInputDirs(cfg appcfg.ValidationConfig) []string {
 	if len(plan.Profiles) == 0 || len(plan.Diagnostics) != 0 {
 		return nil
@@ -172,8 +175,10 @@ func (p Planner) Plan(ctx context.Context, req PlanRequest) (ResolvedPlan, error
 		}
 		plan, err := p.multiPlan(profile, profiles, selection)
 		if err == nil {
-			autoSteps := p.attachAutoGoSteps(&plan, files)
-			plan.Selection.Coverage = p.changedCoverage(files, plan, autoSteps)
+			plan.Selection.Coverage = p.changedCoverage(files, plan)
+			p.attachAutomaticChecks(ctx, &plan)
+			plan.configuredNames = slices.Collect(maps.Keys(p.Config.Validation.Profiles))
+			plan.Selection.SuggestedProfiles = plan.suggestProfiles(nil)
 			plan.Selection.CoverageComplete = coverageComplete(plan.Selection.Coverage)
 		}
 		return plan, err
