@@ -118,15 +118,23 @@ jobs:
       - name: Verify repository
         run: go run ./scripts/verify --summary --write
 
-      - name: Verify JavaScript lanes
+      - name: Verify JavaScript lanes and offline Wasm validator
         if: ${{ !cancelled() }}
-        run: go run ./scripts/verify --probe ui --probe assistant-helper --summary --write
-
-      - name: Verify offline Wasm validator
         run: |
-          rustup target add wasm32-unknown-unknown
-          ./scripts/wasm-validator/build.sh testdata/apps/rust-only
-          bun test ./scripts/wasm-validator/validator.test.mjs
+          # Only the JavaScript verifier writes to .scenery/harness.
+          go run ./scripts/verify --probe ui --probe assistant-helper --summary --write &
+          js=$!
+          (
+            rustup target add wasm32-unknown-unknown
+            ./scripts/wasm-validator/build.sh testdata/apps/rust-only
+            bun test ./scripts/wasm-validator/validator.test.mjs
+          ) &
+          wasm=$!
+
+          status=0
+          wait "$js" || status=1
+          wait "$wasm" || status=1
+          exit "$status"
 
       # The native fixture owns a private dev cache. Share only the same
       # digest-checked sibling executable that a released CLI would use.
