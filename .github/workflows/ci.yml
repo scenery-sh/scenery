@@ -96,6 +96,32 @@ jobs:
           ./scripts/wasm-validator/build.sh testdata/apps/rust-only
           bun test ./scripts/wasm-validator/validator.test.mjs
 
+      # The native fixture owns a private dev cache. Share only the same
+      # digest-checked sibling executable that a released CLI would use.
+      - name: Identify the embedded kernel
+        id: kernel
+        run: |
+          digest="$(go run ./scripts/host-digest)"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Cache the probe kernel
+        id: kernel-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .scenery/harness/bin/scenery-kernel
+            .scenery/harness/bin/scenery-kernel.digest
+          key: probe-kernel-v1-${{ steps.kernel.outputs.digest }}
+
+      - name: Build the probe kernel once
+        if: steps.kernel-cache.outputs.cache-hit != 'true'
+        env:
+          DIGEST: ${{ steps.kernel.outputs.digest }}
+        run: |
+          kernel="$(go run ./scripts/host-digest -build)"
+          install -Dm755 "$kernel" .scenery/harness/bin/scenery-kernel
+          echo "$DIGEST" > .scenery/harness/bin/scenery-kernel.digest
+
       - name: Verify prepared native reference lane
         if: ${{ !cancelled() }}
         run: go run ./scripts/verify --probe native-contract --summary --write
