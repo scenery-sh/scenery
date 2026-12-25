@@ -46,9 +46,23 @@ jobs:
           git diff --exit-code HEAD --
 
       - name: Install golangci-lint
+        id: lint
         run: |
-          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.13.2
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          version=2.13.2
+          sha256=2277d43b98ec0054280f2ac26b53268bae97682444678a59a657dd565da021d6
+          release="golangci-lint-$version-linux-amd64"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o "$release.tar.gz" "https://github.com/golangci/golangci-lint/releases/download/v$version/$release.tar.gz"
+          echo "$sha256  $release.tar.gz" | sha256sum -c -
+          tar -xzf "$release.tar.gz" "$release/golangci-lint"
+          echo "$RUNNER_TEMP/$release" >> "$GITHUB_PATH"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Go lint analysis
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/golangci-lint
+          key: golangci-lint-${{ runner.os }}-${{ runner.arch }}-${{ steps.lint.outputs.version }}-${{ hashFiles('go.mod', 'go.sum', '.golangci.yml') }}
 
       - name: Install repository Rust toolchain before readiness probes
         run: rustup toolchain install --profile minimal --no-self-update
