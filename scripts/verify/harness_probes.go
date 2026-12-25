@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -54,19 +55,28 @@ const (
 
 func harnessWorkerProbe(id, name string, run func(context.Context, string, workerProbeMode) (map[string]any, error)) harnessProbe {
 	return harnessProbe{id: id, run: func(ctx context.Context, root string, resp *harnessSelfResponse, _ harnessArtifactContext) {
-		for _, mode := range []workerProbeMode{packedWorkers, isolatedWorkers} {
-			started := time.Now()
-			summary, err := run(ctx, root, mode)
-			step := harnessStep{Name: name + " (" + string(mode) + ")", Summary: summary, DurationMS: time.Since(started).Milliseconds(), OK: err == nil}
-			if err != nil {
-				step.Error = err.Error()
-				step.Diagnostics = []checkDiagnostic{{
-					Stage: step.Name, Severity: "error", Message: step.Error,
-					SuggestedAction: "Check worker grouping and replacement, then rerun `go run ./scripts/verify --probe " + id + " --summary --write`.",
-				}}
-			}
-			resp.Steps = append(resp.Steps, step)
+		// Each mode owns its fixture and agent home. Keep the report in
+		// catalog order even when the isolated workers finish first.
+		modes := [...]workerProbeMode{packedWorkers, isolatedWorkers}
+		var steps [len(modes)]harnessStep
+		var wg sync.WaitGroup
+		for i, mode := range modes {
+			wg.Go(func() {
+				started := time.Now()
+				summary, err := run(ctx, root, mode)
+				step := harnessStep{Name: name + " (" + string(mode) + ")", Summary: summary, DurationMS: time.Since(started).Milliseconds(), OK: err == nil}
+				if err != nil {
+					step.Error = err.Error()
+					step.Diagnostics = []checkDiagnostic{{
+						Stage: step.Name, Severity: "error", Message: step.Error,
+						SuggestedAction: "Check worker grouping and replacement, then rerun `go run ./scripts/verify --probe " + id + " --summary --write`.",
+					}}
+				}
+				steps[i] = step
+			})
 		}
+		wg.Wait()
+		resp.Steps = append(resp.Steps, steps[:]...)
 	}}
 }
 
