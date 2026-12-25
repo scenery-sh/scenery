@@ -23,10 +23,28 @@ jobs:
           fetch-depth: 2
 
       - name: Set up Go
+        id: go
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
+
+      # Go validates its own build inputs. Refresh the immutable snapshot
+      # weekly even when go.sum stays unchanged.
+      - name: Select Go cache
+        id: go-key
+        run: |
+          echo "prefix=go-v1-$ImageOS-$RUNNER_ARCH-$(go env GOVERSION)-" >> "$GITHUB_OUTPUT"
+          echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Go modules and builds
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.go.outputs.GOMODCACHE }}
+            ${{ steps.go.outputs.GOCACHE }}
+          key: ${{ steps.go-key.outputs.prefix }}${{ hashFiles('go.mod', 'go.sum') }}-${{ steps.go-key.outputs.week }}
+          restore-keys: ${{ steps.go-key.outputs.prefix }}
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2.2.0
