@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 )
 
 func TestHarnessExplicitProofSelection(t *testing.T) {
@@ -118,4 +120,29 @@ func TestHarnessProbeRetainsFailureAndFocusedRerun(t *testing.T) {
 	if !strings.Contains(action, "--probe auth") || strings.Contains(action, "--release") || !strings.HasPrefix(action, "Fix auth,") {
 		t.Fatalf("incorrect focused advice: %s", action)
 	}
+}
+
+func TestHarnessWorkerProbeKeepsBothOutcomesInModeOrder(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		isolated := make(chan struct{})
+		probe := harnessWorkerProbe("process-model", "replacement", func(_ context.Context, _ string, mode workerProbeMode) (map[string]any, error) {
+			if mode == packedWorkers {
+				<-isolated
+				return map[string]any{"mode": mode}, nil
+			}
+			close(isolated)
+			return nil, errors.New("isolated failed")
+		})
+		var resp harnessSelfResponse
+		runHarnessProbe(t.Context(), "/repo", &resp, harnessArtifactContext{}, probe)
+		if len(resp.Steps) != 2 {
+			t.Fatalf("got %d worker results", len(resp.Steps))
+		}
+		packed, failed := resp.Steps[0], resp.Steps[1]
+		if !packed.OK || packed.Name != "replacement (packed)" || packed.Summary["mode"] != packedWorkers ||
+			failed.OK || failed.Name != "replacement (isolated)" || failed.Error != "isolated failed" || len(failed.Diagnostics) != 1 {
+			t.Fatalf("worker results = %+v", resp.Steps)
+		}
+	})
 }
